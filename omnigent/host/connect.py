@@ -304,6 +304,8 @@ from omnigent.util.tunnel_limits import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Span
+
     from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
 
@@ -2432,11 +2434,64 @@ class HostProcess:
                     harness=frame.harness,
                 ),
             )
+            return await self._handle_launch_traced(frame)
+
+    async def _handle_launch_traced(
+        self, frame: HostLaunchRunnerFrame
+    ) -> HostLaunchRunnerResultFrame:
+        """Run a launch inside its telemetry span, when telemetry is on.
+
+        The span is ``omnigent.runner.revive`` when the session already had a
+        runner (a recovery launch, one naming runners it supersedes, or a
+        session this host still tracks a runner for), else
+        ``omnigent.runner.spawn``. It ends with one outcome: ``launched``,
+        ``refused`` (failed before spawning), ``spawn_failed``, ``early_exit``
+        or ``cancelled``.
+
+        :param frame: The launch request frame.
+        :returns: The result of :meth:`_handle_launch_impl`.
+        """
+        from omnigent.runtime import telemetry
+
+        if not telemetry.telemetry_enabled():
             return await self._handle_launch_impl(frame)
+        revive = (
+            frame.recovery
+            or bool(frame.superseded_runner_ids)
+            or (
+                frame.session_id is not None
+                and any(h.session_id == frame.session_id for h in self._runners.values())
+            )
+        )
+        attributes = {
+            "omnigent.session.id": frame.session_id,
+            # The harness is the only description of the agent a launch carries.
+            "omnigent.agent": frame.harness,
+            "omnigent.host": self._identity.name,
+        }
+        with telemetry.span(
+            "omnigent.runner.revive" if revive else "omnigent.runner.spawn",
+            attributes={key: value for key, value in attributes.items() if value},
+        ) as span:
+            # _handle_launch_impl overwrites this once it gets as far as spawning.
+            span.set_attribute("omnigent.runner.outcome", "refused")
+            try:
+                result = await self._handle_launch_impl(frame, span=span)
+            except asyncio.CancelledError:
+                span.set_attribute("omnigent.runner.outcome", "cancelled")
+                raise
+            except Exception:
+                span.set_attribute("omnigent.runner.outcome", "spawn_failed")
+                raise
+            if result.status == "launched":
+                span.set_attribute("omnigent.runner.outcome", "launched")
+            return result
 
     async def _handle_launch_impl(
         self,
         frame: HostLaunchRunnerFrame,
+        *,
+        span: Span | None = None,
     ) -> HostLaunchRunnerResultFrame:
         """Handle a launch_runner request from the server.
 
@@ -2446,6 +2501,8 @@ class HostProcess:
         machine.
 
         :param frame: The launch request frame.
+        :param span: The launch's telemetry span, given the outcome of a
+            failed spawn.
         :returns: Result frame with status and runner_id, or a
             ``"failed"`` result. Deterministic preflight refusals
             include a machine-readable ``error_code``.
@@ -2706,11 +2763,15 @@ class HostProcess:
             except OSError as exc:
                 if frame.request_id in self._spawned_launch_requests:
                     raise
+                if span is not None:
+                    span.set_attribute("omnigent.runner.outcome", "spawn_failed")
                 return self._launch_failed(
                     frame,
                     f"failed to spawn runner: {exc}",
                 )
         if returncode is not None:
+            if span is not None:
+                span.set_attribute("omnigent.runner.outcome", "early_exit")
             # The runner exited before launch acknowledgement — its actual error
             # is in the captured log, so ship the tail with the result
             # instead of making the user go find the file on the host.
