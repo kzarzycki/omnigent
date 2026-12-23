@@ -398,7 +398,7 @@ def register_elicitations_routes(
             raise OmnigentError(
                 "The session has no open question with that id", code=ErrorCode.INVALID_INPUT
             )
-        if action == "answer":
+        if isinstance(answers, dict) and action == "answer":
             # An unmatched key would close the card with "(no answer)", which cannot be undone.
             keys = [
                 question[field]
