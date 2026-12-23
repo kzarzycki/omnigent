@@ -480,6 +480,9 @@ def _reset_elicitation_state() -> Iterator[None]:
     # A relay seeds its turn id from this cache, so a turn a test left open
     # would claim a later test's items on the same session id.
     sessions_routes._session_active_response_cache.clear()
+    # A delivered stop keeps its marker until the TTL, so a later test on this
+    # worker would see it.
+    sessions_routes._intentional_stop_sessions.clear()
     # create_app configures managed_host_keepalive globally; leaving it enabled
     # makes _ping_loop emit an immediate PingFrame in later route-only tests.
     managed_host_keepalive.reset_for_tests()
