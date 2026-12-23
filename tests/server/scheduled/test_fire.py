@@ -3186,6 +3186,30 @@ async def test_continue_sends_the_prompt_into_the_session(worktree: bool) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("online", "error_code"), [(set(), "host_offline"), ({"host_1"}, "launch_failed")]
+)
+async def test_continue_dispatch_failure_names_an_offline_host(
+    online: set[str], error_code: str
+) -> None:
+    """The offline-host breaker counts only runs whose error code says offline."""
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise RuntimeError("no runner")
+
+    deps = _deps(
+        store,
+        conversation_store=_ExistingConversationStore(_continued_session()),
+        host_registry=FakeHostRegistry(online=online),
+    )
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    assert [run["error_code"] for run in store.runs] == [error_code]
+
+
+@pytest.mark.asyncio
 async def test_continue_without_a_session_creates_one_and_keeps_it() -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task(session_mode="continue")})
@@ -3489,7 +3513,7 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
         (
             _continued_session(host_id=None, workspace=None),
             {
-                "id": "5a1d0c9e8b7f4a3d2c1b0a9f8e7d6c5b",
+                "id": "5a1d0c9e8b7f4a3d2c1b0a9f8e7d6c5b",  # pragma: allowlist secret
                 "execution_target": "managed_sandbox",
                 "host_id": None,
                 "workspace": None,
@@ -4091,9 +4115,12 @@ async def test_a_continued_session_that_cannot_be_stamped_records_a_failed_run()
     async def _launch(conv: Any, task: Any) -> None:
         launched.append(conv.id)
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
+    await build_on_fire(
+        _deps(
+            store, conversation_store=conv_store, host_registry=FakeHostRegistry(online={"host_1"})
+        ),
+        launch_dispatch=_launch,
+    )(0, "task_1")
     await _drain()
 
     assert launched == []
@@ -4187,7 +4214,11 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
 
     monkeypatch.setattr(sessions_routes, "_ensure_runner_session_initialized", _runner_start)
     monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", _runner_send)
-    deps = _deps(store, conversation_store=_Conversations(_continued_session(id=session_id)))
+    deps = _deps(
+        store,
+        conversation_store=_Conversations(_continued_session(id=session_id)),
+        host_registry=FakeHostRegistry(online={"host_1"}),
+    )
 
     async def _launch(conv: Any, task: Any) -> None:
         if overlapping:
@@ -4523,9 +4554,12 @@ async def test_continue_dispatch_failure_records_a_failed_run() -> None:
     async def _launch(conv: Any, task: Any) -> None:
         raise RuntimeError("runner never came up")
 
-    await build_on_fire(_deps(store, conversation_store=conv_store), launch_dispatch=_launch)(
-        0, "task_1"
-    )
+    await build_on_fire(
+        _deps(
+            store, conversation_store=conv_store, host_registry=FakeHostRegistry(online={"host_1"})
+        ),
+        launch_dispatch=_launch,
+    )(0, "task_1")
     await _drain()
 
     assert [(run["status"], run["error_code"], run["conversation_id"]) for run in store.runs] == [
