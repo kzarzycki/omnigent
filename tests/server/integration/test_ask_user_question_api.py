@@ -284,7 +284,53 @@ async def test_resolve_question_matches_answers_by_id_text_or_header(
     assert read_back["choices"] == {"Rollout plan": "Canary (Recommended)"}
 
 
-@pytest.mark.parametrize("answers", [{"Rollout": "Yes"}, {"Proceed?": "Yes", "Rollout": "Yes"}])
+@pytest.mark.parametrize("key", ['"Merge #5184"', "'Merge #5184'", "q0", "0", '"q0"'])
+async def test_resolve_question_accepts_quoted_and_index_answer_keys(
+    auth_client: httpx.AsyncClient, peer_sessions, key: str
+) -> None:
+    source, target, _ = peer_sessions
+    question = {
+        "question": "Should we merge it?",
+        "header": "Merge #5184",
+        "options": [{"label": "Yes (Recommended)"}, {"label": "No"}],
+    }
+    asked = await auth_client.post(
+        f"/v1/sessions/{target['id']}/questions", json={"questions": [question]}
+    )
+    assert asked.status_code == 200, asked.text
+    question_id = asked.json()["question_id"]
+
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_resolve_question",
+            arguments=json.dumps(
+                {
+                    "session_id": target["id"],
+                    "question_id": question_id,
+                    "action": "answer",
+                    "answers": {key: "Yes (Recommended)"},
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+
+    assert result == {"status": "resolved", "question_id": question_id}
+    read_back = await _read_answer(auth_client, target["id"], question_id)
+    assert read_back["choices"] == {"Merge #5184": "Yes (Recommended)"}
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"Rollout": "Yes"},
+        {"Proceed?": "Yes", "Rollout": "Yes"},
+        {"q1": "Yes"},
+        {'"Rollout"': "Yes"},
+        {'"Proceed?': "Yes"},
+    ],
+)
 async def test_resolve_question_refuses_an_unknown_answer_key_and_keeps_the_card(
     auth_client: httpx.AsyncClient, peer_sessions, answers: dict[str, str]
 ) -> None:
@@ -308,4 +354,31 @@ async def test_resolve_question_refuses_an_unknown_answer_key_and_keeps_the_card
     )
 
     assert "match no question" in result["error"]
+    assert (await _read_answer(auth_client, target["id"], question_id))["status"] == "waiting"
+
+
+@pytest.mark.parametrize("answers", [{"q0": "Yes", "Proceed?": "No"}, {"q0": "Yes", "0": "No"}])
+async def test_resolve_question_refuses_two_keys_for_one_question(
+    auth_client: httpx.AsyncClient, peer_sessions, answers: dict[str, str]
+) -> None:
+    source, target, _ = peer_sessions
+    question_id = await _ask(auth_client, target["id"])
+
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_resolve_question",
+            arguments=json.dumps(
+                {
+                    "session_id": target["id"],
+                    "question_id": question_id,
+                    "action": "answer",
+                    "answers": answers,
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+
+    assert "another key already answers" in result["error"] or "same question" in result["error"]
     assert (await _read_answer(auth_client, target["id"], question_id))["status"] == "waiting"
