@@ -15,7 +15,11 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.app import create_app
-from omnigent.server.approval_broker import ENROLMENT_PAGE_PATH, ApprovalBroker
+from omnigent.server.approval_broker import (
+    ENROLMENT_PAGE_PATH,
+    ApprovalBroker,
+    PendingApprovalRequest,
+)
 from omnigent.server.approval_signing import GrantSigner
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -39,7 +43,7 @@ pytestmark = pytest.mark.asyncio
 
 _ORIGIN = "https://omnigent.example.test"
 _RP_ID = "omnigent.example.test"
-_PASSWORD = "correct-horse-battery-staple"
+_PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
 
 
 @pytest.fixture(autouse=True)
@@ -228,6 +232,39 @@ async def _wait_for_pending(client: httpx.AsyncClient, expected: int = 1) -> lis
             return data
         await asyncio.sleep(0.01)
     raise AssertionError(f"Timed out waiting for {expected} pending approval request(s)")
+
+
+@pytest.mark.parametrize(
+    ("risk_warnings", "durations", "default"),
+    [
+        ([], ["once", "1h", "until_revoked"], "1h"),
+        ([{"code": "writable_executable"}], ["once"], "once"),
+    ],
+    ids=["no-warning", "writable-path-warning"],
+)
+async def test_sudo_card_default_duration(
+    risk_warnings: list[dict[str, str]], durations: list[str], default: str
+) -> None:
+    request = PendingApprovalRequest(
+        id="req",
+        user_id="alice",
+        action_kind="sudo",
+        target="/usr/bin/true",
+        session_id=None,
+        host_id="host",
+        harness=None,
+        reason="",
+        arguments_preview="",
+        created_at=0,
+        expires_at=1,
+        future=asyncio.get_running_loop().create_future(),
+        risk_warnings=risk_warnings,
+    )
+
+    card = request.to_dict()
+
+    assert card["available_durations"] == durations
+    assert card["default_duration"] == default
 
 
 async def test_gateway_call_waits_for_passkey_approval(tmp_path, monkeypatch) -> None:
