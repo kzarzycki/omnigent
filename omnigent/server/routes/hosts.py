@@ -117,6 +117,7 @@ from omnigent.server.routes._host_launch import (
     resolve_launch_timeout_s,
 )
 from omnigent.server.routes._host_min_build import min_build_notice, release_tuple
+from omnigent.server.routes._host_worktree import spawn_workspace_repo_record
 from omnigent.server.routes._machine_start import (
     machine_access_for,
     require_machine_agent_allowed,
@@ -2084,6 +2085,13 @@ def create_hosts_router(
         # path); the middleware promotes a bag session_id to the audit row's
         # session_id column. Host is an attribute.
         add_audit_attrs(session_id=body.session_id, host_id=host_id, runner_id=runner_id)
+        spawn_workspace_repo_record(
+            host_registry=host_registry,
+            host_conn=conn,
+            conversation_store=conversation_store,
+            session_id=body.session_id,
+            workspace=workspace,
+        )
         if target.conv.host_id is None:
             # First launch: the workspace is known only now (a session created
             # with no host, then launched), so file it by its workspace. After

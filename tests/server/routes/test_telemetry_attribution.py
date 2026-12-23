@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from omnigent.runtime import _globals, usage_metrics
+from omnigent.server.routes import _host_worktree
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 
@@ -62,6 +63,100 @@ class _Store:
 
     def get_conversation(self, sid: str) -> SimpleNamespace | None:
         return self._convs.get(sid)
+
+    def set_labels(self, sid: str, updates: dict[str, str]) -> None:
+        self._convs[sid].labels.update(updates)
+
+
+@pytest.mark.parametrize(
+    ("labels", "workspace", "repo"),
+    [
+        # A remote host's path doesn't exist here: only what the row carries can name it.
+        ({}, "https://github.com/o/ws.git#main", "o/ws"),
+        ({"omnigent.git.repo": "o/host"}, "/remote/checkout", "o/host"),
+        ({"omni.active_pr": "o/active#3", "omnigent.git.repo": "o/host"}, None, "o/active"),
+        ({"omni.pr": "o/pr#1", "omni.active_pr": "o/active#3"}, None, "o/pr"),
+        ({"omni.repo": "o/label", "omnigent.git.repo": "o/host"}, None, "o/label"),
+        ({"omnigent.git.repo": "o/host"}, "git@github.com:o/ws.git", "o/ws"),
+    ],
+)
+def test_repo_of_a_session_whose_workspace_is_not_on_the_server(
+    labels: dict[str, str], workspace: str | None, repo: str
+) -> None:
+    assert orchestration._resolve_repo(_conv(labels, workspace=workspace)) == repo  # type: ignore[arg-type]
+
+
+def test_repo_is_inherited_from_the_nearest_ancestor_then_the_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _conv({"omni.repo": "o/root"}, id="root")
+    parent = _conv({"omni.pr": "o/parent#1"}, id="parent", parent_conversation_id="root")
+    bare = _conv({}, id="bare", parent_conversation_id="root")
+    monkeypatch.setattr(
+        _globals, "_conversation_store", _Store({"root": root, "parent": parent, "bare": bare})
+    )
+    resolve = orchestration._resolve_repo
+    assert resolve(_conv(parent_conversation_id="parent")) == "o/parent"  # type: ignore[arg-type]
+    assert resolve(_conv(parent_conversation_id="bare")) == "o/root"  # type: ignore[arg-type]
+    # A deleted parent leaves the root.
+    orphan = _conv(parent_conversation_id="gone", root_conversation_id="root")
+    assert resolve(orphan) == "o/root"  # type: ignore[arg-type]
+    own = _conv({"omni.repo": "o/own"}, parent_conversation_id="parent")
+    assert resolve(own) == "o/own"  # type: ignore[arg-type]
+
+
+def test_repo_inheritance_stops_on_a_parent_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = _conv({}, id="a", parent_conversation_id="b", root_conversation_id="a")
+    b = _conv({}, id="b", parent_conversation_id="a")
+    monkeypatch.setattr(_globals, "_conversation_store", _Store({"a": a, "b": b}))
+    assert orchestration._resolve_repo(a) == ""  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("before", "origin", "after"),
+    [
+        (None, "git@github.com:o/r.git", "o/r"),
+        ("o/old", "https://github.com/o/r", "o/r"),
+        # Moved to a checkout with no hosted origin: the earlier answer goes.
+        ("o/old", None, ""),
+        (None, None, None),
+    ],
+)
+async def test_the_hosts_origin_is_recorded_on_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    before: str | None,
+    origin: str | None,
+    after: str | None,
+) -> None:
+    async def listing(**_: object) -> _host_worktree.WorktreeListResult:
+        return _host_worktree.WorktreeListResult(worktrees=[], origin_url=origin)
+
+    monkeypatch.setattr(_host_worktree, "list_worktrees_with_metadata_on_host", listing)
+    conv = _conv({"omnigent.git.repo": before} if before else {})
+    await _host_worktree._record_workspace_repo(
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        _Store({"conv_x": conv}),  # type: ignore[arg-type]
+        "conv_x",
+        "/remote/checkout",
+    )
+    assert conv.labels.get("omnigent.git.repo") == after
+
+
+async def test_an_unreadable_workspace_records_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def listing(**_: object) -> None:
+        raise _host_worktree.WorktreeProxyError("not a git repository")
+
+    monkeypatch.setattr(_host_worktree, "list_worktrees_with_metadata_on_host", listing)
+    conv = _conv({"omnigent.git.repo": "o/kept"})
+    await _host_worktree._record_workspace_repo(
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        _Store({"conv_x": conv}),  # type: ignore[arg-type]
+        "conv_x",
+        "/remote/dir",
+    )
+    assert conv.labels == {"omnigent.git.repo": "o/kept"}
 
 
 def test_active_pr_is_one_pr_even_when_the_pr_list_is_long(
