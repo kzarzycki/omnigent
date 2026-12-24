@@ -29,6 +29,7 @@ from omnigent.stores.approval_store import SqlAlchemyApprovalStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from tests.server._reauth_test_helper import broker_proof
 from tests.server._webauthn_test_helper import VirtualPasskey
 
 pytestmark = pytest.mark.asyncio
@@ -96,24 +97,10 @@ async def _approve_first_pending(
         pending = broker.list_pending("alice")
         if pending:
             req = pending[0]
-            challenge = broker.begin_approve_challenge(
-                request_id=req.id,
-                user_id="alice",
-                duration=duration,
-                scope=scope,
-                target_pattern=target_pattern,
-                origin=_ORIGIN,
-                rp_id=_RP_ID,
-            )
-            assertion = passkey.authenticate(challenge["options"], origin=_ORIGIN)
+            choice = {"duration": duration, "scope": scope, "target_pattern": target_pattern}
+            proof = broker_proof(broker, passkey, req.id, **choice, origin=_ORIGIN, rp_id=_RP_ID)
             return broker.complete_approve(
-                request_id=req.id,
-                user_id="alice",
-                challenge_id=challenge["challenge_id"],
-                duration=duration,
-                scope=scope,
-                target_pattern=target_pattern,
-                credential=assertion,
+                request_id=req.id, user_id="alice", reauth_proof=proof, **choice
             )
         await asyncio.sleep(0.005)
     raise AssertionError("Expected a pending approval request")
@@ -226,21 +213,19 @@ async def test_pattern_matching(tmp_path) -> None:
             timeout_seconds=5.0,
         )
     )
-    # Wait for pending request, then confirm bad pattern is rejected at challenge creation.
+    # Wait for pending request, then confirm bad pattern is rejected before any challenge.
     for _ in range(50):
         if broker.list_pending("alice"):
             break
         await asyncio.sleep(0.005)
     req = broker.list_pending("alice")[0]
     with pytest.raises(ApprovalInvalidInputError):
-        broker.begin_approve_challenge(
+        broker.approval_action(
             request_id=req.id,
             user_id="alice",
             duration="1h",
             scope="session",
             target_pattern="tracker__*ticket",
-            origin=_ORIGIN,
-            rp_id=_RP_ID,
         )
 
     # Approve with valid trailing '*' prefix pattern.

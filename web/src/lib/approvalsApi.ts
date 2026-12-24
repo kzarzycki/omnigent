@@ -1,19 +1,16 @@
 /**
- * Client for the approval broker (fresh re-auth step-up), passkeys, grants, and audit endpoints.
+ * Client for the approval broker, passkeys, grants, and audit endpoints. Approving and enrolling
+ * need a proof from `reauth.ts`.
  */
 
 import { hostFetch } from "./host";
-import type {
-  SerializedAuthenticationCredential,
-  SerializedRegistrationCredential,
-  ServerAuthenticationOptions,
-  ServerRegistrationOptions,
-} from "./webauthn";
-
-export type ApprovalDuration = "once" | "1h" | "until_revoked";
-export type ApprovalScope = "session" | "host" | "everywhere";
-/** Fresh re-authentication methods the server accepts for an approval, fastest first. */
-export type StepUpMethod = "passkey" | "oidc" | "password";
+import {
+  readJsonOrThrow,
+  type ApprovalDuration,
+  type ApprovalScope,
+  type StepUpMethod,
+} from "./reauth";
+import type { SerializedRegistrationCredential, ServerRegistrationOptions } from "./webauthn";
 
 export interface EnrolledPasskey {
   id: string;
@@ -119,24 +116,6 @@ export interface ApprovalAuditEvent {
   created_at: number;
 }
 
-async function readJsonOrThrow<T>(response: Response): Promise<T> {
-  if (!response.ok) {
-    let message = `Request failed (${response.status})`;
-    try {
-      const payload = (await response.json()) as { detail?: string; message?: string };
-      if (typeof payload.detail === "string" && payload.detail) {
-        message = payload.detail;
-      } else if (typeof payload.message === "string" && payload.message) {
-        message = payload.message;
-      }
-    } catch {
-      // Fall back to HTTP status text.
-    }
-    throw new Error(message);
-  }
-  return (await response.json()) as T;
-}
-
 // ── Passkeys ──────────────────────────────────────────────────
 
 export async function listPasskeys(): Promise<PasskeysListResponse> {
@@ -144,25 +123,12 @@ export async function listPasskeys(): Promise<PasskeysListResponse> {
   return readJsonOrThrow<PasskeysListResponse>(response);
 }
 
-export async function createAddPasskeyProofChallenge(): Promise<{
-  challenge_id: string;
-  options: ServerAuthenticationOptions;
-}> {
-  const response = await hostFetch("/v1/passkeys/enrol/proof-challenge", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
-  });
-  return readJsonOrThrow(response);
-}
-
 export async function beginPasskeyEnrolment(body: {
   name: string;
-  password?: string;
+  /** From `reauth.ts`, for `passkey_enrol`. */
+  reauth_proof?: string;
+  /** Instead of a proof, for the first passkey of an account without a password. */
   enrolment_code?: string;
-  proof_challenge_id?: string;
-  proof_credential?: SerializedAuthenticationCredential;
-  step_up_id?: string;
 }): Promise<{ challenge_id: string; options: ServerRegistrationOptions }> {
   const response = await hostFetch("/v1/passkeys/enrol/begin", {
     method: "POST",
@@ -200,38 +166,14 @@ export async function listPendingHardApprovals(): Promise<PendingHardApproval[]>
   return payload.data;
 }
 
-export async function requestApprovalChallenge(
-  requestId: string,
-  body: {
-    duration: ApprovalDuration;
-    scope: ApprovalScope;
-    target_pattern?: string;
-  },
-): Promise<{ challenge_id: string; options: ServerAuthenticationOptions }> {
-  const response = await hostFetch(
-    `/v1/approvals/requests/${encodeURIComponent(requestId)}/challenge`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    },
-  );
-  return readJsonOrThrow(response);
-}
-
 export async function approveHardApproval(
   requestId: string,
   body: {
     duration: ApprovalDuration;
     scope: ApprovalScope;
     target_pattern?: string;
-    /** Passkey proof: the card-bound challenge and its assertion. */
-    challenge_id?: string;
-    credential?: SerializedAuthenticationCredential;
-    /** Password proof (accounts auth). */
-    password?: string;
-    /** OIDC proof: a step-up verified by a fresh sign-in. */
-    step_up_id?: string;
+    /** From `reauth.ts`, for this card and exactly these options. */
+    reauth_proof: string;
   },
 ): Promise<{ request_id: string; status: string; grant: ApprovalGrant }> {
   const response = await hostFetch(
@@ -243,111 +185,6 @@ export async function approveHardApproval(
     },
   );
   return readJsonOrThrow(response);
-}
-
-export interface OidcStepUpStart {
-  step_up_id: string;
-  /** Where to send the browser: the IdP re-authenticates, then returns with `?step_up=<id>`. */
-  login_url: string;
-}
-
-export async function beginApprovalOidcStepUp(
-  requestId: string,
-  body: {
-    duration: ApprovalDuration;
-    scope: ApprovalScope;
-    target_pattern?: string;
-    return_to: string;
-  },
-): Promise<OidcStepUpStart> {
-  const response = await hostFetch(
-    `/v1/approvals/requests/${encodeURIComponent(requestId)}/step-up/oidc`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    },
-  );
-  return readJsonOrThrow(response);
-}
-
-export async function beginPasskeyOidcStepUp(body: {
-  return_to: string;
-}): Promise<OidcStepUpStart> {
-  const response = await hostFetch("/v1/passkeys/enrol/step-up/oidc", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return readJsonOrThrow(response);
-}
-
-// ── OIDC step-up round-trip ───────────────────────────────────
-//
-// An SSO re-authentication leaves the page. Before it does, the page stores
-// what it was doing under the step-up id; when the IdP sends the browser back
-// with `?step_up=<id>`, the page reads it back and finishes the action.
-
-const STEP_UP_STORAGE_PREFIX = "omnigent.stepUp.";
-
-export type PendingStepUp =
-  | {
-      purpose: "approval";
-      request_id: string;
-      duration: ApprovalDuration;
-      scope: ApprovalScope;
-      target_pattern?: string;
-    }
-  | { purpose: "passkey_enrol"; name: string };
-
-export function rememberPendingStepUp(stepUpId: string, pending: PendingStepUp): void {
-  try {
-    sessionStorage.setItem(STEP_UP_STORAGE_PREFIX + stepUpId, JSON.stringify(pending));
-  } catch {
-    // Storage unavailable: the return trip cannot finish, and the user retries.
-  }
-}
-
-export function readPendingStepUp(stepUpId: string): PendingStepUp | null {
-  try {
-    const raw = sessionStorage.getItem(STEP_UP_STORAGE_PREFIX + stepUpId);
-    return raw ? (JSON.parse(raw) as PendingStepUp) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function forgetPendingStepUp(stepUpId: string): void {
-  try {
-    sessionStorage.removeItem(STEP_UP_STORAGE_PREFIX + stepUpId);
-  } catch {
-    // Nothing to clean up.
-  }
-}
-
-/** The `step_up` id the IdP round-trip brought back in the URL, if any. */
-export function currentStepUpId(): string | null {
-  return new URLSearchParams(window.location.search).get("step_up");
-}
-
-/** Drop `step_up` from the address bar so a reload does not retry a consumed step-up. */
-export function clearStepUpFromUrl(): void {
-  const url = new URL(window.location.href);
-  if (!url.searchParams.has("step_up")) return;
-  url.searchParams.delete("step_up");
-  window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
-}
-
-/** Leave for the identity provider's sign-in page (a step-up's `login_url`). */
-export function goToSignIn(loginUrl: string): void {
-  window.location.assign(loginUrl);
-}
-
-/** The current page as a same-origin return path, without a stale `step_up`. */
-export function currentReturnPath(): string {
-  const url = new URL(window.location.href);
-  url.searchParams.delete("step_up");
-  return url.pathname + url.search;
 }
 
 export async function denyHardApproval(

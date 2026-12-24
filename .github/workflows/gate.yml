@@ -241,8 +241,8 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # The one browser test of the gate: passkey sign-in and the mobile handoff in real Chromium with a virtual
-  # authenticator (the `tests` shards run no browser suite). Skips its steps when the draft touches nothing it runs.
+  # The browser tests of the gate: passkey sign-in, re-authentication and the mobile handoffs in real Chromium with a
+  # virtual authenticator (the `tests` shards run no browser suite). Skips its steps when the draft touches nothing it runs.
   passkey-e2e:
     name: passkey sign-in (browser)
     if: startsWith(github.head_ref, 'mergify/merge-queue/') && github.event.action != 'closed'
@@ -296,7 +296,7 @@ jobs:
       # The `built_spa` fixture builds the web UI first.
       - name: Run the passkey sign-in test
         if: steps.touched.outputs.run == 'true'
-        run: uv run --no-sync pytest tests/e2e_ui/auth/test_passkey_login_e2e.py -v
+        run: uv run --no-sync pytest tests/e2e_ui/auth/test_passkey_login_e2e.py tests/e2e_ui/auth/test_reauth_e2e.py -v
 
   # The one check the ruleset and Mergify require: green only if every shard and the browser test passed. `always()` keeps it
   # running when a shard failed or was cancelled (a skipped required check would count as passed); the

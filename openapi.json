@@ -811,32 +811,8 @@
       },
       "ApprovalApproveRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/approvals/requests/{request_id}/approve`.\n\n`challenge_id` and `credential` are intentionally optional in the schema\nso an unasserted request (for example authenticated only with a runner\ntoken) is explicitly refused with 403 Forbidden rather than 422.",
+        "description": "Body for `POST /v1/approvals/requests/{request_id}/approve`.\n\n`reauth_proof` is intentionally optional in the schema so an unproven\nrequest (for example authenticated only with a session cookie or a runner\ntoken) is explicitly refused with 403 Forbidden rather than 422.",
         "properties": {
-          "challenge_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Challenge Id"
-          },
-          "credential": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Credential"
-          },
           "duration": {
             "default": "once",
             "enum": [
@@ -847,17 +823,18 @@
             "title": "Duration",
             "type": "string"
           },
-          "password": {
+          "reauth_proof": {
             "anyOf": [
               {
-                "maxLength": 1024,
+                "maxLength": 128,
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Password"
+            "description": "The single-use proof `/auth/reauth/finish` returned for this request and these grant options.",
+            "title": "Reauth Proof"
           },
           "scope": {
             "default": "session",
@@ -868,18 +845,6 @@
             ],
             "title": "Scope",
             "type": "string"
-          },
-          "step_up_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Step Up Id"
           },
           "target_pattern": {
             "anyOf": [
@@ -918,47 +883,6 @@
         "title": "ApprovalCancelRequest",
         "type": "object"
       },
-      "ApprovalChallengeRequest": {
-        "additionalProperties": false,
-        "description": "Body for `POST /v1/approvals/requests/{request_id}/challenge`.",
-        "properties": {
-          "duration": {
-            "default": "once",
-            "enum": [
-              "once",
-              "1h",
-              "until_revoked"
-            ],
-            "title": "Duration",
-            "type": "string"
-          },
-          "scope": {
-            "default": "session",
-            "enum": [
-              "session",
-              "host",
-              "everywhere"
-            ],
-            "title": "Scope",
-            "type": "string"
-          },
-          "target_pattern": {
-            "anyOf": [
-              {
-                "maxLength": 512,
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Target Pattern"
-          }
-        },
-        "title": "ApprovalChallengeRequest",
-        "type": "object"
-      },
       "ApprovalDenyRequest": {
         "additionalProperties": false,
         "description": "Body for `POST /v1/approvals/requests/{request_id}/deny`.",
@@ -977,59 +901,6 @@
           }
         },
         "title": "ApprovalDenyRequest",
-        "type": "object"
-      },
-      "ApprovalOidcStepUpRequest": {
-        "additionalProperties": false,
-        "description": "Body for `POST /v1/approvals/requests/{request_id}/step-up/oidc`.",
-        "properties": {
-          "duration": {
-            "default": "once",
-            "enum": [
-              "once",
-              "1h",
-              "until_revoked"
-            ],
-            "title": "Duration",
-            "type": "string"
-          },
-          "return_to": {
-            "anyOf": [
-              {
-                "maxLength": 2048,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Return To"
-          },
-          "scope": {
-            "default": "session",
-            "enum": [
-              "session",
-              "host",
-              "everywhere"
-            ],
-            "title": "Scope",
-            "type": "string"
-          },
-          "target_pattern": {
-            "anyOf": [
-              {
-                "maxLength": 512,
-                "minLength": 1,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Target Pattern"
-          }
-        },
-        "title": "ApprovalOidcStepUpRequest",
         "type": "object"
       },
       "ApprovalRiskWarning": {
@@ -1476,6 +1347,7 @@
                 "type": "null"
               }
             ],
+            "description": "Enrols the first passkey of an account without a password.",
             "title": "Enrolment Code"
           },
           "name": {
@@ -1485,19 +1357,7 @@
             "title": "Name",
             "type": "string"
           },
-          "password": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Password"
-          },
-          "proof_challenge_id": {
+          "reauth_proof": {
             "anyOf": [
               {
                 "maxLength": 128,
@@ -1507,31 +1367,8 @@
                 "type": "null"
               }
             ],
-            "title": "Proof Challenge Id"
-          },
-          "proof_credential": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Proof Credential"
-          },
-          "step_up_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Step Up Id"
+            "description": "The single-use proof `/auth/reauth/finish` returned for enrolling.",
+            "title": "Reauth Proof"
           }
         },
         "title": "BeginPasskeyEnrolRequest",
@@ -7781,26 +7618,6 @@
         "title": "OutputTextDeltaEvent",
         "type": "object"
       },
-      "PasskeyOidcStepUpRequest": {
-        "additionalProperties": false,
-        "description": "Body for `POST /v1/passkeys/enrol/step-up/oidc`.",
-        "properties": {
-          "return_to": {
-            "anyOf": [
-              {
-                "maxLength": 2048,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Return To"
-          }
-        },
-        "title": "PasskeyOidcStepUpRequest",
-        "type": "object"
-      },
       "PermissionObject": {
         "description": "API representation of a session permission grant.",
         "properties": {
@@ -9185,6 +9002,197 @@
           "delta"
         ],
         "title": "ReasoningTextDeltaEvent",
+        "type": "object"
+      },
+      "ReauthBeginRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /auth/reauth/begin`: the action to re-authenticate for.",
+        "properties": {
+          "code_challenge": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code Challenge"
+          },
+          "code_challenge_method": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code Challenge Method"
+          },
+          "duration": {
+            "default": "once",
+            "enum": [
+              "once",
+              "1h",
+              "until_revoked"
+            ],
+            "title": "Duration",
+            "type": "string"
+          },
+          "purpose": {
+            "enum": [
+              "approval",
+              "passkey_enrol"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "redirect_uri": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The `omnigent://` link of the mobile app that will open the page in a browser tab. Needs the S256 PKCE challenge below.",
+            "title": "Redirect Uri"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The approval request, for `purpose: \"approval\"`, with the grant options below. The proof works for exactly these.",
+            "title": "Request Id"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "session",
+              "host",
+              "everywhere"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "target_pattern": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Pattern"
+          }
+        },
+        "required": [
+          "purpose"
+        ],
+        "title": "ReauthBeginRequest",
+        "type": "object"
+      },
+      "ReauthExchangeRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /auth/reauth/exchange`.",
+        "properties": {
+          "code": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Code",
+            "type": "string"
+          },
+          "code_verifier": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code Verifier"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "ReauthExchangeRequest",
+        "type": "object"
+      },
+      "ReauthFinishRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /auth/reauth/finish`: one of the two, or neither after an SSO sign-in.",
+        "properties": {
+          "challenge_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Challenge Id",
+            "type": "string"
+          },
+          "credential": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential"
+          },
+          "password": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password"
+          }
+        },
+        "required": [
+          "challenge_id"
+        ],
+        "title": "ReauthFinishRequest",
+        "type": "object"
+      },
+      "ReauthOpenRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /auth/reauth/open`.",
+        "properties": {
+          "challenge_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Challenge Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id"
+        ],
+        "title": "ReauthOpenRequest",
         "type": "object"
       },
       "ReconnectLiveMCPServerRequest": {
@@ -21776,6 +21784,182 @@
         ]
       }
     },
+    "/auth/reauth/begin": {
+      "post": {
+        "description": "Issue a challenge bound to the signed-in user, one exact action and this browser.",
+        "operationId": "begin_auth_reauth_begin_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReauthBeginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Begin Auth Reauth Begin Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Begin",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/reauth/exchange": {
+      "post": {
+        "description": "Trade the browser tab's one-time code for the proof, in the app's own session.",
+        "operationId": "exchange_auth_reauth_exchange_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReauthExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Exchange Auth Reauth Exchange Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Exchange",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/reauth/finish": {
+      "post": {
+        "description": "Verify the passkey, password or completed SSO sign-in, and answer with the proof.",
+        "operationId": "finish_auth_reauth_finish_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReauthFinishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Finish Auth Reauth Finish Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Finish",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/auth/reauth/open": {
+      "post": {
+        "description": "Claim an app's challenge for this browser tab and say what it is for.\n\nNeeds no session, since the app's sign-in isn't in the system browser: the challenge\nid is the secret, and only the first browser to open it can go on.",
+        "operationId": "open_in_tab_auth_reauth_open_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReauthOpenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Open In Tab Auth Reauth Open Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Open In Tab",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/health": {
       "get": {
         "description": "Liveness check with optional session-scoped runner status.\n\nWithout session params, returns `{\"status\": \"ok\"}` (bare\nliveness). With `session_id`, adds a single `session`\nobject. With `session_ids` (comma-separated), adds a\n`sessions` dict keyed by id \u2014 used by the sidebar to\nbatch-check all visible sessions in one request. The batch\npath runs a single SQL `IN` query, not N per-id round-trips.\n\nEach per-session object carries both `runner_online` (strict\nrunner reachability) and `host_online` (host tunnel live, or\n`None` when the session has no host binding) \u2014 see\n`~omnigent.server.routes.sessions.SessionLiveness`.",
@@ -22567,7 +22751,7 @@
     },
     "/v1/approvals/requests/{request_id}/approve": {
       "post": {
-        "description": "Approve a pending request with a fresh card-bound re-authentication; mint a grant.",
+        "description": "Approve a pending request by spending its re-authentication proof; mint a grant.",
         "operationId": "approve_request_v1_approvals_requests__request_id__approve_post",
         "parameters": [
           {
@@ -22682,61 +22866,6 @@
         ]
       }
     },
-    "/v1/approvals/requests/{request_id}/challenge": {
-      "post": {
-        "description": "Issue a WebAuthn challenge bound to *request_id* and the selected grant options.",
-        "operationId": "create_approval_challenge_v1_approvals_requests__request_id__challenge_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "request_id",
-            "required": true,
-            "schema": {
-              "title": "Request Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ApprovalChallengeRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Create Approval Challenge V1 Approvals Requests  Request Id  Challenge Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Approval Challenge",
-        "tags": [
-          "approvals"
-        ]
-      }
-    },
     "/v1/approvals/requests/{request_id}/deny": {
       "post": {
         "description": "Deny a pending approval request; requires no passkey assertion.",
@@ -22794,61 +22923,6 @@
           }
         },
         "summary": "Deny Request",
-        "tags": [
-          "approvals"
-        ]
-      }
-    },
-    "/v1/approvals/requests/{request_id}/step-up/oidc": {
-      "post": {
-        "description": "Start a fresh OIDC re-authentication bound to the card, its options and this browser.",
-        "operationId": "begin_oidc_step_up_v1_approvals_requests__request_id__step_up_oidc_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "request_id",
-            "required": true,
-            "schema": {
-              "title": "Request Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ApprovalOidcStepUpRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Begin Oidc Step Up V1 Approvals Requests  Request Id  Step Up Oidc Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Begin Oidc Step Up",
         "tags": [
           "approvals"
         ]
@@ -27816,74 +27890,6 @@
           }
         },
         "summary": "Finish Passkey Enrolment",
-        "tags": [
-          "passkeys"
-        ]
-      }
-    },
-    "/v1/passkeys/enrol/proof-challenge": {
-      "post": {
-        "description": "Issue a WebAuthn assertion challenge from an existing passkey before adding another.",
-        "operationId": "create_add_passkey_proof_challenge_v1_passkeys_enrol_proof_challenge_post",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Create Add Passkey Proof Challenge V1 Passkeys Enrol Proof Challenge Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Create Add Passkey Proof Challenge",
-        "tags": [
-          "passkeys"
-        ]
-      }
-    },
-    "/v1/passkeys/enrol/step-up/oidc": {
-      "post": {
-        "description": "Start a fresh OIDC re-authentication, bound to this browser, to enrol a passkey.",
-        "operationId": "begin_passkey_oidc_step_up_v1_passkeys_enrol_step_up_oidc_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PasskeyOidcStepUpRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Begin Passkey Oidc Step Up V1 Passkeys Enrol Step Up Oidc Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Begin Passkey Oidc Step Up",
         "tags": [
           "passkeys"
         ]

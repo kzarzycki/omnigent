@@ -27,6 +27,7 @@ from omnigent.server.android_asset_links import (
 )
 from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.passwords import hash_password
+from tests.server._reauth_test_helper import ENROL, reauth_proof
 from tests.server._webauthn_test_helper import VirtualPasskey, b64u_encode
 from tests.server.test_passkeys import _ORIGIN, _build_accounts_app
 
@@ -44,6 +45,11 @@ _HANDOFF = {
     "code_challenge": _CHALLENGE,
     "code_challenge_method": "S256",
 }
+
+
+@pytest.fixture(autouse=True)
+def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", _ORIGIN)
 
 
 @dataclass
@@ -93,8 +99,9 @@ class _Login:
 
 
 async def _enrol(client: httpx.AsyncClient, *, origin: str = _ORIGIN) -> VirtualPasskey:
+    proof = await reauth_proof(client, ENROL, password=_PASSWORD)
     begun = await client.post(
-        "/v1/passkeys/enrol/begin", json={"name": "Phone", "password": _PASSWORD}
+        "/v1/passkeys/enrol/begin", json={"name": "Phone", "reauth_proof": proof}
     )
     assert begun.status_code == 200, begun.text
     selection = begun.json()["options"]["authenticatorSelection"]
@@ -466,27 +473,27 @@ async def test_manifest_and_routes_follow_the_passkey_switch(login: _Login) -> N
 
     assert await advertised() is True
     # What OMNIGENT_APPROVAL_STEP_UP=oidc configures: no passkeys anywhere.
-    login.broker.configure_step_up(oidc=False, passkeys=False)
+    login.broker.step_up.configure(oidc=False, passkeys=False)
     assert await advertised() is False
     assert (await login.browser.post("/auth/passkey/begin", json={})).status_code == 404
 
 
 async def test_handoff_codes_survive_concurrent_issue_and_redeem() -> None:
     """Worker threads issue while the event loop redeems, as step-up and exchange do."""
-    codes = mobile_handoff.MobileHandoffCodes()
+    codes: mobile_handoff.MobileHandoffCodes[str] = mobile_handoff.MobileHandoffCodes()
     # Many live codes keep each pruning pass long enough to be interrupted.
     for _ in range(2000):
-        codes.issue("alice", "generation", _CHALLENGE)
+        codes.issue("alice", _CHALLENGE)
 
     def issue_and_redeem() -> None:
         for _ in range(200):
-            code = codes.issue("alice", "generation", _CHALLENGE)
-            assert codes.redeem(code, _VERIFIER) == ("alice", "generation")
+            code = codes.issue("alice", _CHALLENGE)
+            assert codes.redeem(code, _VERIFIER) == "alice"
 
     async def issue_and_redeem_on_loop() -> None:
         for _ in range(200):
-            code = codes.issue("alice", "generation", _CHALLENGE)
-            assert codes.redeem(code, _VERIFIER) == ("alice", "generation")
+            code = codes.issue("alice", _CHALLENGE)
+            assert codes.redeem(code, _VERIFIER) == "alice"
             await asyncio.sleep(0)
 
     interval = sys.getswitchinterval()

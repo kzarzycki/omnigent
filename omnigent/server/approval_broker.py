@@ -5,11 +5,11 @@ Enforcement points (such as the registry MCP gateway) submit requests to
 re-authenticate (no passkey, and the deployment offers neither a fresh OIDC
 login nor an account password), pass immediately when covered by a live
 verified grant, or park waiting for the owner's decision from the Inbox. An
-approval always needs a fresh re-authentication bound to the card: a passkey
-assertion, the account password, or a fresh OIDC login (see
+approval always needs the proof of a fresh re-authentication bound to the card (a
+passkey assertion, the account password, or a fresh OIDC login; see
 :mod:`omnigent.server.step_up`); the session cookie alone never approves.
 
-Stage 1 holds pending requests and WebAuthn challenges in process memory
+Stage 1 holds pending requests, challenges and proofs in process memory
 (single server process) and relies on isolating the agent from the server's
 filesystem, database, and grant signing key; see ``docs/APPROVAL_BROKER.md``.
 """
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
 import threading
 import time
 import uuid
@@ -33,20 +32,15 @@ from omnigent.server.approval_matching import (
     grant_matches_request,
     validate_grant_parameters,
 )
-from omnigent.server.approval_signing import (
-    GrantSigner,
-    derive_approval_challenge,
-)
-from omnigent.server.passwords import InvalidPasswordError, verify_password
+from omnigent.server.approval_signing import GrantSigner
 from omnigent.server.step_up import (
-    PASSKEYS_OFF_MESSAGE,
+    StepUpAction,
     StepUpError,
-    StepUpMethod,
+    StepUpProof,
     StepUpService,
-    StepUpTicket,
-    approval_binding,
+    approval_action,
 )
-from omnigent.server.webauthn_service import WebAuthnError, WebAuthnService
+from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.stores.approval_store import (
     ApprovalAuditEvent,
     ApprovalGrant,
@@ -59,11 +53,9 @@ DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300.0
 APPROVAL_TIMEOUT_ENV_VAR = "OMNIGENT_APPROVAL_TIMEOUT_SECONDS"
 ENROLMENT_PAGE_PATH = "/settings/passkeys"
 DEFAULT_MAX_PENDING_PER_HOST = 8
-_CHALLENGE_TTL_SECONDS = 120
 # An agent's retry loop must not raise a new card every second after a deny.
 EGRESS_DENY_MEMORY_SECONDS = 60.0
 MAX_PENDING_EGRESS_PER_SESSION = 10
-_MAX_CHALLENGES = 1024
 _RESOLVED_STATE_TTL_SECONDS = 3600.0
 _MAX_RESOLVED_STATES = 1024
 _WRITABLE_RISK_CODES = frozenset(
@@ -75,16 +67,12 @@ _WRITABLE_RISK_CODES = frozenset(
     }
 )
 _SUDO_DURABLE_CONSTRAINT_KEYS = ("hid", "argv", "cwd", "ruid", "rgid", "cuid")
-# Stored in a grant's ``passkey_id`` column when the approval's fresh
-# re-authentication was not a passkey assertion.
-STEP_UP_PASSWORD_PROOF_ID = "step_up:password"
-STEP_UP_OIDC_PROOF_ID = "step_up:oidc"
 
 RequestState = Literal["pending", "approved", "denied", "timed_out", "cancelled"]
 
 
 class ApprovalForbiddenError(Exception):
-    """Raised when an approval action lacks a valid passkey assertion or authorization."""
+    """Raised when an approval action lacks a valid re-authentication proof or authorization."""
 
 
 class ApprovalNotFoundError(Exception):
@@ -250,24 +238,6 @@ class PendingApprovalRequest:
         return options
 
 
-@dataclass(frozen=True)
-class _PendingApprovalChallenge:
-    challenge_id: str
-    request_id: str
-    user_id: str
-    action_kind: str
-    target_pattern: str
-    duration: DurationKind
-    scope_type: ScopeType
-    scope_value: str | None
-    nonce: bytes
-    expected_challenge: bytes
-    origin: str
-    rp_id: str
-    expires_at: float
-    exec_constraints: dict[str, Any] | None = None
-
-
 def _resolve_default_timeout() -> float:
     raw = (os.environ.get(APPROVAL_TIMEOUT_ENV_VAR) or "").strip()
     if not raw:
@@ -280,7 +250,7 @@ def _resolve_default_timeout() -> float:
 
 
 class ApprovalBroker:
-    """Coordinates pending hard-approval requests, passkey assertions, and signed grants."""
+    """Coordinates pending hard-approval requests, their re-authentication, and signed grants."""
 
     def __init__(
         self,
@@ -308,22 +278,12 @@ class ApprovalBroker:
         self._resolved_decisions: dict[
             str, tuple[PendingApprovalRequest, RequestState, ApprovalDecision, float]
         ] = {}
-        self._challenges: dict[str, _PendingApprovalChallenge] = {}
         # (user, session, target) -> monotonic time until which a denied egress request is refused.
         self._egress_denied: dict[tuple[str, str | None, str], float] = {}
-        self.step_up = StepUpService(clock=self._clock)
-        self._oidc_step_up = False
-        self._password_hash_lookup: Callable[[str], str | None] | None = None
-        self._passkeys_allowed = True
+        self.step_up = StepUpService(store, webauthn_service, clock=self._clock)
 
     def now(self) -> int:
         return int(self._clock())
-
-    def _prune_challenges_locked(self, now_mono: float) -> None:
-        if len(self._challenges) > _MAX_CHALLENGES:
-            self._challenges = {
-                k: v for k, v in self._challenges.items() if v.expires_at > now_mono
-            }
 
     def _record_resolved_locked(
         self,
@@ -408,7 +368,7 @@ class ApprovalBroker:
     ) -> ApprovalDecision:
         """Gate an action: fail closed without any step-up method, pass on grant, or park."""
         now = self.now()
-        methods = await asyncio.to_thread(self.step_up_methods, user_id)
+        methods = await asyncio.to_thread(self.step_up.methods, user_id)
         if not methods:
             await asyncio.to_thread(
                 self.store.append_audit_event,
@@ -655,12 +615,12 @@ class ApprovalBroker:
         """Submit an approval request for proxy-safe long-poll enforcement points.
 
         Returns ``(None, decision)`` immediately when the user has no step-up
-        method (see :meth:`step_up_methods`) or a live verified grant already
+        method (see :meth:`StepUpService.methods`) or a live verified grant already
         covers the request; otherwise registers a pending Inbox card and returns
         ``(pending, None)``.
         """
         now = self.now()
-        methods = await asyncio.to_thread(self.step_up_methods, user_id)
+        methods = await asyncio.to_thread(self.step_up.methods, user_id)
         if not methods:
             await asyncio.to_thread(
                 self.store.append_audit_event,
@@ -1195,146 +1155,6 @@ class ApprovalBroker:
             return None
         raise ApprovalInvalidInputError(f"Unsupported scope: {scope!r}")
 
-    def begin_approve_challenge(
-        self,
-        *,
-        request_id: str,
-        user_id: str,
-        duration: DurationKind = "once",
-        scope: ScopeType = "session",
-        target_pattern: str | None = None,
-        origin: str,
-        rp_id: str,
-    ) -> dict[str, Any]:
-        """Issue a WebAuthn challenge cryptographically bound to the card and grant choices."""
-        req = self._get_pending_for_user(request_id, user_id)
-        resolved_pattern = target_pattern if target_pattern is not None else req.target
-        scope_value = self._resolve_scope_value(req, scope)
-        try:
-            validate_grant_parameters(
-                action_kind=req.action_kind,
-                target=req.target,
-                target_pattern=resolved_pattern,
-                duration=duration,
-                scope_type=scope,
-                scope_value=scope_value,
-                has_writable_path_warning=req.has_writable_path_warning(),
-                session_attribution_verified=req.session_attribution_verified,
-                exact_only=bool((req.exec_constraints or {}).get(EGRESS_EXACT_ONLY_KEY)),
-            )
-        except ValueError as exc:
-            raise ApprovalInvalidInputError(str(exc)) from exc
-
-        passkeys = self.store.list_passkeys(user_id)
-        if not passkeys:
-            raise ApprovalForbiddenError(
-                f"No passkey enrolled. Enroll a passkey at {ENROLMENT_PAGE_PATH}."
-            )
-
-        now_mono = time.monotonic()
-        nonce = secrets.token_bytes(32)
-        expected_challenge = derive_approval_challenge(
-            nonce=nonce,
-            request_id=req.id,
-            user_id=user_id,
-            action_kind=req.action_kind,
-            target_pattern=resolved_pattern,
-            duration=duration,
-            scope_type=scope,
-            scope_value=scope_value,
-            exec_constraints=req.exec_constraints,
-        )
-        challenge_id = f"ach_{secrets.token_urlsafe(24)}"
-        with self._lock:
-            self._prune_challenges_locked(now_mono)
-            self._challenges[challenge_id] = _PendingApprovalChallenge(
-                challenge_id=challenge_id,
-                request_id=req.id,
-                user_id=user_id,
-                action_kind=req.action_kind,
-                target_pattern=resolved_pattern,
-                duration=duration,
-                scope_type=scope,
-                scope_value=scope_value,
-                nonce=nonce,
-                expected_challenge=expected_challenge,
-                origin=origin,
-                rp_id=rp_id,
-                expires_at=now_mono + _CHALLENGE_TTL_SECONDS,
-                exec_constraints=req.exec_constraints,
-            )
-        options = self.webauthn.build_authentication_options(
-            rp_id=rp_id,
-            challenge=expected_challenge,
-            passkeys=passkeys,
-        )
-        return {
-            "challenge_id": challenge_id,
-            "options": options,
-            "binding": {
-                "request_id": req.id,
-                "action_kind": req.action_kind,
-                "target_pattern": resolved_pattern,
-                "duration": duration,
-                "scope": scope,
-                "scope_value": scope_value,
-            },
-        }
-
-    def step_up_methods(self, user_id: str) -> list[StepUpMethod]:
-        """Fresh re-authentication methods *user_id* can use, fastest first.
-
-        A passkey when one is enrolled, then the deployment's own sign-in: a
-        fresh OIDC login when the provider can force one, the account password
-        when the account has one. An empty list means approvals fail closed.
-        """
-        methods: list[StepUpMethod] = []
-        if self._passkeys_allowed and self.store.count_passkeys(user_id) > 0:
-            methods.append("passkey")
-        if self._oidc_step_up:
-            methods.append("oidc")
-        if self._password_hash_for(user_id) is not None:
-            methods.append("password")
-        return methods
-
-    def configure_step_up(
-        self,
-        *,
-        oidc: bool = False,
-        password_hash_lookup: Callable[[str], str | None] | None = None,
-        passkeys: bool = True,
-    ) -> None:
-        """Enable the auth-layer step-up methods this deployment offers besides passkeys.
-
-        :param oidc: The auth provider can force a fresh OIDC re-authentication
-            (see :func:`omnigent.server.step_up.oidc_step_up_available`).
-        :param password_hash_lookup: Returns a user's account password hash, or
-            ``None`` when the account has no password (``accounts`` auth).
-        :param passkeys: ``False`` turns passkey approval and enrolment off
-            (see :func:`omnigent.server.step_up.passkeys_allowed`).
-        """
-        self._oidc_step_up = oidc
-        self._password_hash_lookup = password_hash_lookup
-        self._passkeys_allowed = passkeys
-
-    @property
-    def passkeys_allowed(self) -> bool:
-        """Whether this server offers passkey approval and passkey enrolment."""
-        return self._passkeys_allowed
-
-    def require_passkeys_allowed(self) -> None:
-        """Refuse a passkey challenge, assertion or enrolment when passkeys are off.
-
-        :raises ApprovalForbiddenError: When the server confirms approvals by SSO only.
-        """
-        if not self._passkeys_allowed:
-            raise ApprovalForbiddenError(PASSKEYS_OFF_MESSAGE)
-
-    def _password_hash_for(self, user_id: str) -> str | None:
-        if self._password_hash_lookup is None:
-            return None
-        return self._password_hash_lookup(user_id)
-
     def _validated_choice(
         self,
         req: PendingApprovalRequest,
@@ -1361,7 +1181,7 @@ class ApprovalBroker:
             raise ApprovalInvalidInputError(str(exc)) from exc
         return resolved_pattern, scope_value
 
-    def begin_oidc_step_up(
+    def approval_action(
         self,
         *,
         request_id: str,
@@ -1369,60 +1189,58 @@ class ApprovalBroker:
         duration: DurationKind = "once",
         scope: ScopeType = "session",
         target_pattern: str | None = None,
-        browser_secret: str,
-    ) -> StepUpTicket:
-        """Issue an OIDC step-up ticket bound to this card, the grant options and the browser."""
-        if not self._oidc_step_up:
-            raise ApprovalForbiddenError("OIDC re-authentication is not available on this server")
+    ) -> StepUpAction:
+        """What re-authenticating to approve this card with these grant options is bound to."""
         req = self._get_pending_for_user(request_id, user_id)
         resolved_pattern, scope_value = self._validated_choice(
             req, duration=duration, scope=scope, target_pattern=target_pattern
         )
-        binding = approval_binding(
+        return self._action_for(req, resolved_pattern, duration, scope, scope_value)
+
+    @staticmethod
+    def _action_for(
+        req: PendingApprovalRequest,
+        resolved_pattern: str,
+        duration: DurationKind,
+        scope: ScopeType,
+        scope_value: str | None,
+    ) -> StepUpAction:
+        return approval_action(
             request_id=req.id,
-            user_id=user_id,
             action_kind=req.action_kind,
             target_pattern=resolved_pattern,
             duration=duration,
             scope_type=scope,
             scope_value=scope_value,
             exec_constraints=req.exec_constraints,
+            summary={
+                "action_kind": req.action_kind,
+                "target": req.target,
+                "target_pattern": resolved_pattern,
+                "cwd": (req.exec_constraints or {}).get("cwd"),
+                "reason": req.reason,
+                "duration": duration,
+                "scope": scope,
+                "risk_warnings": req.risk_warnings,
+            },
         )
-        try:
-            return self.step_up.begin(
-                user_id=user_id,
-                purpose="approval",
-                binding=binding,
-                browser_secret=browser_secret,
-            )
-        except StepUpError as exc:
-            raise ApprovalForbiddenError(str(exc)) from exc
 
     def complete_approve(
         self,
         *,
         request_id: str,
         user_id: str,
-        challenge_id: str | None = None,
         duration: DurationKind = "once",
         scope: ScopeType = "session",
         target_pattern: str | None = None,
-        credential: dict[str, Any] | None = None,
-        password: str | None = None,
-        step_up_id: str | None = None,
-        browser_secret: str | None = None,
+        reauth_proof: str | None = None,
     ) -> ApprovalGrant:
-        """Verify a fresh card-bound re-authentication, issue a signed grant, wake the waiter.
+        """Spend a re-authentication proof for this card, issue a signed grant, wake the waiter.
 
-        Exactly one proof is accepted: a card-bound passkey assertion
-        (``challenge_id`` + ``credential``), the account password, or a
-        verified OIDC step-up ticket (``step_up_id``) bound to this card and
+        The proof comes from ``/auth/reauth`` and covers exactly this user, card and
         these grant options. The session cookie alone never approves.
         """
-        has_passkey_proof = (
-            bool(challenge_id) and isinstance(credential, dict) and bool(credential)
-        )
-        if not (has_passkey_proof or password or step_up_id):
+        if not reauth_proof:
             raise ApprovalForbiddenError(
                 "Fresh re-authentication (passkey, password, or sign-in) is required "
                 "to approve this request"
@@ -1432,58 +1250,14 @@ class ApprovalBroker:
         resolved_pattern, scope_value = self._validated_choice(
             req, duration=duration, scope=scope, target_pattern=target_pattern
         )
-
-        if has_passkey_proof:
-            assert challenge_id is not None and credential is not None
-            self.require_passkeys_allowed()
-            proof_id = self._verify_passkey_proof(
-                req,
+        try:
+            proof = self.step_up.consume(
+                reauth_proof,
                 user_id=user_id,
-                challenge_id=challenge_id,
-                credential=credential,
-                resolved_pattern=resolved_pattern,
-                duration=duration,
-                scope=scope,
-                scope_value=scope_value,
+                action=self._action_for(req, resolved_pattern, duration, scope, scope_value),
             )
-            step_up_method: StepUpMethod = "passkey"
-        elif password:
-            password_hash = self._password_hash_for(user_id)
-            if password_hash is None:
-                raise ApprovalForbiddenError(
-                    "This account has no password to re-authenticate with"
-                )
-            try:
-                verify_password(password, password_hash)
-            except InvalidPasswordError as exc:
-                raise ApprovalForbiddenError("Incorrect account password") from exc
-            proof_id = STEP_UP_PASSWORD_PROOF_ID
-            step_up_method = "password"
-        else:
-            assert step_up_id is not None
-            try:
-                self.step_up.consume(
-                    step_up_id,
-                    user_id=user_id,
-                    purpose="approval",
-                    binding=approval_binding(
-                        request_id=req.id,
-                        user_id=user_id,
-                        action_kind=req.action_kind,
-                        target_pattern=resolved_pattern,
-                        duration=duration,
-                        scope_type=scope,
-                        scope_value=scope_value,
-                        exec_constraints=req.exec_constraints,
-                    ),
-                    browser_secret=browser_secret,
-                )
-            except StepUpError as exc:
-                raise ApprovalForbiddenError(str(exc)) from exc
-            proof_id = STEP_UP_OIDC_PROOF_ID
-            step_up_method = "oidc"
-
-        now = self.now()
+        except StepUpError as exc:
+            raise ApprovalForbiddenError(str(exc)) from exc
         return self._mint_approved_grant(
             req,
             user_id=user_id,
@@ -1491,71 +1265,9 @@ class ApprovalBroker:
             duration=duration,
             scope=scope,
             scope_value=scope_value,
-            proof_id=proof_id,
-            step_up_method=step_up_method,
-            now=now,
+            proof=proof,
+            now=self.now(),
         )
-
-    def _verify_passkey_proof(
-        self,
-        req: PendingApprovalRequest,
-        *,
-        user_id: str,
-        challenge_id: str,
-        credential: dict[str, Any],
-        resolved_pattern: str,
-        duration: DurationKind,
-        scope: ScopeType,
-        scope_value: str | None,
-    ) -> str:
-        """Verify a card-bound passkey assertion; return the passkey id."""
-        with self._lock:
-            challenge_rec = self._challenges.pop(challenge_id, None)
-        if challenge_rec is None or challenge_rec.expires_at <= time.monotonic():
-            raise ApprovalForbiddenError("Approval challenge is missing or expired")
-        if challenge_rec.user_id != user_id or challenge_rec.request_id != req.id:
-            raise ApprovalForbiddenError(
-                "Passkey assertion was issued for a different request or user"
-            )
-
-        recomputed_challenge = derive_approval_challenge(
-            nonce=challenge_rec.nonce,
-            request_id=req.id,
-            user_id=user_id,
-            action_kind=req.action_kind,
-            target_pattern=resolved_pattern,
-            duration=duration,
-            scope_type=scope,
-            scope_value=scope_value,
-            exec_constraints=req.exec_constraints,
-        )
-        if recomputed_challenge != challenge_rec.expected_challenge:
-            raise ApprovalForbiddenError(
-                "Passkey assertion does not match the submitted duration, scope, or target"
-            )
-
-        cred_id = credential.get("id") or credential.get("rawId")
-        if not isinstance(cred_id, str) or not cred_id:
-            raise ApprovalForbiddenError("Passkey assertion is missing credential id")
-        passkey = self.store.get_passkey_by_credential_id(user_id, cred_id)
-        if passkey is None:
-            raise ApprovalForbiddenError("Passkey is not enrolled for this user")
-
-        try:
-            verified = self.webauthn.verify_authentication(
-                credential=credential,
-                expected_challenge=recomputed_challenge,
-                expected_rp_id=challenge_rec.rp_id,
-                expected_origin=challenge_rec.origin,
-                passkey=passkey,
-            )
-        except WebAuthnError as exc:
-            raise ApprovalForbiddenError(str(exc)) from exc
-
-        self.store.record_passkey_use(
-            passkey.id, user_id, new_sign_count=verified.new_sign_count, now=self.now()
-        )
-        return passkey.id
 
     def _mint_approved_grant(
         self,
@@ -1566,8 +1278,7 @@ class ApprovalBroker:
         duration: DurationKind,
         scope: ScopeType,
         scope_value: str | None,
-        proof_id: str,
-        step_up_method: StepUpMethod,
+        proof: StepUpProof,
         now: int,
     ) -> ApprovalGrant:
         # Transition pending -> approved atomically before minting/persisting any grant.
@@ -1616,7 +1327,7 @@ class ApprovalBroker:
                 scope_type=scope,
                 scope_value=scope_value,
                 duration_kind=duration,
-                passkey_id=proof_id,
+                passkey_id=proof.proof_id,
                 request_id=req.id,
                 signed_token=signed_token,
                 created_at=now,
@@ -1639,8 +1350,8 @@ class ApprovalBroker:
                     "duration": duration,
                     "scope_type": scope,
                     "scope_value": scope_value,
-                    "passkey_id": proof_id,
-                    "step_up_method": step_up_method,
+                    "passkey_id": proof.proof_id,
+                    "step_up_method": proof.method,
                 },
                 now=now,
             )
@@ -1675,7 +1386,7 @@ class ApprovalBroker:
     def deny(
         self, *, request_id: str, user_id: str, reason: str | None = None
     ) -> PendingApprovalRequest:
-        """Deny a pending request without requiring a passkey assertion."""
+        """Deny a pending request without requiring a re-authentication."""
         with self._lock:
             req = self._get_pending_for_user_locked(request_id, user_id)
             self._transition_pending_locked(req, user_id=user_id, new_state="denied")

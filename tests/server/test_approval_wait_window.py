@@ -22,6 +22,7 @@ from omnigent.host.osudo.constants import OSUDO_HOST_ID_HEADER, OSUDO_TOKEN_HEAD
 from omnigent.server.approval_broker import ApprovalBroker, PendingApprovalRequest
 from omnigent.stores.approval_store import DurationKind
 from tests._helpers.polling import poll_until_async
+from tests.server._reauth_test_helper import approval, broker_proof, reauth_proof
 from tests.server._webauthn_test_helper import VirtualPasskey
 from tests.server.test_approval_grants import _ORIGIN, _RP_ID, _make_broker
 from tests.server.test_approval_sudo import _ORIGIN as _SUDO_ORIGIN
@@ -64,6 +65,11 @@ def _release_holds():
         _holds.pop().release.set()
 
 
+@pytest.fixture(autouse=True)
+def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", _SUDO_ORIGIN)
+
+
 async def _submit(broker: ApprovalBroker) -> PendingApprovalRequest:
     req, decision = await broker.submit_request(
         user_id="alice",
@@ -85,25 +91,17 @@ def _approve_in_thread(
     request_id: str,
     duration: DurationKind = "once",
 ):
-    challenge = broker.begin_approve_challenge(
-        request_id=request_id,
-        user_id="alice",
-        duration=duration,
-        scope="session",
-        target_pattern=None,
-        origin=_ORIGIN,
-        rp_id=_RP_ID,
+    proof = broker_proof(
+        broker, passkey, request_id, duration=duration, origin=_ORIGIN, rp_id=_RP_ID
     )
-    assertion = passkey.authenticate(challenge["options"], origin=_ORIGIN)
     return asyncio.create_task(
         asyncio.to_thread(
             broker.complete_approve,
             request_id=request_id,
             user_id="alice",
-            challenge_id=challenge["challenge_id"],
             duration=duration,
             scope="session",
-            credential=assertion,
+            reauth_proof=proof,
         )
     )
 
@@ -248,10 +246,14 @@ async def test_gate_wait_route_during_approve_gets_the_grant(tmp_path) -> None:
         req_id, gate_headers = await _gate_sudo_request(client, owner_headers)
         wait_url = f"/v1/approvals/requests/{req_id}/wait"
 
+        choice = {"duration": "once", "scope": "host"}
+        proof = await reauth_proof(
+            client, approval(req_id, **choice), password=_PASSWORD, headers=owner_headers
+        )
         approve = asyncio.create_task(
             client.post(
                 f"/v1/approvals/requests/{req_id}/approve",
-                json={"duration": "once", "scope": "host", "password": _PASSWORD},
+                json={**choice, "reauth_proof": proof},
                 headers=owner_headers,
             )
         )
@@ -312,9 +314,13 @@ async def test_gate_repoll_after_the_approval_settled_records_the_use(tmp_path) 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=_SUDO_ORIGIN) as client:
         req_id, gate_headers = await _gate_sudo_request(client, owner_headers)
+        choice = {"duration": "once", "scope": "host"}
+        proof = await reauth_proof(
+            client, approval(req_id, **choice), password=_PASSWORD, headers=owner_headers
+        )
         approved = await client.post(
             f"/v1/approvals/requests/{req_id}/approve",
-            json={"duration": "once", "scope": "host", "password": _PASSWORD},
+            json={**choice, "reauth_proof": proof},
             headers=owner_headers,
         )
         assert approved.status_code == 200, approved.text
