@@ -83,6 +83,8 @@ LIFETIME_POLL_S = 1.0
 # up; its MCP children get CHILD_GRACE_S to leave on SIGTERM before they are killed.
 LEAVE_BOUND_S = float(os.environ.get("CLAUDE_CLOUD_LEAVE_BOUND_S", "3"))
 CHILD_GRACE_S = 1.0
+# An HTTP MCP server's answer may take hours; it sends a heartbeat well within this.
+MCP_HTTP_IDLE_S = 300
 # Exit status of an idle bridge: Omnigent resends a prompt that ended with it unanswered.
 IDLE_EXIT_STATUS = 75
 # What the bridge posts to a session whose turn its sandbox cut off.
@@ -716,7 +718,10 @@ class ShuttingDown(RuntimeError):
 
 
 class McpProxy:
-    """A local stdio MCP server, served to the cloud session as an SDK MCP server.
+    """A local MCP server, served to the cloud session as an SDK MCP server.
+
+    A stdio server runs as a child of this bridge; an HTTP one (Omnigent's tool
+    relay, already listening on this host) is called directly.
 
     The cloud CLI sends each MCP message as an ``mcp_message`` control request
     over the events API; the reply goes back the same way. So the server runs on
@@ -759,7 +764,26 @@ class McpProxy:
                 ]
             return reply
 
+    def _initialize_message(self) -> dict:
+        return {
+            "jsonrpc": "2.0",
+            "id": "bridge-init",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "claude-cloud-acp", "version": "0"},
+            },
+        }
+
     def _start(self) -> None:
+        if self.spec.get("type") == "http":
+            if self.init_result is None:
+                reply = self._call(self._initialize_message())
+                if "error" in reply:
+                    log(f"MCP server {self.name}: {reply['error'].get('message')}")
+                self.init_result = reply.get("result")
+            return
         if self.proc is not None and self.proc.poll() is None:
             return
         # os.environ already carries this session's OMNIGENT_SESSION_ID / OMNIGENT_SESSION_URL
@@ -775,27 +799,43 @@ class McpProxy:
                 env=env,
                 text=True,
             )
-        reply = self._call(
-            {
-                "jsonrpc": "2.0",
-                "id": "bridge-init",
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "claude-cloud-acp", "version": "0"},
-                },
-            }
-        )
+        reply = self._call(self._initialize_message())
         self.init_result = reply.get("result")
         self._write({"jsonrpc": "2.0", "method": "notifications/initialized"})
         log(f"MCP server {self.name} started")
 
+    def _post(self, message: dict) -> bytes:
+        headers = {h["name"]: h["value"] for h in self.spec.get("headers") or []}
+        req = urllib.request.Request(
+            self.spec["url"],
+            data=json.dumps(message).encode(),
+            headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
+        )
+        # A loopback call: the host's HTTP proxy settings are for the cloud API.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=MCP_HTTP_IDLE_S) as resp:
+            return resp.read()
+
     def _write(self, message: dict) -> None:
+        if self.spec.get("type") == "http":
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                self._post(message)
+            return
         self.proc.stdin.write(json.dumps(message) + "\n")
         self.proc.stdin.flush()
 
     def _call(self, message: dict) -> dict:
+        if self.spec.get("type") == "http":
+            try:
+                # A long call's heartbeats are blank lines ahead of the JSON.
+                return json.loads(self._post(message))
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                error = f"MCP server {self.name} did not answer ({exc}); the call's outcome is "
+                return {
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {"code": -32000, "message": error + "unknown"},
+                }
         self._write(message)
         for line in self.proc.stdout:
             reply = json.loads(line)
@@ -2315,6 +2355,7 @@ def read_requests() -> None:
                         "agentCapabilities": {
                             "loadSession": False,
                             "promptCapabilities": {"image": False},
+                            "omnigentMcpOverHttp": True,
                             "omnigentIdleExit": {"status": IDLE_EXIT_STATUS},
                             "omnigentSessionEnded": {"method": SESSION_ENDED_METHOD},
                         },
@@ -2326,11 +2367,11 @@ def read_requests() -> None:
             acp_id = f"ccloud-{uuid.uuid4().hex}"
             SESSIONS[acp_id] = Session(params.get("cwd") or os.getcwd(), acp_id)
             SESSIONS[acp_id].source = source_from_meta(params)
-            # ponytail: stdio servers only, which is what Omnigent's relay is.
+            # ponytail: no SSE servers; Omnigent sends its relay over stdio or HTTP.
             SESSIONS[acp_id].mcp = {
                 spec["name"]: McpProxy(spec)
                 for spec in params.get("mcpServers") or []
-                if spec.get("command")
+                if spec.get("command") or spec.get("type") == "http"
             }
             log(f"session {acp_id} cwd={SESSIONS[acp_id].cwd}")
             send({"jsonrpc": "2.0", "id": mid, "result": new_session_result(acp_id)})

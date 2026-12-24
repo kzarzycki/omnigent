@@ -106,6 +106,7 @@ class OmnigentAcpMcp:
         tool_executor: ToolExecutor | None,
         loop: asyncio.AbstractEventLoop,
         enabled: bool = True,
+        over_http: bool = False,
     ) -> list[_JsonObject]:
         """Return the ACP ``mcpServers`` array for ``session/new`` (may be empty).
 
@@ -119,9 +120,11 @@ class OmnigentAcpMcp:
             ``None`` (standalone / unit tests) → no relay.
         :param loop: The running event loop (owns ``tool_executor``).
         :param enabled: Per-executor enable (ANDed with the global kill switch).
+        :param over_http: Hand the agent the relay's address as an HTTP MCP server
+            instead of a ``serve-mcp`` command to run.
         """
         if self._acp_servers is not None:
-            return self._acp_servers
+            return self._as_requested(over_http)
         if not enabled or not _mcp_enabled():
             self._acp_servers = []
             return []
@@ -150,7 +153,7 @@ class OmnigentAcpMcp:
                 self._label,
                 len(tools),
             )
-            return self._acp_servers
+            return self._as_requested(over_http)
         except Exception as exc:  # noqa: BLE001 — MCP is additive; never break a turn
             logger.warning(
                 "acp[%s] Omnigent MCP bridge setup failed; agent runs without Omnigent tools: %s",
@@ -160,6 +163,21 @@ class OmnigentAcpMcp:
             self._acp_servers = []
             self._cleanup()
             return []
+
+    def _as_requested(self, over_http: bool) -> list[_JsonObject]:
+        """Return the cached servers, pointing at the relay itself when *over_http*."""
+        if not over_http or self._relay is None or not self._acp_servers:
+            return self._acp_servers or []
+        authorization = {"name": "Authorization", "value": f"Bearer {self._relay.token}"}
+        return [
+            {
+                "type": "http",
+                "name": server["name"],
+                "url": f"{self._relay.url}/mcp",
+                "headers": [authorization],
+            }
+            for server in self._acp_servers
+        ]
 
     def close(self) -> None:
         """Tear down the relay HTTP server and remove the bridge dir."""
