@@ -201,9 +201,11 @@ def fits_reminder(task: ScheduledTask) -> bool:
 def one_time_due(task: ScheduledTask) -> int | None:
     """A one-time message's own due time, which waiting and pausing do not change.
 
-    ``None`` for anything else, including a timer, whose hand-back needs a new claim time.
+    ``None`` for anything else, including a timer (its hand-back needs a new claim time)
+    and a trigger automation.
     """
-    if task.kind == "timer" or not fits_reminder(task):
+    # A trigger polls many times before its due time, each poll its own claim.
+    if task.kind == "timer" or not fits_reminder(task) or is_trigger_automation(task):
         return None
     return next_scheduled_time(replace(task, state="active"), task.created_at)
 

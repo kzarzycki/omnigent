@@ -1451,7 +1451,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         row.next_run_at = next_scheduled_time(task, after)
         due = one_time_due(task)
         if due is not None:
-            held = task.state == "paused" and (unclaimed or rrule_changed)
+            # A new rule set while paused is kept only if it is still ahead.
+            held = task.state == "paused" and (due > after if rrule_changed else unclaimed)
             missed = (
                 task.state == "active"
                 and row.next_run_at is None

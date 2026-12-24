@@ -16,6 +16,7 @@ from omnigent.server.routes._sessions.orchestration import HOST_OFFLINE_HOLD_S
 from omnigent.server.routes.scheduled_tasks import _next_run_at
 from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
 from omnigent.server.scheduled.fire import ClaimedRunExecutor, build_offline_until
+from omnigent.server.scheduled.schedule import _TRIGGER_PROMPT_OPENINGS
 from omnigent.stores.scheduled_task_store import sqlalchemy_store
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.scheduled.test_claimed_fire import (
@@ -235,6 +236,34 @@ async def test_rule_changed_to_a_past_time_is_not_sent(store, monkeypatch) -> No
     await _host_returns(reminder)
 
     assert (store.get(reminder.task.id).state, reminder.delivered) == ("completed", [])
+
+
+async def test_past_rule_set_while_paused_is_not_sent(store, monkeypatch) -> None:  # noqa: F811
+    reminder = await _waiting_reminder(store, monkeypatch)
+    store.update(reminder.task.id, state="paused")
+    store.update(reminder.task.id, rrule="FREQ=MINUTELY;COUNT=1")
+    store.update(reminder.task.id, state="active")
+    await _host_returns(reminder)
+
+    assert reminder.delivered == []
+
+
+async def test_one_time_trigger_keeps_polling(store, monkeypatch) -> None:  # noqa: F811
+    reminder = _Reminder(store)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(reminder.clock.now()))
+    store.configure_trigger_polling(60)
+    reminder.clock.advance(reminder.task.created_at - reminder.clock.now())
+    store.update(reminder.task.id, prompt=_TRIGGER_PROMPT_OPENINGS[0], rrule="FREQ=DAILY;COUNT=1")
+
+    async def never_busy(task: ScheduledTask, now: int) -> int | None:
+        return None
+
+    reminder.scheduler._busy_until = never_busy
+    reminder.hosts.online.add(_HOST_ID)
+    for _ in range(4):
+        await reminder.poll_after(2 * _MINUTE)
+
+    assert len(reminder.runs()) > 1
 
 
 async def test_paused_reminder_reports_no_next_run(store, monkeypatch) -> None:  # noqa: F811
