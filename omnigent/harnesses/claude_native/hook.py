@@ -15,26 +15,16 @@ import time
 import types
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
-from omnigent.harnesses.claude_native.bridge import (
+from omnigent.harnesses.claude_native.hook_state import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
-    approval_wait_marker_path,
-    hold_approval_wait_marker,
     read_active_session_id,
-    read_bridge_id,
-    read_claude_session_id,
     read_claude_status_model,
     read_permission_hook_config,
-    read_seen_claude_session_ids,
-    record_hook_event,
-    terminal_prompt_visible,
-    transcript_has_forked_from_marker,
-    transcript_has_recent_local_command,
     url_component,
-    write_active_session_id,
 )
 from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
@@ -47,6 +37,64 @@ from omnigent.native.elicitation_reattach import (
 # helpers that actually speak HTTP.
 if TYPE_CHECKING:
     import httpx
+
+
+def _bridge() -> types.ModuleType:
+    """Import the bridge on first use: the policy hook must not pay for it."""
+    from omnigent.harnesses.claude_native import bridge
+
+    return bridge
+
+
+def approval_wait_marker_path(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.approval_wait_marker_path`."""
+    return _bridge().approval_wait_marker_path(*args, **kwargs)
+
+
+def hold_approval_wait_marker(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.hold_approval_wait_marker`."""
+    return _bridge().hold_approval_wait_marker(*args, **kwargs)
+
+
+def read_bridge_id(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.read_bridge_id`."""
+    return _bridge().read_bridge_id(*args, **kwargs)
+
+
+def read_claude_session_id(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.read_claude_session_id`."""
+    return _bridge().read_claude_session_id(*args, **kwargs)
+
+
+def read_seen_claude_session_ids(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.read_seen_claude_session_ids`."""
+    return _bridge().read_seen_claude_session_ids(*args, **kwargs)
+
+
+def record_hook_event(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.record_hook_event`."""
+    return _bridge().record_hook_event(*args, **kwargs)
+
+
+def terminal_prompt_visible(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.terminal_prompt_visible`."""
+    return _bridge().terminal_prompt_visible(*args, **kwargs)
+
+
+def transcript_has_forked_from_marker(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.transcript_has_forked_from_marker`."""
+    return _bridge().transcript_has_forked_from_marker(*args, **kwargs)
+
+
+def transcript_has_recent_local_command(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.transcript_has_recent_local_command`."""
+    return _bridge().transcript_has_recent_local_command(*args, **kwargs)
+
+
+def write_active_session_id(*args: Any, **kwargs: Any) -> Any:
+    """Call :func:`omnigent.harnesses.claude_native.bridge.write_active_session_id`."""
+    return _bridge().write_active_session_id(*args, **kwargs)
+
 
 # Client-side budget for the permission-request long-poll to AP. Held
 # at one day so the hook subprocess waits ~indefinitely for a verdict
@@ -1310,6 +1358,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         hook_payload_to_evaluation_request,
         policy_hook_reauth,
         post_evaluate_with_retry,
+        post_relay_evaluate,
         read_relay_policy_config,
         relay_policy_evaluate_url,
     )
@@ -1381,14 +1430,20 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         reauth = policy_hook_reauth(ap_server_url, headers)
 
     requested_at = time.time()
-    resp, api_error = post_evaluate_with_retry(
-        url,
-        headers,
-        eval_request,
-        _EVALUATE_POLICY_TIMEOUT_S,
-        "evaluate-policy hook",
-        reauth=reauth,
-    )
+    if relay:
+        # Stdlib transport: the runner's relay is on this machine.
+        resp, api_error = post_relay_evaluate(
+            url, headers, eval_request, _EVALUATE_POLICY_TIMEOUT_S, "evaluate-policy hook"
+        )
+    else:
+        resp, api_error = post_evaluate_with_retry(
+            url,
+            headers,
+            eval_request,
+            _EVALUATE_POLICY_TIMEOUT_S,
+            "evaluate-policy hook",
+            reauth=reauth,
+        )
     if resp is None:
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
     if not resp.content:
@@ -1397,7 +1452,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
 
     try:
         eval_response = resp.json()
-    except json.JSONDecodeError:
+    except ValueError:
         print("omnigent evaluate-policy hook: malformed Omnigent response", file=sys.stderr)
         return _fail_closed()
 

@@ -5265,6 +5265,7 @@ def create_app(
         app.include_router(
             create_default_policies_router(
                 policy_store,
+                conversation_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),

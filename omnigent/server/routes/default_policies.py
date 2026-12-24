@@ -30,12 +30,14 @@ from omnigent.runtime import get_caps
 from omnigent.runtime.policies.builder import invalidate_default_policy_specs_cache
 from omnigent.server.auth import AuthProvider, effective_admin
 from omnigent.server.routes._auth_helpers import get_user_id
+from omnigent.server.routes.session_policies import notify_runners_of_default_policy_change
 from omnigent.server.schemas import (
     _DOTTED_PATH_RE,
     CreateDefaultPolicyRequest,
     UpdateDefaultPolicyRequest,
 )
 from omnigent.spec.types import FunctionPolicySpec
+from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.policy_store import PolicyStore
 from omnigent.telemetry import emit as _tel_emit
@@ -152,6 +154,7 @@ async def _require_admin(
 
 def create_default_policies_router(
     store: PolicyStore,
+    conversation_store: ConversationStore,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
 ) -> APIRouter:
@@ -164,6 +167,8 @@ def create_default_policies_router(
     admin privileges. Read endpoints require authentication.
 
     :param store: The shared :class:`PolicyStore` instance.
+    :param conversation_store: Store used to find the sessions whose native
+        hooks a policy change must reach.
     :param auth_provider: Auth provider used to identify the
         requesting user. ``None`` in single-user mode.
     :param permission_store: Permission store used to check
@@ -229,6 +234,7 @@ def create_default_policies_router(
                 code=ErrorCode.CONFLICT,
             ) from exc
         invalidate_default_policy_specs_cache()
+        await notify_runners_of_default_policy_change(conversation_store)
         _logger.info(
             "policies/create: user=%s created policy_id=%s handler=%s",
             user_id or "(single-user)",
@@ -376,6 +382,7 @@ def create_default_policies_router(
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
         invalidate_default_policy_specs_cache()
+        await notify_runners_of_default_policy_change(conversation_store)
         _logger.info(
             "policies/update: user=%s updated policy_id=%s",
             user_id or "(single-user)",
@@ -404,6 +411,7 @@ def create_default_policies_router(
         user_id = await _require_admin(request, auth_provider, permission_store)
         store.delete_default(policy_id)
         invalidate_default_policy_specs_cache()
+        await notify_runners_of_default_policy_change(conversation_store, may_restrict=False)
         _logger.info(
             "policies/delete: user=%s deleted policy_id=%s",
             user_id or "(single-user)",

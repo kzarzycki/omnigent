@@ -557,6 +557,23 @@ def any_policies_apply(
     return False
 
 
+def spec_denies_tools(spec: AgentSpec, conversation: Conversation | None) -> bool:
+    """
+    Whether the agent spec, or this sub-agent's own spec, forbids a tool.
+
+    Such a session's ALLOW must not be reused: a native hook's allow window
+    covers every event, so one granted on a prompt would let the denied tool run.
+
+    :param spec: The agent's parsed spec.
+    :param conversation: The evaluated session's row.
+    :returns: ``True`` when either spec has a server-enforced tool denial.
+    """
+    child_spec = _resolve_sub_agent_spec(spec, conversation)
+    return bool(
+        policy_denied_tools(spec) or (child_spec is not None and policy_denied_tools(child_spec))
+    )
+
+
 def _resolve_sub_agent_spec(
     spec: AgentSpec,
     conversation: Conversation | None,

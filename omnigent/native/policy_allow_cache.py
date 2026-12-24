@@ -29,7 +29,7 @@ import os
 import secrets
 import shlex
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -44,6 +44,11 @@ _logger = logging.getLogger(__name__)
 #: seconds the caller may keep answering the session's hooks ALLOW without
 #: asking again. Absent unless the operator enabled the allow cache.
 ALLOW_CACHE_FIELD = "allow_cache_seconds"
+
+#: Window the server grants when the operator sets none; ``0`` turns the cache
+#: off. It is short because a policy change whose invalidation cannot be
+#: confirmed holds the mutating request for one window.
+DEFAULT_ALLOW_CACHE_SECONDS = 15.0
 
 #: Upper bound on an allow window, whatever the server or operator says, so a
 #: bad setting cannot leave a session's policy changes unenforced for long.
@@ -63,27 +68,31 @@ _LOCK_TIMEOUT_S = 5.0
 # innermost first. Dropping strings first keeps brackets inside them from
 # closing anything; text with a backslash escape defers, since an escaped
 # quote would end a string early.
+# Succeeds when its argument, the text before a JSON key, is just "{" once its
+# strings and closed objects and arrays are dropped (see guarded_hook_command).
+_OUTER_FUNCTION = r"""outer() {
+  rest=$1
+  case $rest in *\\*) return 1 ;; esac
+  plain=
+  while case $rest in *'"'*'"'*) true ;; *) false ;; esac; do
+    plain=$plain${rest%%'"'*}
+    rest=${rest#*'"'}
+    rest=${rest#*'"'}
+  done
+  rest=$plain$rest
+  while pre=${rest%%[]\}]*}; [ "$pre" != "$rest" ]; do
+    case ${rest#"$pre"} in '}'*) open='{' ;; *) open='[' ;; esac
+    case $pre in *"$open"*) ;; *) return 1 ;; esac
+    rest=${pre%"$open"*}${rest#"$pre"?}
+  done
+  case ${rest#'{'} in "$rest"|*[{[]*) return 1 ;; esac
+}
+"""
+
 _GUARD_SCRIPT = r"""if [ ! -e @REVOKED@ ] && [ -r @CACHE@ ] && read -r allow_until _ < @CACHE@ &&
   [ "$allow_until" -gt 0 ] 2>/dev/null && [ "$(date +%s)" -lt "$allow_until" ]; then
   payload=$(cat)
-  outer() {
-    rest=$1
-    case $rest in *\\*) return 1 ;; esac
-    plain=
-    while case $rest in *'"'*'"'*) true ;; *) false ;; esac; do
-      plain=$plain${rest%%'"'*}
-      rest=${rest#*'"'}
-      rest=${rest#*'"'}
-    done
-    rest=$plain$rest
-    while pre=${rest%%[]\}]*}; [ "$pre" != "$rest" ]; do
-      case ${rest#"$pre"} in '}'*) open='{' ;; *) open='[' ;; esac
-      case $pre in *"$open"*) ;; *) return 1 ;; esac
-      rest=${pre%"$open"*}${rest#"$pre"?}
-    done
-    case ${rest#'{'} in "$rest"|*[{[]*) return 1 ;; esac
-  }
-  head=$(printf '%.2048s' "$payload")
+@OUTER@  head=$(printf '%.2048s' "$payload")
   event=${head#*'"hook_event_name":'}
   tool=${head#*'"tool_name":'}
   outer "${head%%'"hook_event_name":'*}" || event=
@@ -97,6 +106,60 @@ _GUARD_SCRIPT = r"""if [ ! -e @REVOKED@ ] && [ -r @CACHE@ ] && read -r allow_unt
   exit
 fi
 { @COMMAND@; }"""
+
+
+# agy's PreToolUse hook must print one JSON decision and agy reads anything else
+# as allow, so every path prints one. Omnigent's own MCP tools are enforced on
+# the relay and need no Python; an open window allows any named tool. Both read
+# only toolCall.name of the outer object, never a "name" inside its args. A
+# command that fails or prints nothing denies.
+_AGY_GUARD_SCRIPT = r"""payload=$(cat)
+allow() { printf '%s\n' '{"decision": "allow"}'; exit 0; }
+@OUTER@head=$(printf '%.2048s' "$payload")
+tool=
+call=${head#*'"toolCall":'}
+if [ "$call" != "$head" ] && outer "${head%%'"toolCall":'*}"; then
+  call=${call# }
+  name=${call#*'"name":'}
+  if [ "$name" != "$call" ] && outer "${call%%'"name":'*}"; then tool=${name# }; fi
+fi
+case $tool in
+  '"mcp__omnigent__'*'"'*)
+    rest=${tool#'"'}
+    case ${rest%%'"'*} in *[!A-Za-z0-9_.-]*) ;; *) allow ;; esac ;;
+esac
+case $tool in
+  '"'[!'"']*)
+    if [ ! -e @REVOKED@ ] && [ -r @CACHE@ ] && read -r allow_until _ < @CACHE@ &&
+      [ "$allow_until" -gt 0 ] 2>/dev/null && [ "$(date +%s)" -lt "$allow_until" ]; then
+      allow
+    fi ;;
+esac
+out=$(printf '%s' "$payload" | { @COMMAND@; }) && [ -n "$out" ] ||
+  out='{"decision": "deny", "reason": "Omnigent policy hook failed closed."}'
+printf '%s\n' "$out"
+"""
+
+
+def window_seconds(resolver: Callable[[], float] | None) -> float:
+    """
+    Return the window the server grants, from the operator's resolver.
+
+    :param resolver: ``RuntimeCaps.native_hook_allow_cache_seconds``; ``None``
+        means the operator set nothing.
+    :returns: Seconds in ``[0, MAX_ALLOW_CACHE_SECONDS]``; ``0`` grants no window.
+    """
+    if resolver is None:
+        return DEFAULT_ALLOW_CACHE_SECONDS
+    try:
+        seconds = float(resolver())
+    except Exception:  # A broken resolver must not fail the gate.
+        _logger.warning("native hook allow-cache resolver failed; not caching", exc_info=True)
+        return 0.0
+    if not math.isfinite(seconds):
+        _logger.warning("native hook allow-cache window %r is not finite; not caching", seconds)
+        return 0.0
+    return max(0.0, min(seconds, MAX_ALLOW_CACHE_SECONDS))
 
 
 def allow_cache_seconds(response: object) -> float | None:
@@ -216,6 +279,32 @@ def policy_mutation(bridge_dir: Path) -> Iterator[None]:
         _reset_generation(bridge_dir, mutation_delta=-1)
 
 
+def guarded_agy_hook_command(bridge_dir: Path, command: str) -> str:
+    """
+    Wrap agy's ``PreToolUse`` hook so the common cases start no Python.
+
+    ``mcp__omnigent__*`` calls and calls inside an open allow window get
+    ``{"decision": "allow"}`` from the shell. Everything else runs *command*
+    with the same stdin, and a command that fails or prints nothing denies.
+
+    :param bridge_dir: The session's native bridge directory.
+    :param command: POSIX shell command that evaluates the hook.
+    :returns: One ``sh -c`` command line, so it runs the same whether agy uses
+        a shell or splits the command itself.
+    """
+    return shlex.join(["sh", "-c", _fill_guard(_AGY_GUARD_SCRIPT, bridge_dir, command)])
+
+
+def _fill_guard(script: str, bridge_dir: Path, command: str) -> str:
+    """Substitute a guard script's placeholders, the hook command last."""
+    return (
+        script.replace("@OUTER@", _OUTER_FUNCTION)
+        .replace("@CACHE@", shlex.quote(str(bridge_dir / _CACHE_FILENAME)))
+        .replace("@REVOKED@", shlex.quote(str(bridge_dir / _REVOKED_FILENAME)))
+        .replace("@COMMAND@", command)
+    )
+
+
 def guarded_hook_command(bridge_dir: Path, command: str) -> str:
     """
     Wrap a policy hook command so an open allow window answers in the shell.
@@ -237,13 +326,7 @@ def guarded_hook_command(bridge_dir: Path, command: str) -> str:
         evaluate-policy --bridge-dir /tmp/b"``.
     :returns: The wrapped command, a multi-line shell script.
     """
-    cache_path = shlex.quote(str(bridge_dir / _CACHE_FILENAME))
-    revoked_path = shlex.quote(str(bridge_dir / _REVOKED_FILENAME))
-    return (
-        _GUARD_SCRIPT.replace("@CACHE@", cache_path)
-        .replace("@REVOKED@", revoked_path)
-        .replace("@COMMAND@", command)
-    )
+    return _fill_guard(_GUARD_SCRIPT, bridge_dir, command)
 
 
 def _reset_generation(bridge_dir: Path, *, mutation_delta: int) -> None:

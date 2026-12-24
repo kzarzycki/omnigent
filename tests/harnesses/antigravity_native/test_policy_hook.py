@@ -85,7 +85,7 @@ def test_hook_translates_server_verdicts_to_agy_protojson(
         captured["eval_request"] = eval_request
         return _make_response({"result": server_result, "reason": server_reason}), None
 
-    monkeypatch.setattr(hook_mod, "post_evaluate_with_retry", fake_post)
+    monkeypatch.setattr(hook_mod, "post_relay_evaluate", fake_post)
 
     stdin_payload = json.dumps(
         {
@@ -131,7 +131,7 @@ def test_hook_accepts_flat_payload_shape(
     _write_relay_config(bridge_dir)
     monkeypatch.setattr(
         hook_mod,
-        "post_evaluate_with_retry",
+        "post_relay_evaluate",
         lambda *_a, **_kw: (_make_response({"result": "POLICY_ACTION_ALLOW"}), None),
     )
 
@@ -156,7 +156,7 @@ def test_hook_skips_relay_already_enforced_omnigent_mcp_tools(
         called = True
         return None, "unexpected"
 
-    monkeypatch.setattr(hook_mod, "post_evaluate_with_retry", should_not_call)
+    monkeypatch.setattr(hook_mod, "post_relay_evaluate", should_not_call)
 
     rc, output = _run_hook_cli(
         monkeypatch,
@@ -178,7 +178,7 @@ def test_hook_fails_closed_when_server_unreachable(
     _write_relay_config(bridge_dir)
     monkeypatch.setattr(
         hook_mod,
-        "post_evaluate_with_retry",
+        "post_relay_evaluate",
         lambda *_a, **_kw: (None, "connection refused"),
     )
 

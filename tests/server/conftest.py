@@ -658,6 +658,12 @@ def _first_party_origin_on_asgi(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.ASGITransport, "handle_async_request", _with_origin)
 
 
+@pytest.fixture(autouse=True)
+def fresh_allow_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows one test granted must not hold a later test's policy change."""
+    monkeypatch.setattr("omnigent.server.routes.session_policies._allow_windows", {})
+
+
 @pytest.fixture()
 def app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
     """

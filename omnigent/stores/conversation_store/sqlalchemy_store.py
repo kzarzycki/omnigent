@@ -7990,6 +7990,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             labels = _fetch_labels(ap_sess, conversation_id)
         return _to_conversation(ap_row, meta, labels)
 
+    def list_runner_bound_session_ids(self, *, live_since: int | None) -> list[str]:
+        """List runner-bound sessions; see the abstract method."""
+        ws_id = current_workspace_id()
+        statement = select(SqlConversationMetadata.id).where(
+            SqlConversationMetadata.workspace_id == ws_id,
+            SqlConversationMetadata.runner_id.is_not(None),
+        )
+        if live_since is not None:
+            live_runners = select(SqlConversationMetadata.runner_id).where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.runner_last_seen >= live_since,
+            )
+            statement = statement.where(SqlConversationMetadata.runner_id.in_(live_runners))
+        with self._session("list_runner_bound_session_ids") as session:
+            return list(session.execute(statement).scalars())
+
     def list_runner_session_statuses(
         self, runner_id: str, *, after: str | None = None, limit: int = 200
     ) -> list[tuple[str, str | None]]:

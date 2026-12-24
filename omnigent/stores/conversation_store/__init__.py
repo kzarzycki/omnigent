@@ -2889,6 +2889,19 @@ class ConversationStore(ABC):
         )
 
     @abstractmethod
+    def list_runner_bound_session_ids(self, *, live_since: int | None) -> list[str]:
+        """
+        List the sessions bound to a runner.
+
+        :param live_since: Keep only runners with a ``runner_last_seen`` stamp at
+            or after this epoch second on any of their sessions, so a session
+            bound since the last stamp is included. ``None`` lists every
+            bound session.
+        :returns: Session ids.
+        """
+        ...
+
+    @abstractmethod
     def list_conversations_by_runner_id(
         self,
         runner_id: str,

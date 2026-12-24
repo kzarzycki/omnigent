@@ -21,11 +21,12 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+from omnigent.native import policy_allow_cache
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
+from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
@@ -40,7 +41,10 @@ from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import (
     any_policies_apply,
     build_policy_engine,
+    invalidate_default_policy_specs_cache,
+    invalidate_session_policy_specs_cache,
     policy_specs_cache_age,
+    spec_denies_tools,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server._elicitation_registry import (
@@ -106,6 +110,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
 )
+from omnigent.server.routes.session_policies import note_allow_window
 from omnigent.server.schemas import (
     ElicitationRequestParams,
     ElicitationResult,
@@ -187,10 +192,11 @@ def _no_policy_allow_body(
 ) -> dict[str, object]:
     """Build the ALLOW body for an evaluation where no policies apply.
 
-    When the operator enables the allow cache, the body says how long the
+    Unless the operator turns the allow cache off, the body says how long the
     session's native hooks may reuse this answer instead of asking again: the
-    configured window, capped, minus the age of the policy lists behind the
-    answer. A policy change therefore reaches native hooks within the window.
+    window, capped, minus the age of the policy lists behind the answer. A
+    policy change invalidates it, and one that cannot confirm that waits the
+    window out (see notify_runners_of_policy_change).
 
     :param caps: The server's runtime caps.
     :param session_id: The evaluated session, e.g. ``"conv_abc123"``.
@@ -201,21 +207,11 @@ def _no_policy_allow_body(
         ``{"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 42.5}``.
     """
     body: dict[str, object] = {"result": "POLICY_ACTION_ALLOW"}
-    resolver = caps.native_hook_allow_cache_seconds
-    if resolver is None:
-        return body
-    try:
-        seconds = float(resolver())
-    except Exception:  # A broken resolver must not fail the gate.
-        _logger.warning("native hook allow-cache resolver failed; not caching", exc_info=True)
-        return body
-    if not math.isfinite(seconds):
-        _logger.warning("native hook allow-cache window %r is not finite; not caching", seconds)
-        return body
-    seconds = min(seconds, MAX_ALLOW_CACHE_SECONDS)
+    seconds = policy_allow_cache.window_seconds(caps.native_hook_allow_cache_seconds)
     seconds -= policy_specs_cache_age(session_id, policy_store, root_session_id)
     if seconds > 0:
         body[ALLOW_CACHE_FIELD] = seconds
+        note_allow_window(session_id, seconds)
     return body
 
 
@@ -1048,23 +1044,44 @@ def register_hooks_routes(
         # the next call, or once a native hook's allow window (see
         # _no_policy_allow_body) expires.
         policy_store = get_policy_store()
-        if not any_policies_apply(
-            spec=loaded.spec,
-            conversation_id=session_id,
-            default_policies=_caps.default_policies,
-            policy_store=policy_store,
-            phase=phase,
-            tool_name=data.get("name") if isinstance(data, dict) else None,
-            # A sub-agent conversation's own guardrails live on the CHILD
-            # spec inside this bundle; without the row the check would
-            # fast-path skip a bundle whose only policies are child-declared.
-            conversation=conv,
+
+        def policies_apply() -> bool:
+            return any_policies_apply(
+                spec=loaded.spec,
+                conversation_id=session_id,
+                default_policies=_caps.default_policies,
+                policy_store=policy_store,
+                phase=phase,
+                tool_name=data.get("name") if isinstance(data, dict) else None,
+                # A sub-agent conversation's own guardrails live on the CHILD
+                # spec inside this bundle; without the row the check would
+                # fast-path skip a bundle whose only policies are child-declared.
+                conversation=conv,
+            )
+
+        applies = policies_apply()
+        # Tool denials only fire on tool calls, but a hook reuses one ALLOW for
+        # every event, so such a spec never gets a window.
+        reusable = not spec_denies_tools(loaded.spec, conv)
+        if (
+            not applies
+            and reusable
+            and policy_allow_cache.window_seconds(_caps.native_hook_allow_cache_seconds)
         ):
+            # An answer hooks will reuse must come from the store: another
+            # replica's policy change does not evict this process's lists.
+            invalidate_default_policy_specs_cache()
+            invalidate_session_policy_specs_cache(session_id)
+            invalidate_session_policy_specs_cache(conv.root_conversation_id)
+            applies = policies_apply()
+        if not applies:
             return Response(
                 content=json.dumps(
                     _no_policy_allow_body(
                         _caps, session_id, policy_store, conv.root_conversation_id
                     )
+                    if reusable
+                    else {"result": "POLICY_ACTION_ALLOW"}
                 ),
                 media_type="application/json",
             )

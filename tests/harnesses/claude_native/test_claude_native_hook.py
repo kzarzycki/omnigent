@@ -374,7 +374,7 @@ def test_clear_session_start_hook_rotates_before_printing_conversation_url(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     bridge_dir = prepare_bridge_dir(
         "conv_old",
         bridge_id="bridge_shared",
@@ -624,7 +624,7 @@ def test_fork_session_start_hook_forks_before_printing_conversation_url(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     bridge_dir = prepare_bridge_dir(
         "conv_old",
         bridge_id="bridge_shared",
@@ -749,7 +749,7 @@ def test_session_rotation_honours_ambient_proxy_for_a_remote_server(
             return httpx.Response(200, json={"id": "patched"}, request=httpx.Request("PATCH", url))
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
     bridge_dir = prepare_bridge_dir("conv_old", bridge_id="bridge_shared", workspace=tmp_path)
     build_hook_settings(
         bridge_dir,
@@ -815,7 +815,7 @@ def test_resume_session_start_without_branch_marker_does_not_fork(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FailingHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FailingHttpxClient)
     bridge_dir = prepare_bridge_dir(
         "conv_old",
         bridge_id="bridge_shared",
@@ -961,7 +961,7 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     bridge_dir = prepare_bridge_dir(
         "conv_old",
         bridge_id="bridge_shared",
@@ -1035,7 +1035,7 @@ def test_post_hook_with_reattach_bypasses_proxy_only_for_loopback(
                 request=httpx.Request("POST", request_url),
             )
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
 
     resp = claude_native_hook._post_hook_with_reattach(url, {}, {}, "claude permission")
     assert resp is not None
@@ -1143,7 +1143,7 @@ def test_permission_request_hook_retries_transport_cut_with_same_id(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FlakyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FlakyHttpxClient)
     # Zero backoff keeps the retry loop instant in tests; production
     # waits between attempts.
     monkeypatch.setattr(claude_native_hook, "_PERMISSION_RETRY_INITIAL_BACKOFF_S", 0.0)
@@ -1236,7 +1236,7 @@ def test_permission_request_hook_does_not_retry_rejections(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RejectingHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _RejectingHttpxClient)
     monkeypatch.setattr(claude_native_hook, "_PERMISSION_RETRY_INITIAL_BACKOFF_S", 0.0)
     bridge_dir = _prepare_permission_bridge(tmp_path, "conv_reject")
     payload = {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}
@@ -1332,7 +1332,7 @@ def test_permission_request_hook_does_not_treat_a_missing_subagent_dialog_as_ans
     # Two read timeouts on the held poll, then a server restart longer than the retry cap.
     script = [("severed", floor + 320.0)] * 2 + [("5xx", 0.0)] * (cap + 1) + [("ok", 0.0)]
     client = _scripted_client(script=script, monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
     bridge_dir = _prepare_permission_bridge(tmp_path, "conv_subagent_prompt")
     (bridge_dir / "tmux.json").write_text(
         json.dumps({"socket_path": str(tmp_path / "tmux.sock"), "tmux_target": "main"})
@@ -1439,7 +1439,7 @@ def _run_scripted_permission_hook(
     payload = {"hook_event_name": "PermissionRequest", "tool_name": tool_name, "tool_input": {}}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     client = _scripted_client(script=script, monkeypatch=monkeypatch, sleep_advances_clock=True)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
 
@@ -1494,7 +1494,7 @@ def test_parked_permission_prompt_takes_the_runner_refreshed_token(
                 return httpx.Response(403, text="Invalid Token", request=request)
             return httpx.Response(200, json={"ok": True}, request=request)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ExpiringTokenClient)
+    monkeypatch.setattr(httpx, "Client", _ExpiringTokenClient)
 
     exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
 
@@ -1560,7 +1560,7 @@ def test_parked_permission_prompt_without_a_runner_refresh_mints_its_own_token(
                 return httpx.Response(403, text="Invalid Token", request=request)
             return httpx.Response(200, json={"ok": True}, request=request)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ExpiringTokenClient)
+    monkeypatch.setattr(httpx, "Client", _ExpiringTokenClient)
 
     exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
 
@@ -2014,7 +2014,7 @@ def test_evaluate_policy_pre_tool_use_converts_and_returns_deny(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     bridge_dir = prepare_bridge_dir(
         "conv_abc",
         bridge_id="bridge_shared",
@@ -2076,7 +2076,7 @@ def test_evaluate_policy_answer_for_a_switched_session_opens_no_window(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0}),
     )
@@ -2114,7 +2114,7 @@ def test_evaluate_policy_no_policy_allow_lets_installed_command_answer_in_shell(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0}),
     )
@@ -2183,7 +2183,7 @@ def test_evaluate_policy_stamps_live_model_from_context_json(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
     build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")
@@ -2273,7 +2273,7 @@ def test_evaluate_policy_post_tool_use_converts_and_returns_context(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     bridge_dir = prepare_bridge_dir(
         "conv_abc",
         bridge_id="bridge_shared",
@@ -2363,7 +2363,7 @@ def test_evaluate_policy_pre_tool_use_defers_when_verdict_unavailable(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))
+    monkeypatch.setattr(httpx, "Client", make_failing_client(mode))
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2396,7 +2396,7 @@ def test_evaluate_policy_user_prompt_submit_fails_closed_on_error(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(httpx, "Client", make_failing_client("connect_error"))
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2428,7 +2428,7 @@ def test_evaluate_policy_post_tool_use_fails_open_on_error(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(httpx, "Client", make_failing_client("connect_error"))
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2543,7 +2543,7 @@ def test_evaluate_policy_retries_5xx_and_succeeds(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     # Sleep is a no-op so retries are instant.
     monkeypatch.setattr(native_policy_hook.time, "sleep", lambda _: None)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FlakyThenOkClient)
+    monkeypatch.setattr(httpx, "Client", _FlakyThenOkClient)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
     build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")
@@ -2605,7 +2605,7 @@ def test_evaluate_policy_reauths_on_expired_token_instead_of_failing_closed(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RedirectThenOkClient)
+    monkeypatch.setattr(httpx, "Client", _RedirectThenOkClient)
     # The hook re-mints through the runner's token factory; stub a fresh token.
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
@@ -2676,7 +2676,7 @@ def test_evaluate_policy_reauths_on_403_invalid_token(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ForbiddenThenOkClient)
+    monkeypatch.setattr(httpx, "Client", _ForbiddenThenOkClient)
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
         lambda server_url=None: lambda: "fresh-token",
@@ -2746,7 +2746,7 @@ def test_evaluate_policy_defers_when_reauth_unavailable(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RedirectClient)
+    monkeypatch.setattr(httpx, "Client", _RedirectClient)
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
         lambda server_url=None: None,
@@ -2966,7 +2966,7 @@ def test_reattach_bounds_consecutive_hard_failures(monkeypatch: pytest.MonkeyPat
     ``None`` (caller fails-ask) — not spin until the day-long budget.
     """
     client = _scripted_client(script=[("connect", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -2992,7 +2992,7 @@ def test_reattach_5xx_counts_as_hard_failure(
     window before a held poll, since the server holds no answer for it yet.
     """
     client = _scripted_client(script=[("5xx", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3018,7 +3018,7 @@ def test_reattach_rides_out_a_brief_5xx_outage(monkeypatch: pytest.MonkeyPatch) 
         monkeypatch=monkeypatch,
         sleep_advances_clock=True,
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3036,7 +3036,7 @@ def test_reattach_5xx_retries_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> N
     client = _scripted_client(
         script=[("5xx", 0.0)], monkeypatch=monkeypatch, sleep_advances_clock=True
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3061,7 +3061,7 @@ def test_reattach_cap_is_env_overridable(monkeypatch: pytest.MonkeyPatch) -> Non
     reloaded = importlib.reload(claude_native_hook)
     try:
         client = _scripted_client(script=[("connect", 0.0)], monkeypatch=monkeypatch)
-        monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+        monkeypatch.setattr(httpx, "Client", client)
 
         resp = reloaded._post_hook_with_reattach(
             url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3136,7 +3136,7 @@ def test_reattach_proxy_severed_held_poll_never_caps(monkeypatch: pytest.MonkeyP
                 raise httpx.RemoteProtocolError("proxy severed idle poll", request=req)
             return httpx.Response(200, json={"ok": True}, request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _SeverThenAnswerClient)
+    monkeypatch.setattr(httpx, "Client", _SeverThenAnswerClient)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3167,7 +3167,7 @@ def test_reattach_gateway_5xx_after_held_poll_never_caps(
         script=[("5xx", held)] * (cap * 3) + [("ok", 0.0)],
         monkeypatch=monkeypatch,
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3198,7 +3198,7 @@ def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch
     )
     sleeps: list[float] = []
     monkeypatch.setattr(claude_native_hook.time, "sleep", sleeps.append)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3230,7 +3230,7 @@ def test_reattach_parked_wait_rides_out_a_host_network_outage(
         script=[("5xx", held)] + [("connect", 30.0)] * (cap * 3) + [("ok", 0.0)],
         monkeypatch=monkeypatch,
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3266,7 +3266,7 @@ def test_reattach_question_rides_out_a_network_outage_after_failures_in_its_wind
         + [("ok", 0.0)],
         monkeypatch=monkeypatch,
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3384,7 +3384,7 @@ def test_reattach_holds_the_approval_wait_marker_until_the_wait_ends(
                 raise httpx.RemoteProtocolError("gateway severed the poll", request=req)
             return httpx.Response(200, json={"ok": True}, request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ObservingClient)
+    monkeypatch.setattr(httpx, "Client", _ObservingClient)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_marked/hooks/permission-request",
@@ -3441,7 +3441,7 @@ def test_reattach_marker_stays_fresh_through_an_unsevered_held_poll(
                 freshness.append(approval_wait_is_fresh(session_id))
             return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _HoldingClient)
+    monkeypatch.setattr(httpx, "Client", _HoldingClient)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_direct/hooks/permission-request",
@@ -3501,7 +3501,7 @@ def test_reattach_reauths_again_after_a_held_poll_sever(monkeypatch: pytest.Monk
                 raise httpx.RemoteProtocolError("gateway severed the poll", request=req)
             return httpx.Response(200, json={"ok": True}, request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
     minted: list[int] = []
 
     def _reauth() -> dict[str, str]:
@@ -3569,7 +3569,7 @@ def test_reattach_auth_rejection_without_renewal(
                 return httpx.Response(status, request=req)
             return httpx.Response(200, json={"ok": True}, request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
     failed_mints = {"left": 2}
 
     def _reauth() -> dict[str, str] | None:
@@ -3640,7 +3640,7 @@ def test_reattach_auth_lapse_retry_stops_at_deadline(
                 raise httpx.RemoteProtocolError("gateway severed the poll", request=req)
             return httpx.Response(401, request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3677,7 +3677,7 @@ def test_reattach_fast_flapping_connection_is_hard_failure(
     tight loop is still bounded (it must not masquerade as a parked poll).
     """
     client = _scripted_client(script=[("severed", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3744,7 +3744,7 @@ def test_reattach_never_resolving_severs_are_bounded_by_deadline(
     # stop it. Fake clock advances 15s per attempt + 30s backoff.
     held = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S + 5.0  # 15s: a held sever
     client = _scripted_client(script=[("severed", held)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -3794,7 +3794,7 @@ def test_reattach_returns_response_on_success(monkeypatch: pytest.MonkeyPatch) -
             type(self).calls += 1
             return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _OkClient)
+    monkeypatch.setattr(httpx, "Client", _OkClient)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
@@ -4317,7 +4317,7 @@ def test_permission_request_hook_holds_prompt_through_server_restart(
         script=[("severed", floor + 60.0)] + [("5xx", 0.0)] * (cap * 2) + [("ok", 0.0)],
         monkeypatch=monkeypatch,
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
     bridge_dir = _prepare_permission_bridge(tmp_path, "conv_ask_redeploy")
     payload = {"hook_event_name": "PermissionRequest", **tool_input}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
@@ -4351,7 +4351,7 @@ def test_permission_request_hook_stops_once_the_terminal_dialog_is_gone(
         return len(client.calls) < answered_after
 
     monkeypatch.setattr(claude_native_hook, "terminal_prompt_visible", _dialog_visible)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
     bridge_dir = _prepare_permission_bridge(tmp_path, "conv_answered_in_terminal")
     payload = {"hook_event_name": "PermissionRequest", "tool_name": tool_name}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
@@ -4400,7 +4400,7 @@ def test_reattach_never_reposts_a_prompt_answered_during_backoff(
                 raise httpx.RemoteProtocolError("held poll severed", request=req)
             return httpx.Response(401, request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
     monkeypatch.setattr(claude_native_hook.time, "monotonic", lambda: state["now"])
     monkeypatch.setattr(claude_native_hook.time, "sleep", _sleep)
 
@@ -4422,7 +4422,7 @@ def test_reattach_unreadable_pane_keeps_the_hard_failure_cap(
 ) -> None:
     """With no pane to check, a prompt keeps the bounded retry against a down server."""
     client = _scripted_client(script=[("5xx", 0.0)], monkeypatch=monkeypatch)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+    monkeypatch.setattr(httpx, "Client", client)
 
     resp = claude_native_hook._post_hook_with_reattach(
         url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",

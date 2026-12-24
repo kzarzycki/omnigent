@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, cast
 
 from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.install_ledger import atomic_write_json
-from omnigent.native import native_bridge_common
+from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 from omnigent.runtime import attribution_spans
 from omnigent.spec.tool_restrictions import executor_tool_names
@@ -1023,6 +1023,8 @@ def build_policy_hook_entry(
             str(bridge_dir),
         ]
     )
+    if os.name != "nt":  # Native Windows has no POSIX shell for the guard.
+        command = policy_allow_cache.guarded_agy_hook_command(bridge_dir, command)
     return {
         "enabled": True,
         "PreToolUse": [
@@ -1081,6 +1083,8 @@ def write_policy_hooks_config(
         os.replace(tmp_name, iso_hooks)
     finally:
         Path(tmp_name).unlink(missing_ok=True)
+    # A window left by an earlier launch must not answer this one's hooks.
+    policy_allow_cache.invalidate(bridge_dir)
     return iso_hooks
 
 
@@ -1341,6 +1345,7 @@ def write_bridge_state(bridge_dir: Path, state: AntigravityNativeBridgeState) ->
     with _STATE_UPDATE_LOCK:
         bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = bridge_dir / _STATE_FILE
+        previous = read_bridge_state(bridge_dir)
         fd, tmp_name = tempfile.mkstemp(prefix=f"{_STATE_FILE}.", dir=str(bridge_dir))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1358,6 +1363,9 @@ def write_bridge_state(bridge_dir: Path, state: AntigravityNativeBridgeState) ->
         finally:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
+        if previous is None or previous.session_id != state.session_id:
+            # A window opened for another session must not answer this one.
+            policy_allow_cache.invalidate(bridge_dir)
 
 
 def clear_bridge_state(bridge_dir: Path) -> None:

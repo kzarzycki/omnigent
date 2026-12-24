@@ -62,9 +62,10 @@ allowed_domains:
 #     favicon: favicon.png       # browser-tab icon
 #   powered_by: true             # "Powered by Omnigent" credit (only when branded); false to hide
 
-# Native policy hook allow window, in seconds (capped at 300). When a session
-# has no policies, its native hooks (Claude, Codex) reuse the server's ALLOW for
-# this long instead of calling the server on every tool call. A policy the agent
-# adds itself applies at once; one added elsewhere applies within the window.
-# Omit to keep every hook a server round trip.
+# Native policy hook allow window, in seconds (default 15, capped at 300). When a
+# session has no policies, its native hooks (Claude, Codex, Antigravity) reuse
+# the server's ALLOW for this long instead of calling the server on every tool
+# call. A policy change invalidates it at once; when a runner cannot confirm
+# that (and for every server-wide policy change) the request making the change
+# waits one window before it returns. Set 0 to keep every hook a round trip.
 # native_hook_allow_cache_seconds: 120

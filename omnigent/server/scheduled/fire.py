@@ -2492,11 +2492,13 @@ async def _attach_cost_budget(
                     raise _BudgetConflict from None
         if replace:
             from omnigent.server.routes.session_policies import (
-                schedule_policy_change_notification,
+                notify_runners_of_policy_change,
             )
 
             invalidate_session_policy_specs_cache(conversation_id)
-            schedule_policy_change_notification(deps.conversation_store, conversation_id)
+            await notify_runners_of_policy_change(
+                deps.conversation_store, conversation_id, may_restrict=cap is not None
+            )
     except _BudgetConflict:
         raise
     except Exception as exc:
