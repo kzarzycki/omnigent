@@ -143,12 +143,19 @@ read-only, such as `Read` and `Grep`, never ask.
   them under `permissions.ask`, or the CLI's own sensitive-file check fires (an
   edit to a dotfile config such as `.pre-commit-config.yaml`); that check asks
   whatever the rules say. With those rules, each call goes to Omnigent's TOOL_CALL
-  policy and approval card (see [Policy](#policy)). `claude --cloud` accepts
-  `--permission-mode`, but the VM still starts in `default` and its sensitive-file
-  safety check still asks, so the bridge passes no mode. Under `bypassPermissions`,
-  Omnigent answers that request (policy first), which is what removes those cards. The CLI does not apply SDK hooks
+  policy and approval card (see [Policy](#policy)). Under Omnigent's own
+  `bypassPermissions`, Omnigent answers that request (policy first), which is what
+  removes those cards. The CLI does not apply SDK hooks
   (`initialize` answers `hooks_applied: false`), and user-level `~/.claude`
   settings do not reach the VM.
+- **Permission mode:** a cloud session has
+  [no bypass mode](https://code.claude.com/docs/en/permission-modes#switch-permission-modes).
+  A start can name one for the cloud session (`permission_mode` in `_meta`, or
+  `CLAUDE_CLOUD_PERMISSION_MODE`); the bridge sends `bypassPermissions` and `auto`
+  only. The start runs either way, and its reply carries one line when the mode was
+  not set: the cloud's error for a sent mode it refuses, or that the bridge does
+  not send that mode. This is separate from Omnigent's session `permission_mode`,
+  which is not forwarded to the VM.
 - **Undocumented API:** the events endpoints are not part of the documented
   public API, so they can change without notice. Sends go out unsigned and
   without a trusted-device token; an account whose sessions require either gets
