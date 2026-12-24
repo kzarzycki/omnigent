@@ -284,7 +284,7 @@ def bench(counts: list[int], settle: float, out: Path) -> None:
 
     from tests._helpers.host import isolated_host
     from tests._helpers.live_server import isolated_local_server
-    from tests._helpers.session import bundle_files, post_session_bundle
+    from tests._helpers.session import bundle_files, post_session_bundle, send_user_text
 
     bridge = Path(__file__).with_name("claude_cloud_acp.py")
     spec = {
@@ -330,7 +330,7 @@ def bench(counts: list[int], settle: float, out: Path) -> None:
                     for _ in range(count)
                 ]
                 for session_id in ids:
-                    _send(client, session_id, prompt)
+                    send_user_text(client, session_id=session_id, text=prompt)
                 time.sleep(settle)
                 procs = classify(processes(host.proc.pid))
                 results[f"{state} {count}"] = procs
@@ -352,21 +352,11 @@ def _start(client, post, bundle, yaml, spec, host, root: Path) -> str:
     return body.get("session_id") or body["id"]
 
 
-def _send(client, session_id: str, text: str) -> None:
-    client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
-        },
-    ).raise_for_status()
-
-
 def summary(results: dict[str, list[dict]]) -> str:
-    """Total MB by process role for each run, and the cost of one more session."""
+    """Total MB by process role for each run, and that total over its sessions."""
     roles = sorted({p["role"] for procs in results.values() for p in procs})
     lines = [
-        "| run | " + " | ".join(roles) + " | total | per session |",
+        "| run | " + " | ".join(roles) + " | total | total / sessions |",
         "|---" * (len(roles) + 3) + "|",
     ]
     for run, procs in results.items():

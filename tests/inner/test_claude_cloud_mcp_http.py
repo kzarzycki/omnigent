@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import io
 import json
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
@@ -39,7 +42,13 @@ def calls() -> list[str]:
 
 
 @pytest.fixture
-def relay(calls: list[str]) -> Iterator[tuple[dict, dict]]:
+def slow() -> dict[str, threading.Event]:
+    """Set ``hold`` to keep a tool running; ``cancelled`` records that it was cancelled."""
+    return {"hold": threading.Event(), "cancelled": threading.Event()}
+
+
+@pytest.fixture
+def relay(calls: list[str], slow: dict[str, threading.Event]) -> Iterator[tuple[dict, dict]]:
     """A real relay on its own event loop; yields its HTTP and stdio MCP entries."""
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -47,6 +56,12 @@ def relay(calls: list[str]) -> Iterator[tuple[dict, dict]]:
 
     async def execute(name: str, arguments: dict) -> dict:
         calls.append(name)
+        try:
+            while slow["hold"].is_set():
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            slow["cancelled"].set()
+            raise
         return {"content": [{"type": "text", "text": json.dumps(arguments)}]}
 
     mcp = OmnigentAcpMcp("test")
@@ -150,3 +165,57 @@ async def test_acp_session_new_asks_for_http_only_when_the_agent_declares_it(
     await ex._ensure_initialized()
     await ex._ensure_session()
     assert asked == [declared]
+
+
+def test_the_bridge_declares_the_capability_and_serves_the_entry_it_is_given(
+    cloud: ModuleType,
+    relay: tuple[dict, dict],
+    calls: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = [
+        _request("initialize"),
+        _request("session/new", 2, cwd="/", mcpServers=[relay[0]]),
+    ]
+    sent: list[dict] = []
+    monkeypatch.setattr(cloud, "send", sent.append)
+    monkeypatch.setattr("sys.stdin", io.StringIO("".join(json.dumps(r) + "\n" for r in requests)))
+
+    cloud.read_requests()
+
+    assert sent[0]["result"]["agentCapabilities"]["omnigentMcpOverHttp"] is True
+    (proxy,) = cloud.SESSIONS[sent[1]["result"]["sessionId"]].mcp.values()
+    proxy.handle(_request("tools/call", name="sys_agent_list", arguments={}))
+    assert calls == ["sys_agent_list"]
+
+
+def _post(entry: dict, message: dict, **headers: str) -> object:
+    given = {h["name"]: h["value"] for h in entry["headers"]} | headers
+    request = urllib.request.Request(entry["url"], json.dumps(message).encode(), given)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=30)
+
+
+def test_the_mcp_route_requires_the_relay_token(
+    relay: tuple[dict, dict], calls: list[str]
+) -> None:
+    call = _request("tools/call", name="sys_agent_list", arguments={})
+
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        _post(relay[0], call, Authorization="Bearer wrong")
+
+    assert refused.value.code == 401
+    assert calls == []
+
+
+def test_a_running_call_sends_heartbeats_and_is_cancelled_when_the_caller_leaves(
+    relay: tuple[dict, dict], slow: dict[str, threading.Event]
+) -> None:
+    slow["hold"].set()
+    call = _request("tools/call", name="sys_agent_list", arguments={})
+
+    response = _post(relay[0], call)
+    first_line = response.readline()
+    response.close()
+
+    assert first_line == b"\n"
+    assert slow["cancelled"].wait(timeout=10)

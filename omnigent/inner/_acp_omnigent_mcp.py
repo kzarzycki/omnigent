@@ -8,7 +8,9 @@ MCP server, which proxies each Omnigent tool call back through ``tool_executor``
 (→ :meth:`TurnContext.dispatch_tool` → the Omnigent server, where TOOL_CALL /
 TOOL_RESULT policy is enforced). The agent keeps its own filesystem/shell tools;
 this only *adds* Omnigent's builtin tools (``sys_session_*``, ``sys_agent_*``,
-``load_skill``, ``web_fetch``, policy tools, …).
+``load_skill``, ``web_fetch``, policy tools, …). An agent that carries MCP itself
+(``omnigentMcpOverHttp``) is instead given the relay's ``/mcp`` address and spawns
+nothing.
 
 The relay is a localhost HTTP server started inside the harness subprocess and
 lives for the session (the agent connects to ``serve-mcp`` once at
