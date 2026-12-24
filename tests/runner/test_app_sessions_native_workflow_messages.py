@@ -954,7 +954,9 @@ async def test_repeated_forward_of_each_coalesced_message_is_dropped() -> None:
         )
 
 
-@pytest.mark.parametrize("harness", ["acp", "acp:claude-cloud"])
+@pytest.mark.parametrize(
+    "harness", ["acp", "acp:claude-cloud", "goose", "qwen", "grok", "grok-build", "jcode"]
+)
 @pytest.mark.asyncio
 async def test_each_message_buffered_for_an_acp_session_gets_its_own_turn(
     harness: str, monkeypatch: pytest.MonkeyPatch

@@ -69,7 +69,7 @@ from omnigent.harness_aliases import (
     is_native_harness,
 )
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
-from omnigent.harness_capabilities import InstructionDelivery
+from omnigent.harness_capabilities import InstructionDelivery, IntegrationMode
 from omnigent.harness_plugins import (
     harness_capabilities,
     load_object,
@@ -4908,7 +4908,11 @@ def create_runner_app(
         return is_native_harness(_session_harness_name(conv_id))
 
     def _is_acp_harness(conv_id: str) -> bool:
-        return (_session_harness_name(conv_id) or "").partition(":")[0] == "acp"
+        capabilities = harness_capabilities().get(_session_harness_name(conv_id) or "")
+        return (
+            capabilities is not None
+            and capabilities.integration_mode is IntegrationMode.ACP_SUBPROCESS
+        )
 
     async def _codex_native_bridge_state_and_dir_for_session(
         conv_id: str,
