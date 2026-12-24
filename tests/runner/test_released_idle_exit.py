@@ -89,8 +89,9 @@ class _Runner:
         idle_timeout_s: float = 3600.0,
         last_activity: Callable[[], float] | None = None,
         pending_events: bool = False,
+        within_s: float = 10.0,
     ) -> bool:
-        """Whether the monitors ask for a shutdown within several windows."""
+        """Whether the monitors ask for a shutdown in time."""
         loop = asyncio.get_running_loop()
         started = loop.time() - 10
         asked = asyncio.Event()
@@ -106,7 +107,7 @@ class _Runner:
             runner_id="runner_test",
         )
         try:
-            await asyncio.wait_for(asked.wait(), timeout=WINDOW_S * 8)
+            await asyncio.wait_for(asked.wait(), timeout=within_s)
             return True
         except TimeoutError:
             return False
@@ -114,6 +115,10 @@ class _Runner:
             for monitor in monitors:
                 monitor.cancel()
             await asyncio.gather(*monitors, return_exceptions=True)
+
+    async def stays(self, **settings: Any) -> bool:
+        """Whether no shutdown is asked for in several windows."""
+        return not await self.leaves(within_s=WINDOW_S * 8, **settings)
 
 
 @asynccontextmanager
@@ -174,8 +179,8 @@ async def test_zero_turns_the_window_off_and_so_does_keeping_the_runner_for_good
 ) -> None:
     async with _serving(tmp_path, SESSION) as runner:
         runner.worker(left_idle=True)
-        assert not await runner.leaves(released_s=0.0)
-        assert not await runner.leaves(idle_timeout_s=0.0)
+        assert await runner.stays(released_s=0.0)
+        assert await runner.stays(idle_timeout_s=0.0)
 
 
 async def test_the_window_counts_from_when_the_worker_left_and_from_the_last_activity(
@@ -183,7 +188,7 @@ async def test_the_window_counts_from_when_the_worker_left_and_from_the_last_act
 ) -> None:
     async with _serving(tmp_path, SESSION) as runner:
         runner.worker(left_idle=True)
-        assert not await runner.leaves(last_activity=asyncio.get_running_loop().time)
+        assert await runner.stays(last_activity=asyncio.get_running_loop().time)
         # Long idle already, but the worker has only just left.
         runner.worker(left_idle=True)
         started = time.monotonic()
@@ -197,20 +202,20 @@ async def test_a_worker_that_did_not_leave_idle_releases_nothing(
 ) -> None:
     async with _serving(tmp_path, SESSION) as runner:
         runner.worker(left_idle=False, exited=exited)
-        assert not await runner.leaves()
+        assert await runner.stays()
 
 
 async def test_a_worker_still_ending_has_not_left(tmp_path: Path) -> None:
     async with _serving(tmp_path, SESSION) as runner:
         runner.worker(left_idle=True, exited=False)
-        assert not await runner.leaves()
+        assert await runner.stays()
 
 
 async def test_a_session_with_no_worker_yet_is_not_released(tmp_path: Path) -> None:
     async with _serving(tmp_path, SESSION) as runner:
-        assert not await runner.leaves()
+        assert await runner.stays()
     async with _serving(tmp_path) as empty:
-        assert not await empty.leaves(), "a runner that serves nothing yet stays"
+        assert await empty.stays(), "a runner that serves nothing yet stays"
 
 
 @pytest.mark.parametrize("served", [True, False], ids=["served", "worker-only"])
@@ -221,7 +226,7 @@ async def test_a_second_session_that_was_not_released_keeps_the_runner(
         runner.worker(left_idle=True)
         if not served:
             runner.worker(OTHER, left_idle=False, exited=False)
-        assert not await runner.leaves()
+        assert await runner.stays()
         runner.worker(OTHER, left_idle=True)
         assert await runner.leaves()
 
@@ -233,7 +238,7 @@ async def test_work_undoes_a_release_from_the_moment_its_worker_is_being_started
         runner.worker(left_idle=True)
         lock = await runner.manager._get_spawn_lock(SESSION)
         async with lock:
-            assert not await runner.leaves()
+            assert await runner.stays()
         runner.manager.mark_in_flight(SESSION, "resp_1")
         assert runner.manager.left_idle_for_s([SESSION]) is None
         runner.manager.clear_in_flight(SESSION)
@@ -271,13 +276,13 @@ async def test_work_a_shell_or_the_exclude_list_keeps_a_released_runner(
     async with _serving(tmp_path, SESSION) as runner:
         runner.worker(left_idle=True)
         await _hold(runner, hold)
-        assert not await runner.leaves()
+        assert await runner.stays()
 
 
 async def test_undelivered_events_keep_a_released_runner(tmp_path: Path) -> None:
     async with _serving(tmp_path, SESSION) as runner:
         runner.worker(left_idle=True)
-        assert not await runner.leaves(pending_events=True)
+        assert await runner.stays(pending_events=True)
 
 
 async def test_a_finished_dispatch_and_a_closed_shell_do_not_keep_it(tmp_path: Path) -> None:
@@ -300,7 +305,7 @@ async def test_the_embedded_repl_keeps_it_only_while_a_client_is_attached(
         runner.worker(left_idle=True)
         runner.terminal("tui", OMNIGENT_REPL_TERMINAL_ROLE)
         monkeypatch.setattr(native_cost_popup, "tmux_client_attached", lambda *_: True)
-        assert not await runner.leaves()
+        assert await runner.stays()
         monkeypatch.setattr(native_cost_popup, "tmux_client_attached", lambda *_: False)
         assert await runner.leaves()
 
@@ -320,7 +325,7 @@ async def test_a_message_being_taken_in_keeps_it_until_its_turn_does(tmp_path: P
         )
         await asyncio.wait_for(runner.server.reading.wait(), timeout=5)
         assert runner.app.state.active_work_hold() is None, "no turn yet"
-        assert not await runner.leaves()
+        assert await runner.stays()
         sending.cancel()
         await asyncio.gather(sending, return_exceptions=True)
 

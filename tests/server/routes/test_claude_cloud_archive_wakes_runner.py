@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,21 +15,24 @@ from fastapi import FastAPI
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.errors import WrongReplicaError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.transports.ws_tunnel.registry import RunnerIdleShutdownError
 from omnigent.server import session_ended
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
+from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
-from tests.server.helpers import create_test_session
+from tests.server.helpers import build_agent_bundle, create_test_session
 
 pytestmark = pytest.mark.asyncio
 
 HOST = uuid.uuid4().hex
 CLOUD_ID = "session_01IdleExited9"
+CLOUD_EXECUTOR = {"type": "omnigent", "config": {"harness": "acp:claude-cloud"}}
 
 
 @dataclass
@@ -44,12 +47,15 @@ class BridgeHost:
     posts: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     stopped: list[tuple[str, str]] = field(default_factory=list)
     on_post: Callable[[], Awaitable[httpx.Response]] | None = None
+    refusal: _HostLaunchAttempt | None = None
 
     @property
     def ended(self) -> list[dict[str, Any]]:
         return [body for _url, body in self.posts if body.get("type") == "session_ended"]
 
     async def launch(self, conv: Conversation, *_: Any, **__: Any) -> _HostLaunchAttempt:
+        if self.refusal is not None:
+            return self.refusal
         runner_id = f"runner_new_{len(self.launches)}"
         self.launches.append(conv.id)
         self.store.replace_runner_id(conv.id, runner_id)
@@ -107,7 +113,7 @@ async def idle_session(client: httpx.AsyncClient, host: BridgeHost) -> str:
     session = await create_test_session(
         client,
         name="cloud",
-        executor={"type": "omnigent", "config": {"harness": "acp:claude-cloud"}},
+        executor=CLOUD_EXECUTOR,
     )
     session_id = str(session["id"])
     host.store.set_host_id(session_id, host_id=HOST, workspace="/tmp/repo")
@@ -308,6 +314,114 @@ async def test_a_sub_agent_on_its_parents_runner_is_ended_through_the_parents_ne
     assert host.launches == [parent_id] and len(host.ended) == 1
     assert host.store.get_conversation(child.id).runner_id == "runner_new_0"
     assert host.stopped == [], "the parent's runner stays"
+
+
+async def test_deleting_a_sub_agent_leaves_the_runner_it_shares_with_its_parent(
+    client: httpx.AsyncClient, host: BridgeHost
+) -> None:
+    parent_id = await idle_session(client, host)
+    child_id = await idle_session(client, host)
+    child = host.store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent_id,
+        agent_id=host.store.get_conversation(child_id).agent_id,
+        title="child",
+        host_id=HOST,
+        workspace="/tmp/repo",
+        runner_id="runner_left",
+    )
+    host.store.append(
+        child.id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+        ],
+    )
+
+    async def parent_joins_the_runner() -> httpx.Response:
+        host.store.replace_runner_id(parent_id, "runner_new_0")
+        return httpx.Response(204)
+
+    host.on_post = parent_joins_the_runner
+    assert (await client.delete(f"/v1/sessions/{child.id}")).status_code == 200
+    assert host.launches == [child.id] and len(host.ended) == 1 and host.stopped == []
+
+
+async def test_a_refused_launch_fails_the_archive_with_the_hosts_reason(
+    client: httpx.AsyncClient, host: BridgeHost
+) -> None:
+    session_id = await idle_session(client, host)
+    host.refusal = _HostLaunchAttempt(
+        runner_id="runner_refused",
+        error_code="harness_not_configured",
+        error="harness 'acp' is not configured on host 'bridge'",
+    )
+    refused = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    assert refused.status_code == 503
+    assert CLOUD_ID in refused.text and "is not configured on host" in refused.text
+    assert not host.store.get_conversation(session_id).archived
+
+
+@pytest.mark.parametrize("connected", [False, True], ids=["no-runner", "left-as-it-was-told"])
+async def test_a_call_that_reached_the_wrong_replica_is_sent_on_and_starts_nothing(
+    client: httpx.AsyncClient, host: BridgeHost, monkeypatch: pytest.MonkeyPatch, connected: bool
+) -> None:
+    async def elsewhere(*_: Any, **__: Any) -> None:
+        raise WrongReplicaError("the host is on another replica", host_id=HOST)
+
+    async def leave() -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    session_id = await idle_session(client, host)
+    monkeypatch.setattr(routes_events, "_raise_if_runner_on_another_replica", elsewhere)
+    host.on_post = leave
+    if connected:
+        host.connected.add("runner_left")
+    refused = await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
+    assert refused.json()["error"]["code"] == "wrong_replica", refused.text
+    assert host.launches == []
+
+
+async def test_a_session_that_never_ran_is_archived_without_starting_a_runner(
+    client: httpx.AsyncClient, host: BridgeHost
+) -> None:
+    session = await create_test_session(client, name="cloud", executor=CLOUD_EXECUTOR)
+    host.store.set_host_id(session["id"], host_id=HOST, workspace="/tmp/repo")
+    host.store.replace_runner_id(session["id"], "runner_left")
+    archived = await client.patch(f"/v1/sessions/{session['id']}", json={"archived": True})
+    assert archived.status_code == 200, archived.text
+    await _drain_stops()
+    assert host.launches == []
+
+
+@pytest.mark.parametrize(
+    ("harness", "fields", "cloud"),
+    [
+        ("acp", {}, False),
+        ("acp", {"sub_agent_name": "cloud"}, True),
+        ("acp", {"sub_agent_name": "cloud", "harness_override": "acp"}, False),
+        ("claude-native", {"sub_agent_name": "cloud"}, False),
+        ("acp:claude-cloud", {"harness_override": "acp:claude-cloud"}, True),
+    ],
+)
+async def test_the_agent_that_runs_the_session_decides_whether_it_is_a_cloud_one(
+    client: httpx.AsyncClient,
+    host: BridgeHost,
+    harness: str,
+    fields: dict[str, str],
+    cloud: bool,
+) -> None:
+    other = {"type": "omnigent", "config": {"harness": "acp:other-agent"}}
+    bundle = build_agent_bundle(
+        "lead", executor=other, sub_agents=[{"name": "cloud", "executor": CLOUD_EXECUTOR}]
+    )
+    session = await create_test_session(client, name="lead", bundle=bundle)
+    conv = replace(host.store.get_conversation(session["id"]), **fields)
+    assert session_ended.is_claude_cloud_session(conv, harness) is cloud
 
 
 async def test_a_session_of_another_acp_agent_is_archived_without_starting_a_runner(

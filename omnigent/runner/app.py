@@ -2316,7 +2316,7 @@ def create_runner_app(
             for session_id, next_seq in _ingest_next_seq.items()
         ):
             return None
-        if _subagent_wake_pending or any(not inbox.empty() for inbox in _session_inboxes.values()):
+        if any(not inbox.empty() for inbox in _session_inboxes.values()):
             return None
         if any(
             entry.status not in _SUBAGENT_TERMINAL_STATUSES

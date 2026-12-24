@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from omnigent.runner.transports.ws_tunnel.registry import RunnerIdleShutdownError
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_events
 from omnigent.server.runner_wake import RunnerWaker
 from omnigent.server.scheduled import fire
@@ -115,12 +116,16 @@ async def test_a_message_the_runner_may_have_run_is_not_sent_again(
     assert len(_messages(host)) == 1 and host.launches == []
 
 
+@pytest.mark.parametrize("cause", ["host offline", "launch refused"])
 async def test_a_message_that_cannot_be_sent_again_still_fails_the_call(
-    client: httpx.AsyncClient, host: BridgeHost
+    client: httpx.AsyncClient, host: BridgeHost, cause: str
 ) -> None:
     session_id = await idle_session(client, host)
     _leaves_on_the_first_message(host, RunnerIdleShutdownError("closed idle"))
-    host.online = False
+    host.online = cause != "host offline"
+    host.refusal = _HostLaunchAttempt(
+        runner_id="runner_refused", error_code="harness_not_configured", error="no harness"
+    )
     sent = await client.post(f"/v1/sessions/{session_id}/events", json=_message())
     assert sent.status_code == 503
     assert "persisted but could not be delivered" in sent.text
