@@ -694,8 +694,11 @@ def _sign_in_in_the_browser(cdp_port: int, server_url: str) -> dict[str, list[st
             tab = _wait_for_cdp_page(chrome, login_url)
             query = parse_qs(urlparse(tab.url).query)
             tab.locator("#login-username").fill(ADMIN_USERNAME)
-            tab.locator("#login-password").fill(ADMIN_PASSWORD)
-            tab.get_by_role("button", name="Sign in", exact=True).click(no_wait_after=True)
+            password = tab.locator("#login-password")
+            password.fill(ADMIN_PASSWORD)
+            # Enter submits the form natively. Chrome's soft keyboard shifts the viewport, so a
+            # pointer click on the button can be intercepted.
+            password.press("Enter", no_wait_after=True)
             # Auth Tab closes on the app link by itself. A browser that blocks the link leaves this
             # button, which the user taps.
             open_app = tab.get_by_role("link", name="Open the app")
@@ -794,6 +797,8 @@ def test_android_accounts_sign_in_handoff_on_real_emulator(
         _adb(adb_bin, serial, "forward", "--remove", f"tcp:{chrome_port}", check=False)
         _adb(adb_bin, serial, "reverse", "--remove", f"tcp:{port}", check=False)
         _adb(adb_bin, serial, "shell", "am", "force-stop", APP_PACKAGE, check=False)
+        # A Chrome tab left in front would hide the app from the next test.
+        _adb(adb_bin, serial, "shell", "am", "force-stop", "com.android.chrome", check=False)
         _adb(adb_bin, serial, "shell", "am", "clear-debug-app", check=False)
         _adb(
             adb_bin,
