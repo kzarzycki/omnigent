@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -57,27 +58,32 @@ class MobileHandoffCodes(Generic[_Carried]):
 
     def __init__(self) -> None:
         self._pending: dict[bytes, _PendingHandoff[_Carried]] = {}
+        # Issuing may run on a worker thread while redeeming runs on the event loop.
+        self._lock = threading.Lock()
 
     def issue(self, carried: _Carried, code_challenge: str) -> str:
         """Return a new code that stands for *carried*, bound to *code_challenge*."""
         now = time.monotonic()
-        for digest in [k for k, v in self._pending.items() if v.expires_at <= now]:
-            self._pending.pop(digest, None)
         code = secrets.token_urlsafe(32)
-        self._pending[_digest(code)] = _PendingHandoff(
+        pending = _PendingHandoff(
             carried=carried,
             code_challenge=code_challenge,
             expires_at=now + MOBILE_HANDOFF_TTL_SECONDS,
         )
+        with self._lock:
+            for digest in [k for k, v in self._pending.items() if v.expires_at <= now]:
+                del self._pending[digest]
+            self._pending[_digest(code)] = pending
         return code
 
     def redeem(self, code: str, code_verifier: str | None) -> _Carried | None:
         """Consume *code*, returning what it stands for or ``None``.
 
-        The pop is atomic, so of two concurrent redemptions only one succeeds. It comes
+        The pop is locked, so of two concurrent redemptions only one succeeds. It comes
         first, so a wrong or missing verifier burns the code instead of allowing a retry.
         """
-        pending = self._pending.pop(_digest(code), None)
+        with self._lock:
+            pending = self._pending.pop(_digest(code), None)
         if pending is None or pending.expires_at <= time.monotonic():
             return None
         if code_verifier is None or CODE_VERIFIER_RE.fullmatch(code_verifier) is None:
