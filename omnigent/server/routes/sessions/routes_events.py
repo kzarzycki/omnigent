@@ -5004,11 +5004,12 @@ def register_events_routes(
             from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
             from omnigent.server.session_ended import (
                 notify_session_ended,
+                resolve_ended_harness,
                 stop_remote_session_or_raise,
             )
 
             try:
-                delete_harness = _resolve_harness(conv, agent_store=agent_store)
+                delete_harness = resolve_ended_harness(conv, agent_store=agent_store)
             except Exception:
                 # An unreadable spec bundle must not block deleting the session.
                 _logger.warning(
@@ -5023,6 +5024,7 @@ def register_events_routes(
                     runner_router=runner_router,
                     agent_store=agent_store,
                     conversation_store=conversation_store,
+                    app_state=request.app.state,
                 )
             else:
                 await notify_session_ended(

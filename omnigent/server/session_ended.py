@@ -21,7 +21,7 @@ import httpx
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
 
 _logger = logging.getLogger(__name__)
 
@@ -116,25 +116,54 @@ def _response_error_detail(resp: httpx.Response) -> str:
     return text or f"runner returned status {resp.status_code}"
 
 
+def resolve_ended_harness(conv: Conversation, *, agent_store: Any = None) -> str | None:
+    """The session's harness, keeping the ``acp:<slug>`` that names a cloud agent.
+
+    The canonical id of a spec-declared ``acp:claude-cloud`` agent is plain ``acp``.
+    """
+    from omnigent.runtime import get_agent_cache
+    from omnigent.runtime.workflow import _find_spec_by_name
+    from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+    harness = _resolve_harness(conv, agent_store=agent_store)
+    if harness != "acp":
+        return harness
+    try:
+        if agent_store is None:
+            from omnigent.runtime._globals import _agent_store as agent_store
+        agent = agent_store.get(conv.agent_id)
+        spec = get_agent_cache().load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+        if conv.sub_agent_name:
+            spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
+        return spec_harness_id(spec)
+    except Exception:
+        _logger.warning("Could not read the harness of %s from its spec", conv.id, exc_info=True)
+        return harness
+
+
 async def end_remote_session(
     conv: Conversation,
     *,
     runner_router: Any = None,
     agent_store: Any = None,
     conversation_store: Any = None,
+    app_state: Any = None,
 ) -> SessionEndedResult:
     """Post ``session_ended`` to the runner of *conv* and report whether the remote stop succeeded.
 
     Only an ACP-harness session is told. For ``acp:claude-cloud`` sessions that have a remote
     cloud session (or have started turns), a missing runner or failed stop returns
     ``required=True`` with an ``error`` naming the remote session so close/archive callers can
-    refuse to report success.
+    refuse to report success. With ``app_state``, a runner that has exited is started again
+    first, as long as its host is online.
     """
     from omnigent.server.routes._sessions.common import get_server_runner_router
-    from omnigent.server.routes._sessions.helpers import _get_runner_client, _resolve_harness
+    from omnigent.server.routes._sessions.helpers import _get_runner_client
 
     try:
-        harness = _resolve_harness(conv, agent_store=agent_store)
+        harness = await asyncio.to_thread(resolve_ended_harness, conv, agent_store=agent_store)
     except Exception:
         _logger.warning(
             "Session-ended harness lookup failed for %s",
@@ -209,6 +238,14 @@ async def end_remote_session(
             )
         return SessionEndedResult(
             delivered=False, required=False, remote_session_id=remote_session_id
+        )
+
+    if client is None and requires_remote_stop and app_state is not None:
+        client = await _wake_runner(
+            conv,
+            app_state=app_state,
+            runner_router=runner_router or get_server_runner_router(),
+            conversation_store=conversation_store,
         )
 
     if client is None:
@@ -321,12 +358,52 @@ async def end_remote_session(
     )
 
 
+async def _wake_runner(
+    conv: Conversation, *, app_state: Any, runner_router: Any, conversation_store: Any
+) -> httpx.AsyncClient | None:
+    """Start the session's runner again, as ``/compact`` does; ``None`` if it can't be."""
+    from omnigent.server.routes.sessions import (
+        _ensure_runner_session_initialized,
+        ensure_runner_connected,
+    )
+
+    try:
+        client, conv = await ensure_runner_connected(
+            session_id=conv.id,
+            conv=conv,
+            app_state=app_state,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+        )
+        if client is not None:
+            # A new runner needs the session's spec before it can start a worker.
+            await _ensure_runner_session_initialized(
+                conv.id,
+                conv,
+                client,
+                conversation_store,
+                initializer=getattr(app_state, "runner_session_initializer", None),
+                suppress_recovery_turn=True,
+                trigger="native_control",
+            )
+    except Exception:
+        _logger.warning(
+            "Could not wake a runner to end session %s",
+            conv.id,
+            exc_info=True,
+            extra={"session_id": conv.id},
+        )
+        return None
+    return client
+
+
 async def stop_remote_session_or_raise(
     conv: Conversation,
     *,
     runner_router: Any = None,
     agent_store: Any = None,
     conversation_store: Any = None,
+    app_state: Any = None,
 ) -> bool:
     """Stop any remote cloud session for *conv*, raising :class:`OmnigentError` on failure.
 
@@ -337,6 +414,7 @@ async def stop_remote_session_or_raise(
         runner_router=runner_router,
         agent_store=agent_store,
         conversation_store=conversation_store,
+        app_state=app_state,
     )
     if result.required and not result.delivered:
         raise OmnigentError(
