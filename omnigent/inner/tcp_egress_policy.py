@@ -8,8 +8,8 @@ from collections.abc import Sequence
 
 from omnigent.errors import OmnigentError
 
+from .cloud_traps import CLOUD_TRAP_NETWORKS
 from .datamodel import TcpEgressRoute
-from .egress.proxy import _CLOUD_TRAP_NETWORKS
 
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
@@ -35,7 +35,7 @@ def is_blocked_tcp_address(
         or (isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None)
         or any(
             address in network
-            for network in (*_CLOUD_TRAP_NETWORKS, _BLOCKED_CONTROL, *_BLOCKED_IPV6_METADATA)
+            for network in (*CLOUD_TRAP_NETWORKS, _BLOCKED_CONTROL, *_BLOCKED_IPV6_METADATA)
         )
     )
 
@@ -110,7 +110,7 @@ def parse_tcp_egress(
                 or any(
                     network.version == blocked.version and network.overlaps(blocked)
                     for blocked in (
-                        *_CLOUD_TRAP_NETWORKS,
+                        *CLOUD_TRAP_NETWORKS,
                         _BLOCKED_CONTROL,
                         *_BLOCKED_IPV6_METADATA,
                     )

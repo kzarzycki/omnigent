@@ -106,6 +106,7 @@ from omnigent.harnesses.codex_native.stderr_diagnostics import (
 from omnigent.harnesses.codex_native.timeouts import (
     APP_SERVER_READY_TIMEOUT_SECONDS as _APP_SERVER_READY_TIMEOUT_SECONDS,
 )
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import (
     close_subprocess_transport,
@@ -502,7 +503,7 @@ def _codex_mcp_server_config_section(
     args = [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        SERVE_MCP_MODULE,
         "serve-mcp",
         "--bridge-dir",
         str(bridge_dir),

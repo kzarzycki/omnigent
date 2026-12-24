@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib
 import importlib.util
 import json
 import os
@@ -54,6 +55,7 @@ import selectors
 import signal
 import socket
 import sys
+import tempfile
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -91,6 +93,57 @@ _ZYGOTE_TEST_CHILD_RAISE_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_TEST_CHILD_RAISE"
 # genuinely alive) instead of exiting, so a test can kill the zygote out from
 # under a live child and assert the crash-recovery path. Never set in prod.
 _ZYGOTE_TEST_CHILD_SLEEP_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_TEST_CHILD_SLEEP"
+
+# What a runner imports while it boots and initialises a session, beyond its app's
+# own graph. Preloaded so every forked runner shares it instead of holding a copy.
+# tests/runner/test_zygote_shared_imports.py names what is missing.
+_SESSION_INIT_MODULES = (
+    "anyio._backends._asyncio",
+    "gzip",
+    "omnigent.autocompact",
+    "omnigent.automations_availability",
+    "omnigent.conversation_browser",
+    "omnigent.entities.environment_filesystem",
+    "omnigent.environments",
+    "omnigent.harnesses.antigravity_native.bridge",
+    "omnigent.harnesses.codex_native.bridge",
+    "omnigent.harnesses.codex_native.process_registry",
+    "omnigent.harnesses.codex_native.side_chat",
+    "omnigent.harnesses.cursor_native.bridge",
+    "omnigent.harnesses.devin_native.bridge",
+    "omnigent.harnesses.goose_native.bridge",
+    "omnigent.harnesses.hermes_native.bridge",
+    "omnigent.harnesses.kimi_native.bridge",
+    "omnigent.harnesses.opencode_native.bridge",
+    "omnigent.harnesses.pi_native.bridge",
+    "omnigent.harnesses.qwen_native.bridge",
+    "omnigent.host.frames",
+    "omnigent.host.local_server",
+    "omnigent.host.osudo.attribution",
+    "omnigent.host.runner_registry",
+    "omnigent.inner.nessie.policies",
+    "omnigent.inner.os_env_serialization",
+    "omnigent.mcp_selection",
+    "omnigent.memory_availability",
+    "omnigent.native.native_cost_popup",
+    "omnigent.native.native_terminal",
+    "omnigent.policies.registry",
+    "omnigent.runner.direct_attach",
+    "omnigent.runner.logging_context",
+    "omnigent.runner.policy",
+    "omnigent.runtime.filesystem_registry",
+    "omnigent.runtime.workflow",
+    "omnigent.server.smart_routing",
+    "omnigent.telemetry.installation_id",
+    "omnigent.terminals.pane_reaper",
+    "omnigent.terminals.program_status",
+    "omnigent.util.proxy_bearer",
+    "pydantic.v1",
+    "uvicorn.lifespan.on",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.websockets.auto",
+    "websockets.asyncio.client",
+)
 
 # Upper bound on draining a forked child's debug-log sink before os._exit.
 _CHILD_TELEMETRY_FLUSH_TIMEOUT_S = 2.0
@@ -199,6 +252,7 @@ def _import_runner_graph() -> None:
     heaviest part is the fastapi/pydantic/omnigent-core graph the runner
     already holds, so this adds little resident cost).
     """
+    from omnigent.policies.builtins import BUILTIN_POLICY_MODULES
     from omnigent.runner import _entry, app, native  # noqa: F401
     from omnigent.runner.background_titles import (  # noqa: F401
         claude_native,
@@ -206,6 +260,11 @@ def _import_runner_graph() -> None:
         sdk,
     )
     from omnigent.runtime.harnesses import _runner as _harness_runner  # noqa: F401
+
+    for module_name in (*_SESSION_INIT_MODULES, *BUILTIN_POLICY_MODULES):
+        importlib.import_module(module_name)
+    # An import above may have cached the temp dir; a child resolves its own TMPDIR.
+    tempfile.tempdir = None
 
 
 def _import_deferred_graph() -> None:

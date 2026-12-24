@@ -213,6 +213,16 @@ status is read from session activity, which needs no caller access check, so the
 poll does not act as the owner. A failed check sends the prompt. Other continued
 tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no busy
 check) follow the saved schedule and never skip, and neither does Run now.
+
+A one-time task that continues a session on a connected host is not claimed while
+this server has no connection to that host. `build_offline_until` moves
+`next_run_at` two minutes on, writing no run row and logging
+`scheduled_run_deferred_host_offline`, for up to 72 hours (`HOST_OFFLINE_HOLD_S`)
+after the due time, which it recomputes from the rule. After that the task is
+claimed and fails with `host_offline`. The claimed run records the due time, not the
+last check. A pause keeps it, so a resume or timezone edit within 72 hours leaves the
+message due; a changed rule follows the new time. Recurring tasks, Run now and a custom
+`on_fire` hook do not wait.
 If the replica stops before recording, recovery finds no session on the run and
 records `failed`; it never resends. A first run of such a task records its
 session on the task once the session exists and its owner is granted, so a run

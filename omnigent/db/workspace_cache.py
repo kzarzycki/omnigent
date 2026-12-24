@@ -1,7 +1,7 @@
 """Workspace-namespaced in-process caches.
 
 One OSS server process serves many workspaces: multi-tenant deployments
-bind :func:`~omnigent.db.db_models.current_workspace_id` per request (OSS
+bind :func:`~omnigent.db.workspace_context.current_workspace_id` per request (OSS
 leaves it at the default ``0``). A module-level cache keyed by a
 workspace-collidable id therefore leaks across tenants on a shared pod —
 ``conversation_id`` / ``session_id`` collide across workspaces (imported
@@ -36,7 +36,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from typing import Any, Generic, TypeVar, overload
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.workspace_context import current_workspace_id
 
 K = TypeVar("K")
 V = TypeVar("V")

@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapp
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from omnigent.runtime import attribution_spans
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
     without_claude_session_id_arg,
@@ -597,6 +598,7 @@ async def _observe_terminal_interactive(
     """Emit one semantic event when a native TUI can accept a message."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
+    started_ns = time.time_ns()
     last_screen: str | None = None
     try:
         while True:
@@ -619,6 +621,9 @@ async def _observe_terminal_interactive(
                         readiness_signal=readiness_signal,
                     ),
                 )
+                attribution_spans.record_since(
+                    "harness.ready", started_ns, harness=harness, session_id=session_id
+                )
                 return
             if not instance.running:
                 raise RuntimeError("terminal stopped before becoming interactive")
@@ -628,6 +633,14 @@ async def _observe_terminal_interactive(
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — observer failure must not fail session creation
+        attribution_spans.record_since(
+            "harness.ready",
+            started_ns,
+            harness=harness,
+            session_id=session_id,
+            outcome="timeout" if isinstance(exc, TimeoutError) else "error",
+            error_type=type(exc).__name__,
+        )
         _logger.warning(
             "Native terminal interactivity was not observed: session=%s harness=%s "
             "terminal_id=%s reason=%s",
@@ -7412,6 +7425,7 @@ async def _run_antigravity_reader(
     )
 
 
+@attribution_spans.phased("antigravity-native", "harness.home_setup")
 async def _auto_create_antigravity_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -7758,6 +7772,7 @@ async def _auto_create_antigravity_terminal(
         ),
     )
 
+    attribution_spans.enter_phase("harness.cli_start")
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
         terminal_name="antigravity",
@@ -7828,15 +7843,24 @@ async def _auto_create_antigravity_terminal(
     # real id appears, so this stays inside the "nothing fallible between terminal
     # registration and reader start" window. Done BEFORE the reader spawns so the
     # reader binds the real id.
+    attribution_spans.end_phase()
     if not resume:
-        await _cold_start_agy_conversation(
-            bridge_dir,
-            session_id,
-            server_client=server_client,
-            tmux_socket=tmux_socket,
-            tmux_target=tmux_target,
-            timeout_s=_AGY_COLD_START_PORT_TIMEOUT_S,
-        )
+        with attribution_spans.span(
+            "harness.cascade_adopt",
+            harness="antigravity-native",
+            session_id=session_id,
+            stage="start_cascade",
+        ) as adopt:
+            cascade_id = await _cold_start_agy_conversation(
+                bridge_dir,
+                session_id,
+                server_client=server_client,
+                tmux_socket=tmux_socket,
+                tmux_target=tmux_target,
+                timeout_s=_AGY_COLD_START_PORT_TIMEOUT_S,
+            )
+            if cascade_id is None:
+                adopt.set(outcome="placeholder")
 
     # Start the RPC streaming reader + interaction bridge server-side (the read
     # path that replaced the retired transcript forwarder). It mirrors agy's
@@ -8078,35 +8102,36 @@ async def _cold_start_agy_conversation(
 
     deadline = time.monotonic() + timeout_s
     port: int | None = None
-    while True:
-        # Scope to THIS session's pane agy (avoids binding a foreign agy on a
-        # multi-agy host); falls back to the lowest validated candidate when no
-        # local pane is reachable or the pane is not resolvable yet.
-        port = await asyncio.to_thread(
-            resolve_cold_start_agy_rpc_port,
-            tmux_socket,
-            tmux_target,
-            bridge_dir=bridge_dir,
-        )
-        if port is not None:
-            try:
-                catalog = await asyncio.to_thread(get_available_models, port)
-            except (httpx.HTTPError, ValueError):
-                catalog = {}
-            models = catalog.get("models")
-            if isinstance(models, dict) and models:
-                break
-        if time.monotonic() >= deadline:
-            _logger.warning(
-                "Antigravity cold-start: agy did not expose a ready model catalog within "
-                "%.0fs for session %s; leaving the placeholder conversation id for the "
-                "reader to bind once a turn creates the conversation.",
-                timeout_s,
-                session_id,
+    with attribution_spans.child_span("harness.ready", harness="antigravity-native"):
+        while True:
+            # Scope to THIS session's pane agy (avoids binding a foreign agy on a
+            # multi-agy host); falls back to the lowest validated candidate when no
+            # local pane is reachable or the pane is not resolvable yet.
+            port = await asyncio.to_thread(
+                resolve_cold_start_agy_rpc_port,
+                tmux_socket,
+                tmux_target,
+                bridge_dir=bridge_dir,
             )
-            return None
-        await _agy_cold_start_poll_sleep(_AGY_COLD_START_PORT_POLL_INTERVAL_S)
-
+            if port is not None:
+                try:
+                    catalog = await asyncio.to_thread(get_available_models, port)
+                except (httpx.HTTPError, ValueError):
+                    catalog = {}
+                models = catalog.get("models")
+                if isinstance(models, dict) and models:
+                    break
+            if time.monotonic() >= deadline:
+                _logger.warning(
+                    "Antigravity cold-start: agy did not expose a ready model catalog within "
+                    "%.0fs for session %s; leaving the placeholder conversation id for the "
+                    "reader to bind once a turn creates the conversation.",
+                    timeout_s,
+                    session_id,
+                )
+                attribution_spans.annotate(outcome="timeout")
+                return None
+            await _agy_cold_start_poll_sleep(_AGY_COLD_START_PORT_POLL_INTERVAL_S)
     await _agy_cold_start_poll_sleep(_AGY_COLD_START_MODEL_STABILIZATION_S)
     cascade_id = str(uuid.uuid4())
     try:
@@ -10021,6 +10046,7 @@ async def _clear_session_model_override(
         )
 
 
+@attribution_spans.phased("claude-native", "harness.home_setup")
 async def _auto_create_claude_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -11019,6 +11045,7 @@ async def _auto_create_claude_terminal(
         extra={"session_id": session_id},
     )
     timings.mark("prepare_terminal")
+    attribution_spans.enter_phase("harness.cli_start")
     try:
         terminal_view = await _launch_claude_native_terminal(
             resource_registry,
@@ -11046,6 +11073,7 @@ async def _auto_create_claude_terminal(
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
     timings.mark("tmux_launch")
+    attribution_spans.end_phase()
     if reset_pick_after_launch:
         await _clear_session_model_override(session_id, server_client)
     # Surface the terminal on the live SSE stream so an already-connected

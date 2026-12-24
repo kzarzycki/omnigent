@@ -21,7 +21,15 @@ from omnigent.harnesses.claude_native.submit_verification import (
     has_recorded_prompt,
     read_fresh_submit_records,
 )
+from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+from omnigent.inner.executor import TurnComplete
 from omnigent.util.json_types import JsonObject
+from tests._helpers.spans import (
+    assert_no_text,
+    child_names,
+    install_span_exporter,
+    spans_named,
+)
 from tests.harnesses.claude_native.conftest import SUBMIT_RECORD_TIMEOUT_S
 from tests.harnesses.claude_native.test_claude_native_bridge import _composer_pane
 from tests.harnesses.claude_native.test_claude_native_bridge import (
@@ -251,6 +259,40 @@ def test_a_delivered_message_returns_only_once_claude_records_it(
     held = delivery.deliver()
 
     assert _HOOK_S <= held < _HOOK_S + 1
+
+
+async def test_a_delivered_message_records_the_injection_span_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One executor turn yields runner.inject with every phase, and no prompt text."""
+    _Delivery(tmp_path, monkeypatch, records=[(_HOOK_S, _typed(_CONTENT))], draft_visible=True)
+    exporter = install_span_exporter(monkeypatch)
+    executor = ClaudeNativeExecutor(bridge_dir=tmp_path)
+
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": _CONTENT}], tools=[], system_prompt=""
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
+    (inject,) = spans_named(exporter, "runner.inject")
+    assert (inject.attributes or {})["omnigent.harness"] == "claude-native"
+    assert (inject.attributes or {})["omnigent.outcome"] == "ok"
+    # Three locks (executor, message, pane) and two readiness waits (tmux, prompt).
+    assert child_names(exporter, inject) == [
+        "lock_wait",
+        "lock_wait",
+        "lock_wait",
+        "ready_check",
+        "overlay_guard",
+        "ready_check",
+        "paste",
+        "verify",
+        "cli_accepted",
+    ]
+    assert_no_text(exporter, [_CONTENT, "session worker"])
 
 
 def test_an_earlier_prompts_late_record_does_not_release_the_wait(

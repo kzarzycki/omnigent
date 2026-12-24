@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import BinaryIO, cast
 
 from . import git_ssh_wire
+from .cloud_traps import CLOUD_TRAP_NETWORKS
 from .datamodel import GitSshBinding
-from .egress.proxy import _CLOUD_TRAP_NETWORKS
 from .git_ssh_wire import (
     MAX_FRAME as _MAX_FRAME,
 )
@@ -145,7 +145,7 @@ def _resolve_pinned_ip(binding: GitSshBinding) -> str:
         ):
             raise GitSshDenied("Git SSH destination resolved to a blocked address")
         if any(
-            address in network for network in (*_CLOUD_TRAP_NETWORKS, *_BLOCKED_CONTROL_ADDRESSES)
+            address in network for network in (*CLOUD_TRAP_NETWORKS, *_BLOCKED_CONTROL_ADDRESSES)
         ):
             raise GitSshDenied("Git SSH destination resolved to a blocked address")
         allowed = any(address in network for network in cidrs) if cidrs else address.is_global

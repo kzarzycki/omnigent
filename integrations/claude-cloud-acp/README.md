@@ -19,7 +19,7 @@ while the conversation shows up in Omnigent.
 | Archived session | A send that gets `409 session_not_active` unarchives the session and resends. History comes back, but files and the repo checkout from before the archive are gone. An idle or stopped VM re-provisions by itself on the next send |
 | Ending and naming | A cancel, a runner restart and an idle exit leave the cloud session running; the bridge learns that a session *ended* only from Omnigent. When a session of this agent is archived (the UI, `PATCH /v1/sessions/{id}`, `sys_session_close` and a scheduled run's archive-when-done all end there), the server sends its runner a `session_ended` event after the archive's undo grace, and the runner forwards it to the bridge as the request `_omnigent/session_ended` (advertised in `initialize` as `omnigentSessionEnded`). The bridge archives each cloud session it holds, once, with its own claude.ai login, so the server host needs neither the login nor this file. One already archived counts as done, and a failed call is logged without undoing the archive. An idle-exited bridge is started again just to be told: the runner sends the request with the ACP session id, and the fresh bridge finds that session's cloud session in its state file, or logs that it has none and answers without archiving. A harness respawned after its idle reaper, with no idle exit before it, has no ACP session until its next turn and so nothing to tell the bridge: archive that session with `--archive`. A bridge that exited for any other reason is not started, and a cloud session is not archived when the runner or its harness is already gone at that point; archive those by hand with `python3 claude_cloud_acp.py --archive <target>...` (`POST /v1/code/sessions/{id}/archive`), and whatever names a session can run `--title "<title>" <target>` (`PUT /v1/code/sessions/{id}` with the title, the CLI's own rename). A target is a cloud session id, its claude.ai URL, or `-` for an Omnigent transcript on stdin, whose last `cloud session:` line names the session. A target that names none fails the command before any call |
 | Transcript | `GET /v1/code/sessions/{id}/events/stream` (server-sent events), from the sequence number of the posted message, reconnecting from the last event seen (after 1 s, doubling up to 30 s while the failures last); assistant text, thinking, tool calls and tool results become ACP `session/update`s; the `result` event ends the turn |
-| MCP servers | Each stdio server in `session/new.mcpServers`, Omnigent's own tools among them, runs on this host. The bridge registers it in the cloud session as an SDK MCP server (`mcp_set_servers`) and answers the CLI's `mcp_message` requests from that process. The traffic goes VM → Anthropic → bridge, so the VM needs no route to this host or the tailnet. A new bridge re-registers the servers on its first turn. Omnigent's `sys_os_*` tools are hidden: they act on this host, and the VM has its own shell and files. A new session takes the real first prompt as its own initial prompt, never as a later message, which the cloud shows as another session's; its `mcp_set_servers` goes among the creation events, ahead of that prompt |
+| MCP servers | Omnigent's own tools come as an HTTP server, the tool relay already listening in the session's harness worker: the bridge declares `omnigentMcpOverHttp` and calls it directly, so no `serve-mcp` process runs. Each stdio server in `session/new.mcpServers` runs on this host. The bridge registers it in the cloud session as an SDK MCP server (`mcp_set_servers`) and answers the CLI's `mcp_message` requests from that process. The traffic goes VM → Anthropic → bridge, so the VM needs no route to this host or the tailnet. A new bridge re-registers the servers on its first turn. Omnigent's `sys_os_*` tools are hidden: they act on this host, and the VM has its own shell and files. A new session takes the real first prompt as its own initial prompt, never as a later message, which the cloud shows as another session's; its `mcp_set_servers` goes among the creation events, ahead of that prompt |
 | Permission requests | A `can_use_tool` request for a tool of a served MCP server is allowed; Omnigent applies its own policy when its relay runs the tool. Any other goes to Omnigent as `session/request_permission`: policy, then an approval card |
 | Provisioning steps | `env_manager_log` lines, shown as thoughts |
 
@@ -102,6 +102,10 @@ its at-most-once tool-call record in that host's own state directory.
 
 Offline check of the event mapping: `python3 claude_cloud_acp.py --self-check`.
 
+Memory a session takes on its bridge host, by process (Linux): `python3 memory.py report` reads a
+live host's processes; `python memory.py bench --sessions 1,5,10`, from the repo's venv, measures
+working and idle sessions on a local stack with a fake sessions API.
+
 Live scenarios, each starting real cloud sessions: `python3 e2e.py
 turns|restart|respawn|archived|cancel|teardown|detach|subagent <checkout>` and
 `python3 e2e.py untrusted`. The
@@ -143,12 +147,19 @@ read-only, such as `Read` and `Grep`, never ask.
   them under `permissions.ask`, or the CLI's own sensitive-file check fires (an
   edit to a dotfile config such as `.pre-commit-config.yaml`); that check asks
   whatever the rules say. With those rules, each call goes to Omnigent's TOOL_CALL
-  policy and approval card (see [Policy](#policy)). `claude --cloud` accepts
-  `--permission-mode`, but the VM still starts in `default` and its sensitive-file
-  safety check still asks, so the bridge passes no mode. Under `bypassPermissions`,
-  Omnigent answers that request (policy first), which is what removes those cards. The CLI does not apply SDK hooks
+  policy and approval card (see [Policy](#policy)). Under Omnigent's own
+  `bypassPermissions`, Omnigent answers that request (policy first), which is what
+  removes those cards. The CLI does not apply SDK hooks
   (`initialize` answers `hooks_applied: false`), and user-level `~/.claude`
   settings do not reach the VM.
+- **Permission mode:** a cloud session has
+  [no bypass mode](https://code.claude.com/docs/en/permission-modes#switch-permission-modes).
+  A start can name one for the cloud session (`permission_mode` in `_meta`, or
+  `CLAUDE_CLOUD_PERMISSION_MODE`); the bridge sends `bypassPermissions` and `auto`
+  only. The start runs either way, and its reply carries one line when the mode was
+  not set: the cloud's error for a sent mode it refuses, or that the bridge does
+  not send that mode. This is separate from Omnigent's session `permission_mode`,
+  which is not forwarded to the VM.
 - **Undocumented API:** the events endpoints are not part of the documented
   public API, so they can change without notice. Sends go out unsigned and
   without a trusted-device token; an account whose sessions require either gets

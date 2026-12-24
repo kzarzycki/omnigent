@@ -21,9 +21,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.runtime import attribution_spans
 from omnigent.spec.tool_restrictions import executor_tool_names
 
 if TYPE_CHECKING:
@@ -333,7 +335,7 @@ def _agy_orphan_retention_expired(bridge_dir: Path) -> bool:
 # wires no MCP relay, so the wrapped agy cannot reach any ``sys_*`` tool (spawn
 # sub-agent sessions, drive Omnigent terminals, list agents/models, ``sys_os_*``).
 # This section wires the SAME relay cursor #742 uses — the shared
-# ``omnigent.harnesses.claude_native.bridge serve-mcp`` stdio server — into agy.
+# ``omnigent.harnesses.native_mcp_server serve-mcp`` stdio server — into agy.
 #
 # THE CONFIG-SCOPING FOOTGUN. agy has no ``--mcp-config`` flag and ignores every
 # ``ANTIGRAVITY_*`` env knob; it loads MCP servers from a single HOME-GLOBAL file,
@@ -505,7 +507,7 @@ def build_mcp_config(
     auto-approval is configured separately in isolated ``settings.json`` via
     :data:`_AGY_MCP_ALLOW_RULES`.
     The server command is the SAME shared relay claude/codex/cursor use:
-    ``<python> -I -m omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>``.
+    ``<python> -I -m omnigent.harnesses.native_mcp_server serve-mcp --bridge-dir <dir>``.
 
     **HOME pinning.** agy spawns this relay as a child. The relay validates its
     ``--bridge-dir`` against ``bridge_root()`` (``<data dir>/antigravity-native``),
@@ -529,7 +531,7 @@ def build_mcp_config(
                 "args": [
                     "-I",
                     "-m",
-                    "omnigent.harnesses.claude_native.bridge",
+                    SERVE_MCP_MODULE,
                     "serve-mcp",
                     "--bridge-dir",
                     str(bridge_dir),
@@ -2114,6 +2116,7 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
+@attribution_spans.traced("verify")
 def _submit_and_verify(
     socket_path: str,
     tmux_target: str,
@@ -2253,6 +2256,7 @@ def _paste_and_submit(
     # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
     _clear_composer_draft(socket_path, tmux_target)
     baseline_region = _agy_input_region(_capture_pane(socket_path, tmux_target))
+    pasting = attribution_spans.start_child("paste")
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -2316,6 +2320,8 @@ def _paste_and_submit(
         draft_seen, mid_turn, recovered_pane = _poll_paste_commit()
         last_commit_pane = recovered_pane or last_commit_pane
     if not draft_seen and not mid_turn:
+        pasting.set(outcome="draft_unseen")
+        pasting.end()
         if _session_alive(socket_path, tmux_target):
             with contextlib.suppress(RuntimeError):
                 _clear_composer_draft(socket_path, tmux_target)
@@ -2323,6 +2329,7 @@ def _paste_and_submit(
             "agy did not render the pasted message in its input box before submit; "
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
+    pasting.end()
     time.sleep(_PASTE_SETTLE_S)
     _submit_and_verify(
         socket_path,
@@ -2381,7 +2388,8 @@ def inject_user_message_via_tui(
     # readiness latency at timeout_s (the gates were previously each given a full
     # timeout_s, so a stuck launch cost 2x before delivery even began).
     deadline = time.monotonic() + timeout_s
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    with attribution_spans.child_span("ready_check", stage="tmux"):
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
@@ -2391,24 +2399,32 @@ def inject_user_message_via_tui(
         raise RuntimeError(
             "the agy terminal is no longer running (the TUI exited); restart the session"
         )
-    _exit_copy_mode(socket_path, tmux_target)
-    _dismiss_agy_overlay(
-        socket_path,
-        tmux_target,
-        timeout_s=min(_OVERLAY_DISMISS_TIMEOUT_S, max(0.0, deadline - time.monotonic())),
-    )
-    _wait_for_agy_prompt_ready(
-        socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
-    )
+    with attribution_spans.child_span("overlay_guard"):
+        _exit_copy_mode(socket_path, tmux_target)
+        _dismiss_agy_overlay(
+            socket_path,
+            tmux_target,
+            timeout_s=min(_OVERLAY_DISMISS_TIMEOUT_S, max(0.0, deadline - time.monotonic())),
+        )
+    with attribution_spans.child_span("ready_check", stage="prompt"):
+        _wait_for_agy_prompt_ready(
+            socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
+        )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
     # happy path costs one extra pane capture: a started turn is detected on the
     # first poll and returns immediately.
     retry_deadline = time.monotonic() + _VERIFY_RETRY_TIMEOUT_S
+    retries = 0
     while True:
         _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
-        if not _account_verification_rejected(socket_path, tmux_target):
+        with attribution_spans.child_span("cli_accepted", retries=retries) as accepted:
+            rejected = _account_verification_rejected(socket_path, tmux_target)
+            if rejected:
+                accepted.set(outcome="rejected")
+        if not rejected:
             return
+        retries += 1
         if time.monotonic() >= retry_deadline:
             raise RuntimeError(
                 "agy is still verifying the Antigravity account and rejected the message "

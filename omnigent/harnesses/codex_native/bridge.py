@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from omnigent.harnesses.codex_egress import CertificateFailure
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 
@@ -469,7 +470,7 @@ def codex_mcp_config_overrides(
         [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            SERVE_MCP_MODULE,
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),

@@ -69,7 +69,7 @@ from omnigent.harness_aliases import (
     is_native_harness,
 )
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
-from omnigent.harness_capabilities import InstructionDelivery
+from omnigent.harness_capabilities import InstructionDelivery, IntegrationMode
 from omnigent.harness_plugins import (
     harness_capabilities,
     load_object,
@@ -4934,6 +4934,13 @@ def create_runner_app(
     def _is_native_harness(conv_id: str) -> bool:
         return is_native_harness(_session_harness_name(conv_id))
 
+    def _is_acp_harness(conv_id: str) -> bool:
+        capabilities = harness_capabilities().get(_session_harness_name(conv_id) or "")
+        return (
+            capabilities is not None
+            and capabilities.integration_mode is IntegrationMode.ACP_SUBPROCESS
+        )
+
     async def _codex_native_bridge_state_and_dir_for_session(
         conv_id: str,
         *,
@@ -6217,7 +6224,13 @@ def create_runner_app(
             # message and silently no-opping it (the runner already returned 200,
             # so the server won't fall back). Drain one at a time (like native)
             # whenever a /compact is buffered, so each lands as its own turn.
-            if _is_native_harness(session_id) or any(_is_sdk_compact_body(b) for b in buf):
+            # An ACP agent is sent only a turn's last user message, so coalescing
+            # loses the others: it drains one at a time too.
+            if (
+                _is_native_harness(session_id)
+                or _is_acp_harness(session_id)
+                or any(_is_sdk_compact_body(b) for b in buf)
+            ):
                 next_body = buf.pop(0)
                 all_bodies = [next_body]
                 if not buf:
