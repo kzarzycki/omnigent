@@ -1805,15 +1805,19 @@ def announce(acp_id: str, s: Session) -> None:
     )
 
 
-def _create(acp_id: str, s: Session, cli_prompt: str, first: str) -> None:
-    """Start the cloud session, recorded under the Omnigent session's *first* prompt."""
+def _create(acp_id: str, s: Session, prompt: str) -> None:
+    """Start the cloud session with *prompt* as its own first prompt, and record it.
+
+    Never sent as a later message instead: the cloud shows that as another session's,
+    not the user's, and the session may refuse it.
+    """
     extra = {"source": s.source} if s.source else {}
-    s.cloud_id = create_cloud_session(cli_prompt, s.cwd, s.model, s.effort, **extra)
+    s.cloud_id = create_cloud_session(prompt, s.cwd, s.model, s.effort, **extra)
     s.started_model = s.model or ""
     s.started_effort = s.effort or ""
-    s.created_here, s.first_key = True, first_prompt_key(s.cwd, first)
+    s.created_here, s.first_key = True, first_prompt_key(s.cwd, prompt)
     # Recorded first: nothing after it may lose the link to a session that exists.
-    remember(first_prompt_key(s.cwd, first), s.cloud_id)
+    remember(s.first_key, s.cloud_id)
     log(f"created {s.cloud_id}")
     announce(acp_id, s)
 
@@ -1825,13 +1829,10 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     if s.cloud_id is None:
         s.cloud_id, text = split_replay(text, s.cwd)
         if s.cloud_id is None:
-            if s.mcp:
-                after = _bootstrap(acp_id, s, text)
-            else:
-                _create(acp_id, s, text, text)
-                after = 0
-            s.follow(after)
-            return _continued(acp_id, s, _mirror(acp_id, s, after))
+            _create(acp_id, s, text)
+            _attach_mcp(acp_id, s)
+            s.follow(0)
+            return _continued(acp_id, s, _mirror(acp_id, s, 0))
         log(f"re-attaching to {s.cloud_id}")
         if first := replayed_first_prompt(prompt):
             s.first_key = first_prompt_key(s.cwd, first)
@@ -1953,37 +1954,41 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
         if not done and (live_usage := s.usage.take_live_update()) is not None:
             update(acp_id, live_usage)
         if done:
+            unstarted = s.created_here and not s.progressed and not s.interrupted
+            if unstarted and payload.get("is_error"):
+                _drop_failed_start(acp_id, s, payload)
             s.mirrored, s.caught_up = int(event["sequence_num"]), True
             return "cancelled" if s.interrupted else "end_turn"
     raise AssertionError("events_while_alive raises rather than ends")
 
 
-# The CLI starts a new session on its first prompt, before servers can be registered.
-# ponytail: a throwaway first turn; it shows in the cloud transcript.
-BOOTSTRAP_PROMPT = "Reply with the single word: ready"
+def _attach_mcp(acp_id: str, s: Session) -> None:
+    """Register the MCP servers in a cloud session that is running its first prompt.
+
+    ponytail: they attach once that turn is under way, so its first model call may not see
+    their tools; if that bites, try `mcp_set_servers` among the creation events.
+    """
+    if not s.mcp:
+        return
+    try:
+        register_mcp(s.cloud_id, s.mcp)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        # The turn runs already: show it, and let the next message register them.
+        why = describe_api_error(exc, "could not attach the MCP servers")
+        log(why)
+        thought(acp_id, f"[cloud] {why}; the next message tries again\n")
 
 
-def _bootstrap(acp_id: str, s: Session, text: str) -> int:
-    """Create the cloud session, register MCP servers, then post *text*; return its seq."""
-    _create(acp_id, s, BOOTSTRAP_PROMPT, text)
-    s.follow(0)
-    for event in s.events_while_alive():
-        payload = (event or {}).get("payload") or {}
-        if payload.get("type") in ("env_manager_log", "system"):
-            for upd in to_updates(payload)[0]:
-                update(acp_id, upd)
-        elif to_updates(payload)[1]:
-            if payload.get("is_error"):  # a failed setup script ends the session here
-                errors = payload.get("errors") or [str(payload.get("result") or "unknown error")]
-                # The cloud says to start a new session, so the next message makes one.
-                for key in (acp_id, first_prompt_key(s.cwd, text)):
-                    remember(key, None)
-                SESSIONS[acp_id] = Session(s.cwd, acp_id)
-                SESSIONS[acp_id].mcp = s.mcp
-                raise RuntimeError(f"cloud session setup failed: {'; '.join(errors)}")
-            break
-    after, _ = _send(s, text)
-    return after
+def _drop_failed_start(acp_id: str, s: Session, result: dict) -> None:
+    """A new session that errored before any model output, as on a failed setup script.
+
+    The cloud says to start a new session, so the next message makes one.
+    """
+    errors = result.get("errors") or [str(result.get("result") or "unknown error")]
+    forget_unstarted(s)
+    fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
+    fresh.mcp, fresh.model, fresh.effort = s.mcp, s.model, s.effort
+    raise RuntimeError(f"cloud session setup failed: {'; '.join(errors)}")
 
 
 def _send(s: Session, text: str) -> tuple[int, bool]:
@@ -2835,7 +2840,7 @@ def self_check() -> None:
     with contextlib.redirect_stdout(out):
         check_model("acp-adopt", adopted)
     assert "keeps the model it started on" in out.getvalue() and adopted.started_model is None
-    # The init event's model shows up even when MCP servers force the bootstrap turn.
+    # The init event's model shows up on the first turn, with MCP servers too.
     boot = SESSIONS["acp-boot"] = Session("/", "acp-boot")
     boot.reader = threading.current_thread()
     boot.events.put(
@@ -2847,7 +2852,7 @@ def self_check() -> None:
     boot.events.put({"sequence_num": "2", "payload": {"type": "result"}})
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        _bootstrap("acp-boot", boot, "go")
+        _mirror("acp-boot", boot, 0)
     assert "model: test-model-1" in out.getvalue(), out.getvalue()
     # Over the real wire: catalog in session/new, set_model acknowledged, prompt dispatched.
     server = subprocess.Popen(
@@ -3251,7 +3256,7 @@ def self_check() -> None:
     # A session that exists stays recorded even when the next step fails.
     real_log, globals()["log"] = log, lambda _: (_ for _ in ()).throw(BrokenPipeError())
     with contextlib.suppress(BrokenPipeError):
-        _create("acp-x", Session("/logs"), "go", "go")
+        _create("acp-x", Session("/logs"), "go")
     globals()["log"] = real_log
     assert recall().get(first_prompt_key("/logs", "go")) == "session_01StalledStalled"
     # Bridges of concurrent sessions keep each other's records.
@@ -3271,28 +3276,7 @@ def self_check() -> None:
         for _ in range(3):
             run_turn("acp-quiet", "again")
             assert threading.active_count() == threads_before, threading.enumerate()
-    # A bootstrap turn that ends in an error fails the turn and sends no prompt.
-    prompts: list[str] = []
-    globals()["_send"] = lambda _s, text: prompts.append(text) or (1, False)
-    broken = Session("/repo", "acp-broken")
-    broken.reader = threading.current_thread()
-    broken.mcp = {"echo": proxy}
-    setup = {
-        "type": "result",
-        "is_error": True,
-        "errors": ["Setup script failed with exit code 1."],
-    }
-    broken.events.put({"sequence_num": "1", "payload": setup})
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            _bootstrap("acp-broken", broken, "go")
-        raise AssertionError("a failed setup sent the prompt")
-    except RuntimeError as exc:
-        assert str(exc) == "cloud session setup failed: Setup script failed with exit code 1.", exc
-    assert prompts == [], prompts
-    assert not {"acp-broken", first_prompt_key("/repo", "go")} & recall().keys(), recall()
-    replaced = SESSIONS["acp-broken"]
-    assert replaced is not broken and replaced.cloud_id is None and replaced.mcp is broken.mcp
+    prompts: list[str] = []  # what the turns below post
     sent: list[str] = []
     globals()["interrupt"] = sent.append
     idle = Session("/")
@@ -3545,7 +3529,7 @@ def self_check() -> None:
     # A first turn that is cut off is continued as any other.
     cloud.clear()
 
-    def create_cut_off(_acp_id: str, fresh: Session, first: str, _text: str) -> None:
+    def create_cut_off(_acp_id: str, fresh: Session, first: str) -> None:
         fresh.cloud_id = "session_late"
         cloud.extend(cloud_log(said(first), answered_with("half first"), new_cli))
 
