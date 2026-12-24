@@ -620,7 +620,7 @@ async def test_s2_assert_destination_blocks_azure_wireserver(
     IP (``is_global=True``, ``is_private=False``) but is routed only
     inside the Azure tenant — it leaks instance metadata and serves
     as the guest-agent / boot DNS anchor. The proxy MUST refuse it
-    by default via the ``CLOUD_TRAP_NETWORKS`` denylist; otherwise
+    by default via the ``_CLOUD_TRAP_NETWORKS`` denylist; otherwise
     a wildcard rule with a DNS-rebound subdomain would let an agent
     exfiltrate the Azure host's credentials. Regression guard for
     "the hardcoded CSP trap list got deleted".
