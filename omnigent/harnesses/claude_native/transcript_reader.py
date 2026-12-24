@@ -55,7 +55,7 @@ class _Progress(Generic[FoldT]):
         if self._version is None or version[:2] != self._version[:2]:
             return False
         # An append always grows the file: the same or a smaller size means a rewrite.
-        if status.st_size <= max(self._version[2], self._offset - 1):
+        if status.st_size <= self._version[2]:
             return False
         handle.seek(0)
         if handle.read(len(self._head)) != self._head:

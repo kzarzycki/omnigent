@@ -4754,7 +4754,6 @@ class _TranscriptUsageFold:
             if request_id is not None:
                 # A later fragment can supply the identity missing from earlier ones.
                 priors.append(self._responses.pop(("request", request_id), None))
-                self._message_keys_by_request.pop(request_id, None)
                 self._message_keys_by_request[request_id] = key
         elif request_id is not None:
             key = self._message_keys_by_request.get(request_id, ("request", request_id))

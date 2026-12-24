@@ -237,22 +237,23 @@ def _replace(path: Path, content: bytes) -> None:
 _PADDING = "x" * 5000
 
 
+def _padded(first: int, second: str, third: str) -> list[dict[str, Any]]:
+    """Three records, the outer two further apart than the reader's end comparisons reach."""
+    return [
+        _usage(first, message_id="a"),
+        _spawn(second, text=_PADDING),
+        _spawn(third, text=_PADDING),
+    ]
+
+
 @pytest.mark.parametrize("change", [_rewrite_in_place, _replace])
 @pytest.mark.parametrize(
     "rewritten",
     [
         pytest.param([_usage(1, message_id="c")], id="shorter"),
-        pytest.param(
-            [_usage(3, message_id="a"), _spawn("toolu-2", text=_PADDING)], id="same-size"
-        ),
-        pytest.param(
-            [_usage(3, message_id="a"), _spawn("toolu-1", text=_PADDING), _usage(4)],
-            id="longer-changed-start",
-        ),
-        pytest.param(
-            [_usage(1, message_id="a"), _spawn("toolu-2", text=_PADDING), _usage(4)],
-            id="longer-changed-end",
-        ),
+        pytest.param(_padded(1, "toolu-3", "toolu-2"), id="same-size-changed-middle"),
+        pytest.param([*_padded(3, "toolu-1", "toolu-2"), _usage(4)], id="longer-changed-start"),
+        pytest.param([*_padded(1, "toolu-1", "toolu-3"), _usage(4)], id="longer-changed-end"),
     ],
 )
 def test_a_rewritten_transcript_is_read_from_its_start(
@@ -260,7 +261,7 @@ def test_a_rewritten_transcript_is_read_from_its_start(
 ) -> None:
     """Nothing from before a rewrite is kept, through the forwarder's memos as well."""
     path = tmp_path / "transcript.jsonl"
-    path.write_bytes(_jsonl(_usage(1, message_id="a"), _spawn("toolu-1", text=_PADDING)))
+    path.write_bytes(_jsonl(*_padded(1, "toolu-1", "toolu-2")))
     memo: dict[Path, forwarder._TranscriptUsageCacheEntry] = {}
 
     def read_through_memos() -> tuple[dict[str, int], frozenset[str]]:
@@ -296,7 +297,10 @@ def test_a_failed_read_is_retried_from_the_start(
 ) -> None:
     """A read that breaks halfway leaves no half-counted records behind."""
     path = tmp_path / "transcript.jsonl"
-    path.write_bytes(_jsonl(_usage(1), _usage(2)))
+    path.write_bytes(_jsonl(_usage(1)))
+    _assert_reads_like_a_full_read(path)
+    with path.open("ab") as handle:
+        handle.write(_jsonl(_usage(2), _usage(4)))
     real_add = bridge._TranscriptUsageFold.add
     lines_before_failure = [1]
 
@@ -395,3 +399,46 @@ def test_edge_lines_match_slicing_the_whole_file(
         expected = lines if line_count <= head + tail else [*lines[:head], *lines[-tail:]]
         read = [line.rstrip(b"\n") for line in read_edge_lines(path, head=head, tail=tail)]
         assert read == expected
+
+
+def test_a_spawn_beside_undecodable_text_is_still_found(tmp_path: Path) -> None:
+    """Broken text in a record hides no spawn, as its parent could never be found again."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(_jsonl(_spawn("toolu", text="BROKEN")).replace(b"BROKEN", b"\xff"))
+    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"toolu"}
+
+
+@pytest.mark.parametrize(
+    ("line", "forked", "commanded"),
+    [
+        (0, True, False),
+        (199, True, False),
+        (200, False, False),
+        (399, False, False),
+        (400, True, True),
+        (599, True, True),
+    ],
+)
+def test_fork_markers_are_found_near_the_ends_of_a_long_transcript(
+    tmp_path: Path, line: int, forked: bool, commanded: bool
+) -> None:
+    """A fork shows in the first or last 200 lines, a command only in the last 200."""
+    lines = [b'{"sessionId": "new"}\n'] * 600
+    lines[1] = lines[-2] = b"\xff\n"
+    lines[line] = _jsonl(
+        {
+            "sessionId": "new",
+            "forkedFrom": {"sessionId": "old"},
+            "subtype": "local_command",
+            "timestamp": "1970-01-01T00:00:00Z",
+            "content": "<command-name>/fork</command-name>",
+        }
+    )
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(b"".join(lines))
+    assert forked is bridge.transcript_has_forked_from_marker(
+        path, claude_session_id="new", source_claude_session_id="old"
+    )
+    assert commanded is bridge.transcript_has_recent_local_command(
+        path, claude_session_id="new", recorded_at=0.0, command_names=frozenset({"/fork"})
+    )
