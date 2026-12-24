@@ -2822,7 +2822,11 @@ def test_spawn_env_keeps_credential_declared_on_the_agent() -> None:
     ex = AcpExecutor(
         AcpAgentConfig(command="agent stdio", name="Grok", env_passthrough=("XAI_API_KEY",))
     )
-    with patch.dict(os.environ, {"XAI_API_KEY": "xai-secret"}, clear=False):
+    with patch.dict(
+        os.environ,
+        {"XAI_API_KEY": "xai-secret"},  # pragma: allowlist secret
+        clear=False,
+    ):
         env = ex._build_spawn_env()
     assert env.get("XAI_API_KEY") == "xai-secret"
 
@@ -2836,7 +2840,11 @@ def test_spawn_env_keeps_credential_declared_on_the_spec() -> None:
         fork=False,
     )
     ex = AcpExecutor(AcpAgentConfig(command="agent stdio", name="Grok"), os_env=os_env)
-    with patch.dict(os.environ, {"XAI_API_KEY": "xai-secret"}, clear=False):
+    with patch.dict(
+        os.environ,
+        {"XAI_API_KEY": "xai-secret"},  # pragma: allowlist secret
+        clear=False,
+    ):
         env = ex._build_spawn_env()
     assert env.get("XAI_API_KEY") == "xai-secret"
 
@@ -2862,7 +2870,11 @@ def test_spawn_env_unions_agent_and_spec_declarations() -> None:
 def test_spawn_env_still_excludes_undeclared_secret() -> None:
     """Deny-by-default holds: an undeclared provider key is not handed over."""
     ex = AcpExecutor(AcpAgentConfig(command="agent stdio", name="Grok"))
-    with patch.dict(os.environ, {"UNRELATED_API_KEY": "nope"}, clear=False):
+    with patch.dict(
+        os.environ,
+        {"UNRELATED_API_KEY": "nope"},  # pragma: allowlist secret
+        clear=False,
+    ):
         env = ex._build_spawn_env()
     assert "UNRELATED_API_KEY" not in env
 
@@ -2881,8 +2893,8 @@ async def test_operator_passthrough_reaches_spawned_agent(
             "OMNIGENT_RUNNER_ENV_PASSTHROUGH": ",".join(
                 ["XAI_API_KEY", *sorted(RUNNER_AUTH_SECRET_ENV_VARS)]
             ),
-            "XAI_API_KEY": "canary-xai",
-            "UNRELATED_API_KEY": "canary-unlisted",
+            "XAI_API_KEY": "canary-xai",  # pragma: allowlist secret
+            "UNRELATED_API_KEY": "canary-unlisted",  # pragma: allowlist secret
         },
         server_url="http://server",
         runner_id="runner_test",
@@ -2914,7 +2926,7 @@ async def test_operator_passthrough_reaches_spawned_agent(
         assert executor._proc is not None
         assert await asyncio.wait_for(executor._proc.wait(), timeout=10) == 0
         observed = json.loads(captured.read_text())
-        assert observed["XAI_API_KEY"] == "canary-xai"
+        assert observed["XAI_API_KEY"] == "canary-xai"  # pragma: allowlist secret
         assert not observed["unrelated_present"]
         assert not observed["runner_auth_present"]
     finally:

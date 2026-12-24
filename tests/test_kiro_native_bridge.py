@@ -143,7 +143,7 @@ def test_build_terminal_env_keeps_variables_forwarded_for_the_session(
             "ARCATERM_CAPABILITY": "capability-for-pane-1",
             "MACTERM_SOCKET": "/tmp/mt.sock",
             "ARCATERM_PROJECTS_ROOT": "",
-            "UNLISTED_SECRET": "nope",
+            "UNLISTED_SECRET": "nope",  # pragma: allowlist secret
         },
     )
 
