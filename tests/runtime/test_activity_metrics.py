@@ -1386,3 +1386,77 @@ async def test_activity_spans_and_usage_spans_repo_falls_back_to_project(
     assert spans[activity_metrics.TOOL_CALL_SPAN_NAME]["omnigent.repo"] == expected
     assert spans[usage_spans.SPAN_NAME]["omnigent.repo"] == expected
     usage_metrics._instruments.cache_clear()
+
+
+def _receipt(number: int) -> str:
+    return (
+        f"#{number} is still running after 30 s, so it moved to the background. "
+        f"To wait for it, call repl({{ wait: {number} }})."
+    )
+
+
+def _repl_call(
+    name: str, arguments: dict[str, Any], call_id: str, output: Any = "=> ok"
+) -> tuple[str, str] | None:
+    activity = activity_metrics.observe_tool_call("s_repl", name, json.dumps(arguments), call_id)
+    activity_metrics.observe_tool_result("s_repl", call_id, output=output)
+    return activity
+
+
+@pytest.mark.parametrize("name", ["repl", "mcp__code-mode__repl"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        _receipt(1),
+        "a log line\n" + _receipt(1),
+        json.dumps([{"type": "text", "text": _receipt(1)}]),
+    ],
+)
+def test_repl_wait_takes_the_backgrounded_scripts_activity(
+    metric_reader: InMemoryMetricReader, name: str, output: str
+) -> None:
+    _repl_call(name, {"code": "await $`pytest -q`"}, "run", output)
+    assert _repl_call(name, {"wait": 1}, "wait") == ("testing", "unit")
+
+
+def test_repl_wait_on_a_reused_number_takes_the_newest_script(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    _repl_call("repl", {"code": "await $`pytest -q`"}, "old", _receipt(1))
+    _repl_call("repl", {"code": "await $`ruff check .`"}, "new", _receipt(1))
+    assert _repl_call("repl", {"wait": 1}, "wait") == ("linting", "lint")
+
+
+def test_repl_wait_without_a_known_script_is_sync_poll(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    assert _repl_call("repl", {"wait": 7}, "never_seen") == ("waiting", "sync_poll")
+    _repl_call("repl", {"code": "1 + 1"}, "unknown", _receipt(2))
+    assert _repl_call("repl", {"wait": 2}, "wait") == ("waiting", "sync_poll")
+
+
+def test_repl_call_with_code_is_classified_by_its_code(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    _repl_call("repl", {"code": "await $`pytest -q`"}, "run", _receipt(1))
+    assert _repl_call("repl", {"code": "await $`ruff check .`", "wait": 1}, "a") == (
+        "linting",
+        "lint",
+    )
+    assert _repl_call("repl", {"code": "1 + 1"}, "b") == ("other", "unknown")
+
+
+async def test_repl_receipt_reaches_activity_metrics_from_the_persisted_output(
+    metric_reader: InMemoryMetricReader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: None)
+    activity_metrics.set_session_context("s_repl", labels=None, excluded=False)
+    await orchestration._observe_burn_rate_tool_call(
+        "s_repl",
+        "function_call",
+        {"name": "repl", "arguments": '{"code":"await $`pytest -q`"}', "call_id": "r1"},
+    )
+    await orchestration._observe_burn_rate_tool_call(
+        "s_repl", "function_call_output", {"call_id": "r1", "output": _receipt(1)}
+    )
+    assert _repl_call("repl", {"wait": 1}, "wait") == ("testing", "unit")

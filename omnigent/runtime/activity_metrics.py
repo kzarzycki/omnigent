@@ -59,6 +59,11 @@ _MAX_TRACKED_SESSIONS = 2048
 _MAX_INFLIGHT_PER_SESSION = 256
 # Longest inner MCP server or tool name recorded on a span.
 _MAX_MCP_NAME_CHARS = 128
+# The receipt a repl script that moved to the background returns. It opens a line of the
+# result, or a JSON string when the result is wrapped in content blocks.
+_BACKGROUND_RECEIPT = re.compile(
+    r'(?:^|\n|\\n|")#(\d{1,9}) is still running after [^\n"]{1,20}, so it moved to the background'
+)
 
 ACTIVITIES = frozenset(
     {
@@ -265,6 +270,8 @@ class _SessionState:
     # The activity the last usage update was attributed to; kept for updates that land
     # while a tool is still running.
     last_activity: tuple[str, str] | None = None
+    # Activity of each repl script that moved to the background, by script number.
+    repl_scripts: OrderedDict[int, tuple[str, str]] = field(default_factory=OrderedDict)
     # Wall-clock bookkeeping for the split of the time between usage updates.
     created_mono: float = field(default_factory=time.monotonic)
     last_usage_mono: float | None = None
@@ -1139,6 +1146,32 @@ def _mcp_span_attrs(tool_name: str, arguments: Any) -> dict[str, str]:
     return attrs
 
 
+def _is_repl(tool: str) -> bool:
+    return tool == "repl" or tool.endswith("__repl")
+
+
+def _repl_wait_number(arguments: Any) -> int | None:
+    """Return the script number of a ``repl`` call that only waits, else ``None``."""
+    args, _ = _parse_arguments(arguments)
+    if args.get("code") or args.get("script") or args.get("input"):
+        return None
+    number = args.get("wait")
+    if isinstance(number, str) and number.isdecimal():
+        return int(number)
+    if isinstance(number, int) and not isinstance(number, bool):
+        return number
+    return None
+
+
+def _background_script_number(output: Any) -> int | None:
+    """Return the script number a background receipt in a ``repl`` result names."""
+    if output is None:
+        return None
+    text = output if isinstance(output, str) else json.dumps(output, default=str)
+    match = _BACKGROUND_RECEIPT.search(text)
+    return int(match.group(1)) if match else None
+
+
 def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
     args, raw = _parse_arguments(arguments)
     code = str(args.get("code") or args.get("script") or args.get("input") or "")
@@ -1147,6 +1180,8 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
         if m:
             code = m.group(1).replace("\\n", "\n").replace('\\"', '"')
     if not code:
+        if _repl_wait_number(arguments) is not None:
+            return ("waiting", "sync_poll")
         return ("other", "unknown")
     code_low = code.lower()
     items: list[tuple[str, str]] = []
@@ -1182,7 +1217,7 @@ def classify_tool_call(
     """Deterministically classify one tool call into ``(activity, subactivity)``."""
     tool = name or ""
     role_s = (role or "").lower()
-    if tool == "repl" or tool.endswith("__repl"):
+    if _is_repl(tool):
         return _classify_repl(arguments, role_s)
 
     args, _ = _parse_arguments(arguments)
@@ -1264,6 +1299,11 @@ def observe_tool_call(
     base = state.labels if state.labels is not None else _normalize_labels(None)
     tool_name = str(name or "")
     act, sub = classify_tool_call(tool_name, arguments, role=base["omnigent.role"])
+    if _is_repl(tool_name):
+        number = _repl_wait_number(arguments)
+        waited = None if number is None else state.repl_scripts.get(number)
+        if waited is not None and waited != ("other", "unknown"):
+            act, sub = waited
     calls, _, _ = _instruments()
     calls.add(1, {**base, "activity": act, "subactivity": sub})
 
@@ -1325,8 +1365,13 @@ def observe_tool_result(
     now: float | None = None,
     duration_s: float | None = None,
     output_bytes: int = 0,
+    output: Any = None,
 ) -> float | None:
-    """Match a ``function_call_output`` to its start time and emit activity seconds and a span."""
+    """
+    Match a ``function_call_output`` to its start time and emit activity seconds and a span.
+
+    ``output`` is read only for a ``repl`` background receipt and is never stored or emitted.
+    """
     if not telemetry.telemetry_enabled() or not call_id:
         return None
     state = _sessions.get(session_id)
@@ -1345,6 +1390,13 @@ def observe_tool_result(
     started = state.inflight.pop(call_id, None)
     if started is None:
         return None
+    if _is_repl(started.tool_name):
+        number = _background_script_number(output)
+        if number is not None:
+            state.repl_scripts[number] = (started.activity, started.subactivity)
+            state.repl_scripts.move_to_end(number)
+            while len(state.repl_scripts) > _MAX_INFLIGHT_PER_SESSION:
+                state.repl_scripts.popitem(last=False)
     if (
         duration_s is not None
         and not isinstance(duration_s, bool)
