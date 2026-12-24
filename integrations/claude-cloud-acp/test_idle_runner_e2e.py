@@ -409,6 +409,8 @@ def test_a_card_answer_a_session_message_and_a_scheduled_task_wake_an_exited_run
     stack.wait("no reply from the sender", lambda: stack.replies(sender) == 1)
     [sender_cloud] = [c for c in stack.cloud.events if c != cloud_id]
     stack.wait_idle_exit(session)
+    # A prompt sent while the sender's worker is still leaving can lose its tool call.
+    stack.wait_idle_exit(sender)
     stack.send(sender, f"MESSAGE {session}")
     stack.wait(
         "the session message never woke",
