@@ -18,12 +18,14 @@ from omnigent.native import native_cost_popup
 from omnigent.runner import _entry, create_runner_app, pending_approvals
 from omnigent.runner.app import (
     _session_agent_ids_ref,
+    _session_inboxes_ref,
     _session_timers,
     register_timer,
     unregister_timer,
 )
 from omnigent.runner.subagent_work import register_child_session, unregister_child_session
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, _SubprocessEntry
+from omnigent.terminals.registry import TerminalRegistry
 from tests._helpers.polling import poll_until_async
 from tests.runner.helpers import NullServerClient
 
@@ -174,6 +176,21 @@ async def test_a_sub_agent_riding_this_runner_keeps_it(runner: _Runner) -> None:
         unregister_child_session(other)
 
 
+async def test_an_unread_inbox_item_keeps_the_runner(runner: _Runner) -> None:
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    inbox.put_nowait({"type": "result"})
+    _session_inboxes_ref[runner.session_id] = inbox
+    try:
+        runner.workers.worker(runner.session_id, left=True)
+        runner.start()
+        await runner.stays()
+
+        inbox.get_nowait()
+        await runner.exits()
+    finally:
+        _session_inboxes_ref.pop(runner.session_id, None)
+
+
 @pytest.mark.parametrize("hold", ["turn", "timer", "approval"])
 async def test_work_keeps_a_released_runner(runner: _Runner, hold: str) -> None:
     runner.workers.worker(runner.session_id, left=True)
@@ -204,7 +221,9 @@ async def test_an_attached_terminal_client_keeps_the_runner(
     runner: _Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attached = [True]
-    registry = SimpleNamespace(socket_paths=lambda: [Path("/repl.sock")], native_panes=list)
+    registry = TerminalRegistry()
+    repl = SimpleNamespace(socket_path=Path("/repl.sock"))
+    registry._by_conversation[runner.session_id] = {("repl", "main"): repl}  # type: ignore[dict-item]
     real = runner.app.state.terminal_has_attached_client
     cell = dict(zip(real.__code__.co_freevars, real.__closure__, strict=True))
     monkeypatch.setattr(cell["resource_registry"].cell_contents, "_terminal_registry", registry)
