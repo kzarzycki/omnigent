@@ -31,25 +31,30 @@ use it.
 
 from __future__ import annotations
 
-import argparse
+import sys
+
+# Every native harness's MCP config can name this module. Hand ``serve-mcp`` to the
+# import-light server before loading anything else here.
+if __name__ == "__main__" and sys.argv[1:2] == ["serve-mcp"]:
+    from omnigent.harnesses.native_mcp_server import main as _serve_mcp_main
+
+    _serve_mcp_main(sys.argv[1:])
+    raise SystemExit(0)
+
 import asyncio
 import contextlib
 import functools
 import hashlib
-import ipaddress
 import json
 import logging
 import math
 import os
-import queue
 import re
 import secrets
 import select
 import selectors
 import shlex
 import socket
-import socketserver
-import stat
 import sys
 import tempfile
 import threading
@@ -64,7 +69,6 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
-from urllib import request
 
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
@@ -102,6 +106,24 @@ from omnigent.harnesses.launch_args import (
     args_before_separator,
     insert_before_separator,
 )
+from omnigent.harnesses.native_mcp_server import (
+    _CONFIG_FILE,
+    _MCP_SERVER_NAME,
+    _SERVER_FILE,
+    _TOOL_CALL_TIMEOUT_S,
+    _TOOL_RELAY_FILE,
+    BRIDGE_DIR_ENV_VAR,
+    _empty_object_schema,
+    _ensure_private_dir,
+    _mcp_error,
+    _mcp_response_from_tool_result,
+    _read_json_file,
+    _start_bridge_http_server,
+)
+from omnigent.harnesses.native_mcp_server import (
+    _TOOL_RELAY_POST_TIMEOUT_S as _TOOL_RELAY_POST_TIMEOUT_S,
+)
+from omnigent.harnesses.native_mcp_server import main as main
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
@@ -141,7 +163,6 @@ _MESSAGE_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
-BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
 REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CLAUDE_NATIVE_REQUEST_SESSION_ID"
 BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
@@ -219,24 +240,6 @@ def _serialize_bridge_injection(function: _InjectionFunction) -> _InjectionFunct
     return cast(_InjectionFunction, wrapped)
 
 
-# Bind/advertise coordinates for the bridge's HTTP servers (the tool relay and
-# the MCP control ingress). These default to loopback (127.0.0.1) so an
-# ordinary host keeps them off every other interface. Sandbox backends with
-# SSRF hardening (e.g. OpenShell) deny loopback destinations unconditionally,
-# making a loopback-advertised relay unreachable from hook subprocesses there;
-# such an integrator opts into an all-interfaces bind by setting
-# BRIDGE_BIND_HOST_ENV_VAR to "0.0.0.0" (the servers then advertise the host's
-# routable address so those hooks can reach them). Ports come from a small
-# stable pool a sandbox network policy can allowlist by exact host+port —
-# OS-assigned ephemeral ports cannot be.
-BRIDGE_BIND_HOST_ENV_VAR = "OMNIGENT_BRIDGE_BIND_HOST"
-BRIDGE_PORT_POOL_ENV_VAR = "OMNIGENT_BRIDGE_PORT_POOL"
-# Kept below Linux's default ephemeral range (32768+) so OS-assigned ports
-# never collide with the pool. Several servers coexist per host (the MCP
-# ingress plus one tool relay per session), hence a pool rather than one port.
-DEFAULT_BRIDGE_PORT_POOL: tuple[int, ...] = tuple(range(28700, 28716))
-
-
 def _pinned_temp_parent() -> Path | None:
     """A pinned ``TMPDIR`` this process may only read, to validate bridges under it.
 
@@ -277,19 +280,12 @@ APPROVAL_WAIT_MARKER_REFRESH_S = 60.0
 # Several refresh intervals of slack, so a hook that is slow to wake never
 # reads stale; a hook killed mid-wait leaves a marker that expires on its own.
 APPROVAL_WAIT_MARKER_TTL_S = 420.0
-_CONFIG_FILE = "bridge.json"
-_SERVER_FILE = "server.json"
-# Control socket of one ``serve-mcp`` process under the harness socket root,
-# named by owner pid so a socket left behind by a dead process can be reaped.
-_MCP_SOCKET_PREFIX = "mcp-"
-_MCP_SOCKET_SUFFIX = ".sock"
 _STATE_FILE = "state.json"
 _HOOKS_FILE = "hooks.jsonl"
 OBSERVER_HOOK_STDERR_FILE = "observer_hook.stderr"
 _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
-_TOOL_RELAY_FILE = "tool_relay.json"
 # Shell-sourceable sibling of tool_relay.json so the curl-based hook
 # commands can discover the live relay without a JSON parser. Re-written
 # on every relay start, so hooks survive runner restarts (new port).
@@ -313,7 +309,6 @@ _CONTEXT_FILE = "context.json"
 # The cost a cold resume seeded into the next Claude process; see ResumeCostBaseline.
 _RESUME_COST_BASELINE_FILE = "resume_cost_baseline.json"
 _USER_CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
-_MCP_SERVER_NAME = "omnigent"
 # Read by the static relay entry in an enterprise managed-mcp.json; see
 # docs/CLAUDE_MANAGED_MCP.md.
 MANAGED_MCP_RELAY_PYTHON_ENV = "OMNIGENT_MCP_RELAY_PYTHON"
@@ -331,7 +326,6 @@ MANAGED_MCP_RELAY_MISSING_WARNING = (
     "Claude Code has an enterprise managed-mcp.json without Omnigent's relay entry; "
     "starting without Omnigent's MCP tools (see docs/CLAUDE_MANAGED_MCP.md)."
 )
-_MCP_PROTOCOL_VERSION = "2024-11-05"
 # Tools-changed: harness POSTs to the bridge MCP server's localhost
 # control endpoint, which emits ``notifications/tools/list_changed``
 # on its MCP stdout. Standard MCP notification — unrelated to the
@@ -339,19 +333,7 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # uses.
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
-# The control POST carries an empty JSON object; anything larger is not ours.
-_TOOLS_CHANGED_BODY_MAX_BYTES = 4096
-# Active dispatch budget; each call excludes its own bounded approval waits.
-_TOOL_CALL_TIMEOUT_S = 300.0
 _TOOL_RELAY_HEARTBEAT_S = 1.0
-_MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
-    "mcp_call_cancel_event", default=None
-)
-# Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
-# the relay separately enforces active execution time and cancels disconnected calls.
-_TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
-# Backstop per-request threads above any expected client tool-call fan-out.
-_MAX_CONCURRENT_MCP_REQUESTS = 64
 # Web-UI → Claude input now flows through tmux send-keys, not
 # Claude's experimental Channels MCP capability. The runner writes
 # ``tmux.json`` after the Claude terminal launches; the harness
@@ -1407,101 +1389,6 @@ def _message_delta_from_jsonl_text(text: str | None) -> ClaudeMessageDelta | Non
     )
 
 
-def _http_server_host_port(httpd: ThreadingHTTPServer) -> tuple[str, int]:
-    """Return the IPv4 address shape requested by local bridge servers."""
-    return cast(tuple[str, int], httpd.server_address)
-
-
-def _routable_local_address() -> str | None:
-    """Return this host's routable IPv4 source address, or ``None``.
-
-    Uses the UDP-connect trick: no packet is sent; the kernel just reports
-    the source address it would pick to reach a routable destination
-    (TEST-NET-1 here, never actually contacted). Hosts without a routable
-    interface (or without a default route) return ``None``.
-    """
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("192.0.2.1", 80))
-            address = str(probe.getsockname()[0])
-        parsed = ipaddress.ip_address(address)
-    except (OSError, ValueError):
-        return None
-    if parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified:
-        return None
-    return address
-
-
-def _bridge_bind_hosts() -> tuple[str, str]:
-    """Return ``(bind_host, advertised_host)`` for bridge HTTP servers.
-
-    Defaults to loopback (``127.0.0.1``) so the servers stay off every other
-    interface on an ordinary host. :data:`BRIDGE_BIND_HOST_ENV_VAR` opts into
-    a different posture: ``0.0.0.0`` binds all interfaces and advertises the
-    host's routable address (falling back to loopback when none exists) —
-    the setting an SSRF-hardened sandbox integrator uses, since such a
-    sandbox denies the loopback default unconditionally. Any other value
-    pins that exact host for both bind and advertisement.
-    """
-    override = os.environ.get(BRIDGE_BIND_HOST_ENV_VAR, "").strip()
-    if not override:
-        return "127.0.0.1", "127.0.0.1"
-    if override != "0.0.0.0":
-        return override, override
-    return "0.0.0.0", _routable_local_address() or "127.0.0.1"
-
-
-def _bridge_port_pool() -> tuple[int, ...]:
-    """Return candidate bridge server ports: env override or the stable pool.
-
-    :data:`BRIDGE_PORT_POOL_ENV_VAR` accepts comma-separated ports and
-    inclusive ``start-end`` ranges, e.g. ``"28700-28703,29000"``. Malformed
-    values fall back to :data:`DEFAULT_BRIDGE_PORT_POOL`.
-    """
-    raw = os.environ.get(BRIDGE_PORT_POOL_ENV_VAR, "").strip()
-    if not raw:
-        return DEFAULT_BRIDGE_PORT_POOL
-    ports: list[int] = []
-    for entry in raw.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        start_text, _, end_text = entry.partition("-")
-        try:
-            start = int(start_text)
-            end = int(end_text) if end_text else start
-        except ValueError:
-            return DEFAULT_BRIDGE_PORT_POOL
-        if not 0 < start <= end <= 65535:
-            return DEFAULT_BRIDGE_PORT_POOL
-        ports.extend(range(start, end + 1))
-    return tuple(ports) if ports else DEFAULT_BRIDGE_PORT_POOL
-
-
-def _start_bridge_http_server(
-    handler_cls: type[BaseHTTPRequestHandler],
-) -> tuple[ThreadingHTTPServer, str]:
-    """Bind a bridge HTTP server and return it with its advertised base URL.
-
-    Tries each pool port in order (skipping ports already bound by other
-    bridge servers or unrelated processes), then falls back to an
-    OS-assigned port so local use never fails when the pool is exhausted —
-    though a sandbox allowlisting only the pool cannot reach that fallback.
-    """
-    bind_host, advertised_host = _bridge_bind_hosts()
-    httpd: ThreadingHTTPServer | None = None
-    for port in _bridge_port_pool():
-        try:
-            httpd = ThreadingHTTPServer((bind_host, port), handler_cls)
-        except OSError:
-            continue
-        break
-    if httpd is None:
-        httpd = ThreadingHTTPServer((bind_host, 0), handler_cls)
-    _, port = _http_server_host_port(httpd)
-    return httpd, f"http://{advertised_host}:{port}"
-
-
 class ClaudeNativeToolRelay:
     """
     HTTP relay for Claude MCP tool calls, scoped to its caller's lifetime.
@@ -1656,35 +1543,6 @@ def _ensure_secure_dir(target: Path) -> None:
     my_uid = getuid() if getuid is not None else None
     for ancestor in ancestors:
         _ensure_private_dir(ancestor, my_uid)
-
-
-def _ensure_private_dir(path: Path, my_uid: int | None) -> None:
-    """
-    Create ``path`` as a 0o700 directory, or validate an existing one.
-
-    :param path: Directory that must be owner-only, e.g. one bridge ancestor
-        or the harness socket root.
-    :param my_uid: Current uid, or ``None`` where POSIX ownership does not
-        apply (Windows), which skips the owner and mode checks.
-    :raises RuntimeError: If ``path`` exists as a symlink, a non-directory,
-        or a directory owned by another uid.
-    """
-    try:
-        os.mkdir(path, mode=0o700)
-        return
-    except FileExistsError:
-        pass
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode):
-        raise RuntimeError(f"refusing to use {path!s}: is a symlink")
-    if not stat.S_ISDIR(st.st_mode):
-        raise RuntimeError(f"refusing to use {path!s}: not a directory")
-    if my_uid is not None and st.st_uid != my_uid:
-        raise RuntimeError(
-            f"refusing to use {path!s}: owned by uid {st.st_uid}, not current user ({my_uid})"
-        )
-    if my_uid is not None and (st.st_mode & 0o077) != 0:
-        os.chmod(path, 0o700)
 
 
 def ensure_secure_dir(target: Path) -> None:
@@ -5339,8 +5197,8 @@ def inject_user_message(
     temp file) + ``paste-buffer -p`` so interior newlines ride as raw CR
     inside the paste markers and Claude Code's TUI keeps multi-line
     input as data rather than submitting on each newline
-    (anthropics/claude-code#52126). A message ending in ``\`` gets a
-    trailing newline inside the paste — otherwise ``\`` + the submit
+    (anthropics/claude-code#52126). A message ending in ```` gets a
+    trailing newline inside the paste — otherwise ```` + the submit
     ``Enter`` reads as a line-continuation and the message sits unsent.
     No other message gets one: Claude Code collapses a paste holding
     three or more line breaks into a ``[Pasted text #N +X lines]``
@@ -9447,248 +9305,6 @@ def start_tool_relay(
     return relay
 
 
-def main(argv: list[str] | None = None) -> None:
-    """
-    CLI entrypoint for bridge helper processes.
-
-    :param argv: Optional argv override excluding program name.
-        ``None`` reads :data:`sys.argv`.
-    :returns: None.
-    """
-    args = _parse_args(sys.argv[1:] if argv is None else argv)
-    if args.command == "serve-mcp":
-        _serve_mcp(Path(args.bridge_dir))
-        return
-    raise SystemExit(f"unknown command: {args.command}")
-
-
-def _parse_args(argv: list[str]) -> argparse.Namespace:
-    """
-    Parse bridge helper CLI arguments.
-
-    :param argv: CLI argv excluding program name, e.g.
-        ``["serve-mcp", "--bridge-dir", "/tmp/x"]``.
-    :returns: Parsed argparse namespace.
-    """
-    parser = argparse.ArgumentParser(prog="python -m omnigent.harnesses.claude_native.bridge")
-    sub = parser.add_subparsers(dest="command", required=True)
-    serve = sub.add_parser("serve-mcp")
-    serve.add_argument("--bridge-dir", required=True)
-    return parser.parse_args(argv)
-
-
-def _serve_mcp(bridge_dir: Path) -> None:
-    """
-    Run the MCP stdio server and the local control HTTP endpoint.
-
-    :param bridge_dir: Bridge directory path.
-    :returns: None when stdin closes.
-    """
-    os.environ[BRIDGE_DIR_ENV_VAR] = str(bridge_dir)
-    config = _read_json_file(bridge_dir / _CONFIG_FILE)
-    if not isinstance(config, dict):
-        raise SystemExit(f"bridge config missing: {bridge_dir / _CONFIG_FILE}")
-    token = config.get("token")
-    if not isinstance(token, str) or not token:
-        raise SystemExit("bridge config missing token")
-
-    notification_queue: queue.Queue[_JsonObject | None] = queue.Queue()
-    stdout_lock = threading.Lock()
-    httpd = _start_http_ingress(bridge_dir, token, notification_queue)
-    writer = threading.Thread(
-        target=_notification_writer,
-        args=(notification_queue, stdout_lock),
-        name="claude-native-mcp-writer",
-        daemon=True,
-    )
-    writer.start()
-    try:
-        _stdio_jsonrpc_loop(stdout_lock, bridge_dir)
-    finally:
-        notification_queue.put(None)
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def _start_http_ingress(
-    bridge_dir: Path,
-    token: str,
-    notification_queue: queue.Queue[_JsonObject | None],
-) -> socketserver.BaseServer:
-    """
-    Start the bridge control HTTP server.
-
-    Currently only serves ``POST /tools-changed``, which queues a
-    standard MCP ``notifications/tools/list_changed`` for the stdio
-    writer to emit. It listens on a Unix domain socket, so a session
-    costs no loopback TCP port for it: remote-dev port forwarders mirror
-    every TCP listener to the laptop and cap how many they will. The
-    :data:`BRIDGE_BIND_HOST_ENV_VAR` sandbox posture keeps the TCP bind
-    from the port pool, as does Windows, which has no Unix sockets.
-
-    :param bridge_dir: Bridge directory path.
-    :param token: Bearer token used for local requests.
-    :param notification_queue: Queue consumed by the MCP stdout
-        writer thread.
-    :returns: Started server; ``shutdown`` and ``server_close`` end it.
-    """
-    handler_cls = _handler_factory(token, notification_queue)
-    server_info: _JsonObject = {
-        "token": token,
-        "pid": os.getpid(),
-        "updated_at": time.time(),
-    }
-    httpd: socketserver.BaseServer
-    if IS_WINDOWS or os.environ.get(BRIDGE_BIND_HOST_ENV_VAR, "").strip():
-        httpd, advertised_url = _start_bridge_http_server(handler_cls)
-        server_info["url"] = advertised_url
-    else:
-        httpd, socket_path = _start_unix_control_server(handler_cls)
-        server_info["socket"] = str(socket_path)
-    _write_json_file(bridge_dir / _SERVER_FILE, server_info)
-    thread = threading.Thread(
-        target=httpd.serve_forever,
-        name="claude-native-mcp-http",
-        daemon=True,
-    )
-    thread.start()
-    return httpd
-
-
-def _start_unix_control_server(
-    handler_cls: type[BaseHTTPRequestHandler],
-) -> tuple[socketserver.BaseServer, Path]:
-    """
-    Bind the control server to a Unix domain socket and return it with the path.
-
-    The socket lives directly under the harness socket root — short by
-    design, since ``sun_path`` caps at 104 bytes on macOS — as
-    ``mcp-<pid>.sock``. The root is made absolute (the runner reads the path
-    from its own working directory) and validated as an owner-only directory,
-    since a pre-created root would let another local user swap the socket.
-    Sockets left behind by ``serve-mcp`` processes that died without cleanup
-    (a killed pane) are reaped first, by owner pid.
-
-    :param handler_cls: Request handler class.
-    :returns: The bound, listening server and its socket path (mode 0600).
-    """
-    from omnigent.inner._proc import process_alive
-    from omnigent.runtime.harnesses.paths import resolve_harness_tmp_parent
-
-    root = resolve_harness_tmp_parent()
-    # A configured root may be nested (``OMNIGENT_HARNESS_TMP_PARENT=.tmp/oa``);
-    # only the leaf must be owner-only.
-    root.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_private_dir(root, os.getuid())
-    for stale in root.glob(f"{_MCP_SOCKET_PREFIX}*{_MCP_SOCKET_SUFFIX}"):
-        try:
-            owner = int(stale.name[len(_MCP_SOCKET_PREFIX) : -len(_MCP_SOCKET_SUFFIX)])
-        except ValueError:
-            continue
-        if owner == os.getpid() or not process_alive(owner):
-            with contextlib.suppress(OSError):
-                stale.unlink()
-    socket_path = root / f"{_MCP_SOCKET_PREFIX}{os.getpid()}{_MCP_SOCKET_SUFFIX}"
-
-    class _UnixControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-        """Threaded HTTP server on a Unix socket; removes the socket file on close."""
-
-        daemon_threads = True
-
-        def server_close(self) -> None:
-            super().server_close()
-            with contextlib.suppress(OSError):
-                socket_path.unlink()
-
-    httpd = _UnixControlServer(str(socket_path), handler_cls)
-    os.chmod(socket_path, 0o600)
-    return httpd, socket_path
-
-
-def _handler_factory(
-    token: str,
-    notification_queue: queue.Queue[_JsonObject | None],
-) -> type[BaseHTTPRequestHandler]:
-    """
-    Create an HTTP handler class bound to the MCP notification queue.
-
-    :param token: Bearer token expected in ``Authorization``.
-    :param notification_queue: Queue receiving MCP notification
-        payloads.
-    :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
-    """
-
-    class _ControlHandler(BaseHTTPRequestHandler):
-        """HTTP handler for the local MCP control endpoint."""
-
-        def log_message(self, format: str, *args: object) -> None:
-            """
-            Suppress default HTTP server logging.
-
-            :param format: Log format string from
-                :class:`BaseHTTPRequestHandler`.
-            :param args: Format arguments.
-            :returns: None.
-            """
-            del format, args
-
-        def do_GET(self) -> None:
-            """
-            Serve the local health endpoint.
-
-            :returns: None.
-            """
-            if self.path != "/health":
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            self._send_json({"status": "ok"})
-
-        def do_POST(self) -> None:
-            """
-            Accept the local MCP control POST for tools/list_changed.
-
-            :returns: None.
-            """
-            if self.path != "/tools-changed":
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            if self.headers.get("Authorization") != f"Bearer {token}":
-                self.send_error(HTTPStatus.UNAUTHORIZED)
-                return
-            length = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= length <= _TOOLS_CHANGED_BODY_MAX_BYTES:
-                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                return
-            # Drain the body before answering: the client writes it after the
-            # headers, and closing first turns that write into EPIPE on a Unix
-            # socket (TCP only surfaced it as a reset after the response).
-            self.rfile.read(length)
-            notification_queue.put(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/tools/list_changed",
-                    "params": {},
-                }
-            )
-            self._send_json({"ok": True})
-
-        def _send_json(self, payload: _JsonObject) -> None:
-            """
-            Send a JSON response body.
-
-            :param payload: JSON-compatible response object.
-            :returns: None.
-            """
-            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-    return _ControlHandler
-
-
 # Cap for the upstream-failure detail echoed in the policy-eval proxy's 502
 # body. Applied to the detail before the fixed prefix so the leading cause is
 # never cut mid-reason by the truncation.
@@ -10249,523 +9865,6 @@ async def _await_tool_result(result: Awaitable[object]) -> object:
     return await result
 
 
-def _mcp_response_from_tool_result(result: object) -> _JsonObject:
-    """Convert relay results without loading the runtime on observer hook imports."""
-    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
-
-    return mcp_response_from_tool_result(result)
-
-
-def _notification_writer(
-    notification_queue: queue.Queue[_JsonObject | None],
-    stdout_lock: threading.Lock,
-) -> None:
-    """
-    Copy queued MCP notifications to MCP stdout.
-
-    :param notification_queue: Queue populated by the control HTTP
-        endpoint.
-    :param stdout_lock: Lock protecting JSON-RPC writes to stdout.
-    :returns: None after a ``None`` sentinel.
-    """
-    while True:
-        payload = notification_queue.get()
-        if payload is None:
-            return
-        _write_jsonrpc(payload, stdout_lock)
-
-
-def _stdio_jsonrpc_loop(
-    stdout_lock: threading.Lock,
-    bridge_dir: Path,
-) -> None:
-    """
-    Run the minimal MCP JSON-RPC stdio loop.
-
-    :param stdout_lock: Lock protecting JSON-RPC writes to stdout.
-    :param bridge_dir: Bridge directory path used to read the
-        active tool relay.
-    :returns: None when stdin reaches EOF.
-    """
-    use_content_length = False
-    request_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_MCP_REQUESTS)
-    pending_calls: dict[str, threading.Event] = {}
-    pending_lock = threading.Lock()
-
-    def dispatch(
-        request_id: object, method: str, params: object, framed: bool, cancelled: threading.Event
-    ) -> None:
-        token = _MCP_CALL_CANCEL_EVENT.set(cancelled)
-        try:
-            _handle_and_write_mcp_request(
-                request_id, method, params, bridge_dir, stdout_lock, framed, request_slots
-            )
-        finally:
-            _MCP_CALL_CANCEL_EVENT.reset(token)
-            key = json.dumps(request_id)
-            with pending_lock:
-                if pending_calls.get(key) is cancelled:
-                    pending_calls.pop(key)
-
-    while True:
-        raw_line = sys.stdin.buffer.readline()
-        if raw_line == b"":
-            with pending_lock:
-                for cancelled in pending_calls.values():
-                    cancelled.set()
-            return
-        if raw_line.lower().startswith(b"content-length:"):
-            use_content_length = True
-            try:
-                length = int(raw_line.decode("ascii", errors="ignore").split(":", 1)[1].strip())
-            except ValueError:
-                continue
-            while True:
-                header = sys.stdin.buffer.readline()
-                if header in {b"\r\n", b"\n", b""}:
-                    break
-            if length <= 0:
-                continue
-            raw_payload = sys.stdin.buffer.read(length)
-            if len(raw_payload) != length:
-                return
-            line = raw_payload.decode("utf-8", errors="replace").strip()
-        else:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line:
-            continue
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(message, dict):
-            continue
-        request_id = message.get("id")
-        method = message.get("method")
-        if method == "notifications/cancelled":
-            params = message.get("params")
-            if isinstance(params, dict):
-                with pending_lock:
-                    cancelled = pending_calls.get(json.dumps(params.get("requestId")))
-                    if cancelled is not None:
-                        cancelled.set()
-            continue
-        if request_id is None or not isinstance(method, str):
-            continue
-        if request_slots.acquire(blocking=False):
-            cancelled = threading.Event()
-            with pending_lock:
-                pending_calls[json.dumps(request_id)] = cancelled
-            request_thread = threading.Thread(
-                target=dispatch,
-                args=(
-                    request_id,
-                    method,
-                    message.get("params"),
-                    use_content_length,
-                    cancelled,
-                ),
-                name="claude-native-mcp-request",
-                daemon=True,
-            )
-            try:
-                request_thread.start()
-            except RuntimeError:
-                with pending_lock:
-                    pending_calls.pop(json.dumps(request_id), None)
-                request_slots.release()
-            else:
-                continue
-        _write_jsonrpc(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32000, "message": "server busy"},
-            },
-            stdout_lock,
-            framed=use_content_length,
-        )
-
-
-_MCP_PROGRESS_INTERVAL_S: float = 15.0
-
-
-def _extract_progress_token(params: object) -> str | int | None:
-    """
-    Extract a progress token from MCP request params, if present.
-
-    :param params: Decoded MCP request params (usually a dict).
-    :returns: Progress token (str or int) or None.
-    """
-    if not isinstance(params, dict):
-        return None
-    meta = params.get("_meta")
-    if isinstance(meta, dict):
-        token = meta.get("progressToken")
-        if isinstance(token, (str, int)) and not isinstance(token, bool):
-            return token
-    token = params.get("progressToken")
-    if isinstance(token, (str, int)) and not isinstance(token, bool):
-        return token
-    return None
-
-
-def _is_relay_tool_call(params: object, bridge_dir: Path) -> bool:
-    """
-    Whether a ``tools/call`` targets a tool routed through the Omnigent relay.
-
-    :param params: Decoded MCP request params (usually a dict).
-    :param bridge_dir: Bridge directory used to resolve the active relay.
-    :returns: ``True`` when the named tool is served by the relay.
-    """
-    if not isinstance(params, dict):
-        return False
-    name = params.get("name")
-    if not isinstance(name, str) or not name:
-        return False
-    try:
-        return name in _read_relay_tool_names(bridge_dir)
-    except Exception:  # noqa: BLE001 - relay lookup failure means "not relayed"
-        return False
-
-
-class _McpProgressHeartbeat:
-    """Context manager emitting periodic MCP progress notifications to reset client timeouts."""
-
-    def __init__(
-        self,
-        progress_token: str | int | None,
-        stdout_lock: threading.Lock,
-        *,
-        framed: bool = False,
-        interval_s: float = _MCP_PROGRESS_INTERVAL_S,
-    ) -> None:
-        self._progress_token = progress_token
-        self._stdout_lock = stdout_lock
-        self._framed = framed
-        self._interval_s = interval_s
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        if self._progress_token is None or self._interval_s <= 0:
-            return
-        self._thread = threading.Thread(
-            target=self._run,
-            name="mcp-progress-heartbeat",
-            daemon=True,
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=2.0)
-            # Only forget a thread that actually exited; a writer blocked on a
-            # full stdout pipe stays tracked (it exits on its next stop check).
-            if not thread.is_alive():
-                self._thread = None
-
-    def _run(self) -> None:
-        # Emit an immediate first tick so the client learns the call is alive
-        # right away, then keep ticking every interval. MCP requires
-        # ``progress`` to increase on every notification; a constant value may
-        # be ignored (or rejected) by conforming clients.
-        tick = 0
-        while not self._stop_event.is_set():
-            tick += 1
-            notification: _JsonObject = {
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": {
-                    "progressToken": self._progress_token,
-                    "progress": tick,
-                },
-            }
-            try:
-                _write_jsonrpc(notification, self._stdout_lock, framed=self._framed)
-            except Exception:  # noqa: BLE001 - progress failure must not interrupt execution
-                break
-            if self._stop_event.wait(self._interval_s):
-                break
-
-    def __enter__(self) -> _McpProgressHeartbeat:
-        self.start()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: object,
-        exc_val: object,
-        exc_tb: object,
-    ) -> None:
-        self.stop()
-
-
-def _handle_and_write_mcp_request(
-    request_id: object,
-    method: str,
-    params: object,
-    bridge_dir: Path,
-    stdout_lock: threading.Lock,
-    framed: bool,
-    request_slots: threading.BoundedSemaphore,
-) -> None:
-    """
-    Handle one request without blocking the stdio reader.
-
-    :param request_id: JSON-RPC request identifier returned to the client.
-    :param method: JSON-RPC method name.
-    :param params: Method parameters from the request.
-    :param bridge_dir: Bridge directory used to resolve the active relay.
-    :param stdout_lock: Lock serializing responses and notifications.
-    :param framed: Whether to emit a Content-Length framed response.
-    :param request_slots: Concurrency slot released after the response.
-    :returns: None after the response is written.
-    """
-    # Heartbeat relay calls only: execution and approval waits are bounded.
-    progress_token = (
-        _extract_progress_token(params)
-        if method == "tools/call" and _is_relay_tool_call(params, bridge_dir)
-        else None
-    )
-    heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
-    try:
-        with heartbeat:
-            result = _handle_mcp_request(method, params, bridge_dir)
-        response: _JsonObject = {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "result": result,
-        }
-    except Exception as exc:  # noqa: BLE001 - request failure must not stop the server.
-        response = {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "error": {"code": -32603, "message": f"internal error: {exc}"},
-        }
-    try:
-        _write_jsonrpc(response, stdout_lock, framed=framed)
-    finally:
-        request_slots.release()
-
-
-def _handle_mcp_request(
-    method: str,
-    params: object,
-    bridge_dir: Path,
-) -> _JsonObject:
-    """
-    Handle one MCP request.
-
-    :param method: JSON-RPC method name, e.g. ``"initialize"``.
-    :param params: Request params object.
-    :param bridge_dir: Bridge directory path used to read the
-        active tool relay.
-    :returns: MCP result object.
-    """
-    if method == "initialize":
-        return {
-            "protocolVersion": _MCP_PROTOCOL_VERSION,
-            "capabilities": {
-                "tools": {"listChanged": True},
-            },
-            "serverInfo": {
-                "name": _MCP_SERVER_NAME,
-                "version": "0.1.0",
-            },
-            "instructions": (
-                "Omnigent tools are available as MCP tools when the "
-                "active Omnigent turn advertises them."
-            ),
-        }
-    if method == "tools/list":
-        return {"tools": _relay_mcp_tool_schemas(bridge_dir)}
-    if method == "tools/call":
-        return _call_mcp_tool(params, bridge_dir)
-    if method == "ping":
-        return {}
-    return {}
-
-
-def _relay_mcp_tool_schemas(bridge_dir: Path) -> list[_JsonObject]:
-    """
-    Return the active relay tools in MCP list shape.
-
-    :param bridge_dir: Bridge directory path used to read
-        ``tool_relay.json``.
-    :returns: MCP tool descriptors, one per named relay tool.
-    """
-    return [
-        _mcp_tool_schema_from_spec(tool_spec)
-        for tool_spec in _read_relay_tool_specs(bridge_dir)
-        if isinstance(tool_spec.get("name"), str) and tool_spec.get("name")
-    ]
-
-
-def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
-    """
-    Convert an Omnigent tool schema dict into MCP tool-list shape.
-
-    :param tool_spec: Tool schema from an active harness turn, e.g.
-        ``{"name": "sys_os_shell", "parameters": {...}}``.
-    :returns: MCP tool descriptor.
-    """
-    name = tool_spec.get("name")
-    description = tool_spec.get("description")
-    parameters = tool_spec.get("parameters")
-    return {
-        "name": name if isinstance(name, str) else "",
-        "description": description if isinstance(description, str) else "",
-        "inputSchema": parameters if isinstance(parameters, dict) else _empty_object_schema(),
-    }
-
-
-def _call_mcp_tool(
-    params: object,
-    bridge_dir: Path,
-) -> _JsonObject:
-    """
-    Execute one MCP tool call through the active relay.
-
-    :param params: MCP tool-call params, e.g.
-        ``{"name": "list_comments", "arguments": {}}``.
-    :param bridge_dir: Bridge directory path used to read the
-        active tool relay.
-    :returns: MCP tool-call result.
-    """
-    if not isinstance(params, dict):
-        return _mcp_error("tool call params must be an object")
-    name = params.get("name")
-    arguments = params.get("arguments")
-    if not isinstance(name, str) or name not in _read_relay_tool_names(bridge_dir):
-        return _mcp_error(f"unknown tool: {name!r}")
-    if not isinstance(arguments, dict):
-        arguments = {}
-    return _call_relay_tool(bridge_dir, name, arguments)
-
-
-def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
-    """
-    Return active relay tool names.
-
-    :param bridge_dir: Bridge directory path used to read
-        ``tool_relay.json``.
-    :returns: Set of tool names currently advertised by the
-        per-turn relay, e.g. ``{"sys_terminal_launch"}``.
-    """
-    return {
-        name
-        for name in (tool_spec.get("name") for tool_spec in _read_relay_tool_specs(bridge_dir))
-        if isinstance(name, str) and name
-    }
-
-
-def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
-    """
-    Return active relay tool schemas.
-
-    :param bridge_dir: Bridge directory path used to read
-        ``tool_relay.json``.
-    :returns: Normalized tool schema dicts. Missing or malformed
-        relay files return an empty list.
-    """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
-    raw_tools = relay.get("tools") if isinstance(relay, dict) else None
-    if not isinstance(raw_tools, list):
-        return []
-    return [tool for tool in raw_tools if isinstance(tool, dict)]
-
-
-def _call_relay_tool(
-    bridge_dir: Path,
-    name: str,
-    arguments: _JsonObject,
-) -> _JsonObject:
-    """
-    Call the active harness turn's tool relay.
-
-    :param bridge_dir: Bridge directory path used to read
-        ``tool_relay.json``.
-    :param name: Tool name, e.g. ``"sys_terminal_launch"``.
-    :param arguments: Decoded tool arguments.
-    :returns: MCP tool-call result.
-    """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
-    token = relay.get("token")
-    url = relay.get("url")
-    if not isinstance(token, str) or not isinstance(url, str):
-        return _mcp_error("active Omnigent tool relay is missing url/token")
-    payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
-    req = request.Request(
-        f"{url}/tool",
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        cancelled = _MCP_CALL_CANCEL_EVENT.get()
-        if cancelled is not None and cancelled.is_set():
-            return _mcp_error("Omnigent tool call cancelled before dispatch")
-        with request.urlopen(req, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as resp:
-            if resp.status >= 400:
-                return _mcp_error(f"tool relay POST failed with HTTP {resp.status}")
-            if resp.headers.get("X-Omnigent-Relay-Heartbeat") == "1":
-                raw = ""
-                for line in iter(resp.readline, b""):
-                    if cancelled is not None and cancelled.is_set():
-                        raise InterruptedError("Tool call cancelled; completion is unknown")
-                    if line.strip():
-                        raw = line.decode("utf-8")
-                        break
-                else:
-                    raise ConnectionError(
-                        "Omnigent tool relay closed before delivering its result"
-                    )
-            else:
-                raw = resp.read().decode("utf-8")
-    # ``OSError`` (the base of ``error.URLError``) also covers the bare
-    # timeout / reset errors that ``urlopen`` raises mid-read —
-    # ``TimeoutError``, ``socket.timeout``, ``ConnectionResetError`` — which
-    # are NOT ``URLError`` instances. Catching the base class returns a clean
-    # MCP error for all of them instead of letting the exception propagate up
-    # through ``_call_mcp_tool`` → ``_stdio_jsonrpc_loop`` and kill the MCP
-    # server.
-    except OSError as exc:
-        detail = str(exc).strip() or type(exc).__name__
-        return _mcp_error(
-            f"failed to call Omnigent tool relay: {detail}. Completion is unknown; "
-            "check the affected state before retrying."
-        )
-    try:
-        decoded = json.loads(raw)
-    except json.JSONDecodeError:
-        return _mcp_error(
-            "Omnigent tool relay returned malformed JSON. Completion is unknown; "
-            "check the affected state before retrying."
-        )
-    if not isinstance(decoded, dict):
-        return _mcp_error(
-            "Omnigent tool relay returned non-object JSON. Completion is unknown; "
-            "check the affected state before retrying."
-        )
-    return decoded
-
-
-def _mcp_error(message: str) -> _JsonObject:
-    """
-    Build an MCP error-content tool result.
-
-    :param message: Human-readable error message.
-    :returns: MCP tool-call result marked as an error.
-    """
-    return {"content": [{"type": "text", "text": json.dumps({"error": message})}], "isError": True}
-
-
 def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
     """
     Normalize active-turn tool schemas before advertising them.
@@ -10791,40 +9890,6 @@ def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
             }
         )
     return normalized
-
-
-def _empty_object_schema() -> _JsonObject:
-    """
-    Return a minimal JSON object schema.
-
-    :returns: ``{"type": "object", "properties": {}}``.
-    """
-    return {"type": "object", "properties": {}}
-
-
-def _write_jsonrpc(
-    payload: _JsonObject,
-    stdout_lock: threading.Lock,
-    *,
-    framed: bool = False,
-) -> None:
-    """
-    Write one JSON-RPC message to stdout.
-
-    :param payload: JSON-RPC object to serialize.
-    :param stdout_lock: Lock protecting stdout.
-    :param framed: When ``True``, write MCP ``Content-Length`` framed output.
-    :returns: None.
-    """
-    raw = json.dumps(payload, separators=(",", ":"))
-    with stdout_lock:
-        if framed:
-            encoded = raw.encode("utf-8")
-            sys.stdout.buffer.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii"))
-            sys.stdout.buffer.write(encoded)
-            sys.stdout.buffer.flush()
-        else:
-            print(raw, flush=True)
 
 
 def _model_from_transcript_entry(entry: _JsonObject) -> str | None:
@@ -13177,24 +12242,6 @@ def _wait_for_server_info(
         "Claude native bridge is not ready yet. Wait for Claude Code "
         "startup to finish before notifying tool list changes."
     )
-
-
-def _read_json_file(path: Path) -> _JsonObject:
-    """
-    Read a JSON object file.
-
-    :param path: JSON file path.
-    :returns: Parsed object, or ``{}`` when missing/malformed.
-    """
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
-    return payload if isinstance(payload, dict) else {}
 
 
 def _write_json_file(path: Path, payload: _JsonObject) -> None:

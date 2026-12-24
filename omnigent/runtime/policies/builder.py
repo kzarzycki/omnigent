@@ -17,6 +17,7 @@ will start instantiating them as those phases ship.
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from collections.abc import Sequence
@@ -39,7 +40,11 @@ from omnigent.policies.builtins.safety import (
     SCHEDULED_TASK_APPROVAL_TOOLS,
     SCHEDULED_TASK_GUARD_POLICY_NAME,
 )
-from omnigent.policies.function import resolve_function_policy
+from omnigent.policies.function import (
+    CompiledFunctionPolicy,
+    compile_function_policy,
+    resolve_handler,
+)
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
     SESSION_COST_ASK_APPROVED_STATE_KEY,
@@ -171,6 +176,12 @@ _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
 # The policy caches below are pure caches over the DB and are reached from
 # ``asyncio.to_thread`` workers, so they reset themselves if the backing
 # cache ever raises instead of turning every evaluation into a deny.
+
+# Compiled policy specs, keyed by spec content (see :func:`_compiled_policy`).
+# Immutable declarations only: never an engine, an evaluator or session state.
+_COMPILED_POLICY_CACHE: WorkspaceScopedCache[tuple[str, int], CompiledFunctionPolicy] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=4096), reset_on_error=True)
+)
 
 # Bounded cache of ``conversation_id -> session owner``. The owner
 # (``LEVEL_OWNER`` grantee) is immutable for a session's lifetime, so
@@ -1147,11 +1158,34 @@ def _instantiate_policy(
         protection.
     """
     if isinstance(spec, FunctionPolicySpec):
-        return resolve_function_policy(spec)
+        return _compiled_policy(spec).instantiate()
     raise NotImplementedError(
         f"Policy type {type(spec).__name__} for {spec.name!r} is not "
         f"a known subclass of PolicySpec (FunctionPolicySpec).",
     )
+
+
+def _compiled_policy(spec: FunctionPolicySpec) -> CompiledFunctionPolicy:
+    """
+    Return the compiled form of *spec*, reusing it for identical content.
+
+    Keyed by every field of the spec plus the handler its path resolves to now, so
+    an edited policy or a replaced handler compiles again. Nothing about a session
+    is cached: each engine build still reads labels, state, usage and cost, and
+    calls policy factories afresh.
+
+    :param spec: The policy's declaration.
+    :returns: The compiled policy.
+    """
+    target = resolve_handler(spec)
+    key = (repr(spec), id(target))
+    compiled = _COMPILED_POLICY_CACHE.get(key)
+    # The identity check covers an id reused by a later object.
+    if compiled is None or compiled.target is not target:
+        # A copy, so a caller mutating its spec cannot rewrite the cached entry.
+        compiled = compile_function_policy(copy.deepcopy(spec), target)
+        _COMPILED_POLICY_CACHE[key] = compiled
+    return compiled
 
 
 def _build_noop_engine(

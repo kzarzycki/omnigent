@@ -22,6 +22,7 @@ import httpx
 import pytest
 
 from omnigent.entities.session_resources import SessionResourceView
+from omnigent.harnesses import native_mcp_server
 from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id as bridge_mod_is_placeholder,
 )
@@ -2365,7 +2366,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         async def start(self) -> None:
             """:returns: None."""
-            tools = claude_native_bridge._read_relay_tool_specs(bridge_dir)
+            tools = native_mcp_server._read_relay_tool_specs(bridge_dir)
             assert "sys_session_get_info" in {tool["name"] for tool in tools}
 
         async def close(self) -> None:

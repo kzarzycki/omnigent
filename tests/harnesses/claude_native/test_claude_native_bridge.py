@@ -34,6 +34,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
+from omnigent.harnesses import native_mcp_server
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native import hook as claude_native_hook
 from omnigent.harnesses.claude_native.bridge import (
@@ -421,10 +422,10 @@ def test_serve_mcp_offers_only_relay_tools(tmp_path: Path) -> None:
     config = json.loads((bridge_dir / "bridge.json").read_text(encoding="utf-8"))
     assert "sandbox" not in config
 
-    listed = claude_native_bridge._handle_mcp_request("tools/list", {}, bridge_dir)
+    listed = native_mcp_server._handle_mcp_request("tools/list", {}, bridge_dir)
     assert listed == {"tools": []}
 
-    called = claude_native_bridge._handle_mcp_request(
+    called = native_mcp_server._handle_mcp_request(
         "tools/call",
         {"name": "sys_os_shell", "arguments": {"command": "id"}},
         bridge_dir,
@@ -9142,10 +9143,10 @@ def test_call_relay_tool_returns_mcp_error_on_read_timeout(
     # Force a sub-second read timeout so the test is fast; the production
     # value is minutes. The point under test is the exception TYPE handling,
     # not the duration.
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(native_mcp_server, "_TOOL_RELAY_POST_TIMEOUT_S", 0.3)
 
     try:
-        result = claude_native_bridge._call_relay_tool(
+        result = native_mcp_server._call_relay_tool(
             bridge_dir, "sys_os_shell", {"command": "echo hi"}
         )
     finally:
@@ -9189,9 +9190,9 @@ def test_call_relay_tool_decodes_complete_or_uncertain_response(
         {"url": "http://127.0.0.1:12345", "token": "test-token"},
     )
     monkeypatch.setattr(
-        claude_native_bridge.request, "urlopen", lambda *_args, **_kwargs: Response(payload)
+        native_mcp_server.request, "urlopen", lambda *_args, **_kwargs: Response(payload)
     )
-    result = claude_native_bridge._call_relay_tool(tmp_path, "sys_scheduled_task_create", {})
+    result = native_mcp_server._call_relay_tool(tmp_path, "sys_scheduled_task_create", {})
     if reason is None:
         assert result == {"content": [{"type": "text", "text": "created"}]}
         return
@@ -9392,16 +9393,16 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
 
     monkeypatch.setattr(claude_native_bridge.sys, "stdin", _QueuedStdin())
     monkeypatch.setattr(
-        claude_native_bridge, "_read_relay_tool_names", lambda _path: {"sys_slow", "sys_fast"}
+        native_mcp_server, "_read_relay_tool_names", lambda _path: {"sys_slow", "sys_fast"}
     )
-    monkeypatch.setattr(claude_native_bridge, "_call_relay_tool", _call_relay_tool)
+    monkeypatch.setattr(native_mcp_server, "_call_relay_tool", _call_relay_tool)
     monkeypatch.setattr(
-        claude_native_bridge,
+        native_mcp_server,
         "_write_jsonrpc",
         lambda payload, _lock, **_kwargs: responses.put(payload),
     )
     server_thread = threading.Thread(
-        target=claude_native_bridge._stdio_jsonrpc_loop,
+        target=native_mcp_server._stdio_jsonrpc_loop,
         args=(threading.Lock(), bridge_dir),
         daemon=True,
     )
@@ -9488,16 +9489,16 @@ def test_serve_mcp_rejects_at_concurrency_cap_and_keeps_serving(
             release_blocked_call.wait(timeout=10.0)
         return {}
 
-    monkeypatch.setattr(claude_native_bridge, "_MAX_CONCURRENT_MCP_REQUESTS", 1)
+    monkeypatch.setattr(native_mcp_server, "_MAX_CONCURRENT_MCP_REQUESTS", 1)
     monkeypatch.setattr(claude_native_bridge.sys, "stdin", _QueuedStdin())
-    monkeypatch.setattr(claude_native_bridge, "_handle_mcp_request", _handle_mcp_request)
+    monkeypatch.setattr(native_mcp_server, "_handle_mcp_request", _handle_mcp_request)
     monkeypatch.setattr(
-        claude_native_bridge,
+        native_mcp_server,
         "_write_jsonrpc",
         lambda payload, _lock, **_kwargs: responses.put(payload),
     )
     server_thread = threading.Thread(
-        target=claude_native_bridge._stdio_jsonrpc_loop,
+        target=native_mcp_server._stdio_jsonrpc_loop,
         args=(threading.Lock(), bridge_dir),
         daemon=True,
     )
@@ -9562,16 +9563,16 @@ def test_serve_mcp_rejects_when_request_thread_cannot_start(
             (json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "ping"}) + "\n").encode()
         )
 
-    monkeypatch.setattr(claude_native_bridge, "_MAX_CONCURRENT_MCP_REQUESTS", 1)
+    monkeypatch.setattr(native_mcp_server, "_MAX_CONCURRENT_MCP_REQUESTS", 1)
     monkeypatch.setattr(claude_native_bridge.sys, "stdin", _QueuedStdin())
     monkeypatch.setattr(claude_native_bridge.threading, "Thread", _FailingThread)
     monkeypatch.setattr(
-        claude_native_bridge,
+        native_mcp_server,
         "_write_jsonrpc",
         lambda payload, _lock, **_kwargs: responses.put(payload),
     )
     server_thread = real_thread(
-        target=claude_native_bridge._stdio_jsonrpc_loop,
+        target=native_mcp_server._stdio_jsonrpc_loop,
         args=(threading.Lock(), bridge_dir),
         daemon=True,
     )
@@ -18687,8 +18688,8 @@ def _relay_tools() -> list[dict[str, Any]]:
 @pytest.fixture
 def _no_ambient_bridge_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate bind/advertise decisions from ambient host environment."""
-    monkeypatch.delenv(claude_native_bridge.BRIDGE_BIND_HOST_ENV_VAR, raising=False)
-    monkeypatch.delenv(claude_native_bridge.BRIDGE_PORT_POOL_ENV_VAR, raising=False)
+    monkeypatch.delenv(native_mcp_server.BRIDGE_BIND_HOST_ENV_VAR, raising=False)
+    monkeypatch.delenv(native_mcp_server.BRIDGE_PORT_POOL_ENV_VAR, raising=False)
 
 
 @pytest.mark.usefixtures("_no_ambient_bridge_network")
@@ -18702,7 +18703,7 @@ async def test_tool_relay_defaults_to_loopback(
     prove detection alone never widens the bind without the opt-in.
     """
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._routable_local_address",
+        "omnigent.harnesses.native_mcp_server._routable_local_address",
         lambda: "203.0.113.9",
     )
     bridge_dir = prepare_bridge_dir("conv_default_loopback", workspace=tmp_path)
@@ -18743,10 +18744,10 @@ async def test_all_interfaces_opt_in_advertises_routable_host_reachable_locally(
     address itself, so loopback consumers keep working.
     """
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._routable_local_address",
+        "omnigent.harnesses.native_mcp_server._routable_local_address",
         lambda: "203.0.113.9",
     )
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_BIND_HOST_ENV_VAR, "0.0.0.0")
+    monkeypatch.setenv(native_mcp_server.BRIDGE_BIND_HOST_ENV_VAR, "0.0.0.0")
     bridge_dir = prepare_bridge_dir("conv_routable_bind", workspace=tmp_path)
     relay = start_tool_relay(
         bridge_dir=bridge_dir,
@@ -18787,10 +18788,10 @@ async def test_all_interfaces_opt_in_falls_back_to_loopback_advertise(
     no routable interface, but that is a misconfiguration, not this fix's path.
     """
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._routable_local_address",
+        "omnigent.harnesses.native_mcp_server._routable_local_address",
         lambda: None,
     )
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_BIND_HOST_ENV_VAR, "0.0.0.0")
+    monkeypatch.setenv(native_mcp_server.BRIDGE_BIND_HOST_ENV_VAR, "0.0.0.0")
     bridge_dir = prepare_bridge_dir("conv_loopback_fallback", workspace=tmp_path)
     relay = start_tool_relay(
         bridge_dir=bridge_dir,
@@ -18813,10 +18814,10 @@ async def test_tool_relay_bind_host_override_pins_advertised_host(
 ) -> None:
     """An explicit bind-host override wins over routable-address detection."""
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._routable_local_address",
+        "omnigent.harnesses.native_mcp_server._routable_local_address",
         lambda: "203.0.113.9",
     )
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_BIND_HOST_ENV_VAR, "127.0.0.1")
+    monkeypatch.setenv(native_mcp_server.BRIDGE_BIND_HOST_ENV_VAR, "127.0.0.1")
     bridge_dir = prepare_bridge_dir("conv_pinned_bind", workspace=tmp_path)
     relay = start_tool_relay(
         bridge_dir=bridge_dir,
@@ -18846,7 +18847,7 @@ async def test_relay_ports_draw_from_stable_pool_with_bind_retry(
     instead of refusing to start. The bind host is pinned to loopback so the
     test occupies and probes ports on a single interface.
     """
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_BIND_HOST_ENV_VAR, "127.0.0.1")
+    monkeypatch.setenv(native_mcp_server.BRIDGE_BIND_HOST_ENV_VAR, "127.0.0.1")
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen(1)
@@ -18854,9 +18855,7 @@ async def test_relay_ports_draw_from_stable_pool_with_bind_retry(
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             free_port = int(probe.getsockname()[1])
-        monkeypatch.setenv(
-            claude_native_bridge.BRIDGE_PORT_POOL_ENV_VAR, f"{taken_port},{free_port}"
-        )
+        monkeypatch.setenv(native_mcp_server.BRIDGE_PORT_POOL_ENV_VAR, f"{taken_port},{free_port}")
 
         first_dir = prepare_bridge_dir("conv_pool_first", workspace=tmp_path)
         first = start_tool_relay(
@@ -18896,20 +18895,14 @@ async def test_relay_ports_draw_from_stable_pool_with_bind_retry(
 
 def test_bridge_port_pool_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pool override accepts ports and inclusive ranges; junk is ignored."""
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_PORT_POOL_ENV_VAR, "28800-28802,29000")
-    assert claude_native_bridge._bridge_port_pool() == (28800, 28801, 28802, 29000)
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_PORT_POOL_ENV_VAR, "not-ports")
-    assert (
-        claude_native_bridge._bridge_port_pool() == claude_native_bridge.DEFAULT_BRIDGE_PORT_POOL
-    )
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_PORT_POOL_ENV_VAR, "70000")
-    assert (
-        claude_native_bridge._bridge_port_pool() == claude_native_bridge.DEFAULT_BRIDGE_PORT_POOL
-    )
-    monkeypatch.delenv(claude_native_bridge.BRIDGE_PORT_POOL_ENV_VAR, raising=False)
-    assert (
-        claude_native_bridge._bridge_port_pool() == claude_native_bridge.DEFAULT_BRIDGE_PORT_POOL
-    )
+    monkeypatch.setenv(native_mcp_server.BRIDGE_PORT_POOL_ENV_VAR, "28800-28802,29000")
+    assert native_mcp_server._bridge_port_pool() == (28800, 28801, 28802, 29000)
+    monkeypatch.setenv(native_mcp_server.BRIDGE_PORT_POOL_ENV_VAR, "not-ports")
+    assert native_mcp_server._bridge_port_pool() == native_mcp_server.DEFAULT_BRIDGE_PORT_POOL
+    monkeypatch.setenv(native_mcp_server.BRIDGE_PORT_POOL_ENV_VAR, "70000")
+    assert native_mcp_server._bridge_port_pool() == native_mcp_server.DEFAULT_BRIDGE_PORT_POOL
+    monkeypatch.delenv(native_mcp_server.BRIDGE_PORT_POOL_ENV_VAR, raising=False)
+    assert native_mcp_server._bridge_port_pool() == native_mcp_server.DEFAULT_BRIDGE_PORT_POOL
 
 
 @pytest.mark.usefixtures("_no_ambient_bridge_network")
@@ -18923,13 +18916,13 @@ def test_http_ingress_all_interfaces_opt_in_advertises_routable_host(
     tools-changed control calls.
     """
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._routable_local_address",
+        "omnigent.harnesses.native_mcp_server._routable_local_address",
         lambda: "203.0.113.9",
     )
-    monkeypatch.setenv(claude_native_bridge.BRIDGE_BIND_HOST_ENV_VAR, "0.0.0.0")
+    monkeypatch.setenv(native_mcp_server.BRIDGE_BIND_HOST_ENV_VAR, "0.0.0.0")
     bridge_dir = prepare_bridge_dir("conv_ingress_bind", workspace=tmp_path)
     notifications: queue.Queue[dict[str, object] | None] = queue.Queue()
-    httpd = claude_native_bridge._start_http_ingress(bridge_dir, "test-token", notifications)
+    httpd = native_mcp_server._start_http_ingress(bridge_dir, "test-token", notifications)
     try:
         info = json.loads(
             (bridge_dir / claude_native_bridge._SERVER_FILE).read_text(encoding="utf-8")
@@ -18966,7 +18959,7 @@ def test_http_ingress_defaults_to_unix_socket(
     """
     bridge_dir = prepare_bridge_dir("conv_ingress_uds", workspace=tmp_path)
     notifications: queue.Queue[dict[str, object] | None] = queue.Queue()
-    httpd = claude_native_bridge._start_http_ingress(bridge_dir, "test-token", notifications)
+    httpd = native_mcp_server._start_http_ingress(bridge_dir, "test-token", notifications)
     try:
         info = json.loads(
             (bridge_dir / claude_native_bridge._SERVER_FILE).read_text(encoding="utf-8")
@@ -19003,7 +18996,7 @@ def test_http_ingress_reaps_sockets_of_dead_owners(
     live.touch()
     bridge_dir = prepare_bridge_dir("conv_ingress_reap", workspace=tmp_path)
     notifications: queue.Queue[dict[str, object] | None] = queue.Queue()
-    httpd = claude_native_bridge._start_http_ingress(bridge_dir, "test-token", notifications)
+    httpd = native_mcp_server._start_http_ingress(bridge_dir, "test-token", notifications)
     try:
         assert not stale.exists()
         assert live.exists()
@@ -19030,7 +19023,7 @@ def test_http_ingress_refuses_symlinked_socket_root(
     bridge_dir = prepare_bridge_dir("conv_ingress_symlink", workspace=tmp_path)
     notifications: queue.Queue[dict[str, object] | None] = queue.Queue()
     with pytest.raises(RuntimeError, match="is a symlink"):
-        claude_native_bridge._start_http_ingress(bridge_dir, "test-token", notifications)
+        native_mcp_server._start_http_ingress(bridge_dir, "test-token", notifications)
 
 
 @pytest.mark.usefixtures("_no_ambient_bridge_network")
@@ -19050,7 +19043,7 @@ def test_http_ingress_advertises_absolute_socket_path(
     monkeypatch.setenv("OMNIGENT_HARNESS_TMP_PARENT", relative_root)
     bridge_dir = prepare_bridge_dir("conv_ingress_abs", workspace=tmp_path)
     notifications: queue.Queue[dict[str, object] | None] = queue.Queue()
-    httpd = claude_native_bridge._start_http_ingress(bridge_dir, "test-token", notifications)
+    httpd = native_mcp_server._start_http_ingress(bridge_dir, "test-token", notifications)
     try:
         info = json.loads(
             (bridge_dir / claude_native_bridge._SERVER_FILE).read_text(encoding="utf-8")
@@ -19087,7 +19080,7 @@ def test_http_ingress_authenticates_before_draining_a_bounded_body(tmp_path: Pat
     """
     bridge_dir = prepare_bridge_dir("conv_ingress_auth", workspace=tmp_path)
     notifications: queue.Queue[dict[str, object] | None] = queue.Queue()
-    httpd = claude_native_bridge._start_http_ingress(bridge_dir, "test-token", notifications)
+    httpd = native_mcp_server._start_http_ingress(bridge_dir, "test-token", notifications)
     try:
         socket_path = Path(
             json.loads(
@@ -19104,7 +19097,7 @@ def test_http_ingress_authenticates_before_draining_a_bounded_body(tmp_path: Pat
             _raw_unix_http_status(socket_path, unauthorized_headers_only)
             == b"HTTP/1.0 401 Unauthorized"
         )
-        oversized_body = b"x" * (claude_native_bridge._TOOLS_CHANGED_BODY_MAX_BYTES + 1)
+        oversized_body = b"x" * (native_mcp_server._TOOLS_CHANGED_BODY_MAX_BYTES + 1)
         oversized = (
             b"POST /tools-changed HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test-token\r\n"
             + f"Content-Length: {len(oversized_body)}\r\n\r\n".encode()
@@ -19353,7 +19346,7 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     )
     call = asyncio.create_task(
         asyncio.to_thread(
-            claude_native_bridge._call_relay_tool,
+            native_mcp_server._call_relay_tool,
             bridge_dir,
             "sys_scheduled_task_create",
             {},
@@ -19623,7 +19616,7 @@ async def test_relay_keeps_high_descriptor_connections_alive(
         loop=asyncio.get_running_loop(),
     )
     call = asyncio.create_task(
-        asyncio.to_thread(claude_native_bridge._call_relay_tool, bridge_dir, "sys_custom", {})
+        asyncio.to_thread(native_mcp_server._call_relay_tool, bridge_dir, "sys_custom", {})
     )
     try:
         await asyncio.wait_for(started.wait(), 2)
