@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +13,13 @@ from fastapi import FastAPI
 from omnigent.runtime import _globals, get_caps
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies import builder
 from omnigent.runtime.policies.builder import invalidate_default_policy_specs_cache
 from omnigent.server.app import create_app
-from omnigent.server.routes import session_policies
+from omnigent.server.routes import _host_launch, session_policies
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -26,7 +29,6 @@ from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
 
-# The server conftest stubs the wait; these tests are about it.
 _REAL_WAIT = session_policies._wait_out_allow_windows
 _ASK_HANDLER = "omnigent.policies.builtins.safety.ask_on_os_tools"
 _POLICY = {"name": "ask_os", "type": "python", "handler": _ASK_HANDLER}
@@ -44,6 +46,8 @@ def app(
     policy_store = SqlAlchemyPolicyStore(db_uri)
     monkeypatch.setattr(_globals, "_policy_store", policy_store)
     monkeypatch.setattr(session_policies, "_allow_windows", {})
+    # A long-running server; the restart case sets its own start.
+    monkeypatch.setattr(session_policies, "_STARTED_AT", float("-inf"))
     # Another test's default policy must not linger in this process's list.
     invalidate_default_policy_specs_cache()
     return create_app(
@@ -92,16 +96,22 @@ async def _session(client: httpx.AsyncClient, db_uri: str, *, runner: bool = Tru
     return session_id
 
 
-async def _evaluate(client: httpx.AsyncClient, session_id: str) -> dict[str, Any]:
+async def _evaluate(
+    client: httpx.AsyncClient,
+    session_id: str,
+    *,
+    phase: str = "PHASE_TOOL_CALL",
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     response = await client.post(
         f"/v1/sessions/{session_id}/policies/evaluate",
         json={
             "event": {
-                "type": "PHASE_TOOL_CALL",
-                "target": "",
+                "type": phase,
+                "target": "lookup",
                 # Not an OS tool: the ASK policy below lets it through without
                 # parking, while the answer still shows the policy was evaluated.
-                "data": {"name": "lookup", "arguments": {}},
+                "data": data or {"name": "lookup", "arguments": {}},
                 "context": {},
             }
         },
@@ -168,7 +178,127 @@ async def test_sub_agent_runner_that_does_not_confirm_holds_the_change(
     assert "allow_cache_seconds" not in await _evaluate(client, child.id)
 
 
-async def test_default_policy_change_notifies_granted_sessions_and_waits(
+def _seen_live(db_uri: str, runner_id: str = "runner_1") -> None:
+    SqlAlchemyConversationStore(db_uri).touch_runner_liveness(
+        [runner_id], int(time.time()), force=True
+    )
+
+
+async def test_default_policy_change_with_no_sessions_returns_without_waiting(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    waits: list[float],
+) -> None:
+    """Nothing can hold a window, so neither create nor update sleeps."""
+    notified = _runner_answers(monkeypatch, 204)
+
+    created = await client.post("/v1/policies", json=_POLICY)
+    assert created.status_code < 300, created.text
+    updated = await client.patch(f"/v1/policies/{created.json()['id']}", json={"name": "renamed"})
+
+    assert updated.status_code < 300, updated.text
+    assert notified == []
+    assert waits == []
+
+
+@pytest.mark.parametrize(
+    ("status", "sharded", "waited"),
+    [(204, False, 0), (503, False, 1), (None, False, 1), (204, True, 1)],
+    ids=["confirmed", "runner-failed", "runner-unreachable", "sharded"],
+)
+async def test_default_policy_change_waits_unless_every_live_runner_confirms(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    waits: list[float],
+    status: int | None,
+    sharded: bool,
+    waited: int,
+) -> None:
+    """A live runner is told even when this process granted it no window."""
+    notified = _runner_answers(monkeypatch, status)
+    session_id = await _session(client, db_uri)
+    _seen_live(db_uri)
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+
+    created = await client.post("/v1/policies", json=_POLICY)
+
+    assert created.status_code < 300, created.text
+    assert notified == [session_id]
+    assert len(waits) == waited
+
+
+async def test_session_bound_since_the_runners_last_stamp_is_told(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    waits: list[float],
+) -> None:
+    """Liveness belongs to the runner, not to the one row that carries the stamp."""
+    notified = _runner_answers(monkeypatch, 204)
+    first = await _session(client, db_uri)
+    _seen_live(db_uri)
+    second = await _session(client, db_uri)
+
+    created = await client.post("/v1/policies", json=_POLICY)
+
+    assert created.status_code < 300, created.text
+    assert sorted(notified) == sorted([first, second])
+    assert waits == []
+
+
+@pytest.mark.parametrize(("just_started", "waited"), [(False, 0), (True, 1)])
+async def test_unseen_runner_holds_the_change_only_just_after_a_restart(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    waits: list[float],
+    just_started: bool,
+    waited: int,
+) -> None:
+    """A runner not yet back may hold a window granted before the restart."""
+    _runner_answers(monkeypatch, 204)
+    await _session(client, db_uri)
+    if just_started:
+        monkeypatch.setattr(session_policies, "_STARTED_AT", time.monotonic())
+
+    created = await client.post("/v1/policies", json=_POLICY)
+
+    assert created.status_code < 300, created.text
+    assert len(waits) == waited
+
+
+@pytest.mark.parametrize("declared_on", ["root", "sub_agent"])
+async def test_a_spec_with_tool_denials_is_never_granted_a_window(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    declared_on: str,
+) -> None:
+    """A window granted on a prompt would let the denied tool run unasked."""
+    session_id = await _session(client, db_uri)
+    if declared_on == "root":
+        monkeypatch.setattr(builder, "policy_denied_tools", lambda spec: ("Bash",))
+    else:
+        child = AgentSpec(spec_version=1, name="child")
+        child.executor.config["disallowed_tools"] = ["Bash"]
+        monkeypatch.setattr(builder, "_resolve_sub_agent_spec", lambda spec, conv: child)
+
+    for phase, data in (
+        ("PHASE_REQUEST", {"text": "hi"}),
+        ("PHASE_TOOL_RESULT", {"result": "ok"}),
+    ):
+        answer = await _evaluate(client, session_id, phase=phase, data=data)
+        assert answer["result"] == "POLICY_ACTION_ALLOW"
+        assert "allow_cache_seconds" not in answer
+
+    if declared_on == "root":
+        # No window was cached, so the tool call reaches the server and is denied.
+        call = await _evaluate(client, session_id, data={"name": "Bash", "arguments": {}})
+        assert call["result"] == "POLICY_ACTION_DENY"
+
+
+async def test_default_policy_change_notifies_granted_sessions(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -183,7 +313,7 @@ async def test_default_policy_change_notifies_granted_sessions_and_waits(
 
     assert created.status_code < 300, created.text
     assert notified == [session_id]
-    assert len(waits) == 1
+    assert waits == []
     assert "allow_cache_seconds" not in await _evaluate(client, session_id)
 
 

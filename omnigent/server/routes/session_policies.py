@@ -40,6 +40,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.spec.types import FunctionPolicySpec, PolicySpec
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.policy_store import PolicyStore
 from omnigent.telemetry import emit as _tel_emit
@@ -128,6 +129,9 @@ _POLICY_CHANGE_TIMEOUT_S = 5.0
 # server-wide policy change can tell their runners.
 # custom-lint: disable-next=workspace-scoped-cache -- ids and expiries only
 _allow_windows: dict[str, float] = {}
+
+# A window granted before a restart is in no list above.
+_STARTED_AT = time.monotonic()
 
 
 def note_allow_window(session_id: str, seconds: float) -> None:
@@ -222,21 +226,50 @@ async def notify_runners_of_policy_change(
         await _wait_out_allow_windows(changed_at)
 
 
-async def notify_runners_of_default_policy_change(*, may_restrict: bool = True) -> None:
+async def notify_runners_of_default_policy_change(
+    conversation_store: ConversationStore, *, may_restrict: bool = True
+) -> None:
     """
     Close allow windows after a server-wide policy change, before returning.
 
-    Sessions this process granted a window are told at once. Another replica,
-    or this server before a restart, may have granted windows this process
-    cannot name, so a change that can restrict always waits one window out.
+    Every session that may hold a window is told: those this process granted
+    one, and those bound to a runner seen live on any replica. When the change
+    can restrict, this waits the window out if any of them does not confirm,
+    if the deployment is host-sharded (another replica's grants cannot be
+    confirmed from here), or if this server started less than a window ago and
+    sessions are bound to runners that may not have reported back yet.
 
+    :param conversation_store: Store used to list the runner-bound sessions.
     :param may_restrict: ``False`` for a removal, which no open window can violate.
     :returns: None.
     """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
     changed_at = time.monotonic()
-    live = [key for key, expiry in _allow_windows.items() if expiry > changed_at]
-    await asyncio.gather(*(_close_runner_window(session_id) for session_id in live))
-    if may_restrict:
+    window = policy_allow_cache.window_seconds(get_caps().native_hook_allow_cache_seconds)
+    just_started = changed_at < _STARTED_AT + window + 1.0
+
+    def read_bound() -> tuple[list[str], bool]:
+        live = conversation_store.list_runner_bound_session_ids(
+            live_since=int(time.time()) - RUNNER_LIVENESS_TTL_S
+        )
+        unseen = just_started and bool(
+            conversation_store.list_runner_bound_session_ids(live_since=None)
+        )
+        return live, unseen
+
+    try:
+        bound, unseen = await asyncio.to_thread(read_bound)
+    except Exception:  # Unknown sessions: tell the granted ones, then wait.
+        _logger.warning("policy change: could not list runner-bound sessions", exc_info=True)
+        bound, unseen = [], True
+    # Read after the store, so a grant made while it was listing is included.
+    granted = [key for key, expiry in _allow_windows.items() if expiry > changed_at]
+    closed = await asyncio.gather(
+        *(_close_runner_window(session_id) for session_id in dict.fromkeys(granted + bound))
+    )
+    confirmed = all(closed) and not unseen and not _deployment_is_sharded()
+    if may_restrict and not confirmed:
         await _wait_out_allow_windows(changed_at)
 
 

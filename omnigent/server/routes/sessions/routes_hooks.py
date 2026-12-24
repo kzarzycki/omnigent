@@ -44,6 +44,7 @@ from omnigent.runtime.policies.builder import (
     invalidate_default_policy_specs_cache,
     invalidate_session_policy_specs_cache,
     policy_specs_cache_age,
+    spec_denies_tools,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server._elicitation_registry import (
@@ -1059,8 +1060,13 @@ def register_hooks_routes(
             )
 
         applies = policies_apply()
-        if not applies and policy_allow_cache.window_seconds(
-            _caps.native_hook_allow_cache_seconds
+        # Tool denials only fire on tool calls, but a hook reuses one ALLOW for
+        # every event, so such a spec never gets a window.
+        reusable = not spec_denies_tools(loaded.spec, conv)
+        if (
+            not applies
+            and reusable
+            and policy_allow_cache.window_seconds(_caps.native_hook_allow_cache_seconds)
         ):
             # An answer hooks will reuse must come from the store: another
             # replica's policy change does not evict this process's lists.
@@ -1074,6 +1080,8 @@ def register_hooks_routes(
                     _no_policy_allow_body(
                         _caps, session_id, policy_store, conv.root_conversation_id
                     )
+                    if reusable
+                    else {"result": "POLICY_ACTION_ALLOW"}
                 ),
                 media_type="application/json",
             )

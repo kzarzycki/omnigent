@@ -659,13 +659,9 @@ def _first_party_origin_on_asgi(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def skip_allow_window_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Policy changes wait out native hooks' allow window; no hook holds one here."""
-
-    async def skip(changed_at: float) -> None:
-        del changed_at
-
-    monkeypatch.setattr("omnigent.server.routes.session_policies._wait_out_allow_windows", skip)
+def fresh_allow_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows one test granted must not hold a later test's policy change."""
+    monkeypatch.setattr("omnigent.server.routes.session_policies._allow_windows", {})
 
 
 @pytest.fixture()
