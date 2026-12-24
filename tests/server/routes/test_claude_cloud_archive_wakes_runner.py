@@ -16,6 +16,7 @@ from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.transports.ws_tunnel.registry import RunnerIdleShutdownError
+from omnigent.server import session_ended
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
@@ -211,8 +212,16 @@ async def test_a_started_runner_that_cannot_end_the_cloud_session_fails_the_arch
 
 
 async def test_two_calls_while_the_runner_starts_end_the_cloud_session_once(
-    client: httpx.AsyncClient, host: BridgeHost
+    client: httpx.AsyncClient, host: BridgeHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    stops: list[str] = []
+    stop = session_ended.stop_remote_session_or_raise
+
+    async def counted(conv: Conversation, **kwargs: Any) -> bool:
+        stops.append(conv.id)
+        return await stop(conv, **kwargs)
+
+    monkeypatch.setattr(session_ended, "stop_remote_session_or_raise", counted)
     session_id = await idle_session(client, host)
     release = asyncio.Event()
 
@@ -225,8 +234,7 @@ async def test_two_calls_while_the_runner_starts_end_the_cloud_session_once(
         asyncio.create_task(client.patch(f"/v1/sessions/{session_id}", json={"archived": True}))
         for _ in range(2)
     ]
-    await poll_until_async(lambda: host.ended, timeout_s=10, interval_s=0.01)
-    await asyncio.sleep(0.2)
+    await poll_until_async(lambda: host.ended and len(stops) == 2, timeout_s=10, interval_s=0.01)
     release.set()
     assert [response.status_code for response in await asyncio.gather(*calls)] == [200, 200]
     await _drain_stops()

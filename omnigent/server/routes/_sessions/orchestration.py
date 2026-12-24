@@ -1197,16 +1197,16 @@ async def _archive_stop(
     # conservative choice that never kills a live session) on a sustained
     # outage, which a later lifecycle event then reaps.
     conv: Any = None
+
+    def _read_fresh_conv() -> Any:
+        get_conv: Any = conversation_store.get_conversation
+        try:
+            return get_conv(session_id, use_cache=False)
+        except TypeError:
+            return get_conv(session_id)
+
     for _attempt in range(_ARCHIVE_STOP_LOOKUP_ATTEMPTS):
         try:
-
-            def _read_fresh_conv() -> Any:
-                get_conv: Any = conversation_store.get_conversation
-                try:
-                    return get_conv(session_id, use_cache=False)
-                except TypeError:
-                    return get_conv(session_id)
-
             conv = await asyncio.to_thread(_read_fresh_conv)
             break
         except Exception:  # noqa: BLE001
@@ -1251,7 +1251,8 @@ async def _archive_stop(
             waker=waker,
         )
         # Telling it may have started a runner, which the teardown below must stop.
-        conv = await asyncio.to_thread(_read_fresh_conv) or conv
+        with contextlib.suppress(Exception):
+            conv = await asyncio.to_thread(_read_fresh_conv) or conv
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
     try:
