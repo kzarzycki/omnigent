@@ -22,6 +22,7 @@ import httpx
 import pytest
 
 from omnigent.entities.session_resources import SessionResourceView
+from omnigent.harnesses import native_mcp_server
 from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id as bridge_mod_is_placeholder,
 )
@@ -54,6 +55,7 @@ from omnigent.runtime.prompt import ASK_USER_QUESTION_INSTRUCTION, WORKSPACE_IMA
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
+from tests._helpers.spans import child_names, install_span_exporter, spans_named
 from tests.budgets import budget
 from tests.runner.conftest import (
     _FakeProcessManager,
@@ -2364,7 +2366,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         async def start(self) -> None:
             """:returns: None."""
-            tools = claude_native_bridge._read_relay_tool_specs(bridge_dir)
+            tools = native_mcp_server._read_relay_tool_specs(bridge_dir)
             assert "sys_session_get_info" in {tool["name"] for tool in tools}
 
         async def close(self) -> None:
@@ -2957,6 +2959,39 @@ async def test_auto_create_antigravity_cold_starts_real_conversation(
     assert len(reader_calls) == 1
     assert reader_calls[0]["resume"] is False
     assert token_calls == (["resolved"] if authenticated else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("candidate_ports", "outcome"), [([52550], "ok"), ([], "placeholder")], ids=["adopted", "none"]
+)
+async def test_auto_create_antigravity_records_the_bootstrap_spans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate_ports: list[int],
+    outcome: str,
+) -> None:
+    """Home setup, CLI start and cascade adoption are separate spans."""
+    session_id = "93c6f9222c7ac0f45ba2736b57b51f88"
+    exporter = install_span_exporter(monkeypatch)
+
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id=session_id,
+        snapshot={},
+        candidate_ports=candidate_ports,
+    )
+
+    for name in ("harness.home_setup", "harness.cli_start", "harness.cascade_adopt"):
+        (span,) = spans_named(exporter, name)
+        assert (span.attributes or {})["omnigent.harness"] == "antigravity-native"
+        assert (span.attributes or {})["session.id"] == session_id
+    (adopt,) = spans_named(exporter, "harness.cascade_adopt")
+    assert (adopt.attributes or {})["omnigent.outcome"] == outcome
+    assert child_names(exporter, adopt) == ["harness.ready"]
+    (ready,) = spans_named(exporter, "harness.ready")
+    assert (ready.attributes or {})["omnigent.outcome"] == ("ok" if candidate_ports else "timeout")
 
 
 @pytest.mark.asyncio

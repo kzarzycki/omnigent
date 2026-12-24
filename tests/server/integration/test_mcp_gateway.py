@@ -80,6 +80,8 @@ def policy(monkeypatch, call_action=PolicyAction.ALLOW, result_action=PolicyActi
         )
 
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
+    # The fake evaluator stands for a policy on both phases.
+    monkeypatch.setattr(orchestration, "_tool_result_policies_apply", lambda *args: True)
     return seen
 
 

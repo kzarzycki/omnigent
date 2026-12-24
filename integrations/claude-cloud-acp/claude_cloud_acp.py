@@ -559,6 +559,11 @@ def pinned_environment(cwd: str) -> str:
     return str(remote.get("defaultEnvironmentId") or "") if isinstance(remote, dict) else ""
 
 
+def source_value(source: dict[str, str], key: str) -> str:
+    """What the start named for *key*, else its `CLAUDE_CLOUD_*` variable."""
+    return source.get(key) or os.environ.get(SOURCE_ENV[key], "").strip()
+
+
 def resolve_source(cwd: str, source: dict[str, str] | None = None) -> dict[str, str]:
     """Fill in the session's repo URL, ref and environment id; raise when no repo is known.
 
@@ -567,8 +572,8 @@ def resolve_source(cwd: str, source: dict[str, str] | None = None) -> dict[str, 
     checkout works unchanged, and one with no checkout at all names the repo instead.
     """
     got = dict(source or {})
-    for key, var in SOURCE_ENV.items():
-        if not got.get(key) and (value := os.environ.get(var, "").strip()):
+    for key in SOURCE_ENV:
+        if value := source_value(got, key):
             got[key] = value
     if not got.get("remote_url") and (origin := _git(cwd, "remote", "get-url", "origin")):
         got["remote_url"] = origin
@@ -593,13 +598,10 @@ def github_repo(remote_url: str) -> str | None:
 
 
 def control_event(request: dict) -> dict:
-    return {
-        "payload": {
-            "type": "control_request",
-            "request_id": f"{request['subtype']}-{uuid.uuid4()}",
-            "request": request,
-        }
-    }
+    request_id = f"{request['subtype']}-{uuid.uuid4()}"
+    if request["subtype"] == "set_permission_mode":
+        request_id += f"-{request['mode']}"  # the cloud's error reply does not name the mode
+    return {"payload": {"type": "control_request", "request_id": request_id, "request": request}}
 
 
 def creation_body(
@@ -1066,6 +1068,15 @@ def _merge_meta(upd: dict, extra: dict) -> None:
         upd["_meta"] = dict(extra)
 
 
+def mode_not_set(mode: str, reason: str) -> dict:
+    """The agent message line for a start whose permission mode could not be set."""
+    line = " ".join(f"[cloud] permission mode {mode} was not set: {reason}".split())
+    return {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": f"{line}\n\n"},
+    }
+
+
 def to_updates(payload: dict) -> tuple[list[dict], bool]:
     """Map one cloud-session event payload to ACP updates; True ends the turn."""
     kind = payload.get("type")
@@ -1088,6 +1099,14 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
             )
             for call_id, background in ended.items()
         ], True
+    if kind == "control_response":
+        response = payload.get("response") or {}
+        request_id = str(response.get("request_id") or "")
+        refused = response.get("subtype") == "error"
+        if refused and request_id.startswith("set_permission_mode-"):
+            reason = str(response.get("error") or "no reason given")
+            mode = request_id.rsplit("-", 1)[-1]  # an earlier bridge's id ends in its uuid
+            return [mode_not_set(mode if mode in PERMISSION_MODES else "", reason)], False
     if kind == "system" and payload.get("subtype") == "task_notification":
         call_id = payload.get("tool_use_id")
         if call_id in _open_subagents:
@@ -1486,6 +1505,8 @@ class Session:
         self.noted_model: str | None = None
         # The effort the cloud session was created with ("" = default); None if adopted.
         self.started_effort: str | None = None
+        # The mode asked for at creation that the bridge does not send; "" when none.
+        self.unsent_mode = ""
         self.mcp: dict[str, McpProxy] = {}
         self.usage = UsageTracker()
         self.events: queue.Queue[dict] = queue.Queue()
@@ -1829,7 +1850,7 @@ def run_turn(acp_id: str, text: str) -> str:
             # Never started: another start of the same prompt must not adopt it.
             forget_unstarted(s)
             fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
-            fresh.mcp, fresh.model, fresh.effort = s.mcp, s.model, s.effort
+            fresh.mcp, fresh.model, fresh.effort, fresh.source = s.mcp, s.model, s.effort, s.source
         # Omnigent drops a failed turn's output, marker included, so the error names it.
         if s.cloud_id and s.cloud_id not in str(exc):
             raise RuntimeError(
@@ -1857,6 +1878,8 @@ def announce(acp_id: str, s: Session) -> None:
             "content": {"type": "text", "text": f"{MARKER}{s.cloud_id}\n\n"},
         },
     )
+    if s.unsent_mode:
+        update(acp_id, mode_not_set(s.unsent_mode, "the bridge does not send this mode"))
 
 
 def _create(acp_id: str, s: Session, prompt: str) -> None:
@@ -1871,6 +1894,8 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     s.cloud_id = create_cloud_session(prompt, s.cwd, s.model, s.effort, **extra)
     s.started_model = s.model or ""
     s.started_effort = s.effort or ""
+    mode = source_value(s.source, "permission_mode")
+    s.unsent_mode = "" if mode in PERMISSION_MODES else mode
     s.created_here, s.first_key = True, first_prompt_key(s.cwd, prompt)
     # Recorded first: nothing after it may lose the link to a session that exists.
     remember(s.first_key, s.cloud_id)
@@ -2025,7 +2050,7 @@ def _drop_failed_start(acp_id: str, s: Session, result: dict) -> None:
     errors = result.get("errors") or [str(result.get("result") or "unknown error")]
     forget_unstarted(s)
     fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
-    fresh.mcp, fresh.model, fresh.effort = s.mcp, s.model, s.effort
+    fresh.mcp, fresh.model, fresh.effort, fresh.source = s.mcp, s.model, s.effort, s.source
     raise RuntimeError(f"cloud session setup failed: {'; '.join(errors)}")
 
 

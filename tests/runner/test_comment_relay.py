@@ -1055,7 +1055,7 @@ async def test_native_relay_advertises_and_dispatches_hindsight_mcp(tmp_path: Pa
                 relay = json.loads((bridge_dir / _TOOL_RELAY_FILE).read_text())
                 assert "hindsight__hindsight_recall" in {tool["name"] for tool in relay["tools"]}
 
-                from omnigent.harnesses.claude_native.bridge import _call_relay_tool
+                from omnigent.harnesses.native_mcp_server import _call_relay_tool
 
                 result = await asyncio.to_thread(
                     _call_relay_tool, bridge_dir, "hindsight__hindsight_recall", {"query": "topic"}

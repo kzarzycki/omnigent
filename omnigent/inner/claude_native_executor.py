@@ -66,6 +66,7 @@ from omnigent.inner.native_attachments import (
     framework_notices,
 )
 from omnigent.models.claude_model_vocabulary import claude_model_command_arg, normalized_model_id
+from omnigent.runtime import attribution_spans
 
 _logger = logging.getLogger(__name__)
 
@@ -189,8 +190,13 @@ class ClaudeNativeExecutor(Executor):
             # guidance instead of spending a model turn on it.
             return False
         try:
-            async with self._inject_lock:
-                await self._inject_prompt(text, framework_notices(content))
+            with attribution_spans.span(
+                "runner.inject", harness="claude-native", session_id=self._request_session_id
+            ):
+                waiting = attribution_spans.start_child("lock_wait", stage="executor")
+                async with self._inject_lock:
+                    waiting.end()
+                    await self._inject_prompt(text, framework_notices(content))
         except RuntimeError:
             return False
         return True
@@ -203,7 +209,9 @@ class ClaudeNativeExecutor(Executor):
         wanted_model_arg: str | None,
     ) -> None:
         """Apply a routed ``/model`` switch, then inject the message, in one lock hold."""
+        waiting = attribution_spans.start_child("lock_wait", stage="executor")
         async with self._inject_lock:
+            waiting.end()
             self._require_active_session()
             context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
             context_path.unlink(missing_ok=True)
@@ -441,12 +449,7 @@ class ClaudeNativeExecutor(Executor):
             while await asyncio.to_thread(_transcript_disk_full, self._bridge_dir):
                 yield ExecutorWait()
                 await asyncio.sleep(_HOST_DISK_POLL_S)
-        from omnigent.runtime import telemetry
-
-        # Span the tmux send-keys inject — the input half of the decoupled
-        # native path. session.id is applied generically by the span processor
-        # (the executor adapter binds session_scope for the turn), so there's
-        # no per-call-site stamping here.
+        # The span covers the input half of the decoupled native path.
         #
         # Apply a routed ``/model`` switch and inject the message as ONE
         # step under ``_inject_lock``. Intelligent routing used to switch
@@ -463,7 +466,9 @@ class ClaudeNativeExecutor(Executor):
         # custom slot; anything else is ignored and the pane keeps its model.
         wanted_model_arg = self._model_command_arg(wanted_model)
         try:
-            with telemetry.span("claude_native.inject"):
+            with attribution_spans.span(
+                "runner.inject", harness="claude-native", session_id=self._request_session_id
+            ):
                 hold_deadline: float | None = None
                 while True:
                     try:

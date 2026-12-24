@@ -884,8 +884,8 @@ class OSEnvSandboxSpec:
     # TEST-NETs, IETF benchmark range, and multicast. Also refuses
     # known cloud-internal IPs that present as public but are
     # routed only inside the tenant — currently Azure WireServer
-    # ``168.63.129.16`` (see ``_CLOUD_TRAP_NETWORKS`` in
-    # ``omnigent/inner/egress/proxy.py``). Defends against
+    # ``168.63.129.16`` (see ``CLOUD_TRAP_NETWORKS`` in
+    # ``omnigent/inner/cloud_traps.py``). Defends against
     # DNS-rebinding attacks where the agent uses a wildcard rule
     # like ``GET *.example.com/**`` and a subdomain it controls
     # resolves to ``127.0.0.1`` (reaching the parent's localhost

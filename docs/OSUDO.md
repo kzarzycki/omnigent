@@ -5,6 +5,9 @@ owner's Inbox on **Linux** and **macOS** using stock `/usr/bin/sudo` — with
 **zero 24/7 root daemon**, no Unix domain socket, and no systemd or launchd
 service.
 
+Deciding between this and typing `sudo` in a session terminal? Start with
+[Running privileged commands](PRIVILEGED_COMMANDS.md).
+
 ## Two-layer trust model
 
 1. **Layer 1 — OS-enforced allowlist (`/etc/sudoers.d/omnigent`):**
