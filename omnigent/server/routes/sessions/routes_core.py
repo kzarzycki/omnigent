@@ -84,6 +84,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runtime import (
     activity_metrics,
+    attribution_spans,
     pending_elicitations,
     session_stream,
     user_session_stream,
@@ -1776,7 +1777,14 @@ def register_core_routes(
         # Provision the caller's proactive task alongside the create; it never fails it.
         provisioning = start_proactive_provisioning(request, user_id)
         try:
-            return await _create_session(request, user_id)
+            with attribution_spans.span("api.session_create") as created:
+                result = await _create_session(request, user_id)
+                created.set(
+                    session_id=result.session_id
+                    if isinstance(result, CreatedSessionResponse)
+                    else result.id
+                )
+                return result
         finally:
             await finish_proactive_provisioning(provisioning)
 

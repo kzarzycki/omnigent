@@ -147,6 +147,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import (
     activity_metrics,
+    attribution_spans,
     disconnect_outcome,
     get_policy_store,
     inflight_text,
@@ -9256,6 +9257,7 @@ async def _run_managed_wake(
         _publish_sandbox_status(session_id, "failed", "internal error during managed host wake")
 
 
+@attribution_spans.traced("api.session_init")
 async def _ensure_runner_session_initialized(
     session_id: str,
     conv: Conversation,
@@ -9437,6 +9439,7 @@ def _native_terminal_runtime(conv: Conversation) -> tuple[str, str, str]:
     )
 
 
+@attribution_spans.traced("api.terminal_init")
 async def _ensure_native_terminal_ready(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -9981,12 +9984,15 @@ async def _forward_native_terminal_message(
 
         forward_options["headers"] = {CODEX_SHELL_AUTHORIZED_HEADER: "1"}
     try:
-        resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=event,
-            timeout=_CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
-            **forward_options,
-        )
+        with attribution_spans.child_span("tunnel.dispatch") as dispatched:
+            resp = await runner_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=event,
+                timeout=_CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
+                **forward_options,
+            )
+            if getattr(resp, "status_code", 200) >= 400:
+                dispatched.set(outcome="rejected")
         _logger.info(
             "%s terminal message runner response: session=%s status=%s body=%s",
             display_name,
@@ -11030,11 +11036,14 @@ async def _forward_event_to_runner(
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
     try:
-        _forward_resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=runner_body,
-            timeout=_RUNNER_FORWARD_TIMEOUT,
-        )
+        with attribution_spans.child_span("tunnel.dispatch") as dispatched:
+            _forward_resp = await runner_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=runner_body,
+                timeout=_RUNNER_FORWARD_TIMEOUT,
+            )
+            if getattr(_forward_resp, "status_code", 200) >= 400:
+                dispatched.set(outcome="rejected")
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
         # otherwise read as a started turn: input.consumed would tell the client
@@ -11410,21 +11419,28 @@ async def _forward_codex_side_chat_turn(
     child_thread_id = (conv.labels or {}).get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY)
     if not parent_id or not child_thread_id:
         return None
-    resp = await runner_client.post(
-        f"/v1/sessions/{url_component(parent_id)}/events",
-        json={
-            "type": "message",
-            "content": body.data.get("content"),
-            "codex_side_thread_id": child_thread_id,
-            **({"model_override": conv.model_override} if conv.model_override is not None else {}),
-            **(
-                {"reasoning_effort": conv.reasoning_effort}
-                if conv.reasoning_effort is not None
-                or conv.labels.get(EFFORT_RESET_LABEL) == "true"
-                else {}
-            ),
-        },
-    )
+    with attribution_spans.child_span("tunnel.dispatch") as dispatched:
+        resp = await runner_client.post(
+            f"/v1/sessions/{url_component(parent_id)}/events",
+            json={
+                "type": "message",
+                "content": body.data.get("content"),
+                "codex_side_thread_id": child_thread_id,
+                **(
+                    {"model_override": conv.model_override}
+                    if conv.model_override is not None
+                    else {}
+                ),
+                **(
+                    {"reasoning_effort": conv.reasoning_effort}
+                    if conv.reasoning_effort is not None
+                    or conv.labels.get(EFFORT_RESET_LABEL) == "true"
+                    else {}
+                ),
+            },
+        )
+        if getattr(resp, "status_code", 200) >= 400:
+            dispatched.set(outcome="rejected")
     if resp.status_code >= 400:
         raise _codex_side_chat_runner_error(resp)
     return _SessionEventDispatchResult(item_id=None, pending_id=None)
@@ -11578,6 +11594,7 @@ async def _dispatch_session_event_to_runner_impl(
             return side_result
     if body.type == "message" and _is_native_terminal_session(conv):
         native_harness = await asyncio.to_thread(_native_pane_harness, conv)
+        attribution_spans.annotate_root(harness=native_harness)
         # Validate before touching the runner. The ensure probe is only
         # for syntactically valid user messages; assistant/system-shaped
         # inputs should still fail locally without creating terminals.
@@ -13808,6 +13825,7 @@ async def _ensure_runner_relay_ready(*args: Any, **kwargs: Any) -> _RelayHandle 
     return await _facade._ensure_runner_relay_ready(*args, **kwargs)
 
 
+@attribution_spans.traced("api.relay_init")
 async def _ensure_runner_relay_ready_impl(
     session_id: str,
     runner_id: str | None,
@@ -14050,6 +14068,7 @@ async def _evaluate_tool_call_policy(
     }
 
 
+@attribution_spans.traced("api.input_policy")
 async def _evaluate_input_policy(
     request: Request | None,
     session_id: str,

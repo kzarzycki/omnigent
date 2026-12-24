@@ -106,6 +106,7 @@ from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
+from omnigent.runtime import attribution_spans
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -197,10 +198,12 @@ def _serialize_bridge_injection(function: _InjectionFunction) -> _InjectionFunct
 
     @functools.wraps(function)
     def wrapped(bridge_dir: Path, *args: Any, **kwargs: Any) -> Any:
+        waiting = attribution_spans.start_child("lock_wait", stage="pane")
         with (
             _cancellable_injection_lock(_bridge_injection_lock(bridge_dir)),
             _cancellable_injection_lock(_bridge_injection_file_lock(bridge_dir)),
         ):
+            waiting.end()
             try:
                 return function(bridge_dir, *args, **kwargs)
             except ClaudeComposerNotCleared:
@@ -5383,10 +5386,12 @@ def inject_user_message(
     :raises ClaudeInputBoxOccupied: If the input box stays in shell mode or the
         prompt-history search after the reclaim; nothing was typed.
     """
+    waiting = attribution_spans.start_child("lock_wait", stage="message")
     with (
         _cancellable_injection_lock(_bridge_message_lock(bridge_dir)),
         _cancellable_injection_lock(_bridge_message_file_lock(bridge_dir)),
     ):
+        waiting.end()
         submitted = _deliver_user_message(bridge_dir, content=content, timeout_s=timeout_s)
         _wait_for_prompt_recorded(submitted)
 
@@ -5466,14 +5471,16 @@ def _deliver_user_message(bridge_dir: Path, *, content: str, timeout_s: float) -
     :returns: The submitted prompt to wait on.
     """
     delivery_diagnostics.set_stage("waiting_for_tmux")
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    with attribution_spans.child_span("ready_check", stage="tmux"):
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     delivery_diagnostics.set_stage("restoring_input")
     # A surface left occupying the composer swallows everything typed
     # below — and hides the input box, wedging the readiness gate — so
     # reclaim the input box before waiting on it.
-    surface = _restore_occupied_input(
-        info["socket_path"], info["tmux_target"], bridge_dir=bridge_dir
-    )
+    with attribution_spans.child_span("overlay_guard"):
+        surface = _restore_occupied_input(
+            info["socket_path"], info["tmux_target"], bridge_dir=bridge_dir
+        )
     if surface is not None and surface != _OVERLAY_SURFACE:
         # An overlay may be launcher output the readiness gate waits through; a
         # box held in another mode never frees itself, and timing out reaps the pane.
@@ -5486,12 +5493,13 @@ def _deliver_user_message(bridge_dir: Path, *, content: str, timeout_s: float) -
     # box mounts a few seconds later. Block until the prompt renders so
     # the first message isn't typed into a still-booting TUI and dropped.
     delivery_diagnostics.set_stage("waiting_for_prompt")
-    _wait_for_claude_prompt_ready(
-        info["socket_path"],
-        info["tmux_target"],
-        timeout_s=timeout_s,
-        bridge_dir=bridge_dir,
-    )
+    with attribution_spans.child_span("ready_check", stage="prompt"):
+        _wait_for_claude_prompt_ready(
+            info["socket_path"],
+            info["tmux_target"],
+            timeout_s=timeout_s,
+            bridge_dir=bridge_dir,
+        )
     # Escape unsupported slash commands (e.g. ``/help``, ``/exit``) so the
     # Claude Code TUI treats them as user text instead of invoking a state
     # that Omnigent cannot drive. Allowed commands (``/clear``,
@@ -5737,6 +5745,7 @@ def _paste_and_submit(
     )
 
 
+@attribution_spans.traced("paste")
 def _paste_and_await_draft(
     bridge_dir: Path,
     socket_path: str,
@@ -5803,9 +5812,12 @@ def _paste_and_await_draft(
             draft_seen = True
             break
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+    if not draft_seen:
+        attribution_spans.annotate(outcome="draft_unseen")
     return draft_seen, pane, polls, empty_captures, wait_started
 
 
+@attribution_spans.traced("cli_accepted")
 def _wait_for_prompt_recorded(submitted: _SubmittedPrompt) -> None:
     """
     Hold back the next message until Claude records the submitted prompt.
@@ -5841,6 +5853,7 @@ def _wait_for_prompt_recorded(submitted: _SubmittedPrompt) -> None:
                 "claude-native: Claude did not record the submitted prompt within %.0fs",
                 _SUBMIT_RECORD_TIMEOUT_S,
             )
+            attribution_spans.annotate(outcome="timeout")
             return
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
 
@@ -5863,6 +5876,7 @@ def _recorded_prompt_text(content: str) -> str:
     return f"/{command.name} {command.arguments}" if command is not None else text
 
 
+@attribution_spans.traced("verify")
 def _verify_submit_accepted(
     socket_path: str,
     tmux_target: str,
@@ -5969,6 +5983,7 @@ def _verify_submit_accepted(
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             retries += 1
+            attribution_spans.annotate(retries=retries)
             delivery_diagnostics.record_details(retries=retries)
             last_enter = now
             retry_interval = min(retry_interval * 2, _SUBMIT_RETRY_MAX_INTERVAL_S)
@@ -5987,6 +6002,7 @@ def _verify_submit_accepted(
             f"{_SUBMIT_VERIFY_TIMEOUT_S}s because terminal capture is unavailable. "
             "Inspect the terminal before retrying; the message may already have been delivered."
         )
+    attribution_spans.annotate(outcome="not_accepted")
     return False
 
 
