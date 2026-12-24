@@ -42,6 +42,21 @@ def select(
     return out.stdout.split()
 
 
+# every change runs ALWAYS, a docs-only or frontend-only one included, in both of the gate's modes
+ROOT = HERE.parents[2]
+always = sorted(affected_tests.ALWAYS)
+assert [t for t in always if not (ROOT / t).is_file()] == []
+for only in ("docs/no-such-page.md", "web/src/no-such-file.tsx"):
+    for floor in (False, True):
+        assert affected_tests.targets([only], ROOT, floor=floor) == always, only
+listed = subprocess.run(
+    [sys.executable, str(HERE / "affected_tests.py"), "--always"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+assert sorted(listed.stdout.split()) == always
+
 assert {"yaml", "pyyaml"} <= affected_tests.import_names("pyyaml") | {"pyyaml"}
 assert "some_lib" in affected_tests.import_names("some-lib")  # not installed: its own name
 

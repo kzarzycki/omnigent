@@ -2,6 +2,7 @@
 
 Usage: python3 affected_tests.py [<base>]   (default: GATE_BASE, else merge base with origin/mine)
        python3 affected_tests.py --since <record> [<base>]
+       python3 affected_tests.py --always
 
 - `--since` builds on an earlier run's record (run-affected-tests.sh writes it: the tested tree's
   `git ls-tree -r -z`, the selected targets, pytest's lastfailed and exit code). Of today's
@@ -24,9 +25,12 @@ Usage: python3 affected_tests.py [<base>]   (default: GATE_BASE, else merge base
   the merge), pyproject.toml and uv.lock no longer select `tests`: like any other file they select
   the tests that name them, a uv.lock change adds the tests that import a package whose version
   moved, and the other changed files select as usual.
-- Markdown selects nothing. No base to diff, or a change to the shared test setup (pyproject.toml,
-  uv.lock, `tests/conftest.py`, the shared test helpers and fixtures), selects `tests`: the
-  diff cannot say what that touches.
+- Every change, one that selects nothing included, also runs ALWAYS: the native-harness speed and
+  fail-closed policy guard, which a change can break without naming any of its files. `--always`
+  prints that list alone, for the gate's `native-guard` job.
+- Markdown selects nothing more. No base to diff, or a change to the shared test setup
+  (pyproject.toml, uv.lock, `tests/conftest.py`, the shared test helpers and fixtures), selects
+  `tests`: the diff cannot say what that touches.
 
 ponytail: a name match, adapted from agent-skills' tools/affected_tests.py without its coverage
 test map (the map needs a nightly to build and restore it). Upgrade path: add the map once a
@@ -46,6 +50,15 @@ from pathlib import Path
 
 # the suites pyproject.toml's addopts ignore: they need a server, browser, or Android emulator
 NOT_RUN = {"e2e", "e2e_ui", "e2e_live", "browser_ui", "integration", "android_e2e"}
+# run for every change (affected-tests-test.py fails when one of them is gone)
+ALWAYS = (
+    "tests/harnesses/claude_native/test_serve_mcp_imports.py",
+    "tests/native/test_policy_hook_fast_path.py",
+    "tests/runtime/policies/test_compiled_policy_cache.py",
+    "tests/server/integration/test_mcp_server_side_tools.py",
+    "tests/server/integration/test_native_policy_next_call.py",
+    "tests/server/integration/test_policy_change_invalidation.py",
+)
 EVERYTHING = (
     "pyproject.toml",
     "uv.lock",
@@ -196,7 +209,7 @@ def targets(
         for p in sorted((root / "tests").rglob("test_*.py"))
         if p.relative_to(root).parts[1] not in NOT_RUN
     }
-    picked: set[str] = set()
+    picked = {t for t in ALWAYS if (root / t).is_file()}
     for f in files:
         path = Path(f)
         if path.name.startswith("test_") and path.suffix == ".py":
@@ -328,7 +341,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="The pytest targets a change touches.")
     parser.add_argument("base", nargs="?")
     parser.add_argument("--since", type=Path, help="an earlier run's record to build on")
+    parser.add_argument("--always", action="store_true", help="only what every change runs")
     args = parser.parse_args()
+    if args.always:
+        print("\n".join(ALWAYS))
+        sys.exit(0)
     base = args.base if args.base is not None else os.environ.get("GATE_BASE")
     base = base or (git("merge-base", "origin/mine", "HEAD") or "").strip() or None
     floor = os.environ.get("AFFECTED_TESTS_BUILD_INPUTS") == "floor"
