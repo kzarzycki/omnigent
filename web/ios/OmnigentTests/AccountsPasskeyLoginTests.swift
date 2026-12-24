@@ -483,7 +483,7 @@ private final class MockAccountsServer: @unchecked Sendable {
 }
 
 @MainActor
-private final class FakeHandoffSheet: WebAuthenticationSession {
+private final class FakeHandoffSheet: Omnigent.WebAuthenticationSession {
   let url: URL
   let callback: ASWebAuthenticationSession.Callback
   let completion: ASWebAuthenticationSession.CompletionHandler
