@@ -1066,7 +1066,6 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
         if refused and request_id.startswith("set_permission_mode-"):
             reason = str(response.get("error") or "no reason given")
             return [mode_not_set(request_id.partition(":")[2], reason)], False
-        return [], False
     if kind == "system" and payload.get("subtype") == "task_notification":
         call_id = payload.get("tool_use_id")
         if call_id in _open_subagents:
