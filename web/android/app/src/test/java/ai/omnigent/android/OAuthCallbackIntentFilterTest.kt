@@ -38,6 +38,10 @@ class OAuthCallbackIntentFilterTest {
             receiverText("ai.omnigent.android:/oauth/callback?code=c&state=s"),
         )
         assertEquals(
+            "Completing sign-in…",
+            receiverText("omnigent://auth/callback?code=c&state=s"),
+        )
+        assertEquals(
             "Completing Databricks sign-in…",
             receiverText("ai.omnigent.android://mobile-redirect?code=c&state=s"),
         )

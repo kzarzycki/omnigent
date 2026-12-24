@@ -338,7 +338,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Loads a server that isn't a Databricks workspace. Servers that offer this app native OIDC
-     * sign-in in their manifest are signed in before the page loads; the rest load as before.
+     * sign-in in their manifest, or accounts with passkey login, are signed in before the page
+     * loads; the rest load as before.
      */
     private fun connectServer(
         serverUrl: String,
@@ -407,7 +408,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Presents the native OIDC session's progress and outcomes in the connection overlay. */
+    /** Presents the browser sign-in's progress and outcomes in the connection overlay. */
     private inner class OidcHost : OidcSessionController.Host {
         override fun showProgress(progress: OidcSessionController.Progress) {
             connectionOverlay.visibility = View.VISIBLE
@@ -420,10 +421,14 @@ class MainActivity : AppCompatActivity() {
                     },
                 )
             connectionAction.visibility = View.GONE
+            connectionCancel.setText(R.string.oauth_cancel)
             connectionCancel.visibility = View.VISIBLE
         }
 
-        override fun showSignInRequired(message: String) {
+        override fun showSignInRequired(
+            message: String,
+            canSignInOnPage: Boolean,
+        ) {
             // The signed-out page under the prompt would keep asking to sign in.
             webView.loadUrl(BLANK_PAGE)
             connectionOverlay.visibility = View.VISIBLE
@@ -433,6 +438,9 @@ class MainActivity : AppCompatActivity() {
                 visibility = View.VISIBLE
                 setOnClickListener { oidcSession?.signIn() }
             }
+            connectionCancel.setText(
+                if (canSignInOnPage) R.string.accounts_sign_in_on_page else R.string.oauth_cancel,
+            )
             connectionCancel.visibility = View.VISIBLE
         }
 
@@ -457,12 +465,9 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        override fun launchSignIn(
-            serverUrl: String,
-            cookieName: String,
-        ): Boolean =
+        override fun launchSignIn(connection: OidcConnection): Boolean =
             OidcSignInLauncher(OidcCredentials.shared(applicationContext), callbackHandoff)
-                .start(oidcAuthLauncher, serverUrl, cookieName)
+                .start(oidcAuthLauncher, connection)
 
         override fun signedOut(message: String) = returnToSetup(message)
     }

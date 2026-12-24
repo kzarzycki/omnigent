@@ -1,6 +1,7 @@
 package ai.omnigent.android
 
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -17,7 +18,10 @@ class OidcPendingSignInStoreTest {
     @Test
     fun `an attempt survives a new store instance and is consumed once`() {
         var now = 1_000L
-        val started = store { now }.begin("https://omni.example/omnigent", "ap_session", "s", "v")
+        val started =
+            store {
+                now
+            }.begin(OidcConnection("https://omni.example/omnigent", "ap_session"), "s", "v")
         now += 9 * 60 * 1_000L
         val restored = store { now }
 
@@ -32,13 +36,13 @@ class OidcPendingSignInStoreTest {
     fun `an attempt expires after ten minutes or when the clock runs backwards`() {
         var now = 1_000L
         val pending = store { now }
-        pending.begin("https://omni.example", "ap_session", "s", "v")
+        pending.begin(OidcConnection("https://omni.example", "ap_session"), "s", "v")
 
         now += 10 * 60 * 1_000L + 1
         assertNull(pending.load())
 
         now = 1_000L
-        pending.begin("https://omni.example", "ap_session", "s", "v")
+        pending.begin(OidcConnection("https://omni.example", "ap_session"), "s", "v")
         now = 999L
         assertNull(pending.load())
     }
@@ -46,13 +50,37 @@ class OidcPendingSignInStoreTest {
     @Test
     fun `a new attempt replaces the old one and clear removes it`() {
         val pending = store { 1_000L }
-        val first = pending.begin("https://a.example", "ap_session", "s1", "v1")
-        val second = pending.begin("https://b.example", "__Host-ap_session", "s2", "v2")
+        val first = pending.begin(OidcConnection("https://a.example", "ap_session"), "s1", "v1")
+        val second =
+            pending.begin(
+                OidcConnection("https://b.example", "__Host-ap_session"),
+                "s2",
+                "v2",
+            )
 
         assertNull(pending.consume(first.id))
         assertEquals(second, pending.load())
         pending.clear()
         assertNull(pending.load())
+    }
+
+    @Test
+    fun `an accounts attempt is restored as one, and an older record as OIDC`() {
+        val records = EncryptedRecordStore(context, namespace, PlainCipher)
+        val accounts = OidcConnection("https://omni.example", "ap_session", SignInMethod.ACCOUNTS)
+        store { 1_000L }.begin(accounts, "s", "v")
+        assertEquals(accounts, store { 1_000L }.load()?.connection)
+
+        val record = JSONObject(records.read("pending")!!.toString(Charsets.UTF_8))
+        record.remove("method")
+        records.write("pending", record.toString().toByteArray())
+        assertEquals(SignInMethod.OIDC, store { 1_000L }.load()?.connection?.method)
+
+        record.put("method", "carrier-pigeon")
+        records.write("pending", record.toString().toByteArray())
+        assertThrows(CredentialStorageException.InvalidData::class.java) {
+            store { 1_000L }.load()
+        }
     }
 
     @Test
@@ -67,8 +95,7 @@ class OidcPendingSignInStoreTest {
             OidcPendingSignInStore.PendingSignIn(
                 "id",
                 1L,
-                "https://h",
-                "c",
+                OidcConnection("https://h", "c"),
                 "state",
                 "verifier",
             )

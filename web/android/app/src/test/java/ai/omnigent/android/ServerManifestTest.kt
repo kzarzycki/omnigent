@@ -52,6 +52,28 @@ class ServerManifestTest {
     }
 
     @Test
+    fun `only an accounts server with passkey login offers the accounts sign-in`() {
+        fun cookie(
+            passkeyLogin: String,
+            mode: String = "accounts",
+            name: String = "ap_session",
+        ) = parse(
+            """{"manifest_version": 1, "auth": {"mode": "$mode", "session_cookie": "$name"}$passkeyLogin}""",
+        ).accountsSignInCookie()
+
+        assertEquals("ap_session", cookie(""", "passkey_login": true"""))
+        assertNull(cookie(""", "passkey_login": false"""))
+        assertNull(cookie(""", "passkey_login": "true""""))
+        assertNull(cookie(""", "passkey_login": 1"""))
+        assertNull(cookie(""))
+        assertNull(cookie(""", "passkey_login": true""", mode = "oidc"))
+        assertNull(cookie(""", "passkey_login": true""", name = "sid"))
+        assertNull(
+            parse("""{"manifest_version": 1, "passkey_login": true}""").accountsSignInCookie(),
+        )
+    }
+
+    @Test
     fun `unknown modes and cookie names are not trusted`() {
         assertNull(parse("""{"manifest_version": 1, "auth": {"mode": "magic"}}""").auth)
         assertNull(parse("""{"manifest_version": 1, "auth": "oidc"}""").auth)

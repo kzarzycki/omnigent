@@ -9,11 +9,12 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
-/** A web view connection whose OIDC session the shell owns: the server and its session cookie. */
+/** A web view connection whose sign-in the shell owns: the server and its session cookie. */
 internal data class OidcConnection(
     /** The clean server URL (origin plus mount), never a page under it. */
     val serverUrl: String,
     val cookieName: String,
+    val method: SignInMethod = SignInMethod.OIDC,
 ) {
     val origin: String get() = originOf(serverUrl) ?: serverUrl
     val host: String get() = origin.substringAfter("://")
@@ -60,6 +61,16 @@ internal object OidcWebSession {
         val path = runCatching { URI(url).rawPath.orEmpty() }.getOrNull() ?: return false
         val mount = mountPath(serverUrl)
         return mount.isEmpty() || path == mount || path.startsWith("$mount/")
+    }
+
+    /** Whether [url] is the login page an accounts server's app opens when it isn't signed in. */
+    fun isAccountsLoginPage(
+        url: String?,
+        serverUrl: String,
+    ): Boolean {
+        if (url == null || originOf(url) != originOf(serverUrl)) return false
+        val path = runCatching { URI(url).rawPath.orEmpty() }.getOrNull() ?: return false
+        return path.trimEnd('/') == "${mountPath(serverUrl)}/login"
     }
 
     /**
