@@ -91,6 +91,17 @@ enum OidcSignInError: Error, Equatable, LocalizedError {
   }
 }
 
+extension OidcSignInError {
+  /// Why the system sign-in sheet ended without a callback.
+  init(_ error: WebAuthenticationBrowserError, host: String) {
+    switch error {
+    case .inProgress: self = .signInInProgress
+    case .unavailable, .failed: self = .browserUnavailable(host: host)
+    case .missingCallback: self = .invalidCallback(host: host)
+    }
+  }
+}
+
 /// Native OIDC sign-in through the system sign-in sheet (PKCE against the server's
 /// `/auth/login` native parameters), plus the per-origin refresh grant that renews sessions.
 ///
@@ -166,11 +177,7 @@ final class OidcCredentials {
       callback = try await browser.callbackURL(
         for: loginURL, callback: .customScheme(Self.callbackScheme), anchor: anchor)
     } catch let error as WebAuthenticationBrowserError {
-      switch error {
-      case .inProgress: throw OidcSignInError.signInInProgress
-      case .unavailable, .failed: throw OidcSignInError.browserUnavailable(host: server.host)
-      case .missingCallback: throw OidcSignInError.invalidCallback(host: server.host)
-      }
+      throw OidcSignInError(error, host: server.host)
     }
     try Task.checkCancellation()
     let code = try Self.authorizationCode(from: callback, state: state, host: server.host)
@@ -292,7 +299,7 @@ final class OidcCredentials {
     request.httpShouldHandleCookies = false
     request.setValue("\(cookieName)=\(token)", forHTTPHeaderField: "Cookie")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
-    let (_, response) = try await send(request, host: server.host)
+    let (_, response) = try await Self.send(request, over: session, host: server.host)
     switch response.statusCode {
     case 200: return true
     case 401, 403, 300..<400: return false
@@ -346,10 +353,14 @@ final class OidcCredentials {
     request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.httpBody = OAuthSupport.formBody(fields)
-    return try await send(request, host: host)
+    return try await Self.send(request, over: session, host: host)
   }
 
-  private func send(_ request: URLRequest, host: String) async throws -> (Data, HTTPURLResponse) {
+  /// Sends `request` without following redirects; an unreachable server throws
+  /// ``OidcSignInError/network(host:)``.
+  static func send(
+    _ request: URLRequest, over session: URLSession, host: String
+  ) async throws -> (Data, HTTPURLResponse) {
     try Task.checkCancellation()
     let data: Data
     let response: URLResponse
@@ -413,11 +424,11 @@ final class OidcCredentials {
     return items
   }
 
-  private static func jsonObject(_ data: Data) -> [String: Any]? {
+  static func jsonObject(_ data: Data) -> [String: Any]? {
     (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
   }
 
-  private static func sessionToken(from body: [String: Any]?, key: String, requestedAt: Date)
+  static func sessionToken(from body: [String: Any]?, key: String, requestedAt: Date)
     -> OidcSessionToken?
   {
     guard let token = body?[key] as? String, OidcSessionToken.isCookieSafe(token) else {
