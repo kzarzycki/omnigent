@@ -189,3 +189,20 @@ def test_refusal_of_a_request_that_names_no_mode_still_shows(said, monkeypatch):
     start(monkeypatch, None, lambda _ids: [reply(old_id), RESULT])
     bridge.run_turn("acp-a", "go")
     assert said == [MARKED, f"[cloud] permission mode was not set: {REFUSAL}\n\n"]
+
+
+@pytest.mark.parametrize("failed", ["stalled", "setup"])
+def test_a_start_after_one_that_never_ran_still_names_the_mode(said, monkeypatch, failed):
+    """The replacement session keeps what the start asked for."""
+    broken = {"type": "result", "is_error": True, "errors": ["setup script failed"]}
+    first = [] if failed == "stalled" else [broken]
+    session = start(monkeypatch, "plan", lambda _ids: first)
+    with pytest.raises(RuntimeError):
+        bridge.run_turn("acp-a", "go")
+    fresh = bridge.SESSIONS["acp-a"]
+    assert fresh is not session
+    said.clear()
+    fresh.reader = threading.current_thread()
+    queue_events(fresh, RESULT, first=4)
+    bridge.run_turn("acp-a", "go")
+    assert said == [MARKED, PLAN]

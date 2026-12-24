@@ -1810,7 +1810,7 @@ def run_turn(acp_id: str, text: str) -> str:
             # Never started: another start of the same prompt must not adopt it.
             forget_unstarted(s)
             fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
-            fresh.mcp, fresh.model, fresh.effort = s.mcp, s.model, s.effort
+            fresh.mcp, fresh.model, fresh.effort, fresh.source = s.mcp, s.model, s.effort, s.source
         # Omnigent drops a failed turn's output, marker included, so the error names it.
         if s.cloud_id and s.cloud_id not in str(exc):
             raise RuntimeError(
@@ -2010,7 +2010,7 @@ def _drop_failed_start(acp_id: str, s: Session, result: dict) -> None:
     errors = result.get("errors") or [str(result.get("result") or "unknown error")]
     forget_unstarted(s)
     fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
-    fresh.mcp, fresh.model, fresh.effort = s.mcp, s.model, s.effort
+    fresh.mcp, fresh.model, fresh.effort, fresh.source = s.mcp, s.model, s.effort, s.source
     raise RuntimeError(f"cloud session setup failed: {'; '.join(errors)}")
 
 
