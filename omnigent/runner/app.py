@@ -2309,8 +2309,10 @@ def create_runner_app(
             served.add(primary)
         if process_manager is None or not served:
             return False
+        # A sub-agent riding another's runner has no host to be woken on by itself.
         return all(
             process_manager.worker_released(session_id)
+            and (session_id == primary or not _is_sub_agent_session(session_id))
             and (session_id not in _session_inboxes or _session_inboxes[session_id].empty())
             for session_id in served
         )

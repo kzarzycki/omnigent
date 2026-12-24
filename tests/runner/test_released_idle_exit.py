@@ -22,6 +22,7 @@ from omnigent.runner.app import (
     register_timer,
     unregister_timer,
 )
+from omnigent.runner.subagent_work import register_child_session, unregister_child_session
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, _SubprocessEntry
 from tests._helpers.polling import poll_until_async
 from tests.runner.helpers import NullServerClient
@@ -133,7 +134,7 @@ async def test_a_session_that_never_had_a_worker_keeps_the_runner(runner: _Runne
     await runner.stays()
 
 
-async def test_a_second_unreleased_session_keeps_the_runner(runner: _Runner) -> None:
+async def _serve_another(runner: _Runner) -> str:
     other = uuid.uuid4().hex
     transport = httpx.ASGITransport(app=runner.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
@@ -142,12 +143,35 @@ async def test_a_second_unreleased_session_keeps_the_runner(runner: _Runner) -> 
         )
         response.raise_for_status()
     assert other in runner.app.state.served_session_ids()
+    return other
+
+
+async def test_a_second_unreleased_session_keeps_the_runner(runner: _Runner) -> None:
+    other = await _serve_another(runner)
     runner.workers.worker(runner.session_id, left=True)
     runner.start()
     await runner.stays()
 
     runner.workers.worker(other, left=True)
     await runner.exits()
+
+
+async def test_a_sub_agent_riding_this_runner_keeps_it(runner: _Runner) -> None:
+    other = await _serve_another(runner)
+    register_child_session(
+        other,
+        parent_session_id=runner.session_id,
+        title="researcher:auth",
+        tool="researcher",
+        session_name="auth",
+    )
+    try:
+        runner.workers.worker(runner.session_id, left=True)
+        runner.workers.worker(other, left=True)
+        runner.start()
+        await runner.stays()
+    finally:
+        unregister_child_session(other)
 
 
 @pytest.mark.parametrize("hold", ["turn", "timer", "approval"])
