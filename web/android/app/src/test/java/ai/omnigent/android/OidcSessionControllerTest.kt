@@ -297,7 +297,7 @@ class OidcSessionControllerTest {
     fun `a sign-in the callback receiver finished is installed`() {
         server.exchange = 200 to """{"token":"handed-off"}"""
         server.accepted += "handed-off"
-        val authorization = credentials.beginSignIn(SERVER, "ap_session")
+        val authorization = credentials.beginSignIn(OidcConnection(SERVER, "ap_session"))
         val state = queryItems(authorization).toMap()["native_state"]
         credentials.completeHandedOffSignIn(
             URI("ai.omnigent.android:/oauth/callback?state=$state&code=c"),
@@ -546,7 +546,10 @@ class OidcSessionControllerTest {
         server.accepted += "still-good"
         store.grants[ORIGIN] = OidcRefreshGrant("grant-1", null)
         // An older browser sign-in is still pending when the app reconnects with its cookie.
-        val state = queryItems(threaded.beginSignIn(SERVER, "ap_session")).toMap()["native_state"]
+        val state =
+            queryItems(
+                threaded.beginSignIn(OidcConnection(SERVER, "ap_session")),
+            ).toMap()["native_state"]
         view.connect(SERVER, interactive = false)
         timers.fire()
 
@@ -573,7 +576,7 @@ class OidcSessionControllerTest {
         connectWithCookie()
         server.exchange = 200 to """{"token":"late"}"""
         server.accepted += "late"
-        val authorization = credentials.beginSignIn(SERVER, "ap_session")
+        val authorization = credentials.beginSignIn(OidcConnection(SERVER, "ap_session"))
         val state = queryItems(authorization).toMap()["native_state"]
         credentials.completeHandedOffSignIn(
             URI("ai.omnigent.android:/oauth/callback?state=$state&code=c"),
@@ -637,6 +640,232 @@ class OidcSessionControllerTest {
         assertEquals("ask:Sign in to omni.example to continue.", host.events.last())
     }
 
+    @Test
+    fun `an accounts server's explicit connect signs in in the browser and installs the session`() {
+        manifest = accountsManifest()
+        server.exchange = 200 to """{"token":"handed","expires_in":28800}"""
+        server.accepted += "handed"
+
+        controller.connect(SERVER, interactive = true)
+        assertEquals(
+            listOf(OidcConnection(SERVER, "ap_session", SignInMethod.ACCOUNTS)),
+            host.connections,
+        )
+        controller.onBrowserCallback(host.callback("code=c"))
+
+        assertEquals(
+            listOf(
+                "progress:CONNECTING",
+                "progress:SIGNING_IN",
+                "progress:COMPLETING",
+                "load:$SERVER",
+            ),
+            host.events,
+        )
+        assertEquals("handed", jar.values["ap_session"])
+        assertTrue(
+            jar.writes
+                .single()
+                .second
+                .contains("; HttpOnly; SameSite=Lax; Secure; Expires="),
+        )
+        assertEquals(
+            listOf("POST /omnigent/auth/mobile-handoff/exchange", "GET /omnigent/v1/me"),
+            server.requests,
+        )
+        // Nothing can renew it, so no timer runs and the shell offers no sign-out of its own.
+        assertTrue(timers.delays.isEmpty())
+        controller.onForeground()
+        assertTrue(timers.delays.isEmpty())
+        assertFalse(controller.canSignOut)
+        assertFalse(controller.signOut())
+    }
+
+    @Test
+    fun `an accounts server without passkey login loads its own login page as before`() {
+        manifest = accountsManifest(passkeyLogin = false)
+
+        controller.connect(SERVER, interactive = true)
+
+        assertEquals(listOf("progress:CONNECTING", "legacy:$SERVER"), host.events)
+        assertTrue(server.requests.isEmpty())
+        assertFalse(controller.handlesNavigation("$SERVER/login"))
+    }
+
+    @Test
+    fun `a signed-in accounts user connects without the browser`() {
+        connectToAccounts()
+
+        assertTrue(host.launches.isEmpty())
+        assertEquals(listOf("GET /omnigent/v1/me"), server.requests)
+    }
+
+    @Test
+    fun `an accounts relaunch asks first, and a password stays possible in the app`() {
+        manifest = accountsManifest()
+        jar.values["ap_session"] = "expired"
+
+        controller.connect(SERVER, interactive = false)
+        assertEquals("ask-or-page:Sign in to omni.example to continue.", host.events.last())
+        assertTrue(host.launches.isEmpty())
+
+        controller.cancel()
+        assertEquals("legacy:$SERVER", host.events.last())
+        // The server's own login page is now in charge.
+        assertFalse(controller.handlesNavigation("$SERVER/login"))
+        assertFalse(host.events.any { it.startsWith("setup:") })
+    }
+
+    @Test
+    fun `leaving the accounts browser tab asks again and spends the sign-in`() {
+        manifest = accountsManifest()
+        listOf<(OidcSessionController) -> Unit>({ it.onBrowserClosed() }, { it.cancel() })
+            .forEach { leave ->
+                controller.connect(SERVER, interactive = true)
+                val abandoned = host.callback("code=c")
+
+                leave(controller)
+
+                assertEquals("ask-or-page:Sign in to omni.example to continue.", host.events.last())
+                assertThrows { credentials.completeSignIn(abandoned) }
+            }
+        controller.signIn()
+        assertEquals(3, host.launches.size)
+    }
+
+    @Test
+    fun `cancelling an accounts sign-in being completed drops its session and allows another`() {
+        manifest = accountsManifest()
+        server.accepted += setOf("late", "again")
+        server.exchange = 200 to """{"token":"late"}"""
+        controller.connect(SERVER, interactive = true)
+        server.onRequest = { request ->
+            if (request.uri.path.endsWith("/exchange")) controller.cancel()
+        }
+        controller.onBrowserCallback(host.callback("code=c"))
+        server.onRequest = {}
+
+        assertEquals("ask-or-page:Sign in to omni.example to continue.", host.events.last())
+        assertNull(jar.values["ap_session"])
+
+        server.exchange = 200 to """{"token":"again"}"""
+        controller.signIn()
+        controller.onBrowserCallback(host.callback("code=c"))
+        assertEquals("again", jar.values["ap_session"])
+        assertTrue(controller.handlesNavigation("$SERVER/login"))
+        assertEquals("ask-or-page:Sign in to omni.example to continue.", host.events.last())
+    }
+
+    @Test
+    fun `a failed accounts sign-in asks again with the reason and installs nothing`() {
+        manifest = accountsManifest()
+        val refused = "omni.example didn't accept the sign-in. Try again."
+        val invalid = "Sign-in to omni.example didn't complete. Try again."
+        val unreachable = "Couldn't reach omni.example. Check your connection and try again."
+        val rejected = "omni.example didn't accept the session. Sign in again to continue."
+
+        fun attempt(finish: () -> Unit): String {
+            controller.connect(SERVER, interactive = true)
+            finish()
+            server.unreachable = false
+            return host.events.last()
+        }
+
+        server.exchange = 401 to """{"error":"sign-in expired"}"""
+        assertEquals(
+            "ask-or-page:$refused",
+            attempt { controller.onBrowserCallback(host.callback("code=c")) },
+        )
+        // No code, and another sign-in's state.
+        assertEquals(
+            "ask-or-page:$invalid",
+            attempt { controller.onBrowserCallback(host.callback("x=1")) },
+        )
+        assertEquals(
+            "ask-or-page:$invalid",
+            attempt {
+                controller.onBrowserCallback(URI("omnigent://auth/callback?state=other&code=c"))
+            },
+        )
+        assertEquals("ask-or-page:$invalid", attempt { controller.onBrowserFailed() })
+        assertEquals(
+            "ask-or-page:$unreachable",
+            attempt {
+                server.unreachable = true
+                controller.onBrowserCallback(host.callback("code=c"))
+            },
+        )
+        // The receiver of a Custom Tab reports its own failure.
+        assertEquals(
+            "ask-or-page:$refused",
+            attempt { controller.onCallbackHandedOff(refused) },
+        )
+        server.exchange = 200 to """{"token":"not-accepted"}"""
+        assertEquals(
+            "ask-or-page:$rejected",
+            attempt { controller.onBrowserCallback(host.callback("code=c")) },
+        )
+        assertTrue(jar.values.isEmpty())
+        assertFalse(host.events.any { it.startsWith("load:") || it.startsWith("setup:") })
+    }
+
+    @Test
+    fun `an accounts server without a usable browser signs in on its own page`() {
+        manifest = accountsManifest()
+        host.launchSucceeds = false
+        controller.connect(SERVER, interactive = true)
+        assertEquals("legacy:$SERVER", host.events.last())
+
+        host.launchError = OidcSignInException.StorageUnavailable()
+        controller.connect(SERVER, interactive = true)
+        assertEquals("legacy:$SERVER", host.events.last())
+    }
+
+    @Test
+    fun `an accounts page that asks to sign in returns to where it was`() {
+        connectToAccounts()
+        controller.onPageVisited("$SERVER/c/42")
+        controller.onPageVisited("$SERVER/login?return_to=%2Fc%2F42")
+        jar.values.clear()
+
+        assertFalse(controller.handlesNavigation("$SERVER/register?invite=i"))
+        assertFalse(controller.handlesNavigation("$SERVER/auth/login"))
+        assertTrue(controller.handlesNavigation("$SERVER/login?return_to=%2Fc%2F42"))
+        assertEquals("ask-or-page:Sign in to omni.example to continue.", host.events.last())
+        assertTrue(host.launches.isEmpty())
+
+        server.exchange = 200 to """{"token":"again"}"""
+        server.accepted += "again"
+        controller.signIn()
+        controller.onBrowserCallback(host.callback("code=c"))
+        assertEquals("load:$SERVER/c/42", host.events.last())
+        assertEquals("again", jar.values["ap_session"])
+    }
+
+    @Test
+    fun `an accounts sign-in finished after Android restarted the app is installed`() {
+        manifest = accountsManifest()
+        server.exchange = 200 to """{"token":"handed-off"}"""
+        server.accepted += "handed-off"
+        host.launchSignIn(OidcConnection(SERVER, "ap_session", SignInMethod.ACCOUNTS))
+        // The relaunch asks while the browser still has the sign-in open.
+        controller.connect(SERVER, interactive = false)
+
+        credentials.completeHandedOffSignIn(host.callback("code=c"))
+        controller.onCallbackHandedOff(null)
+
+        assertEquals("load:$SERVER", host.events.last())
+        assertEquals("handed-off", jar.values["ap_session"])
+    }
+
+    private fun connectToAccounts() {
+        manifest = accountsManifest()
+        jar.values["ap_session"] = "still-good"
+        server.accepted += "still-good"
+        controller.connect(SERVER, interactive = false)
+        assertEquals("load:$SERVER", host.events.last())
+    }
+
     private fun connectWithCookie() {
         jar.values["ap_session"] = "still-good"
         server.accepted += "still-good"
@@ -673,7 +902,8 @@ class OidcSessionControllerTest {
                         refresh
                     }
 
-                    path.endsWith("/auth/native-token") -> {
+                    path.endsWith("/auth/native-token") ||
+                        path.endsWith("/auth/mobile-handoff/exchange") -> {
                         exchange
                     }
 
@@ -756,16 +986,23 @@ class OidcSessionControllerTest {
         lateinit var credentials: OidcCredentials
         val events = mutableListOf<String>()
         val launches = mutableListOf<Pair<String, String>>()
-        private var state: String? = null
+        val connections = mutableListOf<OidcConnection>()
+        var launchSucceeds = true
+        var launchError: OidcSignInException? = null
+        private var redirect: String? = null
 
-        fun callback(query: String) = URI("ai.omnigent.android:/oauth/callback?state=$state&$query")
+        /** The latest sign-in's redirect with its `state`, as the browser would return it. */
+        fun callback(query: String) = URI("$redirect&$query")
 
         override fun showProgress(progress: OidcSessionController.Progress) {
             events += "progress:$progress"
         }
 
-        override fun showSignInRequired(message: String) {
-            events += "ask:$message"
+        override fun showSignInRequired(
+            message: String,
+            canSignInOnPage: Boolean,
+        ) {
+            events += (if (canSignInOnPage) "ask-or-page:" else "ask:") + message
         }
 
         override fun loadWithoutNativeSignIn(url: String) {
@@ -788,14 +1025,14 @@ class OidcSessionControllerTest {
             events += "signedOut:$message"
         }
 
-        override fun launchSignIn(
-            serverUrl: String,
-            cookieName: String,
-        ): Boolean {
-            launches += cookieName to serverUrl
-            state =
-                queryItems(credentials.beginSignIn(serverUrl, cookieName)).toMap()["native_state"]
-            return true
+        override fun launchSignIn(connection: OidcConnection): Boolean {
+            launchError?.let { throw it }
+            launches += connection.cookieName to connection.serverUrl
+            connections += connection
+            val opened = queryItems(credentials.beginSignIn(connection)).toMap()
+            redirect = opened["redirect_uri"]
+                ?: "${opened["native_redirect_uri"]}?state=${opened["native_state"]}"
+            return launchSucceeds
         }
     }
 
@@ -843,6 +1080,13 @@ class OidcSessionControllerTest {
     private companion object {
         const val ORIGIN = "https://omni.example"
         const val SERVER = "https://omni.example/omnigent"
+
+        fun accountsManifest(passkeyLogin: Boolean = true) =
+            ServerManifest(
+                1.0,
+                ServerManifest.Auth(ServerManifest.Mode.ACCOUNTS, "ap_session", emptyList()),
+                passkeyLogin,
+            )
 
         fun nativeManifest(cookie: String) =
             ServerManifest(

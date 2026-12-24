@@ -39,6 +39,7 @@
     <string name="oauth_sign_out_incomplete">Sign-out could not finish. Reconnect to retry cleanup before signing in.</string>
     <string name="oidc_connecting">Connecting…</string>
     <string name="oidc_signing_in">Signing in…</string>
+    <string name="accounts_sign_in_on_page">Use a password in the app</string>
     <string name="menu_reload">Reload</string>
     <string name="menu_connect_new">Connect to New Server</string>
     <string name="menu_sign_out_workspace">Sign Out of Workspace</string>

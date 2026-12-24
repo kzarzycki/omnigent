@@ -1,35 +1,51 @@
-"""Affected-only real Android WebView emulator E2E for Live Voice.
+"""Affected-only real Android emulator E2E: Live Voice, and the accounts sign-in handoff.
 
-Builds (using the warm Gradle cache) and installs the debug APK onto an already
-running phone Android emulator, serves the built Omnigent web SPA over a local
-HTTP server + `adb reverse` with only `/v1/sessions/{id}/voice` backed by a
-real loopback WebRTC peer, attaches to the real Android WebView via Chrome
-DevTools Protocol (`adb forward` + Playwright `connect_over_cdp`), taps Talk,
-and verifies real Android WebView `getUserMedia({ audio: true })` and WebRTC
-media streaming reach `live` -> `muted` -> `live` -> ended without
-`NotReadableError: Could not start audio source`.
+The runner script selects this file, so both tests live here. Both build the
+real debug APK (using the warm Gradle cache), install it on an already running phone emulator and
+read its WebView through Chrome DevTools.
+
+Live Voice: serves the built Omnigent web SPA over a local HTTP server + `adb reverse` with only
+`/v1/sessions/{id}/voice` backed by a real loopback WebRTC peer, attaches to the real Android
+WebView (`adb forward` + Playwright `connect_over_cdp`), taps Talk, and verifies real Android
+WebView `getUserMedia({ audio: true })` and WebRTC media streaming reach `live` -> `muted` ->
+`live` -> ended without `NotReadableError: Could not start audio source`.
+
+Sign-in handoff: starts a real accounts-mode server with passkey login on, taps **Sign In** in the
+app, signs in on the login page the app opened in the browser, and verifies the one-time code comes
+back through `omnigent://auth/callback` and leaves the WebView signed in.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import mimetypes
 import os
 import queue
+import re
 import shutil
 import socket
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 import xml.sax.saxutils as xml_escape
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
+import pytest
 from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
+
+from tests.e2e_ui.auth._accounts_server import (
+    ADMIN_PASSWORD,
+    ADMIN_USERNAME,
+    spawn_accounts_server,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ANDROID_DIR = REPO_ROOT / "web" / "android"
@@ -634,6 +650,161 @@ def _wait_for_cdp_page(cdp_browser: Browser, url_prefix: str, timeout: float = 2
         else:
             time.sleep(0.2)
     raise TimeoutError(f"Timed out waiting for Android WebView page at {url_prefix}")
+
+
+def _tap_text(adb_bin: str, serial: str, text: str, timeout: float = 30.0) -> None:
+    """Tap the native view showing *text* (any case: buttons may render it in capitals)."""
+    deadline = time.monotonic() + timeout
+    seen: list[str] = []
+    while time.monotonic() < deadline:
+        dump = _adb(
+            adb_bin, serial, "exec-out", "uiautomator", "dump", "/dev/tty", check=False
+        ).stdout
+        xml = dump[dump.find("<?xml") : dump.rfind(">") + 1]
+        nodes = list(ET.fromstring(xml).iter("node")) if xml else []
+        seen = [node.get("text", "") for node in nodes if node.get("text")]
+        for node in nodes:
+            if node.get("text", "").lower() != text.lower():
+                continue
+            left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds", "")))
+            x, y = (left + right) // 2, (top + bottom) // 2
+            _adb(adb_bin, serial, "shell", "input", "tap", str(x), str(y))
+            return
+        time.sleep(0.5)
+    raise TimeoutError(f"No view showing {text!r}; the screen shows {seen}")
+
+
+def _wait_for_chrome_devtools(adb_bin: str, serial: str, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sockets = _adb(adb_bin, serial, "shell", "cat", "/proc/net/unix", check=False).stdout
+        if "@chrome_devtools_remote" in sockets:
+            return
+        time.sleep(0.3)
+    raise TimeoutError("Chrome never opened on the emulator (no DevTools socket)")
+
+
+def _sign_in_in_the_browser(cdp_port: int, server_url: str) -> dict[str, list[str]]:
+    """Sign in on the login page the app opened; returns that page's query."""
+    login_url = f"{server_url}/login?mobile_handoff=1"
+    _wait_for_cdp_target(cdp_port, login_url, timeout=30.0)
+    with sync_playwright() as pw:
+        chrome = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+        try:
+            tab = _wait_for_cdp_page(chrome, login_url)
+            query = parse_qs(urlparse(tab.url).query)
+            tab.locator("#login-username").fill(ADMIN_USERNAME)
+            tab.locator("#login-password").fill(ADMIN_PASSWORD)
+            tab.get_by_role("button", name="Sign in", exact=True).click(no_wait_after=True)
+            # Auth Tab closes on the app link by itself. A browser that blocks the link leaves this
+            # button, which the user taps.
+            open_app = tab.get_by_role("link", name="Open the app")
+            with contextlib.suppress(PlaywrightError):
+                open_app.click(timeout=5_000, no_wait_after=True)
+            return query
+        finally:
+            chrome.close()
+
+
+def _webview_identity(adb_bin: str, serial: str, server_url: str) -> tuple[str, dict[str, Any]]:
+    """Wait for the app's page; returns who its WebView is signed in as, and the session cookie."""
+    cdp_port = _free_port()
+    socket_name = _wait_for_webview_devtools_socket(adb_bin, serial)
+    _adb(adb_bin, serial, "forward", f"tcp:{cdp_port}", f"localabstract:{socket_name}")
+    try:
+        _wait_for_cdp_target(cdp_port, server_url, timeout=30.0)
+        with sync_playwright() as pw:
+            webview = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            try:
+                page = _wait_for_cdp_page(webview, server_url)
+                expect(page.locator(".app-shell")).to_be_visible(timeout=20_000)
+                assert urlparse(page.url).path != "/login"
+                user_id = page.evaluate(
+                    """async () => {
+                        const r = await fetch("/auth/me", { cache: "no-store" });
+                        return r.ok ? (await r.json()).id : null;
+                    }"""
+                )
+                [cookie] = [c for c in page.context.cookies() if c["name"] == "ap_session"]
+                return user_id, dict(cookie)
+            finally:
+                webview.close()
+    finally:
+        _adb(adb_bin, serial, "forward", "--remove", f"tcp:{cdp_port}", check=False)
+
+
+def test_android_accounts_sign_in_handoff_on_real_emulator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real APK signs its WebView in through a browser tab, a one-time code and PKCE.
+
+    The tab signs in with a password: the code, its redirect and the exchange are the same for a
+    passkey, whose ceremony ``tests/e2e_ui/auth/test_passkey_login_e2e.py`` runs in Chromium.
+    """
+    sdk = _find_android_sdk()
+    adb_bin = _find_adb(sdk)
+    serial = _pick_phone_emulator(adb_bin)
+    _ensure_web_ui_built()
+    _build_debug_apk(sdk)
+    # Passkey login comes with the approval broker; the manifest then offers the handoff.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "approval_broker")
+
+    # No turn runs, so no model is needed: the address answers nothing.
+    servers = spawn_accounts_server("http://127.0.0.1:9", tmp_path, browser_host="localhost")
+    server = next(servers)
+    port = str(urlparse(server.public_url).port)
+    chrome_port = _free_port()
+    try:
+        _adb(adb_bin, serial, "install", "-r", str(DEBUG_APK))
+        notifications = "android.permission.POST_NOTIFICATIONS"
+        _adb(adb_bin, serial, "shell", "pm", "grant", APP_PACKAGE, notifications, check=False)
+        # Chrome's first-run screens would cover the login page.
+        flags = "chrome --disable-fre --no-first-run --no-default-browser-check"
+        command_line = f"echo '{flags}' > /data/local/tmp/chrome-command-line"
+        _adb(adb_bin, serial, "shell", command_line)
+        _adb(adb_bin, serial, "shell", "am", "set-debug-app", "--persistent", "com.android.chrome")
+        _adb(adb_bin, serial, "shell", "am", "force-stop", "com.android.chrome")
+        _adb(adb_bin, serial, "reverse", f"tcp:{port}", f"tcp:{port}")
+        _adb(adb_bin, serial, "shell", "am", "force-stop", APP_PACKAGE)
+        _seed_server_prefs(adb_bin, serial, server.public_url)
+        _adb(adb_bin, serial, "shell", "am", "start", "-n", MAIN_ACTIVITY)
+
+        # A launch asks before it opens the browser.
+        _tap_text(adb_bin, serial, "Sign In")
+        _wait_for_chrome_devtools(adb_bin, serial)
+        chrome_socket = "localabstract:chrome_devtools_remote"
+        _adb(adb_bin, serial, "forward", f"tcp:{chrome_port}", chrome_socket)
+        query = _sign_in_in_the_browser(chrome_port, server.public_url)
+        assert re.fullmatch(
+            r"omnigent://auth/callback\?state=[A-Za-z0-9_-]{43}", query["redirect_uri"][0]
+        )
+        assert query["code_challenge_method"] == ["S256"]
+        assert re.fullmatch(r"[A-Za-z0-9_-]{43}", query["code_challenge"][0])
+
+        user_id, cookie = _webview_identity(adb_bin, serial, server.public_url)
+        assert user_id == ADMIN_USERNAME
+        assert cookie["httpOnly"] is True
+        assert cookie["sameSite"] == "Lax"
+
+        # The session outlives the app: a relaunch opens the app page with no sign-in.
+        _adb(adb_bin, serial, "shell", "am", "force-stop", APP_PACKAGE)
+        _adb(adb_bin, serial, "shell", "am", "start", "-n", MAIN_ACTIVITY)
+        assert _webview_identity(adb_bin, serial, server.public_url)[0] == ADMIN_USERNAME
+    finally:
+        _adb(adb_bin, serial, "forward", "--remove", f"tcp:{chrome_port}", check=False)
+        _adb(adb_bin, serial, "reverse", "--remove", f"tcp:{port}", check=False)
+        _adb(adb_bin, serial, "shell", "am", "force-stop", APP_PACKAGE, check=False)
+        _adb(adb_bin, serial, "shell", "am", "clear-debug-app", check=False)
+        _adb(
+            adb_bin,
+            serial,
+            "shell",
+            "rm",
+            "-f",
+            "/data/local/tmp/chrome-command-line",
+            check=False,
+        )
+        servers.close()
 
 
 def test_android_webview_live_voice_on_real_emulator() -> None:

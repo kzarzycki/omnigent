@@ -10,7 +10,7 @@ import java.util.concurrent.CancellationException
 
 /**
  * Callback receiver for browsers that fall back from Auth Tab to Custom Tabs: the Databricks
- * return page and the native OIDC redirect.
+ * return page, the native OIDC redirect and an accounts server's sign-in link.
  */
 class OAuthCallbackActivity : ComponentActivity() {
     private val callbackHandoff by lazy { OAuthCallbackHandoff(applicationContext) }
@@ -19,10 +19,11 @@ class OAuthCallbackActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         callbackHandoff.markInProgress()
         val callback = intent?.data?.toString()?.let { runCatching { URI(it) }.getOrNull() }
-        val oidc = callback != null && OidcRedirect.matches(callback)
+        val native = callback?.let(SignInMethod::ofCallback) != null
         setContentView(
             TextView(this).apply {
-                text = getString(if (oidc) R.string.oidc_completing else R.string.oauth_completing)
+                text =
+                    getString(if (native) R.string.oidc_completing else R.string.oauth_completing)
                 gravity = Gravity.CENTER
             },
         )
@@ -44,7 +45,7 @@ class OAuthCallbackActivity : ComponentActivity() {
     }
 
     private fun complete(callback: URI) {
-        if (OidcRedirect.matches(callback)) {
+        if (SignInMethod.ofCallback(callback) != null) {
             // The shell installs the session; only the minted token is held for it, in memory.
             // A sign-in the app cancelled or replaced meanwhile has nothing to report.
             try {

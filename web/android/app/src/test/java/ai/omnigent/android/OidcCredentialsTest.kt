@@ -1,6 +1,7 @@
 package ai.omnigent.android
 
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -22,6 +23,8 @@ class OidcCredentialsTest {
     private val context = ApplicationProvider.getApplicationContext<android.content.Context>()
     private val server = "https://omni.example/omnigent/"
     private val origin = "https://omni.example"
+    private val oidc = OidcConnection(server, "ap_session")
+    private val accounts = OidcConnection(server, "__Host-ap_session", SignInMethod.ACCOUNTS)
     private val store = MemoryStore()
     private val transport = FakeTransport()
     private val executor = QueuedExecutor()
@@ -43,7 +46,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `sign-in opens the server's login under its mount with a PKCE challenge`() {
-        val authorization = credentials.beginSignIn(server, "ap_session")
+        val authorization = credentials.beginSignIn(oidc)
 
         assertEquals(
             "https://omni.example/omnigent/auth/login",
@@ -62,7 +65,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `a callback exchanges its code once and stores the grant`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(
             200,
             """{"token":"jwt.payload.sig","user_id":"alice@example.com","expires_in":28800,"refresh_token":"refresh-1"}""",
@@ -72,8 +75,7 @@ class OidcCredentialsTest {
 
         assertEquals(
             OidcCredentials.CompletedSignIn(
-                server,
-                "ap_session",
+                oidc,
                 OidcSessionToken("jwt.payload.sig", 1_000L + 28_800_000L),
             ),
             completed,
@@ -96,8 +98,133 @@ class OidcCredentialsTest {
     }
 
     @Test
+    fun `an accounts sign-in opens the login page with its redirect, state and PKCE challenge`() {
+        val login = credentials.beginSignIn(accounts)
+
+        assertEquals(
+            "https://omni.example/omnigent/login",
+            login.toString().substringBefore('?'),
+        )
+        assertEquals(
+            mapOf(
+                "mobile_handoff" to "1",
+                "redirect_uri" to "omnigent://auth/callback?state=state-1",
+                "code_challenge" to OAuthSupport.challenge("verifier-2"),
+                "code_challenge_method" to "S256",
+            ),
+            queryItems(login).toMap(),
+        )
+        // The verifier never leaves the app until the exchange.
+        assertFalse(login.toString().contains("verifier-2"))
+    }
+
+    @Test
+    fun `an accounts callback trades its code and the verifier for a session once`() {
+        store.grants[origin] = OidcRefreshGrant("older-oidc-grant", null)
+        credentials.beginSignIn(accounts)
+        transport.respond(
+            200,
+            """{"token":"jwt.payload.sig","expires_in":28800,"user":{"id":"alice","is_admin":false}}""",
+        )
+
+        val completed =
+            credentials.completeSignIn(URI("omnigent://auth/callback?state=state-1&code=code-1"))
+
+        assertEquals(
+            OidcCredentials.CompletedSignIn(
+                accounts,
+                OidcSessionToken("jwt.payload.sig", 1_000L + 28_800_000L),
+            ),
+            completed,
+        )
+        val exchange = transport.requests.single()
+        assertEquals("POST", exchange.method)
+        assertEquals(
+            URI("https://omni.example/omnigent/auth/mobile-handoff/exchange"),
+            exchange.uri,
+        )
+        assertEquals("application/json", exchange.headers["Content-Type"])
+        val body = JSONObject(exchange.body!!.toString(Charsets.UTF_8))
+        assertEquals(setOf("code", "code_verifier"), body.keys().asSequence().toSet())
+        assertEquals("code-1", body.getString("code"))
+        assertEquals("verifier-2", body.getString("code_verifier"))
+        // An accounts session has no grant, and an older one must not renew it as someone else.
+        assertNull(store.grants[origin])
+        assertThrows(OidcSignInException.InvalidCallback::class.java) {
+            credentials.completeSignIn(URI("omnigent://auth/callback?state=state-1&code=code-1"))
+        }
+    }
+
+    @Test
+    fun `links that aren't the accounts sign-in's are refused without ending it`() {
+        val valid = URI("omnigent://auth/callback?state=state-1&code=c")
+        assertFalse(credentials.expects(valid))
+        credentials.beginSignIn(accounts)
+        listOf(
+            "omnigent://auth/callback?code=c",
+            "omnigent://auth/callback?state=state-9&code=c",
+            "omnigent://auth/callback?state=state-1&state=state-1&code=c",
+            "omnigent://auth/other?state=state-1&code=c",
+            "omnigent://auth/callback/?state=state-1&code=c",
+            "omnigent://evil/callback?state=state-1&code=c",
+            "omnigent://auth:1/callback?state=state-1&code=c",
+            "omnigent:/auth/callback?state=state-1&code=c",
+            "https://auth/callback?state=state-1&code=c",
+            // The OIDC redirect never completes an accounts sign-in.
+            "ai.omnigent.android:/oauth/callback?state=state-1&code=c",
+        ).forEach { raw ->
+            assertFalse(raw, credentials.expects(URI(raw)))
+            assertThrows(raw, OidcSignInException.InvalidCallback::class.java) {
+                credentials.completeSignIn(URI(raw))
+            }
+        }
+        assertTrue(transport.requests.isEmpty())
+
+        assertTrue(credentials.expects(valid))
+        transport.respond(200, """{"token":"t"}""")
+        assertEquals("t", credentials.completeSignIn(valid).session.token)
+        assertFalse(credentials.expects(valid))
+    }
+
+    @Test
+    fun `an accounts callback without exactly one code ends the sign-in unexchanged`() {
+        listOf("", "&code=", "&code=a&code=b").forEach { rest ->
+            credentials.beginSignIn(accounts)
+            assertThrows(rest, OidcSignInException.InvalidCallback::class.java) {
+                credentials.completeSignIn(URI("omnigent://auth/callback?state=state-1$rest"))
+            }
+        }
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
+    fun `an accounts code the server refuses signs nobody in`() {
+        listOf(
+            401 to """{"error":"sign-in expired"}""",
+            200 to """{"token":"has;semicolon"}""",
+            200 to "not json",
+        ).forEach { (status, body) ->
+            credentials.beginSignIn(accounts)
+            transport.respond(status, body)
+            assertThrows(body, OidcSignInException.SignInRefused::class.java) {
+                credentials.completeSignIn(URI("omnigent://auth/callback?state=state-1&code=c"))
+            }
+        }
+    }
+
+    @Test
+    fun `an accounts link never completes an OIDC sign-in`() {
+        credentials.beginSignIn(oidc)
+
+        assertThrows(OidcSignInException.InvalidCallback::class.java) {
+            credentials.completeSignIn(URI("omnigent://auth/callback?state=state-1&code=c"))
+        }
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
     fun `a sign-in restored after a restart still completes`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         val restarted =
             OidcCredentials(
                 store,
@@ -120,7 +247,7 @@ class OidcCredentialsTest {
     @Test
     fun `a server without refresh grants forgets the older grant`() {
         store.grants[origin] = OidcRefreshGrant("old", null)
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(200, """{"token":"t","user_id":"alice@example.com"}""")
 
         val completed = credentials.completeSignIn(callback("state=state-1&code=c"))
@@ -133,7 +260,7 @@ class OidcCredentialsTest {
     fun `a sign-in that can't forget the older grant fails instead of keeping it`() {
         store.grants[origin] = OidcRefreshGrant("old", null)
         store.failDelete = true
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(200, """{"token":"t"}""")
 
         assertThrows(OidcSignInException.StorageUnavailable::class.java) {
@@ -143,7 +270,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `an unreadable attempt asks to unlock rather than calling the callback invalid`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         pendingRecords.write("pending", "garbage".toByteArray())
 
         assertThrows(OidcSignInException.StorageUnavailable::class.java) {
@@ -155,7 +282,7 @@ class OidcCredentialsTest {
     @Test
     fun `a grant that can't be stored is revoked`() {
         store.failSave = true
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(200, """{"token":"t","refresh_token":"refresh-1"}""")
 
         assertThrows(OidcSignInException.StorageUnavailable::class.java) {
@@ -170,7 +297,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `callbacks that aren't this sign-in's are refused without ending it`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         listOf(
             "ai.omnigent.ios:/oauth/callback?state=state-1&code=c",
             "ai.omnigent.android://oauth/callback?state=state-1&code=c",
@@ -196,7 +323,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `an error callback ends the sign-in with the server's reason`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
 
         val refused =
             assertThrows(OidcSignInException.SignInRefused::class.java) {
@@ -217,7 +344,7 @@ class OidcCredentialsTest {
     fun `a callback without exactly one code ends the sign-in as invalid`() {
         val queries = listOf("state=state-1", "state=state-1&code=", "state=state-1&code=a&code=b")
         queries.forEach { query ->
-            credentials.beginSignIn(server, "ap_session")
+            credentials.beginSignIn(oidc)
             assertThrows(query, OidcSignInException.InvalidCallback::class.java) {
                 credentials.completeSignIn(callback(query))
             }
@@ -233,7 +360,7 @@ class OidcCredentialsTest {
             200 to """{"token":""}""",
             200 to "not json",
         ).forEach { (status, body) ->
-            credentials.beginSignIn(server, "ap_session")
+            credentials.beginSignIn(oidc)
             transport.respond(status, body)
             val refused =
                 assertThrows(body, OidcSignInException.SignInRefused::class.java) {
@@ -242,7 +369,7 @@ class OidcCredentialsTest {
             assertEquals("omni.example didn't accept the sign-in. Try again.", refused.message)
         }
 
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.failNext()
         assertThrows(OidcSignInException.Network::class.java) {
             credentials.completeSignIn(callback("state=state-1&code=c"))
@@ -254,7 +381,7 @@ class OidcCredentialsTest {
         assertThrows(OidcSignInException.InvalidCallback::class.java) {
             credentials.completeSignIn(callback("state=state-1&code=c"))
         }
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         credentials.cancelSignIn()
         assertThrows(OidcSignInException.InvalidCallback::class.java) {
             credentials.completeSignIn(callback("state=state-1&code=c"))
@@ -263,7 +390,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `the receiver's completed sign-in is handed to the shell once`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(200, """{"token":"t"}""")
 
         credentials.completeHandedOffSignIn(callback("state=state-1&code=c"))
@@ -277,7 +404,7 @@ class OidcCredentialsTest {
         listOf("cancel", "replace").forEach { interruption ->
             store.grants.remove(origin)
             transport.requests.clear()
-            credentials.beginSignIn(server, "ap_session")
+            credentials.beginSignIn(oidc)
             transport.respond(200, """{"token":"stale","refresh_token":"stale-grant"}""")
             transport.respond(200, "{}")
             // The app cancels, or starts another sign-in, while the code is being exchanged.
@@ -286,7 +413,7 @@ class OidcCredentialsTest {
                     if (interruption == "cancel") {
                         credentials.cancelSignIn()
                     } else {
-                        credentials.beginSignIn(server, "ap_session")
+                        credentials.beginSignIn(oidc)
                     }
                 }
             }
@@ -499,7 +626,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `an exchange that finishes after sign-out stores no grant`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(200, """{"token":"t","refresh_token":"late-grant"}""")
         transport.respond(200, """{"revoked":true}""")
         transport.onRequest = { request ->
@@ -523,7 +650,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `a token-only exchange that finishes after sign-out completes nothing`() {
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         transport.respond(200, """{"token":"t"}""")
         transport.onRequest = { request ->
             if (request.uri.path.endsWith("/auth/native-token")) credentials.signOut(server)
@@ -538,14 +665,14 @@ class OidcCredentialsTest {
     @Test
     fun `sign-out drops a finished sign-in not yet installed for that origin only`() {
         transport.respond(200, """{"token":"for-omni"}""")
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         credentials.completeHandedOffSignIn(callback("state=state-1&code=c"))
 
         credentials.signOut(server)
         assertNull(credentials.takeHandedOff())
 
         transport.respond(200, """{"token":"for-other"}""")
-        credentials.beginSignIn("https://other.example", "ap_session")
+        credentials.beginSignIn(OidcConnection("https://other.example", "ap_session"))
         credentials.completeHandedOffSignIn(callback("state=state-1&code=c"))
         credentials.signOut(server)
         assertEquals("for-other", credentials.takeHandedOff()?.session?.token)
@@ -553,7 +680,7 @@ class OidcCredentialsTest {
 
     @Test
     fun `sign-out ends a sign-in still open in the browser for that origin only`() {
-        credentials.beginSignIn("https://other.example", "ap_session")
+        credentials.beginSignIn(OidcConnection("https://other.example", "ap_session"))
         credentials.signOut(server)
         transport.respond(200, """{"token":"t"}""")
         assertEquals(
@@ -561,7 +688,7 @@ class OidcCredentialsTest {
             credentials.completeSignIn(callback("state=state-1&code=c")).session.token,
         )
 
-        credentials.beginSignIn(server, "ap_session")
+        credentials.beginSignIn(oidc)
         credentials.signOut(server)
         assertThrows(OidcSignInException.InvalidCallback::class.java) {
             credentials.completeSignIn(callback("state=state-1&code=c"))
@@ -586,7 +713,7 @@ class OidcCredentialsTest {
                     ) { "state-1" }
                 }
                 val began = credentials()
-                began.beginSignIn(server, "ap_session")
+                began.beginSignIn(oidc)
                 val current = if (restarted) credentials() else began
 
                 flaky.fault = fault

@@ -121,7 +121,8 @@ and `auth.session_cookie` is set:
 | ---------------------------------------------------------- | ------------------------------------------------------------ |
 | OIDC that lists the app's redirect                         | Auth Tab (below)                                             |
 | OIDC without the app's redirect (older servers)            | Unchanged: ticket sign-in in the browser (deprecated, 0.3.0) |
-| Accounts, header mode, custom providers, no auth           | Unchanged                                                    |
+| Accounts with `passkey_login` in the manifest              | Auth Tab ([Accounts sign-in](#accounts-sign-in))             |
+| Accounts without it, header mode, custom providers, none   | Unchanged                                                    |
 | No `auth` in the manifest (older servers, subpath proxies) | Unchanged                                                    |
 | Databricks workspaces and Apps                             | Unchanged: detected by URL, manifest not read                |
 
@@ -191,8 +192,42 @@ that falls back to a Custom Tab.
 8. Sign out from the web app's settings, the sidebar picker, and the native
    menu: "You're signed out of <host>.", and a relaunch stays on the connect
    screen.
-9. An accounts-mode server, a header-mode server, an older OIDC server (ticket
+9. An accounts-mode server without passkey login, a header-mode server, an older OIDC server (ticket
    sign-in), a Databricks workspace, and a Databricks App behave as before.
+
+## Accounts sign-in
+
+The WebView runs a passkey only when the server's origin vouches for the app on
+port 443 (see [Passkeys](#passkeys-webauthn-in-the-app-webview)), so on any other
+port or a private network the app signs in in Auth Tab, where the browser and its
+password manager run the passkey. This applies when the manifest has `auth.mode`
+`"accounts"`, `passkey_login: true` and `auth.session_cookie`.
+
+- **Connect** reuses the session cookie if `GET <mount>/v1/me` accepts it. Otherwise
+  it opens `<mount>/login?mobile_handoff=1` with `redirect_uri`
+  `omnigent://auth/callback?state=…` and a PKCE `code_challenge` (S256). A passkey
+  or a password works there. The page returns a one-time `code` through that link,
+  and the app exchanges it with its `code_verifier` at
+  `POST <mount>/auth/mobile-handoff/exchange`, checks the session and installs the
+  cookie as for OIDC. The browser is left signed out.
+- Any app can claim `omnigent://`. A caught code is useless without the verifier,
+  which stays on the device, and a link whose `state` isn't the sign-in in
+  progress's is dropped. Auth Tab returns the link straight to the app. From a
+  Custom Tab it reaches `DeepLinkActivity`, which passes it to the callback
+  receiver.
+- As for OIDC, only an explicit connect opens the browser by itself. A relaunch
+  without a session, the page's own navigation to `<mount>/login`, a closed
+  browser and a failed sign-in all show **Sign In** with the reason, beside **Use
+  a password in the app**, which loads the server's login page in the WebView as
+  before. That page also opens when no browser can.
+- There is no refresh grant: an expired session signs in again. Signing out stays
+  with the web app.
+
+To check it by hand, run an accounts server with the approval broker on and a
+passkey enrolled, on a port other than 443: connect, sign in with the passkey, and
+the app opens signed in. Repeat with `adb shell am kill ai.omnigent.android` while
+the browser is in front, and with a browser without Auth Tab.
+`tests/android_e2e/` runs the same handoff on an emulator with a password.
 
 ## Deep links
 

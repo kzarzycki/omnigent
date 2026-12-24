@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContract
+import androidx.browser.auth.AuthTabIntent
 import androidx.core.app.ActivityOptionsCompat
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
@@ -50,7 +51,7 @@ class OidcSignInLauncherTest {
             OidcSignInLauncher(
                 credentials,
                 handoff,
-            ).start(launcher, "https://omni.example", "ap_session"),
+            ).start(launcher, OidcConnection("https://omni.example", "ap_session")),
         )
 
         val intent = launcher.launched.single()
@@ -64,6 +65,26 @@ class OidcSignInLauncherTest {
     }
 
     @Test
+    fun `an accounts sign-in opens the login page for the app's link scheme`() {
+        val launcher = RecordingLauncher()
+
+        assertTrue(
+            OidcSignInLauncher(credentials, handoff).start(
+                launcher,
+                OidcConnection("https://omni.example:8443", "ap_session", SignInMethod.ACCOUNTS),
+            ),
+        )
+
+        val intent = launcher.launched.single()
+        assertEquals("https://omni.example:8443/login", intent.dataString?.substringBefore('?'))
+        assertEquals("1", intent.data?.getQueryParameter("mobile_handoff"))
+        assertEquals("S256", intent.data?.getQueryParameter("code_challenge_method"))
+        assertEquals(43, intent.data?.getQueryParameter("code_challenge")?.length)
+        // Auth Tab hands only this scheme back to the app.
+        assertEquals("omnigent", intent.getStringExtra(AuthTabIntent.EXTRA_REDIRECT_SCHEME))
+    }
+
+    @Test
     fun `a browser that can't open discards the attempt`() {
         val launcher = RecordingLauncher(fail = true)
 
@@ -71,7 +92,7 @@ class OidcSignInLauncherTest {
             OidcSignInLauncher(
                 credentials,
                 handoff,
-            ).start(launcher, "https://omni.example", "ap_session"),
+            ).start(launcher, OidcConnection("https://omni.example", "ap_session")),
         )
 
         assertThrows(OidcSignInException.InvalidCallback::class.java) {

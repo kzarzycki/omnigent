@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Looper
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,6 +24,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.shadows.ShadowRestrictionsManager
+import java.net.URI
 
 /** Which server an `omnigent://` link connects the app to, and when it asks first. */
 @RunWith(RobolectricTestRunner::class)
@@ -30,6 +32,12 @@ import org.robolectric.shadows.ShadowRestrictionsManager
 class DeepLinkActivityTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val store get() = ServerStore(context)
+    private val expectsSignIn = DeepLinkActivity.expectsSignIn
+
+    @After
+    fun restoreSignInCheck() {
+        DeepLinkActivity.expectsSignIn = expectsSignIn
+    }
 
     @Test
     fun `only omnigent links reach the app, from a browser or another app`() {
@@ -149,6 +157,48 @@ class DeepLinkActivityTest {
         shadowOf(Looper.getMainLooper()).idle()
 
         assertEquals(listOf("https://workspace.example.test/?o=123"), store.recentServers())
+    }
+
+    @Test
+    fun `the end of the sign-in in progress goes on to the callback receiver`() {
+        store.connect("https://example.test")
+        val link = "omnigent://auth/callback?state=s&code=c"
+        DeepLinkActivity.expectsSignIn = { _, callback -> callback == URI(link) }
+
+        val opened = follow(link)
+
+        assertEquals(OAuthCallbackActivity::class.java.name, opened?.component?.className)
+        assertEquals(link, opened?.dataString)
+        assertTrue(opened!!.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
+        assertEquals("https://example.test", store.currentServerUrl())
+    }
+
+    @Test
+    fun `a sign-in link nobody is waiting for shows the app and changes nothing`() {
+        store.connect("https://example.test")
+
+        // With no sign-in in progress, and again with another sign-in's state.
+        listOf<(Context, URI) -> Boolean>(expectsSignIn, { _, _ -> false }).forEach { expects ->
+            DeepLinkActivity.expectsSignIn = expects
+            val opened = follow("omnigent://auth/callback?state=forged&code=c")
+
+            assertEquals(MainActivity::class.java.name, opened?.component?.className)
+            assertEquals(Intent.ACTION_MAIN, opened?.action)
+            assertNull(ShadowAlertDialog.getLatestAlertDialog())
+        }
+        assertEquals("https://example.test", store.currentServerUrl())
+    }
+
+    // Only the sign-in link's own path is reserved: a server may be called "auth".
+    @Test
+    fun `a conversation on a server named auth still opens`() {
+        store.connect("https://auth")
+
+        assertEquals(
+            "/c/abc",
+            follow("omnigent://auth/c/abc")
+                ?.getStringExtra(NativeNotificationManager.EXTRA_NAVIGATE_PATH),
+        )
     }
 
     @Test

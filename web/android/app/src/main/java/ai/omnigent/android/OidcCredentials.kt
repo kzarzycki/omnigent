@@ -23,20 +23,7 @@ internal data class OidcSessionToken(
     }
 }
 
-/** The app's RFC 8252 §7.1 redirect for native OIDC sign-in. */
-internal object OidcRedirect {
-    const val SCHEME = "ai.omnigent.android"
-    const val REDIRECT_URI = "ai.omnigent.android:/oauth/callback"
-    private const val PATH = "/oauth/callback"
-
-    /** Whether [callback] is addressed to this redirect: the scheme, no authority, the path. */
-    fun matches(callback: URI): Boolean =
-        callback.scheme.equals(SCHEME, ignoreCase = true) &&
-            callback.rawAuthority == null &&
-            callback.rawPath == PATH
-}
-
-/** Why an OIDC sign-in, renewal or session check failed, worded for the user. */
+/** Why a browser sign-in, renewal or session check failed, worded for the user. */
 internal sealed class OidcSignInException(
     message: String,
 ) : Exception(message) {
@@ -96,7 +83,8 @@ internal sealed class OidcSignInException(
 
 /**
  * Native OIDC sign-in (PKCE against the server's `/auth/login` native parameters, completed at
- * `/auth/native-token`) and the per-origin refresh grant that renews sessions.
+ * `/auth/native-token`) and the per-origin refresh grant that renews sessions. An accounts server
+ * signs in the same way through its login page and `/auth/mobile-handoff/exchange`, with no grant.
  *
  * [completeSignIn], [isAccepted] and [signOut] block on the network, so call them off the main
  * thread. A [refresh] is shared by every caller for the same origin.
@@ -112,8 +100,7 @@ internal class OidcCredentials(
 ) {
     /** A finished sign-in: the session to install and where to install it. */
     data class CompletedSignIn(
-        val serverUrl: String,
-        val cookieName: String,
+        val connection: OidcConnection,
         val session: OidcSessionToken,
     )
 
@@ -132,24 +119,34 @@ internal class OidcCredentials(
 
     /** Records a new attempt (replacing any other) and returns the URL to open. */
     @Synchronized
-    fun beginSignIn(
-        serverUrl: String,
-        cookieName: String,
-    ): URI {
-        val server = Server.of(serverUrl)
+    fun beginSignIn(connection: OidcConnection): URI {
+        val server = Server.of(connection.serverUrl)
         handedOff = null
         attemptEpoch++
         val attempt =
             try {
-                pending.begin(serverUrl, cookieName, randomValue(), randomValue())
+                pending.begin(connection, randomValue(), randomValue())
             } catch (_: CredentialStorageException) {
                 throw OidcSignInException.StorageUnavailable()
             }
         // A later sign-out of this origin ends the attempt even if its record survives.
         attemptGenerations.clear()
         attemptGenerations[attempt.id] = signOutGeneration(server.origin)
-        return server.authorizationUri(attempt.state, OAuthSupport.challenge(attempt.verifier))
+        return server.authorizationUri(
+            connection.method,
+            attempt.state,
+            OAuthSupport.challenge(attempt.verifier),
+        )
     }
+
+    /**
+     * Whether [callback] belongs to the sign-in in progress: its redirect and its `state`. Any app
+     * can send the app a link, so one that doesn't is dropped without touching the sign-in.
+     */
+    fun expects(callback: URI): Boolean =
+        runCatching {
+            pending.load()?.let { callbackItems(callback, it, it.connection.host) }
+        }.getOrNull() != null
 
     /** Abandons the attempt in progress and any result not yet picked up. */
     @Synchronized
@@ -178,8 +175,8 @@ internal class OidcCredentials(
                 // Kept for a retry: a locked device reads as unreadable too.
                 throw OidcSignInException.StorageUnavailable()
             } ?: throw OidcSignInException.InvalidCallback(null)
-        val server = Server.of(attempt.serverUrl)
-        val items = callbackItems(callback, attempt.state, server.host)
+        val server = Server.of(attempt.connection.serverUrl)
+        val items = callbackItems(callback, attempt, server.host)
         // The generation the attempt began under. One restored from before this process started
         // predates every sign-out in it, so it takes the first generation and any of them cancels it.
         val generation = synchronized(this) { attemptGenerations[attempt.id] ?: 0 }
@@ -205,16 +202,7 @@ internal class OidcCredentials(
                 ?: throw OidcSignInException.InvalidCallback(server.host)
 
         val requestedAt = now()
-        val response =
-            post(
-                server,
-                "/auth/native-token",
-                listOf(
-                    "code" to code,
-                    "code_verifier" to attempt.verifier,
-                    "redirect_uri" to OidcRedirect.REDIRECT_URI,
-                ),
-            )
+        val response = exchange(server, attempt, code)
         val body = jsonObject(response.body)
         val session =
             sessionToken(body, "token", requestedAt)?.takeIf { response.status == 200 }
@@ -225,7 +213,7 @@ internal class OidcCredentials(
             refreshToken
                 ?.takeIf(String::isNotEmpty)
                 ?.let { OidcRefreshGrant(it, body?.opt("user_id") as? String) }
-        val completed = CompletedSignIn(attempt.serverUrl, attempt.cookieName, session)
+        val completed = CompletedSignIn(attempt.connection, session)
         // Checking for a sign-out, storing the grant and handing the result over are one step,
         // so a sign-out lands either before it (and nothing survives) or after it (and clears it).
         synchronized(this) {
@@ -256,6 +244,39 @@ internal class OidcCredentials(
         }
         return completed
     }
+
+    /** Trades the one-time [code] and the attempt's verifier for a session. */
+    private fun exchange(
+        server: Server,
+        attempt: OidcPendingSignInStore.PendingSignIn,
+        code: String,
+    ): OAuthHttpResponse =
+        when (attempt.connection.method) {
+            SignInMethod.OIDC -> {
+                post(
+                    server,
+                    "/auth/native-token",
+                    listOf(
+                        "code" to code,
+                        "code_verifier" to attempt.verifier,
+                        "redirect_uri" to OidcRedirect.REDIRECT_URI,
+                    ),
+                )
+            }
+
+            SignInMethod.ACCOUNTS -> {
+                post(
+                    server,
+                    "/auth/mobile-handoff/exchange",
+                    "application/json",
+                    JSONObject()
+                        .put("code", code)
+                        .put("code_verifier", attempt.verifier)
+                        .toString()
+                        .toByteArray(),
+                )
+            }
+        }
 
     /** [completeSignIn] for the callback receiver; the shell takes the result with [takeHandedOff]. */
     fun completeHandedOffSignIn(callback: URI) {
@@ -314,12 +335,12 @@ internal class OidcCredentials(
                 runCatching {
                     val attempt = pending.load()
                     if (attempt != null &&
-                        originOf(attempt.serverUrl) == server.origin
+                        attempt.connection.origin == server.origin
                     ) {
                         pending.clear()
                     }
                 }.isSuccess
-            if (handedOff?.let { originOf(it.serverUrl) } == server.origin) handedOff = null
+            if (handedOff?.connection?.origin == server.origin) handedOff = null
             // An unreadable grant can't be revoked, but it is still deleted.
             grant = runCatching { store.load(server.origin) }.getOrNull()
             deleted = runCatching { store.delete(server.origin) }.isSuccess
@@ -434,17 +455,26 @@ internal class OidcCredentials(
         routePath: String,
         fields: List<Pair<String, String>>,
     ): OAuthHttpResponse =
+        post(
+            server,
+            routePath,
+            "application/x-www-form-urlencoded",
+            OAuthSupport.formBody(fields),
+        )
+
+    private fun post(
+        server: Server,
+        routePath: String,
+        contentType: String,
+        body: ByteArray,
+    ): OAuthHttpResponse =
         send(
             transport,
             OAuthHttpRequest(
                 server.endpoint(routePath),
                 method = "POST",
-                headers =
-                    mapOf(
-                        "Content-Type" to "application/x-www-form-urlencoded",
-                        "Accept" to "application/json",
-                    ),
-                body = OAuthSupport.formBody(fields),
+                headers = mapOf("Content-Type" to contentType, "Accept" to "application/json"),
+                body = body,
             ),
             server.host,
         )
@@ -469,18 +499,35 @@ internal class OidcCredentials(
         fun endpoint(routePath: String): URI =
             serverEndpoint(url, routePath) ?: throw OidcSignInException.InvalidServerUrl()
 
+        /** The page to open in the browser; it returns to the method's redirect with [state]. */
         fun authorizationUri(
+            method: SignInMethod,
             state: String,
             challenge: String,
         ): URI {
+            val (routePath, redirect) =
+                when (method) {
+                    SignInMethod.OIDC -> {
+                        "/auth/login" to
+                            listOf(
+                                "native_redirect_uri" to OidcRedirect.REDIRECT_URI,
+                                "native_state" to state,
+                            )
+                    }
+
+                    // The login page keeps the redirect's own query, so `state` travels in it.
+                    SignInMethod.ACCOUNTS -> {
+                        "/login" to
+                            listOf(
+                                "mobile_handoff" to "1",
+                                "redirect_uri" to "${AccountsRedirect.REDIRECT_URI}?state=$state",
+                            )
+                    }
+                }
+            val pkce = listOf("code_challenge" to challenge, "code_challenge_method" to "S256")
             val query =
-                listOf(
-                    "native_redirect_uri" to OidcRedirect.REDIRECT_URI,
-                    "native_state" to state,
-                    "code_challenge" to challenge,
-                    "code_challenge_method" to "S256",
-                ).joinToString("&") { (key, value) -> "$key=${formEncode(value)}" }
-            return URI("${endpoint("/auth/login")}?$query")
+                (redirect + pkce).joinToString("&") { (key, value) -> "$key=${formEncode(value)}" }
+            return URI("${endpoint(routePath)}?$query")
         }
 
         companion object {
@@ -511,15 +558,17 @@ internal class OidcCredentials(
             }
 
         /**
-         * The query of a callback addressed to this sign-in: the app's redirect and exactly one
-         * `state`, equal to [state].
+         * The query of a callback addressed to [attempt]: its method's redirect and exactly one
+         * `state`, equal to the attempt's.
          */
         private fun callbackItems(
             callback: URI,
-            state: String,
+            attempt: OidcPendingSignInStore.PendingSignIn,
             host: String,
         ): List<Pair<String, String?>> {
-            if (!OidcRedirect.matches(callback)) throw OidcSignInException.InvalidCallback(host)
+            if (!attempt.connection.method.ownsCallback(callback)) {
+                throw OidcSignInException.InvalidCallback(host)
+            }
             val items =
                 try {
                     queryItems(callback)
@@ -527,7 +576,7 @@ internal class OidcCredentials(
                     throw OidcSignInException.InvalidCallback(host)
                 }
             val states = items.filter { it.first == "state" }
-            if (states.size != 1 || states.single().second != state) {
+            if (states.size != 1 || states.single().second != attempt.state) {
                 throw OidcSignInException.InvalidCallback(host)
             }
             return items

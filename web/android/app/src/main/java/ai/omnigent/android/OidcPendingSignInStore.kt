@@ -4,11 +4,10 @@ import android.content.Context
 import org.json.JSONObject
 import java.util.UUID
 
-/** The one native OIDC sign-in in progress; [OidcPendingSignInStore] keeps it on device. */
+/** The one browser sign-in in progress; [OidcPendingSignInStore] keeps it on device. */
 internal interface OidcPendingSignIns {
     fun begin(
-        serverUrl: String,
-        cookieName: String,
+        connection: OidcConnection,
         state: String,
         verifier: String,
     ): OidcPendingSignInStore.PendingSignIn
@@ -21,7 +20,7 @@ internal interface OidcPendingSignIns {
 }
 
 /**
- * The one native OIDC sign-in in progress, encrypted so it survives Android killing the app
+ * The one browser sign-in in progress, encrypted so it survives Android killing the app
  * while the browser is in front. Consumed once by the callback that completes it.
  */
 internal class OidcPendingSignInStore(
@@ -33,20 +32,17 @@ internal class OidcPendingSignInStore(
     data class PendingSignIn(
         val id: String,
         val createdAtEpochMillis: Long,
-        /** The clean server URL (origin plus mount) the sign-in is for. */
-        val serverUrl: String,
-        /** The session cookie the server named in its manifest. */
-        val cookieName: String,
+        /** The server the sign-in is for, with the session cookie its manifest names. */
+        val connection: OidcConnection,
         val state: String,
         val verifier: String,
     ) {
-        override fun toString(): String = "PendingSignIn(id=$id, serverUrl=$serverUrl)"
+        override fun toString(): String = "PendingSignIn(id=$id, serverUrl=${connection.serverUrl})"
     }
 
     @Synchronized
     override fun begin(
-        serverUrl: String,
-        cookieName: String,
+        connection: OidcConnection,
         state: String,
         verifier: String,
     ): PendingSignIn {
@@ -54,8 +50,7 @@ internal class OidcPendingSignInStore(
             PendingSignIn(
                 UUID.randomUUID().toString(),
                 now(),
-                serverUrl,
-                cookieName,
+                connection,
                 state,
                 verifier,
             )
@@ -95,8 +90,9 @@ internal class OidcPendingSignInStore(
             .put("version", VERSION)
             .put("id", pending.id)
             .put("created_at_ms", pending.createdAtEpochMillis)
-            .put("server_url", pending.serverUrl)
-            .put("cookie_name", pending.cookieName)
+            .put("server_url", pending.connection.serverUrl)
+            .put("cookie_name", pending.connection.cookieName)
+            .put("method", pending.connection.method.wireName)
             .put("state", pending.state)
             .put("verifier", pending.verifier)
             .toString()
@@ -109,8 +105,12 @@ internal class OidcPendingSignInStore(
             return PendingSignIn(
                 id = record.getString("id"),
                 createdAtEpochMillis = record.getLong("created_at_ms"),
-                serverUrl = record.getString("server_url"),
-                cookieName = record.getString("cookie_name"),
+                connection =
+                    OidcConnection(
+                        serverUrl = record.getString("server_url"),
+                        cookieName = record.getString("cookie_name"),
+                        method = method(record),
+                    ),
                 state = record.getString("state"),
                 verifier = record.getString("verifier"),
             )
@@ -119,6 +119,13 @@ internal class OidcPendingSignInStore(
         } catch (_: Exception) {
             throw CredentialStorageException.InvalidData()
         }
+    }
+
+    /** A record without a method is an OIDC sign-in begun before the app had another one. */
+    private fun method(record: JSONObject): SignInMethod {
+        if (!record.has("method")) return SignInMethod.OIDC
+        val name = record.getString("method")
+        return SignInMethod.entries.first { it.wireName == name }
     }
 
     private companion object {

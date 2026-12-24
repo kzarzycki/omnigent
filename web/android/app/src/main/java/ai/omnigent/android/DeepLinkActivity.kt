@@ -1,9 +1,12 @@
 package ai.omnigent.android
 
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.annotation.VisibleForTesting
+import java.net.URI
 
 /**
  * Receives an `omnigent://` link and hands its conversation to [MainActivity].
@@ -12,6 +15,9 @@ import androidx.activity.ComponentActivity
  * server the user chose: one they connected to before opens directly, and any other server is
  * named in a prompt first. Connecting gives a server's page the app's notifications, microphone
  * and file access, which a tapped link must not hand to a server of its author's choosing.
+ *
+ * The one other link it takes is the end of a sign-in this app started in a Custom Tab, which goes
+ * on to [OAuthCallbackActivity].
  */
 class DeepLinkActivity : ComponentActivity() {
     private val store by lazy { ServerStore(this) }
@@ -19,6 +25,16 @@ class DeepLinkActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val callback = signInCallback()
+        if (callback != null) {
+            // A link with another sign-in's state, or with none in progress, changes nothing.
+            if (expectsSignIn(applicationContext, callback)) {
+                completeSignIn()
+            } else {
+                bringAppForward()
+            }
+            return
+        }
         val link = DeepLink.parse(intent?.dataString)
         if (link == null) {
             // Not a link this app opens: show the app as it is rather than nothing at all.
@@ -36,6 +52,22 @@ class DeepLinkActivity : ComponentActivity() {
     override fun onDestroy() {
         prompt?.dismiss()
         super.onDestroy()
+    }
+
+    private fun signInCallback(): URI? =
+        intent
+            ?.dataString
+            ?.let { runCatching { URI(it) }.getOrNull() }
+            ?.takeIf(AccountsRedirect::matches)
+
+    private fun completeSignIn() {
+        startActivity(
+            Intent(this, OAuthCallbackActivity::class.java)
+                .setData(intent.data)
+                // In the app's own task, wherever the browser opened this link.
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        finish()
     }
 
     private fun askToConnect(link: DeepLink) {
@@ -102,5 +134,13 @@ class DeepLinkActivity : ComponentActivity() {
             Intent.FLAG_ACTIVITY_SINGLE_TOP
         startActivity(intent)
         finish()
+    }
+
+    companion object {
+        /** Whether a callback is the sign-in in progress's; replaced in tests. */
+        @VisibleForTesting
+        internal var expectsSignIn: (Context, URI) -> Boolean = { context, callback ->
+            OidcCredentials.shared(context).expects(callback)
+        }
     }
 }
