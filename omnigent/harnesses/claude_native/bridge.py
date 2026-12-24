@@ -89,6 +89,10 @@ from omnigent.harnesses.claude_native.submit_verification import (
     hook_blocked_prompt,
     transcript_timestamp,
 )
+from omnigent.harnesses.claude_native.transcript_reader import (
+    IncrementalTranscriptReader,
+    read_edge_lines,
+)
 from omnigent.harnesses.diagnostics import (
     SIGN_IN_RESEND_STEP,
     detect_sign_in_prompt,
@@ -4024,17 +4028,9 @@ def transcript_has_recent_local_command(
     :returns: ``True`` when a matching ``local_command`` transcript
         record exists near ``recorded_at`` for ``claude_session_id``.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return False
-    for line in lines[-_RECENT_LOCAL_COMMAND_LINE_LIMIT:]:
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
+    for record in _transcript_edge_records(
+        transcript_path, head=0, tail=_RECENT_LOCAL_COMMAND_LINE_LIMIT
+    ):
         if record.get("sessionId") != claude_session_id:
             continue
         if record.get("subtype") != "local_command":
@@ -4075,17 +4071,9 @@ def transcript_has_forked_from_marker(
     :returns: ``True`` when the transcript records a fork from the
         expected source session.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return False
-    for line in _sample_transcript_edges(lines, _FORKED_FROM_LINE_LIMIT):
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
+    for record in _transcript_edge_records(
+        transcript_path, head=_FORKED_FROM_LINE_LIMIT, tail=_FORKED_FROM_LINE_LIMIT
+    ):
         if record.get("sessionId") != claude_session_id:
             continue
         forked_from = record.get("forkedFrom")
@@ -4105,18 +4093,27 @@ def transcript_has_forked_from_marker(
     return False
 
 
-def _sample_transcript_edges(lines: list[str], limit: int) -> list[str]:
+def _transcript_edge_records(
+    transcript_path: Path, *, head: int, tail: int
+) -> Iterator[_JsonObject]:
     """
-    Return transcript lines from the start and end of a file.
+    Yield the JSON objects among a transcript's first and last lines.
 
-    :param lines: Transcript JSONL lines.
-    :param limit: Maximum number of lines to take from each edge,
-        e.g. ``200``.
-    :returns: Sampled lines, preserving file order.
+    :param transcript_path: Claude transcript JSONL path; a missing file yields nothing.
+    :param head: Lines to take from the start, e.g. ``200``.
+    :param tail: Lines to take from the end, e.g. ``200``.
+    :returns: Decoded records in file order; malformed lines are skipped.
     """
-    if limit <= 0 or len(lines) <= limit * 2:
-        return lines
-    return [*lines[:limit], *lines[-limit:]]
+    try:
+        for line in read_edge_lines(transcript_path, head=head, tail=tail):
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+    except FileNotFoundError:
+        return
 
 
 def _local_command_name(content: str) -> str | None:
@@ -4615,14 +4612,15 @@ def compute_transcript_cumulative_usage(
     """
     Sum the USD cost and token counts of every assistant message in a transcript.
 
-    Reads the whole transcript and prices each assistant record's
-    ``message.usage`` by that record's ``message.model`` (so a
-    mid-session ``/model`` switch is billed at the right rate), summing
-    the per-message costs. This is the forwarder's *real-time* cost
-    estimate for a transcript whose authoritative cumulative cost lags —
-    specifically a Task sub-agent's own ``agent-<id>.jsonl``, which has
-    no statusLine of its own, so its spend is otherwise invisible to the
-    cost-budget policy until the sub-agent finishes.
+    Prices each assistant record's ``message.usage`` by that record's
+    ``message.model`` (so a mid-session ``/model`` switch is billed at the
+    right rate), summing the per-message costs. Reads only what was
+    appended since the previous call for the same transcript. This is the
+    forwarder's *real-time* cost estimate for a transcript whose
+    authoritative cumulative cost lags — specifically a Task sub-agent's
+    own ``agent-<id>.jsonl``, which has no statusLine of its own, so its
+    spend is otherwise invisible to the cost-budget policy until the
+    sub-agent finishes.
 
     Cost is linear in token counts, so summing per-message costs equals
     pricing the token totals — but per-message pricing also stays correct
@@ -4653,80 +4651,27 @@ def compute_transcript_cumulative_usage(
         "cache_creation_input_tokens": 400, "output_tokens": 350}``; empty
         when no record carries usage.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
-    )
-    from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
 
     provider_config = load_config()
     provider_config_fingerprint = hashlib.sha256(repr(provider_config).encode("utf-8")).digest()
 
-    # Per response: its last usage (for tokens) and its last priceable usage
-    # with pricing and record index (for cost), so an unpriced fragment never
-    # drops a priced one and merged identities keep the newest priced record.
-    usage_by_response: dict[
-        tuple[str, str | int],
-        tuple[dict[str, int], tuple[int, dict[str, int], ModelPricing] | None],
-    ] = {}
-    message_keys_by_request: dict[str, tuple[str, str | int]] = {}
-    for index, record in enumerate(read_result.records):
-        if record.text is None:
-            continue
-        try:
-            entry = json.loads(record.text)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        if not include_sidechains and entry.get("isSidechain") is True:
-            continue
-        usage = _usage_from_transcript_entry(entry)
-        if usage is None:
-            continue
-        model = _model_from_transcript_entry(entry)
-        pricing = (
-            _transcript_model_pricing(
-                model,
-                provider_config=provider_config,
-                provider_config_fingerprint=provider_config_fingerprint,
-            )
-            if model is not None
-            else None
+    def price(model: str) -> ModelPricing | None:
+        return _transcript_model_pricing(
+            model,
+            provider_config=provider_config,
+            provider_config_fingerprint=provider_config_fingerprint,
         )
-        message = entry.get("message")
-        message_id = message.get("id") if isinstance(message, dict) else None
-        if not isinstance(message_id, str) or not message_id:
-            message_id = None
-        request_id = entry.get("requestId")
-        if not isinstance(request_id, str) or not request_id:
-            request_id = None
-        request_prior = None
-        if message_id is not None:
-            key = ("message", message_id)
-            if request_id is not None:
-                # A later fragment can supply the identity missing from earlier ones.
-                request_prior = usage_by_response.pop(("request", request_id), None)
-                message_keys_by_request[request_id] = key
-        elif request_id is not None:
-            key = message_keys_by_request.get(request_id, ("request", request_id))
-        else:
-            key = ("record", index)
-        priors = [p[1] for p in (request_prior, usage_by_response.get(key)) if p and p[1]]
-        priced = (
-            (index, usage, pricing)
-            if pricing is not None
-            else max(priors, key=lambda p: p[0], default=None)
+
+    try:
+        return _TRANSCRIPT_USAGE_READER.read(
+            transcript_path,
+            variant=include_sidechains,
+            new_fold=lambda: _TranscriptUsageFold(include_sidechains=include_sidechains),
+            summarize=lambda fold: fold.totals(price),
         )
-        usage_by_response[key] = (usage, priced)
-    costs = [compute_llm_cost(p[1], p[2]) for _usage, p in usage_by_response.values() if p]
-    tokens: dict[str, int] = {}
-    for usage, _priced in usage_by_response.values():
-        for token_key in _TRANSCRIPT_TOKEN_KEYS:
-            tokens[token_key] = tokens.get(token_key, 0) + usage.get(token_key, 0)
-    return (sum(costs) if costs else None), tokens
+    except FileNotFoundError:
+        return None, {}
 
 
 # Additive Anthropic usage buckets summed by :func:`compute_transcript_cumulative_usage`.
@@ -4735,6 +4680,152 @@ _TRANSCRIPT_TOKEN_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
     "output_tokens",
+)
+# ponytail: a response repeated after this many newer ones counts again, which keeps a
+# transcript's fold bounded; Claude writes a response's records next to each other.
+_MAX_FOLDED_RESPONSES = 8192
+
+
+class _ResponseUsage(NamedTuple):
+    """One API response's usage, as :data:`_TRANSCRIPT_TOKEN_KEYS` counts.
+
+    :param tokens: Counts of its last record.
+    :param by_model: ``(record index, model, counts)`` of its last record per model, newest
+        first, so the newest one with pricing is found whenever pricing is known.
+    """
+
+    tokens: tuple[int, ...]
+    by_model: tuple[tuple[int, str, tuple[int, ...]], ...]
+
+
+class _TranscriptUsageFold:
+    """
+    Running usage of a transcript for :func:`compute_transcript_cumulative_usage`.
+
+    Holds token sums, not prices: cost is linear in tokens, so responses with the same models
+    share one sum, priced when read.
+
+    :param include_sidechains: See :func:`compute_transcript_cumulative_usage`.
+    """
+
+    def __init__(self, *, include_sidechains: bool) -> None:
+        self._include_sidechains = include_sidechains
+        self._record_index = 0
+        self._response_count = 0
+        self._tokens = [0] * len(_TRANSCRIPT_TOKEN_KEYS)
+        # Models (newest first) -> response count, then one token sum per model.
+        self._sums_by_models: dict[tuple[str, ...], tuple[int, list[list[int]]]] = {}
+        # Least recently updated first.
+        self._responses: dict[tuple[str, str], _ResponseUsage] = {}
+        self._message_keys_by_request: dict[str, tuple[str, str]] = {}
+
+    @property
+    def carried(self) -> int:
+        """Responses held to recognise their later records."""
+        return len(self._responses)
+
+    def add(self, line: bytes) -> None:
+        """Fold in one transcript record."""
+        self._record_index += 1
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return
+        if not isinstance(entry, dict):
+            return
+        if not self._include_sidechains and entry.get("isSidechain") is True:
+            return
+        usage = _usage_from_transcript_entry(entry)
+        if usage is None:
+            return
+        tokens = tuple(usage.get(key, 0) for key in _TRANSCRIPT_TOKEN_KEYS)
+        model = _model_from_transcript_entry(entry)
+        by_model = [(self._record_index, sys.intern(model), tokens)] if model is not None else []
+
+        message = entry.get("message")
+        message_id = message.get("id") if isinstance(message, dict) else None
+        request_id = entry.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            request_id = None
+        key: tuple[str, str] | None = None
+        priors: list[_ResponseUsage | None] = []
+        if isinstance(message_id, str) and message_id:
+            key = ("message", message_id)
+            if request_id is not None:
+                # A later fragment can supply the identity missing from earlier ones.
+                priors.append(self._responses.pop(("request", request_id), None))
+                self._message_keys_by_request.pop(request_id, None)
+                self._message_keys_by_request[request_id] = key
+        elif request_id is not None:
+            key = self._message_keys_by_request.get(request_id, ("request", request_id))
+        if key is not None:
+            priors.append(self._responses.pop(key, None))
+        for prior in priors:
+            if prior is not None:
+                self._tally(prior, -1)
+                by_model.extend(prior.by_model)
+        newest: dict[str, tuple[int, str, tuple[int, ...]]] = {}
+        for candidate in sorted(by_model, key=lambda c: c[0], reverse=True):
+            newest.setdefault(candidate[1], candidate)
+        response = _ResponseUsage(tokens, tuple(newest.values()))
+        self._tally(response, 1)
+        if key is not None:
+            self._responses[key] = response
+        if len(self._responses) > _MAX_FOLDED_RESPONSES:
+            del self._responses[next(iter(self._responses))]
+        if len(self._message_keys_by_request) > _MAX_FOLDED_RESPONSES:
+            del self._message_keys_by_request[next(iter(self._message_keys_by_request))]
+
+    def _tally(self, response: _ResponseUsage, sign: int) -> None:
+        """Add (``1``) or take back (``-1``) one response's share of the sums."""
+        self._response_count += sign
+        _add_scaled(self._tokens, response.tokens, sign)
+        if not response.by_model:
+            return
+        models = tuple(model for _index, model, _tokens in response.by_model)
+        count, sums = self._sums_by_models.pop(
+            models, (0, [[0] * len(_TRANSCRIPT_TOKEN_KEYS) for _ in models])
+        )
+        for total, (_index, _model, tokens) in zip(sums, response.by_model, strict=True):
+            _add_scaled(total, tokens, sign)
+        if count + sign:
+            self._sums_by_models[models] = (count + sign, sums)
+
+    def totals(
+        self, price: Callable[[str], ModelPricing | None]
+    ) -> tuple[float | None, dict[str, int]]:
+        """
+        Price the sums, each response at its newest model that has pricing.
+
+        :param price: Looks up a model's pricing, ``None`` when it has none.
+        :returns: See :func:`compute_transcript_cumulative_usage`.
+        """
+        from omnigent.llms.context_window import compute_llm_cost
+
+        costs: list[float] = []
+        for models, (_count, sums) in self._sums_by_models.items():
+            for model, tokens in zip(models, sums, strict=True):
+                pricing = price(model)
+                if pricing is not None:
+                    usage = dict(zip(_TRANSCRIPT_TOKEN_KEYS, tokens, strict=True))
+                    costs.append(compute_llm_cost(usage, pricing))
+                    break
+        token_totals = (
+            dict(zip(_TRANSCRIPT_TOKEN_KEYS, self._tokens, strict=True))
+            if self._response_count
+            else {}
+        )
+        return (sum(costs) if costs else None), token_totals
+
+
+def _add_scaled(totals: list[int], values: Sequence[int], factor: int) -> None:
+    """Add *values* times *factor* to *totals*, element by element."""
+    for position, value in enumerate(values):
+        totals[position] += value * factor
+
+
+_TRANSCRIPT_USAGE_READER: IncrementalTranscriptReader[_TranscriptUsageFold] = (
+    IncrementalTranscriptReader(max_transcripts=256, max_carried=2 * _MAX_FOLDED_RESPONSES)
 )
 
 

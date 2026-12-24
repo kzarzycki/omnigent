@@ -12,11 +12,11 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
 import httpx
 
@@ -63,6 +63,10 @@ from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.harnesses.claude_native.submit_verification import transcript_timestamp
+from omnigent.harnesses.claude_native.transcript_reader import (
+    IncrementalTranscriptReader,
+    transcript_version,
+)
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native._native_post_delivery import (
@@ -98,6 +102,9 @@ from omnigent.session_event_batch import (
 )
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
+
+if TYPE_CHECKING:
+    from claude_agent_sdk import SessionStore
 
 _FORWARDER_STATE_FILE = "transcript_forwarder.json"
 _HOOK_STATE_FILE = "hook_forwarder.json"
@@ -1069,19 +1076,20 @@ class _TranscriptUsageCacheEntry:
     """
     Cached cumulative cost and token computation for one transcript file.
 
-    Recomputed only when the file's byte size changes, so the forwarder
-    doesn't re-parse an unchanged transcript on every (0.25s) poll.
-    Append-only JSONL makes byte size a sound cache key.
+    Recomputed only when the file changes, so the forwarder doesn't
+    re-read an unchanged transcript on every (0.25s) poll.
 
-    :param size: File size in bytes when the totals were computed,
-        e.g. ``81920``.
+    :param version: The file's :func:`transcript_version` when the totals
+        were computed.
+    :param include_sidechains: Whether the totals count sidechain records.
     :param cost_usd: Cumulative USD cost computed from the transcript at
-        that size, or ``None`` when nothing could be priced.
-    :param tokens: Cumulative token counts at that size, e.g.
+        that version, or ``None`` when nothing could be priced.
+    :param tokens: Cumulative token counts at that version, e.g.
         ``{"input_tokens": 12, "output_tokens": 350}``.
     """
 
-    size: int
+    version: tuple[int, int, int, int]
+    include_sidechains: bool
     cost_usd: float | None
     tokens: dict[str, int] = field(default_factory=dict)
 
@@ -2887,6 +2895,7 @@ def _tool_use_ids_in_transcript(
 ) -> set[str] | None:
     """Return assistant tool-use ids from a Claude transcript.
 
+    Reads only what was appended since the previous call for the same transcript.
     A partial trailing record is ignored because Claude may still be writing it;
     the next watcher poll reads the completed record.
 
@@ -2897,28 +2906,48 @@ def _tool_use_ids_in_transcript(
         could not be read so the caller retries on the next poll.
     """
     try:
-        # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
-        # while Claude is writing; the mangled tail line fails JSON parse below
-        # and is skipped, and the completed record is read on the next poll.
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return _SPAWN_TOOL_USE_ID_READER.read(
+            transcript_path,
+            variant=include_sidechains,
+            new_fold=lambda: _SpawnToolUseIdFold(include_sidechains=include_sidechains),
+            summarize=lambda fold: set(fold.tool_use_ids),
+        )
     except OSError:
         return None
-    tool_use_ids: set[str] = set()
-    for line in lines:
+
+
+class _SpawnToolUseIdFold:
+    """
+    Running set of a transcript's spawn tool-use ids for :func:`_tool_use_ids_in_transcript`.
+
+    :param include_sidechains: See :func:`_tool_use_ids_in_transcript`.
+    """
+
+    def __init__(self, *, include_sidechains: bool) -> None:
+        self._include_sidechains = include_sidechains
+        self.tool_use_ids: set[str] = set()
+
+    @property
+    def carried(self) -> int:
+        """Ids held."""
+        return len(self.tool_use_ids)
+
+    def add(self, line: bytes) -> None:
+        """Fold in one transcript record."""
         try:
-            record = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
-            continue
+            record = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            return
         if not isinstance(record, dict):
-            continue
-        if record.get("isSidechain") is True and not include_sidechains:
-            continue
+            return
+        if record.get("isSidechain") is True and not self._include_sidechains:
+            return
         message = record.get("message")
         if not isinstance(message, dict):
-            continue
+            return
         content = message.get("content")
         if not isinstance(content, list):
-            continue
+            return
         for block in content:
             if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
@@ -2929,22 +2958,25 @@ def _tool_use_ids_in_transcript(
                 continue
             tool_use_id = block.get("id")
             if isinstance(tool_use_id, str) and tool_use_id:
-                tool_use_ids.add(tool_use_id)
-    return tool_use_ids
+                self.tool_use_ids.add(tool_use_id)
+
+
+_SPAWN_TOOL_USE_ID_READER: IncrementalTranscriptReader[_SpawnToolUseIdFold] = (
+    IncrementalTranscriptReader(max_transcripts=256, max_carried=16_384)
+)
 
 
 @dataclass(frozen=True)
 class _TranscriptSpawnIdCacheEntry:
-    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode."""
+    """Spawn tool-use IDs cached for a transcript's version and sidechain mode."""
 
-    size: int
-    mtime_ns: int
+    version: tuple[int, int, int, int]
     include_sidechains: bool
     tool_use_ids: frozenset[str]
 
 
 # Spawn-id memo keyed by transcript path: an unregistered meta re-runs
-# correlation every poll, so unchanged files must not be re-parsed. Shared by
+# correlation every poll, so unchanged files must not be reopened. Shared by
 # every session's forwarder thread (hence the lock); LRU entries age out.
 _SPAWN_TOOL_USE_ID_CACHE: dict[Path, _TranscriptSpawnIdCacheEntry] = {}
 _SPAWN_TOOL_USE_ID_CACHE_LOCK = threading.Lock()
@@ -2965,7 +2997,7 @@ def _spawn_tool_use_ids_cached(
         cannot be read.
     """
     try:
-        stat = transcript_path.stat()
+        version = transcript_version(transcript_path.stat())
     except OSError:
         with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
             _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
@@ -2974,8 +3006,7 @@ def _spawn_tool_use_ids_cached(
         cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
         if (
             cached is not None
-            and cached.size == stat.st_size
-            and cached.mtime_ns == stat.st_mtime_ns
+            and cached.version == version
             and cached.include_sidechains == include_sidechains
         ):
             # Re-insert so the entry is the most recently used.
@@ -2991,8 +3022,7 @@ def _spawn_tool_use_ids_cached(
     tool_use_ids = frozenset(scanned)
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
         _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
-            size=stat.st_size,
-            mtime_ns=stat.st_mtime_ns,
+            version=version,
             include_sidechains=include_sidechains,
             tool_use_ids=tool_use_ids,
         )
@@ -3026,7 +3056,7 @@ def _subagent_parents_by_tool_use(
     only when its size or mtime changed since the previous scan. The caller
     only invokes this while unregistered meta files exist; an orphan meta whose
     spawn record never lands therefore costs one ``stat`` per transcript per
-    poll rather than a full re-parse of every file.
+    poll rather than a re-read of every file.
     """
     owners: dict[str, str | None] = {}
     ambiguous: set[str] = set()
@@ -3542,11 +3572,11 @@ def _transcript_usage_size_cached(
     cache: dict[Path, _TranscriptUsageCacheEntry],
 ) -> _TranscriptUsageCacheEntry | None:
     """
-    Cumulative transcript cost and tokens, recomputed only when the file grows.
+    Cumulative transcript cost and tokens, recomputed only when the file changes.
 
-    Wraps :func:`compute_transcript_cumulative_usage` with a per-process
-    size-keyed cache so an unchanged transcript isn't re-parsed every
-    poll. On a forwarder restart the cache starts empty and the first
+    Wraps :func:`compute_transcript_cumulative_usage` with a per-session
+    cache so an unchanged transcript isn't opened every poll. On a
+    forwarder restart the cache starts empty and the first
     call recomputes from the full file, so the estimate is correct across
     restarts (unlike an in-memory running sum, which would lose the
     pre-restart portion).
@@ -3562,16 +3592,22 @@ def _transcript_usage_size_cached(
         missing.
     """
     try:
-        size = transcript_path.stat().st_size
+        version = transcript_version(transcript_path.stat())
     except OSError:
         return None
     cached = cache.get(transcript_path)
-    if cached is not None and cached.size == size:
+    if (
+        cached is not None
+        and cached.version == version
+        and cached.include_sidechains == include_sidechains
+    ):
         return cached
     cost, tokens = compute_transcript_cumulative_usage(
         transcript_path, include_sidechains=include_sidechains
     )
-    entry = _TranscriptUsageCacheEntry(size=size, cost_usd=cost, tokens=tokens)
+    entry = _TranscriptUsageCacheEntry(
+        version=version, include_sidechains=include_sidechains, cost_usd=cost, tokens=tokens
+    )
     cache[transcript_path] = entry
     return entry
 
@@ -7509,6 +7545,132 @@ def _compaction_snapshot_message(
     return snapshot
 
 
+# What locates a record in the conversation; its content stays in the file.
+_TRANSCRIPT_HEADER_FIELDS = (
+    "uuid",
+    "parentUuid",
+    "logicalParentUuid",
+    "type",
+    "subtype",
+    "timestamp",
+    "sessionId",
+    "isSidechain",
+    "isMeta",
+    "isCompactSummary",
+    "teamName",
+)
+
+
+class _TranscriptRecordIndex(Mapping[str, dict[str, object]]):
+    """
+    A transcript's records by uuid, each read from the file when it is looked up.
+
+    A transcript can be hundreds of times larger than the few records a
+    compaction snapshot keeps, so only :data:`_TRANSCRIPT_HEADER_FIELDS` are
+    held for all of them.
+
+    :param transcript_path: Claude transcript JSONL path.
+    :raises OSError: If the transcript cannot be read.
+    :raises UnicodeDecodeError: If it is not valid UTF-8.
+    """
+
+    def __init__(self, transcript_path: Path) -> None:
+        self._path = transcript_path
+        self._offsets: dict[str, int] = {}
+        # Every record with a uuid, in file order.
+        self.headers: list[dict[str, object]] = []
+        offset = 0
+        with transcript_path.open("rb") as transcript:
+            for line in transcript:
+                record = self._decode(line)
+                if record is not None:
+                    header = {
+                        name: record[name] for name in _TRANSCRIPT_HEADER_FIELDS if name in record
+                    }
+                    self.headers.append(header)
+                    self._offsets[str(record["uuid"])] = offset
+                offset += len(line)
+
+    @staticmethod
+    def _decode(line: bytes) -> dict[str, object] | None:
+        text = line.decode("utf-8")
+        try:
+            record = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(record, dict) or not isinstance(record.get("uuid"), str):
+            return None
+        return record
+
+    def __getitem__(self, uuid: str) -> dict[str, object]:
+        """
+        Read the last record written with *uuid*.
+
+        :raises KeyError: If there is none.
+        :raises ValueError: If the transcript was rewritten since it was indexed.
+        """
+        offset = self._offsets[uuid]
+        with self._path.open("rb") as transcript:
+            transcript.seek(offset)
+            record = self._decode(transcript.readline())
+        if record is None or record["uuid"] != uuid:
+            raise ValueError("Claude transcript changed while it was read")
+        return record
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._offsets)
+
+    def __len__(self) -> int:
+        return len(self._offsets)
+
+
+class _TranscriptHeaderStore:
+    """Serve one transcript's headers to the Claude SDK's conversation-chain reader."""
+
+    def __init__(self, index: _TranscriptRecordIndex) -> None:
+        self._index = index
+
+    async def append(self, key: object, entries: object) -> None:
+        """Refuse writes: this store only reads."""
+        del key, entries
+        raise NotImplementedError
+
+    async def load(self, key: object) -> list[dict[str, object]]:
+        """Return the headers the SDK follows to find the visible messages."""
+        del key  # One transcript, whatever the key.
+        return self._index.headers
+
+
+def _read_session_messages(claude_session_id: str, transcript_path: Path | None) -> list[Any]:
+    """
+    Return a session's visible messages, as the Claude SDK's ``get_session_messages`` does.
+
+    The SDK decodes the whole transcript to follow it, so it gets the records'
+    headers instead, and only the messages it picks are read in full. Blocking.
+
+    :param claude_session_id: Claude session uuid.
+    :param transcript_path: The session's transcript; when it is unknown, or
+        names another session, the SDK looks the transcript up itself.
+    :returns: The SDK's ``SessionMessage`` objects, in conversation order.
+    """
+    import claude_agent_sdk
+
+    # Absent before SDK 0.1.64, which the dependency floor still allows.
+    read_from_store = getattr(claude_agent_sdk, "get_session_messages_from_store", None)
+    if (
+        read_from_store is None
+        or transcript_path is None
+        or transcript_path.stem != claude_session_id
+        or not transcript_path.is_file()
+    ):
+        return claude_agent_sdk.get_session_messages(claude_session_id)
+    index = _TranscriptRecordIndex(transcript_path)
+    messages = asyncio.run(
+        read_from_store(cast("SessionStore", _TranscriptHeaderStore(index)), claude_session_id)
+    )
+    return [replace(message, message=index[message.uuid].get("message")) for message in messages]
+
+
 def _compaction_summary_boundary(
     records: Mapping[str, dict[str, object]], summary: Mapping[str, object]
 ) -> dict[str, object] | None:
@@ -7540,22 +7702,15 @@ def _latest_compact_summary_uuid(
     after ``PreCompact``, so an older one belongs to an earlier compaction);
     the caller retries instead of snapshotting the pre-compaction history.
     """
-    records: dict[str, dict[str, object]] = {}
+    index = _TranscriptRecordIndex(transcript_path)
+    records = {str(header["uuid"]): header for header in index.headers}
     boundary: dict[str, object] | None = None
     summaries: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8") as transcript:
-        for line in transcript:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("uuid"), str):
-                continue
-            records[record["uuid"]] = record
-            if record.get("type") == "system" and record.get("subtype") == "compact_boundary":
-                boundary = record
-            elif record.get("type") == "user" and record.get("isCompactSummary") is True:
-                summaries.append(record)
+    for header in index.headers:
+        if header.get("type") == "system" and header.get("subtype") == "compact_boundary":
+            boundary = header
+        elif header.get("type") == "user" and header.get("isCompactSummary") is True:
+            summaries.append(header)
     if boundary is None:
         raise ValueError("Claude compaction boundary is not available yet")
     boundary_written_at = transcript_timestamp(boundary.get("timestamp"))
@@ -7591,16 +7746,7 @@ def _restore_preserved_compaction_messages(
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
     """
-    records: dict[str, dict[str, object]] = {}
-    with transcript_path.open(encoding="utf-8") as transcript:
-        for line in transcript:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("uuid"), str):
-                continue
-            records[record["uuid"]] = record
+    records = _TranscriptRecordIndex(transcript_path)
     summary = records.get(expected_summary_uuid)
     if (
         summary is None
@@ -7729,7 +7875,7 @@ async def _persist_native_compaction_item(
     marker are summarized and don't need to be loaded.
 
     Before writing the boundary, it reads the post-compaction
-    transcript via ``get_session_messages`` and restores turns retained by
+    transcript via :func:`_read_session_messages` and restores turns retained by
     Claude's compaction metadata. It includes them as ``compacted_messages``
     so session resume in ephemeral environments can reconstruct context
     without the CLI's local transcript files. Both paths bind the snapshot
@@ -7787,12 +7933,11 @@ async def _persist_native_compaction_item(
             expected_summary_uuid = summary_source_id[: -len(suffix)]
             if not expected_summary_uuid:
                 raise ValueError("Missing compaction summary identity")
-        from claude_agent_sdk import get_session_messages
-
         claude_sid = read_claude_session_id(bridge_dir)
         if not claude_sid:
             raise ValueError("Claude native session id is unavailable")
-        msgs = await asyncio.to_thread(get_session_messages, claude_sid)
+        transcript_path = read_transcript_path(bridge_dir)
+        msgs = await asyncio.to_thread(_read_session_messages, claude_sid, transcript_path)
         if not isinstance(msgs, list) or not msgs:
             raise ValueError("Claude session reader returned no messages")
         native_messages = []
@@ -7813,7 +7958,6 @@ async def _persist_native_compaction_item(
         if not native_messages:
             raise ValueError("Claude session reader returned no usable messages")
         sdk_message_count = len(native_messages)
-        transcript_path = read_transcript_path(bridge_dir)
         if expected_summary_uuid is None:
             if transcript_path is None:
                 raise ValueError("Claude transcript path is unavailable")
