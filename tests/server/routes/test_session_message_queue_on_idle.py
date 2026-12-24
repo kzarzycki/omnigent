@@ -647,9 +647,7 @@ async def test_a_quiet_pane_is_remembered_across_a_restart(
     assert runner.texts(worker) == ["one"]
 
 
-async def _restart_mid_turn(
-    client: httpx.AsyncClient, db_uri: str, stored_status: str
-) -> str:
+async def _restart_mid_turn(client: httpx.AsyncClient, db_uri: str, stored_status: str) -> str:
     """Restart with a held message and a running turn saved, then store *stored_status*."""
     worker = await _worker(client)
     await _status(client, worker, "running", "t1")
