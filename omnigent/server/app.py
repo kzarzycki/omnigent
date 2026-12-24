@@ -6387,6 +6387,8 @@ def create_app(
         # Children elsewhere whose runner went away while this one was absent
         # may have missed telling their parent here.
         await _resend_lost_subagent_notices(sorted(bound_ids), conversation_store)
+        # Last, so recovery has settled each session's status before the queue reads it.
+        idle_queue.notify_reconnected(convs)
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None
@@ -6478,6 +6480,7 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
             session_revival.schedule_host_coordinator_revival(host_id)
+            await idle_queue.notify_host_reconnected(host_id)
 
         app.include_router(
             create_host_tunnel_router(
