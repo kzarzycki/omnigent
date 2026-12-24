@@ -61,13 +61,18 @@ class _Workers(HarnessProcessManager):
 class _Runner:
     """A runner app serving one session, with the real idle monitor on it."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        server_client: NullServerClient | None = None,
+    ) -> None:
         self.session_id = uuid.uuid4().hex
         monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", self.session_id)
         self.workers = _Workers(tmp_path)
         self.app: FastAPI = create_runner_app(
             process_manager=self.workers,
-            server_client=NullServerClient(),  # type: ignore[arg-type]
+            server_client=server_client or NullServerClient(),  # type: ignore[arg-type]
         )
         self.shutdowns: list[float] = []
         self.last_activity = asyncio.get_running_loop().time()
@@ -288,3 +293,55 @@ async def test_the_window_is_60s_for_host_launched_runners_only(
     else:
         monkeypatch.delenv("OMNIGENT_RUNNER_DELEGATED_AUTH", raising=False)
     assert _entry._released_idle_timeout_s() == window_s
+
+
+async def test_a_buffered_message_keeps_the_runner(runner: _Runner) -> None:
+    buffers = runner.app.state.session_message_buffers
+    buffers[runner.session_id] = [{"type": "message", "role": "user", "content": []}]
+    runner.workers.worker(runner.session_id, left=True)
+    runner.start()
+    await runner.stays()
+
+    buffers.clear()
+    await runner.exits()
+
+
+class _SlowHistory(NullServerClient):
+    """Holds the history read a message needs before its turn can start."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading = asyncio.Event()
+        self.answer = asyncio.Event()
+
+    async def get(self, *args: Any, **kwargs: Any) -> Any:
+        self.reading.set()
+        await self.answer.wait()
+        return await super().get(*args, **kwargs)
+
+
+async def test_a_message_still_being_ingested_keeps_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _SlowHistory()
+    runner = _Runner(tmp_path, monkeypatch, server_client=server)
+    runner.workers.worker(runner.session_id, left=True)
+    transport = httpx.ASGITransport(app=runner.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        post = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{runner.session_id}/events",
+                json={"type": "message", "role": "user", "content": [], "agent_id": "a"},
+            )
+        )
+        await asyncio.wait_for(server.reading.wait(), timeout=5)
+        assert runner.app.state.active_turns == {}
+        monkeypatch.setattr(_entry, "_runner_keeps_idle_session", lambda _ids: False)
+        runner.start()
+        try:
+            await runner.stays()
+        finally:
+            post.cancel()
+            runner.monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await post

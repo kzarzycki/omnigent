@@ -2303,6 +2303,12 @@ def create_runner_app(
 
     def _released_by_agents() -> bool:
         """Whether every served session's worker left idle and nothing unread is held here."""
+        # A queued message, or one still being taken in, is about to start a turn.
+        if any(_session_message_buffers.values()) or any(
+            next_seq != _ingest_now_serving.get(session_id, 0)
+            for session_id, next_seq in _ingest_next_seq.items()
+        ):
+            return False
         served = _served_session_ids()
         primary = runner_primary_session_id()
         if primary:
