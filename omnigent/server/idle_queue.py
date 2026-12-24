@@ -20,7 +20,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from typing import Any
 
 import httpx
@@ -701,24 +701,64 @@ async def shutdown() -> None:
     _tasks.clear()
 
 
+def _labelled_ids(store: ConversationStore) -> list[str]:
+    """Every session labelled as holding messages: the store's default page is too small."""
+    return store.list_conversation_ids_by_label(QUEUE_LABEL, "1", limit=2**31 - 1)
+
+
 async def resume_after_restart() -> None:
     """Find the sessions a restart left holding messages, and deliver to those now idle."""
+    store = _store
+    if store is None:
+        return
+    try:
+        ids = await asyncio.to_thread(_labelled_ids, store)
+    except Exception:
+        _logger.warning("Could not look for held messages after a restart", exc_info=True)
+        return
+    for session_id in ids:
+        await _resume(session_id)
+
+
+async def _resume(session_id: str) -> None:
+    """Restore the session's saved queue state, then deliver if it is idle."""
     from omnigent.server.routes._sessions.helpers import _session_status_cache
 
     store = _store
     if store is None:
         return
-    try:
-        ids = await asyncio.to_thread(store.list_conversation_ids_by_label, QUEUE_LABEL, "1")
-    except Exception:
-        _logger.warning("Could not look for held messages after a restart", exc_info=True)
+    # Marked before the lock, so a reconnect seeing the mark queues behind the restore.
+    _may_hold.add(session_id)
+    async with session_lock(session_id):
+        conv = await asyncio.to_thread(store.get_conversation, session_id)
+        if conv is not None:
+            status = _session_status_cache.get(session_id, conv.live_status)
+            if _restore(session_id, conv.labels, status):
+                await _persist(session_id)
+    notify_idle(session_id)
+
+
+def notify_reconnected(convs: Iterable[Conversation]) -> None:
+    """
+    Try again for those of *convs* that hold messages: their runner or host is back.
+
+    Retries give up after a while, and an idle session has no other trigger.
+    """
+    for conv in convs:
+        if QUEUE_LABEL not in conv.labels:
+            continue
+        if conv.id in _may_hold:
+            notify_idle(conv.id)
+        else:
+            # Not seen yet (a restart still resuming): its saved state must load first.
+            _spawn(_resume(conv.id))
+
+
+async def notify_host_reconnected(host_id: str) -> None:
+    """:func:`notify_reconnected` for the sessions bound to *host_id*."""
+    store = _store
+    if store is None:
         return
-    for session_id in ids:
-        _may_hold.add(session_id)
-        async with session_lock(session_id):
-            conv = await asyncio.to_thread(store.get_conversation, session_id)
-            if conv is not None:
-                status = _session_status_cache.get(session_id, conv.live_status)
-                if _restore(session_id, conv.labels, status):
-                    await _persist(session_id)
-        notify_idle(session_id)
+    ids = await asyncio.to_thread(_labelled_ids, store)
+    convs = await asyncio.to_thread(store.get_conversations, ids, include_detail_blobs=False)
+    notify_reconnected(conv for conv in convs.values() if conv.host_id == host_id)
