@@ -35,6 +35,7 @@ from tests.runner.conftest import (
     _build_native_app,
     _FakeProcessManager,
     _interrupt_markers,
+    _NativeBlockingHarnessClient,
     _ordered_user_texts,
     _runner_client,
     _ScriptedHarnessClient,
@@ -951,6 +952,63 @@ async def test_repeated_forward_of_each_coalesced_message_is_dropped() -> None:
             lambda: len(harness.posted_bodies) == 3 and not app.state.active_turns,
             timeout_s=budget(5),
         )
+
+
+@pytest.mark.parametrize(
+    "harness", ["acp", "acp:claude-cloud", "goose", "qwen", "grok", "grok-build", "jcode"]
+)
+@pytest.mark.asyncio
+async def test_each_message_buffered_for_an_acp_session_gets_its_own_turn(
+    harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ACP agent is sent only a turn's last user message, so none may be coalesced."""
+    monkeypatch.setattr(
+        "omnigent.runtime.workflow._build_acp_spawn_env", lambda *args, **kwargs: {}
+    )
+    gate = asyncio.Event()
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+    harness_client = _NativeBlockingHarnessClient(gate)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async def post(client: httpx.AsyncClient, text: str) -> str:
+        response = await client.post(
+            "/v1/sessions/acp-buffered-messages/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "acp-agent",
+                "content": [{"type": "input_text", "text": text}],
+            },
+        )
+        assert response.status_code == 202, response.text
+        return response.json()["status"]
+
+    async with _runner_client(app) as client:
+        try:
+            assert await post(client, "first") == "accepted"
+            await poll_until_async(lambda: bool(harness_client.posted_bodies), timeout_s=budget(5))
+            assert await post(client, "second") == "buffered"
+            assert await post(client, "third") == "buffered"
+        finally:
+            gate.set()
+        await poll_until_async(
+            lambda: len(harness_client.posted_bodies) == 3 and not app.state.active_turns,
+            timeout_s=budget(5),
+        )
+    assert harness_client.turn_latest_texts == ["first", "second", "third"]
 
 
 class _GatedFileServerClient:
