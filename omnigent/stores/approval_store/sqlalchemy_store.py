@@ -8,7 +8,7 @@ import secrets
 import uuid
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, and_, func, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import (
@@ -217,19 +217,30 @@ class SqlAlchemyApprovalStore:
 
     def record_passkey_use(
         self, passkey_id: str, user_id: str, *, new_sign_count: int, now: int | None = None
-    ) -> None:
+    ) -> bool:
+        """Store a verified assertion's signature counter, which may only move forward.
+
+        :returns: ``False``, storing nothing, when the passkey is gone or another assertion
+            already took the counter this far (a replay, or a cloned authenticator).
+            Authenticators without a counter always send 0, which is accepted.
+        """
         ws = current_workspace_id()
         ts = now if now is not None else now_epoch()
         with self._managed_session("passkeys.record_use") as session:
-            session.execute(
+            result = session.execute(
                 update(SqlUserPasskey)
                 .where(
                     SqlUserPasskey.workspace_id == ws,
                     SqlUserPasskey.id == passkey_id,
                     SqlUserPasskey.user_id == user_id,
+                    or_(
+                        SqlUserPasskey.sign_count < new_sign_count,
+                        and_(SqlUserPasskey.sign_count == 0, literal(new_sign_count) == 0),
+                    ),
                 )
                 .values(sign_count=new_sign_count, last_used_at=ts)
             )
+            return bool(cast("CursorResult[Any]", result).rowcount)
 
     def delete_passkey(self, passkey_id: str, user_id: str) -> bool:
         ws = current_workspace_id()

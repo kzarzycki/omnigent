@@ -30,13 +30,14 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests.server._reauth_test_helper import ENROL, approval, reauth_proof
 from tests.server._webauthn_test_helper import VirtualPasskey
 
 pytestmark = pytest.mark.asyncio
 
 _ORIGIN = "https://omnigent.example.test"
 _RP_ID = "omnigent.example.test"
-_PASSWORD = "correct-horse-battery-staple"
+_PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
 
 
 @pytest.fixture(autouse=True)
@@ -119,7 +120,12 @@ async def _enrol_passkey(
     passkey = VirtualPasskey(name="Owner Key")
     begin = await client.post(
         "/v1/passkeys/enrol/begin",
-        json={"name": "Owner Key", "password": _PASSWORD},
+        json={
+            "name": "Owner Key",
+            "reauth_proof": await reauth_proof(
+                client, ENROL, password=_PASSWORD, headers=owner_headers
+            ),
+        },
         headers=owner_headers,
     )
     assert begin.status_code == 200, begin.text
@@ -171,7 +177,7 @@ async def test_osudo_token_least_privilege_and_tunnel_isolation(tmp_path) -> Non
 
         # Public key & submit endpoints accept osudo token (no_passkey when the owner
         # has no step-up method: no passkey, and the account password turned off here).
-        broker.configure_step_up()
+        broker.step_up.configure()
         pub = await client.get("/v1/approvals/public-key", headers=osudo_headers)
         assert pub.status_code == 200
 
@@ -265,14 +271,16 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
 
         # Everywhere scope and wildcard override are rejected.
         bad_scope = await client.post(
-            f"/v1/approvals/requests/{req_id}/challenge",
-            json={"duration": "1h", "scope": "everywhere"},
+            "/auth/reauth/begin",
+            json=approval(req_id, duration="1h", scope="everywhere"),
             headers=owner_headers,
         )
         assert bad_scope.status_code == 400
         bad_wild = await client.post(
-            f"/v1/approvals/requests/{req_id}/challenge",
-            json={"duration": "1h", "scope": "host", "target_pattern": "/usr/bin/systemctl *"},
+            "/auth/reauth/begin",
+            json=approval(
+                req_id, duration="1h", scope="host", target_pattern="/usr/bin/systemctl *"
+            ),
             headers=owner_headers,
         )
         assert bad_wild.status_code == 400
@@ -291,21 +299,17 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
             interval_s=0.01,
         )
 
-        chal = await client.post(
-            f"/v1/approvals/requests/{req_id}/challenge",
-            json={"duration": "1h", "scope": "host"},
+        choice = {"duration": "1h", "scope": "host"}
+        proof = await reauth_proof(
+            client,
+            approval(req_id, **choice),
+            passkey=passkey,
+            origin=_ORIGIN,
             headers=owner_headers,
         )
-        assert chal.status_code == 200, chal.text
-        assertion = passkey.authenticate(chal.json()["options"], origin=_ORIGIN)
         appr = await client.post(
             f"/v1/approvals/requests/{req_id}/approve",
-            json={
-                "challenge_id": chal.json()["challenge_id"],
-                "duration": "1h",
-                "scope": "host",
-                "credential": assertion,
-            },
+            json={**choice, "reauth_proof": proof},
             headers=owner_headers,
         )
         assert appr.status_code == 200, appr.text
@@ -442,8 +446,8 @@ async def test_sudo_passkey_flow_lasting_grant_and_writable_restrictions(tmp_pat
         assert len(w_card["risk_warnings"]) == 1
 
         bad_dur = await client.post(
-            f"/v1/approvals/requests/{w_id}/challenge",
-            json={"duration": "1h", "scope": "host"},
+            "/auth/reauth/begin",
+            json=approval(w_id, duration="1h", scope="host"),
             headers=owner_headers,
         )
         assert bad_dur.status_code == 400
@@ -500,21 +504,17 @@ async def test_advisory_session_attribution_cannot_unlock_session_grant_or_widen
         assert v_card["session_attribution_verified"] is True
         assert v_card["available_scopes"] == ["session", "host"]
 
-        chal = await client.post(
-            f"/v1/approvals/requests/{v_req_id}/challenge",
-            json={"duration": "1h", "scope": "session"},
+        choice = {"duration": "1h", "scope": "session"}
+        proof = await reauth_proof(
+            client,
+            approval(v_req_id, **choice),
+            passkey=passkey,
+            origin=_ORIGIN,
             headers=owner_headers,
         )
-        assert chal.status_code == 200, chal.text
-        assertion = passkey.authenticate(chal.json()["options"], origin=_ORIGIN)
         appr = await client.post(
             f"/v1/approvals/requests/{v_req_id}/approve",
-            json={
-                "challenge_id": chal.json()["challenge_id"],
-                "duration": "1h",
-                "scope": "session",
-                "credential": assertion,
-            },
+            json={**choice, "reauth_proof": proof},
             headers=owner_headers,
         )
         assert appr.status_code == 200, appr.text
@@ -550,8 +550,8 @@ async def test_advisory_session_attribution_cannot_unlock_session_grant_or_widen
 
         # Requesting scope="session" on an unverified sudo request fails with 400.
         bad_sess = await client.post(
-            f"/v1/approvals/requests/{f_req_id}/challenge",
-            json={"duration": "1h", "scope": "session"},
+            "/auth/reauth/begin",
+            json=approval(f_req_id, duration="1h", scope="session"),
             headers=owner_headers,
         )
         assert bad_sess.status_code == 400

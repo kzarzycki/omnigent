@@ -24,12 +24,19 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server._reauth_test_helper import ENROL, reauth, reauth_proof
 from tests.server._webauthn_test_helper import VirtualPasskey
 
 pytestmark = pytest.mark.asyncio
 
 _ORIGIN = "https://omnigent.example.test"
 _RP_ID = "omnigent.example.test"
+_PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
+
+
+@pytest.fixture(autouse=True)
+def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", _ORIGIN)
 
 
 def _build_accounts_app(tmp_path):
@@ -47,7 +54,7 @@ def _build_accounts_app(tmp_path):
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password(
         "alice",
-        password_hash=hash_password("correct-horse-battery-staple"),
+        password_hash=hash_password(_PASSWORD),
         is_admin=True,
     )
     approval_store = SqlAlchemyApprovalStore(db_uri)
@@ -81,184 +88,79 @@ def _build_accounts_app(tmp_path):
     return app, broker, headers
 
 
-async def test_enrolment_needs_proof(tmp_path) -> None:
-    """First passkey enrolment requires password; a second requires an existing-key assertion."""
-    app, _broker, headers = _build_accounts_app(tmp_path)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
-        listed = await client.get("/v1/passkeys")
-        assert listed.status_code == 200
-        assert listed.json()["first_enrolment_method"] == "password"
-        assert listed.json()["data"] == []
-
-        # 1. First passkey without password -> 403
-        no_pw = await client.post("/v1/passkeys/enrol/begin", json={"name": "Phone"})
-        assert no_pw.status_code == 403
-
-        # 2. First passkey with wrong password -> 403
-        bad_pw = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={"name": "Phone", "password": "wrong-password-123"},
-        )
-        assert bad_pw.status_code == 403
-
-        # 3. First passkey with correct password -> succeeds
-        begin1 = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={"name": "Phone", "password": "correct-horse-battery-staple"},
-        )
-        assert begin1.status_code == 200, begin1.text
-        passkey1 = VirtualPasskey(name="Phone")
-        reg1 = passkey1.register(begin1.json()["options"], origin=_ORIGIN)
-        finish1 = await client.post(
-            "/v1/passkeys/enrol/finish",
-            json={"challenge_id": begin1.json()["challenge_id"], "credential": reg1},
-        )
-        assert finish1.status_code == 200, finish1.text
-        pk1_id = finish1.json()["passkey"]["id"]
-
-        # 4. Second passkey with no proof at all -> 403
-        no_proof = await client.post("/v1/passkeys/enrol/begin", json={"name": "Laptop"})
-        assert no_proof.status_code == 403
-        assert (await client.get("/v1/passkeys")).json()["additional_password_allowed"] is True
-
-        # 5. Second passkey with forged assertion from unknown key -> 403
-        proof_challenge = await client.post("/v1/passkeys/enrol/proof-challenge")
-        assert proof_challenge.status_code == 200
-        stranger_key = VirtualPasskey(name="Stranger")
-        bad_assertion = stranger_key.authenticate(
-            proof_challenge.json()["options"], origin=_ORIGIN
-        )
-        bad_second = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={
-                "name": "Laptop",
-                "proof_challenge_id": proof_challenge.json()["challenge_id"],
-                "proof_credential": bad_assertion,
-            },
-        )
-        assert bad_second.status_code == 403
-
-        # 6. Second passkey with valid assertion from first passkey -> succeeds
-        proof_challenge2 = await client.post("/v1/passkeys/enrol/proof-challenge")
-        assert proof_challenge2.status_code == 200
-        good_assertion = passkey1.authenticate(proof_challenge2.json()["options"], origin=_ORIGIN)
-        begin2 = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={
-                "name": "Laptop",
-                "proof_challenge_id": proof_challenge2.json()["challenge_id"],
-                "proof_credential": good_assertion,
-            },
-        )
-        assert begin2.status_code == 200, begin2.text
-        passkey2 = VirtualPasskey(name="Laptop")
-        reg2 = passkey2.register(begin2.json()["options"], origin=_ORIGIN)
-        finish2 = await client.post(
-            "/v1/passkeys/enrol/finish",
-            json={"challenge_id": begin2.json()["challenge_id"], "credential": reg2},
-        )
-        assert finish2.status_code == 200, finish2.text
-
-        # Both passkeys are listed and removable
-        listed_after = await client.get("/v1/passkeys")
-        assert {p["name"] for p in listed_after.json()["data"]} == {"Phone", "Laptop"}
-
-        deleted = await client.delete(f"/v1/passkeys/{pk1_id}")
-        assert deleted.status_code == 200
-        listed_final = await client.get("/v1/passkeys")
-        assert [p["name"] for p in listed_final.json()["data"]] == ["Laptop"]
-
-
-async def _enrol_first(client, name="Phone"):
+async def _enrol(client: httpx.AsyncClient, name: str, **proof: object) -> VirtualPasskey:
+    """Enrol a passkey after re-authenticating with *proof* (``password`` or ``passkey``)."""
     begin = await client.post(
         "/v1/passkeys/enrol/begin",
-        json={"name": name, "password": "correct-horse-battery-staple"},
+        json={
+            "name": name,
+            "reauth_proof": await reauth_proof(client, ENROL, origin=_ORIGIN, **proof),
+        },
     )
     assert begin.status_code == 200, begin.text
     key = VirtualPasskey(name=name)
-    reg = key.register(begin.json()["options"], origin=_ORIGIN)
     finish = await client.post(
         "/v1/passkeys/enrol/finish",
-        json={"challenge_id": begin.json()["challenge_id"], "credential": reg},
+        json={
+            "challenge_id": begin.json()["challenge_id"],
+            "credential": key.register(begin.json()["options"], origin=_ORIGIN),
+        },
     )
     assert finish.status_code == 200, finish.text
     return key
 
 
-async def test_second_passkey_with_account_password_succeeds(tmp_path) -> None:
-    """A user on a new device can add a passkey by re-entering the account password."""
+async def test_enrolment_needs_proof(tmp_path) -> None:
+    """Every enrolment needs a fresh re-authentication: by password, then by either method."""
+    app, broker, headers = _build_accounts_app(tmp_path)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
+        listed = (await client.get("/v1/passkeys")).json()
+        assert listed["first_enrolment_method"] == "password"
+        assert listed["data"] == []
+
+        # The session alone, a made-up proof, and a code on an account with a password.
+        code, _expires = broker.store.create_enrolment_code("alice")
+        for body in ({}, {"reauth_proof": "proof_forged"}, {"enrolment_code": code}):
+            refused = await client.post("/v1/passkeys/enrol/begin", json={"name": "Phone", **body})
+            assert refused.status_code == 403, body
+        wrong = await reauth(client, ENROL, password=_PASSWORD + "x")
+        assert wrong.status_code == 403
+
+        phone = await _enrol(client, "Phone", password=_PASSWORD)
+        assert (await client.get("/v1/passkeys")).json()["additional_password_allowed"] is True
+
+        # A second one, on a device that has the first passkey, and a third on one that doesn't.
+        for body in ({}, {"reauth_proof": "proof_forged"}):
+            refused = await client.post("/v1/passkeys/enrol/begin", json={"name": "Next", **body})
+            assert refused.status_code == 403, body
+        stranger = await reauth(
+            client, ENROL, passkey=VirtualPasskey(name="Stranger"), origin=_ORIGIN
+        )
+        assert stranger.status_code == 403
+        await _enrol(client, "Laptop", passkey=phone)
+        await _enrol(client, "Tablet", password=_PASSWORD)
+
+        # All are listed and removable.
+        data = (await client.get("/v1/passkeys")).json()["data"]
+        assert {p["name"] for p in data} == {"Phone", "Laptop", "Tablet"}
+        phone_id = next(p["id"] for p in data if p["name"] == "Phone")
+        deleted = await client.delete(f"/v1/passkeys/{phone_id}")
+        assert deleted.status_code == 200
+        left = (await client.get("/v1/passkeys")).json()["data"]
+        assert {p["name"] for p in left} == {"Laptop", "Tablet"}
+
+
+async def test_enrolment_proof_is_single_use(tmp_path) -> None:
     app, _broker, headers = _build_accounts_app(tmp_path)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
-        await _enrol_first(client)
-        begin = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={"name": "Pixel", "password": "correct-horse-battery-staple"},
-        )
-        assert begin.status_code == 200, begin.text
-        reg = VirtualPasskey(name="Pixel").register(begin.json()["options"], origin=_ORIGIN)
-        finish = await client.post(
-            "/v1/passkeys/enrol/finish",
-            json={"challenge_id": begin.json()["challenge_id"], "credential": reg},
-        )
-        assert finish.status_code == 200, finish.text
-        listed = await client.get("/v1/passkeys")
-        assert {p["name"] for p in listed.json()["data"]} == {"Phone", "Pixel"}
-
-
-async def test_second_passkey_with_wrong_password_rejected(tmp_path) -> None:
-    """A wrong password fails closed, even if a valid passkey proof is also supplied."""
-    app, _broker, headers = _build_accounts_app(tmp_path)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
-        key = await _enrol_first(client)
-        bad = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={"name": "Pixel", "password": "wrong-password-123"},
-        )
-        assert bad.status_code in (401, 403)
-        challenge = await client.post("/v1/passkeys/enrol/proof-challenge")
-        assertion = key.authenticate(challenge.json()["options"], origin=_ORIGIN)
-        mixed = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={
-                "name": "Pixel",
-                "password": "wrong-password-123",
-                "proof_challenge_id": challenge.json()["challenge_id"],
-                "proof_credential": assertion,
-            },
-        )
-        assert mixed.status_code in (401, 403)
-
-
-async def test_second_passkey_with_existing_passkey_assertion_succeeds(tmp_path) -> None:
-    """The existing-passkey step-up still works without a password."""
-    app, _broker, headers = _build_accounts_app(tmp_path)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
-        key = await _enrol_first(client)
-        challenge = await client.post("/v1/passkeys/enrol/proof-challenge")
-        assertion = key.authenticate(challenge.json()["options"], origin=_ORIGIN)
-        begin = await client.post(
-            "/v1/passkeys/enrol/begin",
-            json={
-                "name": "Laptop",
-                "proof_challenge_id": challenge.json()["challenge_id"],
-                "proof_credential": assertion,
-            },
-        )
-        assert begin.status_code == 200, begin.text
-
-
-async def test_second_passkey_with_neither_proof_rejected(tmp_path) -> None:
-    """No password and no assertion -> rejected."""
-    app, _broker, headers = _build_accounts_app(tmp_path)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url=_ORIGIN, headers=headers) as client:
-        await _enrol_first(client)
-        resp = await client.post("/v1/passkeys/enrol/begin", json={"name": "Pixel"})
-        assert resp.status_code in (401, 403)
+        body = {
+            "name": "Phone",
+            "reauth_proof": await reauth_proof(client, ENROL, password=_PASSWORD),
+        }
+        assert (await client.post("/v1/passkeys/enrol/begin", json=body)).status_code == 200
+        assert (await client.post("/v1/passkeys/enrol/begin", json=body)).status_code == 403
 
 
 async def test_non_password_enrolment_requires_single_use_code(tmp_path) -> None:
@@ -355,7 +257,7 @@ async def test_create_app_wires_approval_broker_from_storage_location(
         # Off: refused before any proof is checked; on: refused only for the missing code.
         assert enrol.status_code == 403
         assert ("OMNIGENT_APPROVAL_STEP_UP" in enrol.json()["detail"]) is not passkeys_on
-    assert app.state.approval_broker.passkeys_allowed is passkeys_on
+    assert app.state.approval_broker.step_up.passkeys_allowed is passkeys_on
 
 
 async def test_create_app_falls_back_to_permission_store_storage_location(tmp_path) -> None:

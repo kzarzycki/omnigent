@@ -4,31 +4,32 @@ import { SettingsPasskeysSection } from "./SettingsPasskeysSection";
 
 const api = vi.hoisted(() => ({
   beginPasskeyEnrolment: vi.fn(),
-  createAddPasskeyProofChallenge: vi.fn(),
   deletePasskey: vi.fn(),
   finishPasskeyEnrolment: vi.fn(),
   listPasskeys: vi.fn(),
-  beginPasskeyOidcStepUp: vi.fn(),
-  clearStepUpFromUrl: vi.fn(),
-  currentReturnPath: vi.fn(),
-  currentStepUpId: vi.fn(),
-  forgetPendingStepUp: vi.fn(),
+}));
+const reauth = vi.hoisted(() => ({
+  forgetReturnedReauth: vi.fn(),
   goToSignIn: vi.fn(),
-  readPendingStepUp: vi.fn(),
-  rememberPendingStepUp: vi.fn(),
+  proveWithPasskey: vi.fn(),
+  proveWithPassword: vi.fn(),
+  proveWithSignIn: vi.fn(),
+  returnedReauth: vi.fn(),
+  startSignIn: vi.fn(),
 }));
 vi.mock("@/lib/approvalsApi", () => api);
+vi.mock("@/lib/reauth", () => reauth);
 vi.mock("@/lib/routing", () => ({
   Link: ({ children }: { children: React.ReactNode }) => <a href="/grants">{children}</a>,
 }));
 vi.mock("@/lib/webauthn", () => ({
   createPasskeyCredential: vi.fn().mockResolvedValue({ id: "new" }),
-  getPasskeyAssertion: vi.fn(),
   isWebAuthnSupported: () => true,
   passkeyRecoveryHint: () => null,
   PasskeyStepError: class extends Error {},
 }));
 
+const ENROL = { purpose: "passkey_enrol" };
 const EXISTING = {
   id: "pk1",
   name: "Mac",
@@ -38,7 +39,11 @@ const EXISTING = {
 };
 
 beforeEach(() => {
-  Object.values(api).forEach((m) => m.mockReset());
+  [...Object.values(api), ...Object.values(reauth)].forEach((m) => m.mockReset());
+  reauth.returnedReauth.mockReturnValue(null);
+  reauth.proveWithPasskey.mockResolvedValue("proof_passkey");
+  reauth.proveWithPassword.mockResolvedValue("proof_password");
+  reauth.proveWithSignIn.mockResolvedValue("proof_sign_in");
   api.listPasskeys.mockResolvedValue({
     data: [EXISTING],
     first_enrolment_method: "password",
@@ -52,17 +57,18 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("SettingsPasskeysSection add another passkey", () => {
-  it("defaults to account password and skips the passkey proof challenge", async () => {
+  it("defaults to account password and asks for no passkey", async () => {
     render(<SettingsPasskeysSection />);
     const pw = await screen.findByLabelText("Account password");
     fireEvent.change(pw, { target: { value: "hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: /Enrol passkey/ }));
     await waitFor(() => expect(api.finishPasskeyEnrolment).toHaveBeenCalled());
+    expect(reauth.proveWithPassword).toHaveBeenCalledWith(ENROL, "hunter2");
     expect(api.beginPasskeyEnrolment).toHaveBeenCalledWith({
       name: "Passkey",
-      password: "hunter2",
+      reauth_proof: "proof_password",
     });
-    expect(api.createAddPasskeyProofChallenge).not.toHaveBeenCalled();
+    expect(reauth.proveWithPasskey).not.toHaveBeenCalled();
   });
 
   it("offers the existing-passkey step-up as the alternative", async () => {
@@ -71,6 +77,27 @@ describe("SettingsPasskeysSection add another passkey", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Existing passkey" }));
     expect(screen.getByText(/Step 1: Verify with an existing passkey/)).toBeTruthy();
     expect(screen.queryByLabelText("Account password")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Enrol passkey/ }));
+    await waitFor(() => expect(api.finishPasskeyEnrolment).toHaveBeenCalled());
+    expect(reauth.proveWithPasskey).toHaveBeenCalledWith(ENROL);
+    expect(api.beginPasskeyEnrolment).toHaveBeenCalledWith({
+      name: "Passkey",
+      reauth_proof: "proof_passkey",
+    });
+  });
+
+  it("enrols a first passkey with a one-time code where the account has no password", async () => {
+    api.listPasskeys.mockResolvedValue({ data: [], first_enrolment_method: "enrolment_code" });
+    render(<SettingsPasskeysSection />);
+    fireEvent.change(await screen.findByLabelText("One-time enrolment code"), {
+      target: { value: " code-1 " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Enrol passkey/ }));
+    await waitFor(() => expect(api.finishPasskeyEnrolment).toHaveBeenCalled());
+    expect(api.beginPasskeyEnrolment).toHaveBeenCalledWith({
+      name: "Passkey",
+      enrolment_code: "code-1",
+    });
   });
 });
 
@@ -82,11 +109,7 @@ describe("SettingsPasskeysSection SSO step-up", () => {
       additional_password_allowed: false,
       oidc_step_up_allowed: true,
     });
-    api.currentReturnPath.mockReturnValue("/settings/passkeys");
-    api.beginPasskeyOidcStepUp.mockResolvedValue({
-      step_up_id: "stepup_1",
-      login_url: "/auth/login?reauth=1&step_up=stepup_1",
-    });
+    reauth.startSignIn.mockResolvedValue("/auth/login?reauth_challenge=reauth_1");
     render(<SettingsPasskeysSection />);
     const sso = await screen.findByRole("radio", { name: "Sign in again" });
     expect(sso.getAttribute("aria-checked")).toBe("true");
@@ -94,13 +117,9 @@ describe("SettingsPasskeysSection SSO step-up", () => {
     fireEvent.change(screen.getByLabelText("Passkey label"), { target: { value: "Pixel" } });
     fireEvent.click(screen.getByRole("button", { name: /Enrol passkey/ }));
     await waitFor(() =>
-      expect(api.goToSignIn).toHaveBeenCalledWith("/auth/login?reauth=1&step_up=stepup_1"),
+      expect(reauth.goToSignIn).toHaveBeenCalledWith("/auth/login?reauth_challenge=reauth_1"),
     );
-    expect(api.beginPasskeyOidcStepUp).toHaveBeenCalledWith({ return_to: "/settings/passkeys" });
-    expect(api.rememberPendingStepUp).toHaveBeenCalledWith("stepup_1", {
-      purpose: "passkey_enrol",
-      name: "Pixel",
-    });
+    expect(reauth.startSignIn).toHaveBeenCalledWith({ ...ENROL, name: "Pixel" });
     expect(api.beginPasskeyEnrolment).not.toHaveBeenCalled();
   });
 
@@ -111,16 +130,18 @@ describe("SettingsPasskeysSection SSO step-up", () => {
       additional_password_allowed: false,
       oidc_step_up_allowed: true,
     });
-    api.currentStepUpId.mockReturnValue("stepup_9");
-    api.readPendingStepUp.mockReturnValue({ purpose: "passkey_enrol", name: "Pixel" });
+    reauth.returnedReauth.mockReturnValue({
+      challengeId: "reauth_9",
+      pending: { ...ENROL, name: "Pixel" },
+    });
     render(<SettingsPasskeysSection />);
-    await waitFor(() => expect(api.clearStepUpFromUrl).toHaveBeenCalled());
+    await waitFor(() => expect(reauth.forgetReturnedReauth).toHaveBeenCalledWith("reauth_9"));
     fireEvent.click(await screen.findByRole("button", { name: /Finish adding passkey/ }));
     await waitFor(() => expect(api.finishPasskeyEnrolment).toHaveBeenCalled());
     expect(api.beginPasskeyEnrolment).toHaveBeenCalledWith({
       name: "Pixel",
-      step_up_id: "stepup_9",
+      reauth_proof: "proof_sign_in",
     });
-    expect(api.forgetPendingStepUp).toHaveBeenCalledWith("stepup_9");
+    expect(reauth.proveWithSignIn).toHaveBeenCalledWith("reauth_9");
   });
 });

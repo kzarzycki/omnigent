@@ -90,6 +90,10 @@ class SlidingWindowRateLimiter:
         for k in dead:
             self._hits.pop(k, None)
 
+    def reset(self, key: str) -> None:
+        """Forget *key*'s hits, for a caller that throttles failures and just saw a success."""
+        self._hits.pop(key, None)
+
     def allow(self, key: str, now: float) -> bool:
         """Record a hit for *key* and report whether it is under the limit.
 

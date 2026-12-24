@@ -15,6 +15,7 @@ from tests.inner.egress.test_ask_owner_integration_helpers import (
     start_tls_upstream,
 )
 from tests.inner.egress.test_proxy import _resolve_to_loopback, ca_paths  # noqa: F401
+from tests.server._reauth_test_helper import approval, reauth_proof
 from tests.server.helpers import create_test_session
 from tests.server.test_approval_egress import (  # noqa: F401
     _PASSWORD,
@@ -84,14 +85,15 @@ async def world(tmp_path, ca_paths, monkeypatch):  # noqa: F811
         async def decide(card: dict, pattern: str | None = None, *, deny: bool = False):
             if deny:
                 return await owner.post(f"/v1/approvals/requests/{card['id']}/deny", json={})
+            choice = {
+                "duration": card["default_duration"],
+                "scope": card["default_scope"],
+                "target_pattern": pattern or card["target"],
+            }
+            proof = await reauth_proof(owner, approval(card["id"], **choice), password=_PASSWORD)
             return await owner.post(
                 f"/v1/approvals/requests/{card['id']}/approve",
-                json={
-                    "duration": card["default_duration"],
-                    "scope": card["default_scope"],
-                    "target_pattern": pattern or card["target"],
-                    "password": _PASSWORD,
-                },
+                json={**choice, "reauth_proof": proof},
             )
 
         w.cards, w.next_card, w.decide = cards, next_card, decide

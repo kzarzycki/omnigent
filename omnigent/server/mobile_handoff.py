@@ -9,6 +9,9 @@ Any app can claim ``omnigent://`` and receive the code, so each one is bound to 
 PKCE challenge (RFC 7636, S256 only): only the app that opened the tab holds the
 verifier that redeems it.
 
+A re-authentication run in such a tab (:mod:`omnigent.server.step_up`) carries its proof
+back the same way.
+
 Codes live in process memory, like the WebAuthn challenges they follow, and only
 their digests are kept.
 """
@@ -20,16 +23,18 @@ import hmac
 import secrets
 import time
 from dataclasses import dataclass
+from typing import Generic, TypeVar
 
 from omnigent.server.oidc import CODE_VERIFIER_RE, S256_CHALLENGE_RE, derive_code_challenge
 
 MOBILE_HANDOFF_TTL_SECONDS = 60
 
+_Carried = TypeVar("_Carried")
+
 
 @dataclass(frozen=True)
-class _PendingHandoff:
-    user_id: str
-    account_generation: str
+class _PendingHandoff(Generic[_Carried]):
+    carried: _Carried
     code_challenge: str
     expires_at: float
 
@@ -47,28 +52,27 @@ def is_s256_challenge(code_challenge: str | None, code_challenge_method: str | N
     )
 
 
-class MobileHandoffCodes:
-    """Issues and redeems the codes of one server process."""
+class MobileHandoffCodes(Generic[_Carried]):
+    """Issues codes that each stand for one value, and redeems them, in one server process."""
 
     def __init__(self) -> None:
-        self._pending: dict[bytes, _PendingHandoff] = {}
+        self._pending: dict[bytes, _PendingHandoff[_Carried]] = {}
 
-    def issue(self, user_id: str, account_generation: str, code_challenge: str) -> str:
-        """Return a new code for a user who has just signed in, bound to *code_challenge*."""
+    def issue(self, carried: _Carried, code_challenge: str) -> str:
+        """Return a new code that stands for *carried*, bound to *code_challenge*."""
         now = time.monotonic()
         for digest in [k for k, v in self._pending.items() if v.expires_at <= now]:
             self._pending.pop(digest, None)
         code = secrets.token_urlsafe(32)
         self._pending[_digest(code)] = _PendingHandoff(
-            user_id=user_id,
-            account_generation=account_generation,
+            carried=carried,
             code_challenge=code_challenge,
             expires_at=now + MOBILE_HANDOFF_TTL_SECONDS,
         )
         return code
 
-    def redeem(self, code: str, code_verifier: str | None) -> tuple[str, str] | None:
-        """Consume *code*, returning ``(user_id, account_generation)`` or ``None``.
+    def redeem(self, code: str, code_verifier: str | None) -> _Carried | None:
+        """Consume *code*, returning what it stands for or ``None``.
 
         The pop is atomic, so of two concurrent redemptions only one succeeds. It comes
         first, so a wrong or missing verifier burns the code instead of allowing a retry.
@@ -80,4 +84,4 @@ class MobileHandoffCodes:
             return None
         if not hmac.compare_digest(derive_code_challenge(code_verifier), pending.code_challenge):
             return None
-        return pending.user_id, pending.account_generation
+        return pending.carried
