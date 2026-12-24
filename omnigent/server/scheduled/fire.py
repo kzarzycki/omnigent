@@ -143,7 +143,9 @@ from omnigent.server.scheduled.run_sharing import (
 )
 from omnigent.server.scheduled.schedule import (
     continued_sandbox_host_id,
+    fits_reminder,
     is_trigger_automation,
+    next_scheduled_time,
     strip_trigger_header,
     task_timezone,
 )
@@ -649,6 +651,35 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         return min(until, backstop) if backstop > now else None
 
     return busy_until
+
+
+def build_offline_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[int | None]]:
+    """Build the persistent scheduler's check for a one-time message whose host is away.
+
+    The check returns ``None`` to send now, or the time to check again, never later than
+    :data:`HOST_OFFLINE_HOLD_S` after the task's due time. A time that has passed also
+    means send now, so the send fails as it would without waiting.
+    """
+
+    async def offline_until(task: ScheduledTask, now: int) -> int | None:
+        from omnigent.server.routes._sessions.orchestration import HOST_OFFLINE_HOLD_S
+
+        # A sandbox is woken by the send itself.
+        if not fits_reminder(task) or task.execution_target != "connected_host":
+            return None
+        assert task.session_id is not None  # part of fits_reminder
+        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, task.session_id)
+        if conv is None or conv.host_id is None or deps.host_registry is None:
+            return None
+        if deps.host_registry.get(conv.host_id) is not None:
+            return None
+        # Deferring overwrites next_run_at; a one-time rule still yields its due time.
+        due = await asyncio.to_thread(next_scheduled_time, task, task.created_at)
+        if due is None:
+            return None
+        return min(now + BUSY_RECHECK_SECONDS, due + int(HOST_OFFLINE_HOLD_S))
+
+    return offline_until
 
 
 def build_run_now(
