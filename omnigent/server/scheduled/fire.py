@@ -142,6 +142,7 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    HOST_OFFLINE_HOLD_S,
     continued_sandbox_host_id,
     fits_reminder,
     is_trigger_automation,
@@ -662,8 +663,6 @@ def build_offline_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaita
     """
 
     async def offline_until(task: ScheduledTask, now: int) -> int | None:
-        from omnigent.server.routes._sessions.orchestration import HOST_OFFLINE_HOLD_S
-
         # A sandbox is woken by the send itself.
         if not fits_reminder(task) or task.execution_target != "connected_host":
             return None

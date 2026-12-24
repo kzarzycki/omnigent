@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,6 +18,11 @@ from omnigent.server.scheduled.rrule import (
 )
 
 _logger = logging.getLogger(__name__)
+
+# A laptop that sleeps or loses its network takes its runner with it and often
+# resumes the turn hours later, so a turn interrupted that way waits this long, as does
+# a one-time message due meanwhile. Three days covers a laptop closed over a weekend.
+HOST_OFFLINE_HOLD_S: float = 72 * 3600.0
 
 
 def task_timezone(task: ScheduledTask) -> ZoneInfo:
@@ -190,6 +196,16 @@ def fits_reminder(task: ScheduledTask) -> bool:
         and task.session_id is not None
         and is_one_time_rule(task.rrule)
     )
+
+
+def one_time_due(task: ScheduledTask) -> int | None:
+    """A one-time message's own due time, which waiting and pausing do not change.
+
+    ``None`` for anything else, including a timer, whose hand-back needs a new claim time.
+    """
+    if task.kind == "timer" or not fits_reminder(task):
+        return None
+    return next_scheduled_time(replace(task, state="active"), task.created_at)
 
 
 def is_trigger_automation(task: ScheduledTask) -> bool:
