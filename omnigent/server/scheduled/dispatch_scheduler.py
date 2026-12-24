@@ -393,6 +393,9 @@ PollInterval = Callable[[], float]
 # Given the current time, when a trigger automation's busy session should next be checked,
 # skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
+# Given the current time, when to check a one-time task's offline host again, leaving it
+# unclaimed; ``None`` claims it now.
+OfflineUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
 
 # With a busy check, the server tries to poll a trigger automation this often instead of
 # following the trigger's saved schedule.
@@ -459,6 +462,7 @@ class PersistentTaskScheduler:
         dispatch_enabled: DispatchEnabled = _always_enabled,
         poll_interval: PollInterval | None = None,
         busy_until: BusyUntil | None = None,
+        offline_until: OfflineUntil | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -485,6 +489,7 @@ class PersistentTaskScheduler:
         self._dispatch_enabled = dispatch_enabled
         self._poll_interval = poll_interval
         self._busy_until = busy_until
+        self._offline_until = offline_until
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -748,6 +753,47 @@ class PersistentTaskScheduler:
         # A task that changed since it was listed is re-read on the next poll.
         return True
 
+    async def _defer_offline_occurrence(self, task: ScheduledTask, *, now: int) -> bool:
+        """Move a due task whose host is away to its next check, recording no run.
+
+        Returns True when this occurrence must not be claimed. A failed check returns
+        False, so the occurrence is sent as it would be without waiting.
+        """
+        if self._offline_until is None:
+            return False
+        assert task.next_run_at is not None
+        try:
+            with workspace_scope(task.workspace_id):
+                until = await self._offline_until(task, now)
+        except Exception:
+            _logger.exception(
+                "Could not check whether task %s's host is online; sending its prompt", task.id
+            )
+            return False
+        if until is None or until <= now:
+            return False
+        with workspace_scope(task.workspace_id):
+            advanced = await asyncio.to_thread(
+                self._store.skip_scheduled_occurrence, task, now=now, next_run_at=until
+            )
+        _log_event(
+            _logger.info,
+            "Deferred occurrence %s of task %s: its session's host is offline",
+            task.next_run_at,
+            task.id,
+            extra=debug_event(
+                "scheduled_run_deferred_host_offline",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+                scheduled_at=task.next_run_at,
+                trigger_key=scheduled_trigger_key(task.next_run_at),
+                target=task.execution_target,
+                next_check_at=until,
+                advanced=advanced,
+            ),
+        )
+        return True
+
     async def _validate_schedule(self, task: ScheduledTask) -> bool:
         try:
             if task.kind == "timer":
@@ -976,6 +1022,8 @@ class PersistentTaskScheduler:
                     if next_run is not None and await self._skip_busy_occurrence(
                         task, now=now, next_run=next_run
                     ):
+                        continue
+                    if await self._defer_offline_occurrence(task, now=now):
                         continue
                     with workspace_scope(task.workspace_id):
                         run = await asyncio.to_thread(
