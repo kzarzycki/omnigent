@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import unquote, urlparse
 
+from omnigent.inner.cloud_traps import CLOUD_TRAP_NETWORKS
 from omnigent.inner.credential_proxy import (
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialRewriteRule,
@@ -144,33 +145,6 @@ class _AuthRewriteResult:
     status_code: int = 403
 
 
-# S2 (security): CSP-internal endpoints that present as globally
-# routable IPs but actually reach inside the cloud tenant. These slip
-# past every RFC-based "block private IP" check because the IANA
-# / RFC1918 / RFC6598 / link-local classifications don't cover them
-# — the cloud vendor just picked a public-looking IP and routes it
-# only inside their own network.
-#
-# Stealing creds from these endpoints is the canonical SSRF-to-cloud
-# escalation pattern (see "Capital One AWS metadata breach" for the
-# 169.254.169.254 prior art that's now industry-standard to block).
-# We block them by default alongside the broad ``not is_global``
-# check so agents can't reach them via DNS rebinding even when the
-# rule layer permits a wildcard.
-#
-# Each entry is a ``IPv4Network`` / ``IPv6Network`` so a future
-# range-shaped trap (e.g. a /24) can be added without restructuring
-# the check.
-_CLOUD_TRAP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
-    # Azure WireServer / IaaS guest agent / virtual public IP. A
-    # public-looking IPv4 that Azure routes only inside the Azure
-    # network — used for boot-time guest agent communication, host
-    # DNS, health probes, and as the legacy IaaS metadata anchor.
-    # See: https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16
-    ipaddress.ip_network("168.63.129.16/32"),
-)
-
-
 async def _open_upstream(
     host: str, connect_host: str, port: int, ssl_ctx: ssl.SSLContext | None = None
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
@@ -258,7 +232,7 @@ class EgressProxy:
         not globally routable (catches RFC1918, loopback, link-local,
         IPv6 ULA, CGNAT / RFC6598, IETF reserved blocks, TEST-NETs,
         benchmark range, multicast) or belongs to a known
-        cloud-provider "trap" endpoint (see ``_CLOUD_TRAP_NETWORKS``,
+        cloud-provider "trap" endpoint (see ``CLOUD_TRAP_NETWORKS``,
         which currently lists Azure WireServer ``168.63.129.16`` —
         a public-looking IP that Azure routes only inside the
         tenant). Defends against DNS-rebinding attacks where the
@@ -1267,7 +1241,7 @@ class EgressProxy:
         ``ff00::/8``) is still marked ``is_global=True`` by Python,
         so it's checked separately.
 
-        Cloud "trap" endpoints (``_CLOUD_TRAP_NETWORKS``) are public-
+        Cloud "trap" endpoints (``CLOUD_TRAP_NETWORKS``) are public-
         looking IPs that vendors route only inside their own tenant
         — currently just Azure WireServer ``168.63.129.16``. These
         leak metadata and serve as cloud-host control planes, so
@@ -1341,7 +1315,7 @@ class EgressProxy:
                     f"{ip_str} — blocked because "
                     "egress_allow_private_destinations is False"
                 )
-            for trap_net in _CLOUD_TRAP_NETWORKS:
+            for trap_net in CLOUD_TRAP_NETWORKS:
                 if addr.version == trap_net.version and addr in trap_net:
                     raise PermissionError(
                         f"host {host!r} resolves to cloud-internal "
