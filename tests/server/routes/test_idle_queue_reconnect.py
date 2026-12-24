@@ -273,3 +273,58 @@ async def test_a_reconnect_after_a_restart_respects_a_quiet_pane(
     await _settle()
 
     assert runner.delivered == []
+
+
+@pytest.mark.parametrize("reconnected", ["runner", "host"])
+async def test_a_reconnect_reaches_past_the_first_page_of_labelled_sessions(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    hooks: dict[str, Callable[[], Awaitable[None]]],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    reconnected: str,
+) -> None:
+    worker = await _bound_worker(client, db_uri)
+    await _run_out_of_retries(worker, db_uri, monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    sorting_first = 0
+    while sorting_first < 200:
+        other = store.create_conversation().id
+        store.set_labels(other, {idle_queue.QUEUE_LABEL: "1"})
+        sorting_first += other < worker
+
+    await hooks[reconnected]()
+    await _settle()
+
+    assert runner.delivered == ["first"]
+
+
+async def test_a_host_reconnect_notifies_only_its_labelled_sessions(
+    client: httpx.AsyncClient,
+    hooks: dict[str, Callable[[], Awaitable[None]]],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = await _bound_worker(client, db_uri)
+    await _run_out_of_retries(worker, db_uri, monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    elsewhere = store.create_conversation().id
+    store.set_labels(elsewhere, {idle_queue.QUEUE_LABEL: "1"})
+    notified: list[str] = []
+    monkeypatch.setattr(idle_queue, "notify_idle", notified.append)
+    monkeypatch.setattr(idle_queue, "_may_hold", {worker, elsewhere})
+
+    await hooks["host"]()
+
+    assert notified == [worker]
+
+
+async def test_a_reconnect_skips_a_session_holding_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned: list[object] = []
+    monkeypatch.setattr(idle_queue, "_spawn", spawned.append)
+
+    idle_queue.notify_reconnected([types.SimpleNamespace(id="conv_1", labels={})])  # type: ignore[list-item]
+
+    assert spawned == []

@@ -701,13 +701,18 @@ async def shutdown() -> None:
     _tasks.clear()
 
 
+def _labelled_ids(store: ConversationStore) -> list[str]:
+    """Every session labelled as holding messages: the store's default page is too small."""
+    return store.list_conversation_ids_by_label(QUEUE_LABEL, "1", limit=2**31 - 1)
+
+
 async def resume_after_restart() -> None:
     """Find the sessions a restart left holding messages, and deliver to those now idle."""
     store = _store
     if store is None:
         return
     try:
-        ids = await asyncio.to_thread(store.list_conversation_ids_by_label, QUEUE_LABEL, "1")
+        ids = await asyncio.to_thread(_labelled_ids, store)
     except Exception:
         _logger.warning("Could not look for held messages after a restart", exc_info=True)
         return
@@ -754,6 +759,6 @@ async def notify_host_reconnected(host_id: str) -> None:
     store = _store
     if store is None:
         return
-    ids = await asyncio.to_thread(store.list_conversation_ids_by_label, QUEUE_LABEL, "1")
+    ids = await asyncio.to_thread(_labelled_ids, store)
     convs = await asyncio.to_thread(store.get_conversations, ids, include_detail_blobs=False)
     notify_reconnected(conv for conv in convs.values() if conv.host_id == host_id)
