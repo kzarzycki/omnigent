@@ -115,6 +115,8 @@ from omnigent.harnesses.native_mcp_server import (
     BRIDGE_DIR_ENV_VAR,
     _empty_object_schema,
     _ensure_private_dir,
+    _handle_mcp_request,
+    _is_relay_tool_call,
     _mcp_error,
     _mcp_response_from_tool_result,
     _read_json_file,
@@ -1442,6 +1444,16 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+
+    @property
+    def url(self) -> str:
+        """Base URL of the relay, as advertised in ``tool_relay.json``."""
+        return self._advertised_url
+
+    @property
+    def token(self) -> str:
+        """Bearer token the relay's callers present."""
+        return str(self._relay_info["token"])
 
     def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
@@ -9415,6 +9427,7 @@ def _tool_relay_handler_factory(
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
+                "/mcp",
             ):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
@@ -9466,6 +9479,12 @@ def _tool_relay_handler_factory(
             if self.path == "/hook/pi/extension-ui":
                 self._handle_pi_extension_ui(payload)
                 return
+            reply_to: object = None
+            if self.path == "/mcp":
+                call = self._answer_mcp(payload)
+                if call is None:
+                    return
+                reply_to, payload = payload["id"], call
             name = payload.get("name")
             arguments = payload.get("arguments")
             if not isinstance(name, str) or not name:
@@ -9506,9 +9525,35 @@ def _tool_relay_handler_factory(
                 result = _run_relay_tool(
                     tool_executor, loop, name, arguments, keep_alive=keep_alive
                 )
+            if reply_to is not None:
+                result = {"jsonrpc": "2.0", "id": reply_to, "result": result}
             with contextlib.suppress(OSError):
                 self.wfile.write(json.dumps(result).encode("utf-8") + b"\n")
                 self.wfile.flush()
+
+        def _answer_mcp(self, message: _JsonObject) -> _JsonObject | None:
+            """Answer one MCP message POSTed by an agent that carries MCP itself.
+
+            :param message: JSON-RPC message from the request body.
+            :returns: The params of a tool call for ``/tool``'s path to run (it
+                keeps the heartbeat and notices a departed caller), or ``None``
+                once the message has been answered here.
+            """
+            request_id, method = message.get("id"), message.get("method")
+            if bridge_dir is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return None
+            if request_id is None or not isinstance(method, str):
+                self.send_response(HTTPStatus.ACCEPTED)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+            params = message.get("params")
+            if method == "tools/call" and _is_relay_tool_call(params, bridge_dir):
+                return cast("_JsonObject", params)
+            result = _handle_mcp_request(method, params, bridge_dir)
+            self._send_json({"jsonrpc": "2.0", "id": request_id, "result": result})
+            return None
 
         def _handle_claude_hook(self, payload: _JsonObject) -> None:
             """Record one Claude hook event the way the Python hook does.
