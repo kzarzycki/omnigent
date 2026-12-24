@@ -122,6 +122,7 @@ from omnigent.native._native_supersession import (
     post_clear_supersession,
     unfiled_clear_replacement_body,
 )
+from omnigent.runtime import attribution_spans
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 _logger = logging.getLogger(__name__)
@@ -1126,6 +1127,7 @@ async def _discover(
     """
     scan_log = _RecoveryScanLog()
     next_recovery_at = 0.0
+    started_ns = time.time_ns()
     while True:
         cascade_id = await asyncio.to_thread(_resolve_cascade_id, bridge_dir)
         if cascade_id is None and time.monotonic() >= next_recovery_at:
@@ -1133,6 +1135,13 @@ async def _discover(
             cascade_id = await asyncio.to_thread(
                 _recover_placeholder_cascade, bridge_dir, scan_log=scan_log
             )
+            if cascade_id is not None:
+                attribution_spans.record_since(
+                    "harness.cascade_adopt",
+                    started_ns,
+                    harness="antigravity-native",
+                    stage="placeholder_recovery",
+                )
             if cascade_id is not None and on_adopted is not None:
                 await on_adopted(cascade_id)
         if cascade_id is not None:

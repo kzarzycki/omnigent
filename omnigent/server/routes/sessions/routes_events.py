@@ -87,6 +87,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.runtime import (
+    attribution_spans,
     inflight_text,
     pending_elicitations,
     pending_inputs,
@@ -1278,6 +1279,7 @@ def register_events_routes(
             return None
         return cached_conv
 
+    @attribution_spans.traced("api.db_read")
     async def _authorized_conversation(
         request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,
         session_id: str,
@@ -1636,14 +1638,22 @@ def register_events_routes(
 
         See :func:`_post_event_unreserved` for what each event type does.
         """
-        try:
-            result = await _post_event_unreserved(request, session_id, body, in_flight)
-        except BaseException:
-            await idle_queue.release_admission()
-            raise
-        if result.get("denied"):
-            await idle_queue.release_admission()
-        return result
+        traced = (
+            attribution_spans.span("api.message_post", session_id=session_id)
+            if body.type == "message"
+            else contextlib.nullcontext()
+        )
+        with traced as posted:
+            try:
+                result = await _post_event_unreserved(request, session_id, body, in_flight)
+            except BaseException:
+                await idle_queue.release_admission()
+                raise
+            if result.get("denied"):
+                if posted is not None:
+                    posted.set(outcome="denied")
+                await idle_queue.release_admission()
+            return result
 
     async def _post_event_unreserved(
         request: Request | _RunnerEventContext | StartupInputContext | _ServerEventContext,

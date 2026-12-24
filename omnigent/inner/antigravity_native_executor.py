@@ -90,6 +90,7 @@ from omnigent.native.fork_preamble import (
     read_fork_preamble,
     wrap_fork_preamble,
 )
+from omnigent.runtime import attribution_spans
 from omnigent.util.reasoning_effort import ANTIGRAVITY_EFFORTS, validate_effort_or_llm_error
 
 _logger = logging.getLogger(__name__)
@@ -286,7 +287,19 @@ class AntigravityNativeExecutor(Executor):
         :returns: ``None`` on success, or a human-readable error string when the
             turn could not be delivered to the TUI (e.g. the agy pane exited).
         """
+        with attribution_spans.span(
+            "runner.inject", harness="antigravity-native", session_id=self._request_session_id
+        ) as injected:
+            error = await self._deliver_locked(text)
+            if error is not None:
+                injected.set(outcome="error")
+            return error
+
+    async def _deliver_locked(self, text: str) -> str | None:
+        """Type *text* into the TUI under the send lock (see :meth:`_deliver`)."""
+        waiting = attribution_spans.start_child("lock_wait", stage="executor")
         async with self._send_lock:
+            waiting.end()
             # The runner seeds bridge state before launching the terminal, so a
             # missing file means broken wiring (not a first turn) and is surfaced
             # as such.
