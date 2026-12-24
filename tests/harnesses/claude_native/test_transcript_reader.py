@@ -392,6 +392,9 @@ def test_what_is_carried_stays_bounded(tmp_path: Path, monkeypatch: pytest.Monke
     folds = [progress.fold for progress in reader._progress.values()]
     assert [fold.carried for fold in folds] == [5, 5]
     assert all(len(fold._message_keys_by_request) == 5 for fold in folds)
+    for path in paths[:3]:
+        bridge.compute_transcript_cumulative_usage(path, include_sidechains=False)
+        assert len(reader._progress) == 2, "one fold over the limit drops one fold"
     # A dropped transcript that grows is read again in full.
     with paths[0].open("ab") as handle:
         handle.write(_jsonl(_usage(1, message_id="m19")))
