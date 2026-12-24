@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(
     not Path("/proc/self/smaps_rollup").exists(), reason="reads processes from /proc"
 )
 
-WEBHOOK_SECRET = "e2e-secret"
+WEBHOOK_SECRET = uuid.uuid4().hex
 PER_SESSION_ROLES = {"runner", "harness-worker", "bridge", "terminal-tmux", "terminal-attach"}
 
 
