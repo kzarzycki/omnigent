@@ -4713,8 +4713,8 @@ class _TranscriptUsageFold:
         self._record_index = 0
         self._response_count = 0
         self._tokens = [0] * len(_TRANSCRIPT_TOKEN_KEYS)
-        # Models (newest first) -> response count, then one token sum per model.
-        self._sums_by_models: dict[tuple[str, ...], tuple[int, list[list[int]]]] = {}
+        # Models (newest first) -> one token sum per model.
+        self._sums_by_models: dict[tuple[str, ...], list[list[int]]] = {}
         # Least recently updated first.
         self._responses: dict[tuple[str, str], _ResponseUsage] = {}
         self._message_keys_by_request: dict[str, tuple[str, str]] = {}
@@ -4782,13 +4782,11 @@ class _TranscriptUsageFold:
         if not response.by_model:
             return
         models = tuple(model for _index, model, _tokens in response.by_model)
-        count, sums = self._sums_by_models.pop(
-            models, (0, [[0] * len(_TRANSCRIPT_TOKEN_KEYS) for _ in models])
+        sums = self._sums_by_models.setdefault(
+            models, [[0] * len(_TRANSCRIPT_TOKEN_KEYS) for _ in models]
         )
         for total, (_index, _model, tokens) in zip(sums, response.by_model, strict=True):
             _add_scaled(total, tokens, sign)
-        if count + sign:
-            self._sums_by_models[models] = (count + sign, sums)
 
     def totals(
         self, price: Callable[[str], ModelPricing | None]
@@ -4802,7 +4800,7 @@ class _TranscriptUsageFold:
         from omnigent.llms.context_window import compute_llm_cost
 
         costs: list[float] = []
-        for models, (_count, sums) in self._sums_by_models.items():
+        for models, sums in self._sums_by_models.items():
             for model, tokens in zip(models, sums, strict=True):
                 pricing = price(model)
                 if pricing is not None:

@@ -1491,7 +1491,7 @@ async def test_genuine_compaction_then_stop_same_poll_completes_and_never_fails(
     assert forwarder._read_compaction_state(bridge).pending is None
 
 
-@pytest.mark.parametrize("continuation_parent", ["summary", "result", "missing"])
+@pytest.mark.parametrize("continuation_parent", ["summary", "result", "missing", "meta", "side"])
 def test_session_messages_match_the_sdks_own_reader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, continuation_parent: str
 ) -> None:
@@ -1516,6 +1516,7 @@ def test_session_messages_match_the_sdks_own_reader(
     assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, transcript) == expected
     # An unknown or another session's transcript, or an SDK without the store reader.
     other = transcript.with_name("other.jsonl")
+    other.write_text(json.dumps(_transcript()[0]) + "\n", encoding="utf-8")
     assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, None) == expected
     assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, other) == expected
     monkeypatch.delattr(claude_agent_sdk, "get_session_messages_from_store")

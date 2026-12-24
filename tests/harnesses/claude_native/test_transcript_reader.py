@@ -252,6 +252,7 @@ def _padded(first: int, second: str, third: str) -> list[dict[str, Any]]:
     [
         pytest.param([_usage(1, message_id="c")], id="shorter"),
         pytest.param(_padded(1, "toolu-3", "toolu-2"), id="same-size-changed-middle"),
+        pytest.param(_padded(3, "toolu-1", "toolu-2"), id="same-size-changed-usage"),
         pytest.param([*_padded(3, "toolu-1", "toolu-2"), _usage(4)], id="longer-changed-start"),
         pytest.param([*_padded(1, "toolu-1", "toolu-3"), _usage(4)], id="longer-changed-end"),
     ],
@@ -278,6 +279,26 @@ def test_a_rewritten_transcript_is_read_from_its_start(
         _full_read_usage(path.read_bytes(), include_sidechains=False)[1],
         _full_read_spawn_ids(path.read_bytes(), include_sidechains=False),
     )
+
+
+def test_a_replacement_that_differs_only_in_its_middle_is_read_from_its_start(
+    tmp_path: Path,
+) -> None:
+    """Another file at the same path is never taken for a longer version of the old one."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(_jsonl(*_padded(1, "toolu-1", "toolu-2")))
+    _assert_reads_like_a_full_read(path)
+    _replace(path, _jsonl(*_padded(1, "toolu-3", "toolu-2"), _usage(4)))
+    _assert_reads_like_a_full_read(path)
+
+
+def test_a_rewrite_that_drops_a_partial_line_is_read_from_its_start(tmp_path: Path) -> None:
+    """A file shorter than before was rewritten, even when every record read still fits in it."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(_jsonl(*_padded(1, "toolu-1", "toolu-2")) + b'{"partial')
+    _assert_reads_like_a_full_read(path)
+    _rewrite_in_place(path, _jsonl(*_padded(1, "toolu-3", "toolu-2")))
+    _assert_reads_like_a_full_read(path)
 
 
 def test_the_usage_memo_keeps_sidechain_modes_apart(tmp_path: Path) -> None:
@@ -366,9 +387,9 @@ def test_what_is_carried_stays_bounded(tmp_path: Path, monkeypatch: pytest.Monke
             _jsonl(*(_usage(1, message_id=f"m{i}", request_id=f"r{i}") for i in range(20)))
         )
         _assert_reads_like_a_full_read(path)
+        assert len(reader._progress) == 2, "12 entries hold two folds of 5"
 
     folds = [progress.fold for progress in reader._progress.values()]
-    assert len(folds) == 2, "12 entries hold two transcripts of 5"
     assert [fold.carried for fold in folds] == [5, 5]
     assert all(len(fold._message_keys_by_request) == 5 for fold in folds)
     # A dropped transcript that grows is read again in full.
