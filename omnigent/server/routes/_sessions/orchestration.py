@@ -497,6 +497,7 @@ from omnigent.server.sandbox_profile_launch import (
     record_profile,
     saved_profile,
 )
+from omnigent.server.scheduled.schedule import HOST_OFFLINE_HOLD_S
 from omnigent.server.schemas import (
     AgentCost,
     BackgroundTaskInfo,
@@ -11986,10 +11987,6 @@ _NATIVE_TERMINAL_ENSURE_TIMEOUT_S: float = 45.0
 # failure. ``waiting`` counts because the turn's background work (shells,
 # sub-agents) outlives the turn and dies with the runner.
 _MID_TURN_STATUSES = ("running", "waiting")
-# A laptop that sleeps or loses its network takes its runner with it and often
-# resumes the turn hours later, so a turn interrupted that way waits this long.
-# Three days covers a laptop closed over a weekend.
-HOST_OFFLINE_HOLD_S: float = 72 * 3600.0
 # How often a host-offline hold re-checks whether the host came back.
 HOST_OFFLINE_RECHECK_S: float = 60.0
 
