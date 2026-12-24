@@ -6,6 +6,7 @@ fake GitHub. The bridge and runner idle windows are a few seconds.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import re
@@ -23,7 +24,11 @@ from pathlib import Path
 import httpx
 import pytest
 import yaml
+from starlette.datastructures import Headers
 
+from omnigent.server import idle_queue
+from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import PullRequestReport, SessionPullRequestStore
 from omnigent.tools.builtins.scheduled_tasks import reminder_prompt, reminder_rrule
 from tests._helpers.host import Host, isolated_host
@@ -94,9 +99,9 @@ class _Cloud(memory.FakeCloud):
             )
         super().turn(session, prompt, servers)
 
-    def heard(self, cloud_id: str, text: str) -> bool:
-        """Whether a client sent *text* to the cloud session."""
-        return any(
+    def heard(self, cloud_id: str, text: str) -> int:
+        """How many times a client sent *text* to the cloud session."""
+        return sum(
             event["source"] == "client" and text in json.dumps(event["payload"])
             for event in list(self.events[cloud_id])
         )
@@ -150,12 +155,42 @@ class _Stack:
         response.raise_for_status()
         return response.json().get("session_id") or response.json()["id"]
 
-    def send(self, session_id: str, text: str) -> None:
+    def send(self, session_id: str, text: str, **event: str) -> None:
         content = [{"type": "input_text", "text": text}]
         self.client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": "message", "data": {"role": "user", "content": content}},
+            json={"type": "message", "data": {"role": "user", "content": content}, **event},
         ).raise_for_status()
+
+    def run_task(self, session_id: str, prompt: str) -> None:
+        """Run a scheduled task that continues *session_id*, now."""
+        task = self.client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": prompt,
+                "prompt": prompt,
+                "rrule": "FREQ=YEARLY",
+                "timezone": "UTC",
+                "agent_id": self.client.get(f"/v1/sessions/{session_id}").json()["agent_id"],
+                "session_mode": "continue",
+                "session_id": session_id,
+            },
+        )
+        assert task.status_code < 300, task.text
+        run = self.client.post(f"/v1/scheduled-tasks/{task.json()['id']}/run")
+        assert run.status_code == 202, run.text
+
+    def hold(self, session_id: str, text: str) -> None:
+        """Save a ``queue_on_idle`` message as the server leaves one whose retries ran out."""
+        event = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+            delivery="queue_on_idle",
+        )
+        store = SqlAlchemyConversationStore(self.database_uri)
+        asyncio.run(
+            idle_queue.enqueue(store, session_id, event, user_id="local", headers=Headers({}))
+        )
 
     def replies(self, session_id: str) -> int:
         response = self.client.get(f"/v1/sessions/{session_id}/items", params={"limit": 200})
@@ -372,21 +407,7 @@ def test_a_card_answer_a_session_message_and_a_scheduled_task_wake_an_exited_run
 
     # A scheduled task that continues the session.
     stack.wait_idle_exit(session)
-    task = stack.client.post(
-        "/v1/scheduled-tasks",
-        json={
-            "name": "Look again",
-            "prompt": "scheduled look",
-            "rrule": "FREQ=YEARLY",
-            "timezone": "UTC",
-            "agent_id": stack.client.get(f"/v1/sessions/{session}").json()["agent_id"],
-            "session_mode": "continue",
-            "session_id": session,
-        },
-    )
-    assert task.status_code < 300, task.text
-    run = stack.client.post(f"/v1/scheduled-tasks/{task.json()['id']}/run")
-    assert run.status_code == 202, run.text
+    stack.run_task(session, "scheduled look")
     stack.wait("the task never woke", lambda: stack.cloud.heard(cloud_id, "scheduled look"))
     stack.wait("no reply to the task", lambda: stack.replies(session) == 4)
     assert len(stack.cloud.events) == 2
@@ -408,3 +429,28 @@ def test_two_archives_while_the_runner_starts_end_the_cloud_session_once(stack: 
     assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
     stack.wait_idle_exit(session)
     assert stack.cloud.archived == [cloud_id]
+
+
+def test_held_messages_are_sent_once_after_an_idle_exit(stack: _Stack) -> None:
+    session = stack.create()
+    stack.send(session, "hello")
+    stack.wait("no first reply", lambda: stack.replies(session) == 1)
+    [cloud_id] = stack.cloud.events
+
+    # One sent while the runner is gone is itself the wake, which reconnects the runner.
+    stack.wait_idle_exit(session)
+    stack.send(session, "queued after the exit", delivery="queue_on_idle")
+    stack.wait("the queued message never woke", lambda: stack.replies(session) == 2)
+
+    # One already saved goes out once another wake has relaunched the runner.
+    stack.wait_idle_exit(session)
+    stack.hold(session, "held across the exit")
+    time.sleep(2)
+    assert not stack.runners(session)
+    assert stack.cloud.heard(cloud_id, "held across the exit") == 0
+    stack.run_task(session, "wake it")
+    stack.wait("the held message never went", lambda: stack.replies(session) == 4)
+
+    stack.wait_idle_exit(session)
+    for text in ("queued after the exit", "held across the exit", "wake it"):
+        assert stack.cloud.heard(cloud_id, text) == 1, text

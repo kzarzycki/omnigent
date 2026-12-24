@@ -271,12 +271,13 @@ async def _end_remote_session(
         )
 
     if client is None and requires_remote_stop and app_state is not None:
-        client = await _wake_runner(
+        woken = await wake_runner(
             conv,
             app_state=app_state,
             runner_router=runner_router or get_server_runner_router(),
             conversation_store=conversation_store,
         )
+        client = woken[0] if woken is not None else None
 
     if client is None:
         _logger.warning(
@@ -388,9 +389,9 @@ async def _end_remote_session(
     )
 
 
-async def _wake_runner(
+async def wake_runner(
     conv: Conversation, *, app_state: Any, runner_router: Any, conversation_store: Any
-) -> httpx.AsyncClient | None:
+) -> tuple[httpx.AsyncClient, Conversation] | None:
     """Start the session's runner again, as ``/compact`` does; ``None`` if it can't be."""
     from omnigent.server.routes.sessions import (
         _ensure_runner_session_initialized,
@@ -418,13 +419,13 @@ async def _wake_runner(
             )
     except Exception:
         _logger.warning(
-            "Could not wake a runner to end session %s",
+            "Could not wake a runner for session %s",
             conv.id,
             exc_info=True,
             extra={"session_id": conv.id},
         )
         return None
-    return client
+    return (client, conv) if client is not None else None
 
 
 async def stop_remote_session_or_raise(

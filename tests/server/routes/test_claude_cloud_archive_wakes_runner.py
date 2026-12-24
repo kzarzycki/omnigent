@@ -1,9 +1,9 @@
-"""Archive and delete start an exited claude-cloud runner so its cloud session ends."""
+"""What the server does for a claude-cloud runner that has exited, or is exiting, idle."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -12,10 +12,14 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from starlette.datastructures import Headers
 
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.runner.transports.ws_tunnel.transport import RunnerClosedIdleError
+from omnigent.server import idle_queue, session_revival
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_session
@@ -33,6 +37,9 @@ class _Host:
     """An exited runner, and the host that can or can't start another."""
 
     online: bool = True
+    # Whether a runner is connected, and how many messages it exits idle on.
+    up: bool = False
+    closing: int = 0
     launched: list[str] = field(default_factory=list)
     requests: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
     stop_runner: AsyncMock = field(default_factory=AsyncMock)
@@ -45,6 +52,10 @@ async def host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_
     def runner(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content or b"{}")
         state.requests.append((request.method, request.url.path, body))
+        if state.closing and body.get("type") == "message":
+            state.closing -= 1
+            state.up = False
+            raise RunnerClosedIdleError("runner exited idle before taking the request")
         return httpx.Response(204 if request.url.path.endswith("/events") else 200, json={})
 
     runner_client = httpx.AsyncClient(
@@ -52,10 +63,11 @@ async def host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_
     )
 
     async def bound_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient | None:
-        return runner_client if state.launched else None
+        return runner_client if state.up else None
 
     async def launch(conv: Any, *_args: object) -> SimpleNamespace:
         state.launched.append(conv.id)
+        state.up = True
         return SimpleNamespace(error_code=None, error=None, runner_id=_NEW_RUNNER_ID)
 
     tunnel = SimpleNamespace(owner="local", hello=SimpleNamespace(version="test"))
@@ -160,7 +172,7 @@ async def test_deleting_a_sub_agent_leaves_the_runner_it_shares_running(
         host_id=_HOST_ID,
         workspace="/tmp/cloud-ws",
     )
-    host.launched.append(parent_id)  # the shared runner is up
+    host.up = True  # the shared runner
 
     response = await client.delete(f"/v1/sessions/{child.id}")
 
@@ -169,3 +181,86 @@ async def test_deleting_a_sub_agent_leaves_the_runner_it_shares_running(
     # The end is told on the shared runner, which is not stopped under the parent.
     assert any(body.get("type") == "session_ended" for _, _, body in host.requests)
     host.stop_runner.assert_not_awaited()
+
+
+@pytest.fixture
+def exiting(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A server that can start runners itself, with no runner stream to subscribe to."""
+    monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())
+    session_revival.configure(app, SqlAlchemyConversationStore(db_uri))
+    yield
+    session_revival.configure(None, None)
+
+
+def _messages(host: _Host) -> list[str]:
+    """The text of every message forwarded to a runner, taken or refused."""
+    return [
+        body["content"][0]["text"]
+        for _, path, body in host.requests
+        if path.endswith("/events") and body.get("type") == "message"
+    ]
+
+
+@pytest.mark.parametrize("sender", ["person", "server notice", "held message"])
+async def test_a_message_an_exiting_runner_never_took_is_sent_once_to_a_new_one(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    host: _Host,
+    exiting: None,
+    sender: str,
+) -> None:
+    session_id = await _exited_cloud_session(client, db_uri)
+    host.up, host.closing = True, 1
+
+    if sender == "person":
+        content = [{"type": "input_text", "text": "still there?"}]
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "message", "data": {"role": "user", "content": content}},
+        )
+        assert response.status_code == 202, response.text
+    elif sender == "server notice":
+        await app.state.post_server_message(session_id, None, "still there?")
+    else:
+        # Claimed by the queue before it is forwarded, so the queue never resends it.
+        store = SqlAlchemyConversationStore(db_uri)
+        event = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "still there?"}]},
+            delivery="queue_on_idle",
+        )
+        await idle_queue.enqueue(store, session_id, event, user_id=None, headers=Headers({}))
+        conv = store.get_conversation(session_id)
+        assert conv is not None
+        idle_queue.notify_reconnected([conv])
+        await poll_until_async(lambda: len(_messages(host)) >= 2, timeout_s=10)
+        await poll_until_async(lambda: not session_revival.is_resending(session_id), timeout_s=10)
+
+    # The refused send, then the one the new runner took.
+    assert _messages(host) == ["still there?", "still there?"]
+    assert host.launched == [session_id]
+    # The new runner must not also run the saved message as a recovery turn.
+    [init] = [body for _, path, body in host.requests if path == "/v1/sessions"]
+    assert '"suppress_recovery_turn": true' in json.dumps(init)
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert sum("still there?" in json.dumps(item) for item in items) == 1
+    assert not session_revival.is_resending(session_id)
+
+
+async def test_a_message_is_sent_again_only_once(
+    client: httpx.AsyncClient, db_uri: str, host: _Host, exiting: None
+) -> None:
+    session_id = await _exited_cloud_session(client, db_uri)
+    host.up, host.closing = True, 3
+
+    content = [{"type": "input_text", "text": "still there?"}]
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+
+    assert response.status_code == 503, response.text
+    assert _messages(host) == ["still there?", "still there?"]
+    assert len(host.launched) == 1
+    assert not session_revival.is_resending(session_id)

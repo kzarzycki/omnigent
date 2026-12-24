@@ -26,13 +26,17 @@ refuses.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
+
+import httpx
 
 from omnigent.entities import Conversation
 from omnigent.server.session_orchestration import find_running_child_sessions
@@ -90,6 +94,11 @@ _taken: dict[str, _Resume] = {}
 _noted: set[tuple[str, str]] = set()
 
 
+# Sessions whose refused message is being sent again to a new runner.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_resending: Counter[str] = Counter()
+
+
 class RevivalWithdrawn(Exception):
     """The session was stopped or archived before its automatic relaunch launched."""
 
@@ -110,6 +119,54 @@ def configure(
     _interrupted.clear()
     _taken.clear()
     _noted.clear()
+    _resending.clear()
+
+
+def is_resending(session_id: str) -> bool:
+    """Whether a message for *session_id* is being sent again after an idle exit."""
+    return _resending[session_id] > 0
+
+
+@contextlib.asynccontextmanager
+async def relaunched_after_idle_exit(
+    conv: Conversation, store: ConversationStore
+) -> AsyncIterator[tuple[httpx.AsyncClient, Conversation] | None]:
+    """
+    A new runner for a session whose last one exited idle before taking a message.
+
+    The caller sends the message inside the block. Until then the new runner's
+    init starts no recovery turn, which would run the saved message a second time.
+
+    :param conv: The session row the message was for.
+    :param store: Conversation store.
+    :returns: The new runner's client and the rebound row, or ``None`` if none
+        can be started.
+    """
+    from omnigent.runtime import get_runner_router
+    from omnigent.server.routes.sessions import _ensure_runner_relay_ready
+    from omnigent.server.session_ended import wake_runner
+
+    if _app is None:
+        yield None
+        return
+    _resending[conv.id] += 1
+    try:
+        woken = await wake_runner(
+            conv,
+            app_state=_app.state,
+            runner_router=get_runner_router(),
+            conversation_store=store,
+        )
+        if woken is not None:
+            client, conv = woken
+            await _ensure_runner_relay_ready(
+                conv.id, conv.runner_id, client, store, conversation=conv
+            )
+        yield woken
+    finally:
+        _resending[conv.id] -= 1
+        if not _resending[conv.id]:
+            del _resending[conv.id]
 
 
 def _coordinator_revive_delay_s() -> float:
