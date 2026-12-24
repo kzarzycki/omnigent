@@ -127,9 +127,23 @@ def test_a_shared_temp_root_is_not_a_bridge_dir(
     shared.chmod(0o777)
     monkeypatch.setenv("TMPDIR", str(shared))
 
-    native_mcp_server._check_bridge_dir(shared)
+    with pytest.raises(RuntimeError, match="shared root"):
+        native_mcp_server._check_bridge_dir(shared)
 
-    assert shared.stat().st_mode & 0o077 == 0
+    assert shared.stat().st_mode & 0o777 == 0o777
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX ownership checks")
+def test_the_system_temp_root_is_refused_even_for_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Stubbed so that a regression cannot change the real /tmp.
+    changed: list[object] = []
+    monkeypatch.setattr(os, "chmod", lambda path, mode: changed.append(path))
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+
+    with pytest.raises(RuntimeError, match="shared root"):
+        native_mcp_server._check_bridge_dir(Path("/tmp"))
+
+    assert not changed
 
 
 @pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX ownership checks")

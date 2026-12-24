@@ -149,7 +149,8 @@ def _check_bridge_dir(bridge_dir: Path) -> None:
 
     The directory and its parent must be real directories owned by this user
     (made owner-only if needed). Every directory above, up to the user's home or a
-    temp root, must be owned by this user or root.
+    temp root, must be owned by this user or root. The home directory, a temp root
+    or the filesystem root is never a bridge directory itself.
 
     :param bridge_dir: Bridge directory about to receive ``server.json``.
     :raises RuntimeError: When any of those checks fails.
@@ -165,8 +166,11 @@ def _check_bridge_dir(bridge_dir: Path) -> None:
         if path
     }
     for depth, path in enumerate((target, *target.parents)):
-        # A trusted root passed as the bridge directory itself is still checked.
-        if depth and (str(path) in trusted or path == path.parent):
+        is_root = str(path) in trusted or path == path.parent
+        # Refused, not tightened: as root, the chmod would lock everyone else out.
+        if depth == 0 and (is_root or str(path) == "/tmp"):
+            raise RuntimeError(f"refusing to use {path!s}: is a shared root")
+        if depth and is_root:
             return
         if depth < 2:
             _ensure_private_dir(path, uid)
