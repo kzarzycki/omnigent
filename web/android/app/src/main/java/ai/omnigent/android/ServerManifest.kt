@@ -16,6 +16,8 @@ internal data class ServerManifest(
     val manifestVersion: Double,
     /** The `auth` block, or null when absent or untrustworthy. */
     val auth: Auth?,
+    /** Whether accounts users can sign in with a passkey, in a browser tab for this app. */
+    val passkeyLogin: Boolean = false,
 ) {
     data class Auth(
         val mode: Mode,
@@ -41,6 +43,10 @@ internal data class ServerManifest(
         if (auth.mode != Mode.OIDC || redirectUri !in auth.nativeRedirectUris) return null
         return auth.sessionCookie
     }
+
+    /** The session cookie when accounts users can sign in in a browser tab, which returns a code. */
+    fun accountsSignInCookie(): String? =
+        auth?.takeIf { it.mode == Mode.ACCOUNTS && passkeyLogin }?.sessionCookie
 
     companion object {
         /** What a server without the manifest route implies. */
@@ -83,7 +89,11 @@ internal data class ServerManifest(
                     return BASELINE
                 }
             val version = finiteNumber(document.opt("manifest_version")) ?: return BASELINE
-            return ServerManifest(version, auth(document.opt("auth"), serverUrl))
+            return ServerManifest(
+                version,
+                auth(document.opt("auth"), serverUrl),
+                passkeyLogin = document.opt("passkey_login") == true,
+            )
         }
 
         /** Only known modes and the two real cookie names pass, and `__Host-` only for https. */

@@ -67,6 +67,31 @@ class OidcWebSessionTest {
     }
 
     @Test
+    fun `the accounts login page is matched under the server's mount on its origin`() {
+        val mounted = "https://omni.example/omnigent/"
+        listOf(
+            "https://omni.example/omnigent/login",
+            "https://omni.example/omnigent/login/?return_to=%2Fc%2F1",
+        ).forEach { url -> assertTrue(url, OidcWebSession.isAccountsLoginPage(url, mounted)) }
+        assertTrue(
+            OidcWebSession.isAccountsLoginPage(
+                "https://omni.example/login",
+                "https://omni.example",
+            ),
+        )
+        listOf(
+            "https://omni.example/login",
+            "https://omni.example/omnigent/loginx",
+            "https://omni.example/omnigent/auth/login",
+            "https://omni.example/omnigent/c/login",
+            "https://omni.example:8443/omnigent/login",
+            "https://other.example/omnigent/login",
+            "about:blank",
+            null,
+        ).forEach { url -> assertFalse(url, OidcWebSession.isAccountsLoginPage(url, mounted)) }
+    }
+
+    @Test
     fun `the session cookie is the server's own host-only HttpOnly cookie`() {
         val session = OidcSessionToken("jwt.payload.sig", 1_700_000_000_000L)
 

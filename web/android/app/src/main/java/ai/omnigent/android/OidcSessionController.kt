@@ -7,7 +7,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 
 /**
- * The native OIDC session of the shell's web view, mirroring the desktop and iOS shells.
+ * The browser-tab sign-in of the shell's web view, mirroring the desktop and iOS shells.
  *
  * Connecting reads the server's manifest, then reuses the session cookie if `/v1/me` accepts it,
  * else renews it from the stored grant, else signs in through the browser. Only an explicit
@@ -17,6 +17,10 @@ import java.util.concurrent.Executor
  * it's due. The page asking to sign in renews silently and reloads it, and asking again within
  * 15 s asks the user. Sign-out forgets the grant, clears the cookie and revokes the grant in the
  * background.
+ *
+ * An accounts server with passkey login ([SignInMethod.ACCOUNTS]) signs in through the same browser
+ * tab, where a passkey works on any origin. It has no grant to renew from, so the page's own trip
+ * to its login page asks the user, and the login page stays available inside the app for a password.
  *
  * Every method runs on the main thread; network work runs on [io] and comes back through [main].
  */
@@ -34,8 +38,14 @@ internal class OidcSessionController(
         /** Covers the page with progress and Cancel. */
         fun showProgress(progress: Progress)
 
-        /** Covers the page with [message], **Sign In** and Cancel. */
-        fun showSignInRequired(message: String)
+        /**
+         * Covers the page with [message], **Sign In** and Cancel, which [canSignInOnPage] turns
+         * into signing in on the server's own page.
+         */
+        fun showSignInRequired(
+            message: String,
+            canSignInOnPage: Boolean,
+        )
 
         /** The server doesn't offer this app native sign-in: load it as before. */
         fun loadWithoutNativeSignIn(url: String)
@@ -50,10 +60,7 @@ internal class OidcSessionController(
         fun returnToSetup(message: String?)
 
         /** Opens the browser sign-in; false when no browser could. */
-        fun launchSignIn(
-            serverUrl: String,
-            cookieName: String,
-        ): Boolean
+        fun launchSignIn(connection: OidcConnection): Boolean
 
         /** Signed out of the server: back to the Connect screen with [message]. */
         fun signedOut(message: String)
@@ -66,7 +73,7 @@ internal class OidcSessionController(
         private set
 
     /** Whether the connected server can be signed out natively. */
-    val canSignOut: Boolean get() = connection != null
+    val canSignOut: Boolean get() = connection?.method == SignInMethod.OIDC
 
     private data class Attempt(
         val connection: OidcConnection,
@@ -107,11 +114,11 @@ internal class OidcSessionController(
             val manifest = fetchManifest(serverUrl)
             main.execute {
                 if (id != generation) return@execute
-                val cookieName = manifest.nativeSignInCookie(OidcRedirect.REDIRECT_URI)
-                if (cookieName == null) {
+                val target = signInTarget(manifest, serverUrl)
+                if (target == null) {
                     host.loadWithoutNativeSignIn(serverUrl)
                 } else {
-                    ensureSession(OidcConnection(serverUrl, cookieName), serverUrl, interactive, id)
+                    ensureSession(target, serverUrl, interactive, id)
                 }
             }
         }
@@ -140,8 +147,21 @@ internal class OidcSessionController(
         openBrowser(prompted)
     }
 
-    /** **Cancel** on the overlay; a sign-in a failed renewal opened keeps its reason. */
+    /**
+     * **Cancel** on the overlay; a sign-in a failed renewal opened keeps its reason. On an accounts
+     * server it goes from the browser back to the prompt, and from the prompt to the server's page.
+     */
     fun cancel() {
+        prompt?.takeIf(::isAccounts)?.let {
+            signInOnPage(it)
+            return
+        }
+        browserSignIn?.takeIf(::isAccounts)?.let {
+            supersede()
+            credentials.cancelSignIn()
+            ask(it)
+            return
+        }
         val cause = OidcWebSession.cancelledSignInCause(browserSignIn?.cause)
         if (browserSignIn != null) credentials.cancelSignIn()
         stop()
@@ -153,7 +173,7 @@ internal class OidcSessionController(
      * the session cookie, and returns to setup. False when no native session is connected.
      */
     fun signOut(): Boolean {
-        val connected = connection ?: return false
+        val connected = connection?.takeIf { canSignOut } ?: return false
         // Stop first: forgetting the grant cancels a renewal in flight, whose failure must not
         // reach this view as a reason to return to setup.
         stop()
@@ -222,8 +242,8 @@ internal class OidcSessionController(
     /** The callback receiver finished a sign-in the browser handed it, or failed with [error]. */
     fun onCallbackHandedOff(error: String?) {
         if (error != null) {
-            stop()
-            host.returnToSetup(error)
+            supersede()
+            failSignIn(browserSignIn ?: prompt, error)
             return
         }
         resumeHandedOffSignIn()
@@ -241,6 +261,10 @@ internal class OidcSessionController(
         credentials.cancelSignIn()
         // Unknown after Android restarted the app: the relaunch connect is already on screen.
         val closed = browserSignIn ?: return
+        if (isAccounts(closed)) {
+            ask(closed)
+            return
+        }
         val cause = OidcWebSession.cancelledSignInCause(closed.cause)
         stop()
         host.returnToSetup(cause?.message)
@@ -249,17 +273,22 @@ internal class OidcSessionController(
     /** The browser rejected the redirect it was given. */
     fun onBrowserFailed() {
         credentials.cancelSignIn()
-        val serverHost = browserSignIn?.connection?.host
-        stop()
-        host.returnToSetup(OidcSignInException.InvalidCallback(serverHost).message)
+        val failed = browserSignIn ?: prompt
+        failSignIn(failed, OidcSignInException.InvalidCallback(failed?.connection?.host).message)
     }
 
     /**
      * Whether the shell takes over a main-frame navigation to [url]. `<mount>/auth/login` renews
-     * silently instead of loading the identity provider, and `<mount>/auth/logout` signs out.
+     * silently instead of loading the identity provider, and `<mount>/auth/logout` signs out. An
+     * accounts server's `<mount>/login` asks to sign in.
      */
     fun handlesNavigation(url: String?): Boolean {
         val connected = connection ?: return false
+        if (connected.method == SignInMethod.ACCOUNTS) {
+            if (!OidcWebSession.isAccountsLoginPage(url, connected.serverUrl)) return false
+            onSignInRequested()
+            return true
+        }
         when (OidcAuthRoute.of(url, connected.serverUrl)) {
             OidcAuthRoute.LOGIN -> onSignInRequested()
             OidcAuthRoute.LOGOUT -> signOut()
@@ -272,6 +301,10 @@ internal class OidcSessionController(
     fun onSignInRequested() {
         val connected = connection ?: return
         if (prompt != null || browserSignIn != null) return
+        if (connected.method == SignInMethod.ACCOUNTS) {
+            if (!completing) ask(Attempt(connected, page(connected), cause = null))
+            return
+        }
         if (!guard.shouldRenew(now(), renewing)) {
             ask(
                 Attempt(
@@ -289,7 +322,25 @@ internal class OidcSessionController(
     /** Remembers the last app page, which a renewal the page asked for reloads. */
     fun onPageVisited(url: String?) {
         val connected = connection ?: return
+        if (connected.method == SignInMethod.ACCOUNTS &&
+            OidcWebSession.isAccountsLoginPage(url, connected.serverUrl)
+        ) {
+            return
+        }
         if (OidcWebSession.isPage(url, connected.serverUrl)) pageUrl = url
+    }
+
+    /** The browser sign-in the server offers this app, or null when it signs in on its page. */
+    private fun signInTarget(
+        manifest: ServerManifest,
+        serverUrl: String,
+    ): OidcConnection? {
+        manifest.nativeSignInCookie(OidcRedirect.REDIRECT_URI)?.let {
+            return OidcConnection(serverUrl, it, SignInMethod.OIDC)
+        }
+        return manifest.accountsSignInCookie()?.let {
+            OidcConnection(serverUrl, it, SignInMethod.ACCOUNTS)
+        }
     }
 
     private fun ensureSession(
@@ -337,6 +388,11 @@ internal class OidcSessionController(
         interactive: Boolean,
         id: Int,
     ) {
+        if (target.method == SignInMethod.ACCOUNTS) {
+            val signIn = Attempt(target, page, cause = null)
+            if (interactive) openBrowser(signIn) else ask(signIn)
+            return
+        }
         host.showProgress(Progress.SIGNING_IN)
         renewCookie(target, id) { renewed ->
             renewed.fold(
@@ -356,25 +412,27 @@ internal class OidcSessionController(
         prompt = null
         browserSignIn = attempt
         host.showProgress(Progress.SIGNING_IN)
-        val launched =
+        val error =
             try {
-                host.launchSignIn(attempt.connection.serverUrl, attempt.connection.cookieName)
+                if (host.launchSignIn(attempt.connection)) return
+                OidcSignInException.BrowserUnavailable(attempt.connection.host)
             } catch (error: OidcSignInException) {
-                browserSignIn = null
-                failConnect(attempt.copy(cause = error), interactive = true)
-                return
+                error
             }
-        if (!launched) {
-            browserSignIn = null
-            val unavailable = OidcSignInException.BrowserUnavailable(attempt.connection.host)
-            failConnect(attempt.copy(cause = unavailable), interactive = true)
+        browserSignIn = null
+        // A password on the server's own page needs no browser.
+        if (isAccounts(attempt)) {
+            signInOnPage(attempt)
+        } else {
+            failConnect(attempt.copy(cause = error), interactive = true)
         }
     }
 
     private fun complete(work: () -> OidcCredentials.CompletedSignIn) {
         supersede()
         val id = generation
-        val signIn = browserSignIn
+        // After Android restarted the app, the relaunch asks while the browser finishes.
+        val signIn = browserSignIn ?: prompt
         completing = true
         host.showProgress(Progress.COMPLETING)
         io.execute {
@@ -384,13 +442,10 @@ internal class OidcSessionController(
                 browserSignIn = null
                 val completed =
                     result.getOrElse { error ->
-                        stop()
-                        host.returnToSetup(
-                            if (error is CancellationException) null else error.message,
-                        )
+                        failSignIn(signIn, shownMessage(error))
                         return@execute
                     }
-                val target = OidcConnection(completed.serverUrl, completed.cookieName)
+                val target = completed.connection
                 val page =
                     signIn?.page?.takeIf { OidcWebSession.isPage(it, target.serverUrl) }
                         ?: target.serverUrl
@@ -398,7 +453,9 @@ internal class OidcSessionController(
                     completing = false
                     installedResult.fold(
                         { connected(target, page) },
-                        { error -> failConnect(Attempt(target, page, error), interactive = true) },
+                        { error ->
+                            failSignIn(Attempt(target, page, error), shownMessage(error))
+                        },
                     )
                 }
             }
@@ -524,7 +581,8 @@ internal class OidcSessionController(
      */
     private fun scheduleRenewal() {
         cancelRenewalTimer()
-        val connected = connection ?: return
+        // An accounts session can't be renewed: its page asks to sign in once it has expired.
+        val connected = connection?.takeIf { it.method == SignInMethod.OIDC } ?: return
         if (!foreground || prompt != null || renewing || signingIn) return
         val url = meUrl(connected)
         val value = OidcWebSession.cookieValue(cookies.get(url), connected.cookieName)
@@ -605,6 +663,35 @@ internal class OidcSessionController(
         }
     }
 
+    /**
+     * A browser sign-in that didn't finish, with why unless it was cancelled: an accounts server
+     * asks again, any other returns to setup.
+     */
+    private fun failSignIn(
+        attempt: Attempt?,
+        message: String?,
+    ) {
+        if (attempt != null && isAccounts(attempt)) {
+            ask(attempt, message)
+        } else {
+            stop()
+            host.returnToSetup(message)
+        }
+    }
+
+    /** What to tell the user about [error]; nothing when they cancelled. */
+    private fun shownMessage(error: Throwable): String? =
+        error.takeUnless { it is CancellationException }?.message
+
+    /** Leaves an accounts sign-in to the server's own page in the web view, as a browser would. */
+    private fun signInOnPage(attempt: Attempt) {
+        stop()
+        host.loadWithoutNativeSignIn(attempt.page)
+    }
+
+    private fun isAccounts(attempt: Attempt): Boolean =
+        attempt.connection.method == SignInMethod.ACCOUNTS
+
     /** The connected session can't continue: a connection error returns to setup, else ask. */
     private fun failSession(
         connected: OidcConnection,
@@ -621,12 +708,18 @@ internal class OidcSessionController(
     }
 
     /** Asks to sign in; only **Sign In** opens the browser. */
-    private fun ask(attempt: Attempt) {
+    private fun ask(
+        attempt: Attempt,
+        message: String? = null,
+    ) {
         cancelRenewalTimer()
         browserSignIn = null
+        completing = false
         prompt = attempt
         host.showSignInRequired(
-            OidcWebSession.reauthenticationMessage(attempt.cause, attempt.connection.host),
+            message
+                ?: OidcWebSession.reauthenticationMessage(attempt.cause, attempt.connection.host),
+            canSignInOnPage = isAccounts(attempt),
         )
     }
 

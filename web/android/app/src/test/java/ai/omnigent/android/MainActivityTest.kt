@@ -88,6 +88,41 @@ class MainActivityTest {
     }
 
     @Test
+    fun `an accounts server with passkey login asks to sign in, or loads its own login page`() {
+        MainActivity.manifestReader = {
+            ServerManifest(
+                1.0,
+                ServerManifest.Auth(
+                    ServerManifest.Mode.ACCOUNTS,
+                    "__Host-ap_session",
+                    emptyList(),
+                ),
+                passkeyLogin = true,
+            )
+        }
+        val server = "https://accounts.example.test:8443"
+        ServerStore(ApplicationProvider.getApplicationContext()).connect(server)
+
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
+
+        assertEquals("about:blank", shadowOf(activity.webView()).lastLoadedUrl)
+        assertEquals(View.VISIBLE, activity.declared<View>("connectionOverlay").visibility)
+        assertEquals(
+            "Sign in to accounts.example.test:8443 to continue.",
+            activity.declared<TextView>("connectionMessage").text.toString(),
+        )
+        assertEquals(View.VISIBLE, activity.declared<View>("connectionAction").visibility)
+        val onPage = activity.declared<TextView>("connectionCancel")
+        assertEquals("Use a password in the app", onPage.text.toString())
+
+        onPage.performClick()
+
+        assertEquals(server, shadowOf(activity.webView()).lastLoadedUrl)
+        assertEquals(View.GONE, activity.declared<View>("connectionOverlay").visibility)
+        assertFalse(activity.isFinishing)
+    }
+
+    @Test
     fun `switching to a server offering native sign-in stops the previous page under the cover`() {
         MainActivity.manifestReader = { url ->
             if (url.contains("native")) {
@@ -714,7 +749,10 @@ class MainActivityTest {
                 arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
             )
         chromeClient.onPermissionRequest(aliasRequest)
-        assertEquals(listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE), aliasRequest.grantedResources)
+        assertEquals(
+            listOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE),
+            aliasRequest.grantedResources,
+        )
         assertFalse(aliasRequest.denied)
 
         val pinnedOutsideWorkspace =
