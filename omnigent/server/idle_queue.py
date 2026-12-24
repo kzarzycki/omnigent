@@ -159,9 +159,16 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
     reservation = _reserved.get(session_id)
     if reservation is not None:
         reserved_at = reservation[1]
-        if reserved_at == math.inf or time.monotonic() - reserved_at < _RESERVE_TTL_S:
+        if reserved_at == math.inf:
+            # A turn that showed running ends on an edge, or once its pane stays quiet.
+            quiet_since = _quiet.get(session_id)
+            if quiet_since is None or time.time() - quiet_since < _QUIET_TTL_S:
+                return True
+        elif time.monotonic() - reserved_at < _RESERVE_TTL_S:
             return True
-        _reserved.pop(session_id, None)  # nothing started: the delivery never took
+        # Nothing started, or the turn's pane has been quiet for too long.
+        _reserved.pop(session_id, None)
+        await _persist(session_id)
     status = _session_status_cache.get(session_id, conv.live_status)
     if status == "running":
         return True
@@ -236,14 +243,21 @@ async def _persist(session_id: str) -> None:
         _logger.warning("Could not save the queue state of %s", session_id, exc_info=True)
 
 
-def _restore(session_id: str, labels: dict[str, str]) -> None:
-    """Load the state :func:`_persist` saved for *session_id*."""
+def _restore(session_id: str, labels: dict[str, str], live_status: str | None) -> bool:
+    """
+    Load the state :func:`_persist` saved for *session_id*.
+
+    A saved running turn is restored only while *live_status* still says it runs: otherwise
+    its end was missed, and no later edge would release the reservation.
+
+    :returns: Whether a stale running turn was dropped, so the saved state needs rewriting.
+    """
     try:
         state = json.loads(labels.get(STATE_LABEL, "{}"))
     except ValueError:
-        return
+        return False
     if not isinstance(state, dict):
-        return
+        return False
     if state.get("quiet") is True:
         quiet_at = state.get("quiet_at")
         # Saved without a time: count from now.
@@ -256,10 +270,13 @@ def _restore(session_id: str, labels: dict[str, str]) -> None:
     if isinstance(handoff_at, (int, float)):
         age = time.time() - handoff_at
         if state.get("running") is True:
+            if live_status != "running":
+                return True
             _reserved[session_id] = (_edges, math.inf, float(handoff_at))
         elif 0 <= age < _RESERVE_TTL_S:
             _reserved[session_id] = (_edges, time.monotonic() - age, float(handoff_at))
             _later(_RESERVE_TTL_S - age + 1, lambda: _spawn(_expire_reservation(session_id)))
+    return False
 
 
 def _later(delay: float, call: Callable[[], None]) -> None:
@@ -316,6 +333,8 @@ def note_status(
         if (
             previous in ("running", "waiting")
             or session_id in _quiet
+            # A server that restarted mid-turn may have settled the stored status already.
+            or (session_id in _reserved and _reserved[session_id][1] == math.inf)
             or (previous is None and _stored_running(session_id))
         ):
             _quiet.setdefault(session_id, time.time())
@@ -684,6 +703,8 @@ async def shutdown() -> None:
 
 async def resume_after_restart() -> None:
     """Find the sessions a restart left holding messages, and deliver to those now idle."""
+    from omnigent.server.routes._sessions.helpers import _session_status_cache
+
     store = _store
     if store is None:
         return
@@ -694,7 +715,10 @@ async def resume_after_restart() -> None:
         return
     for session_id in ids:
         _may_hold.add(session_id)
-        conv = await asyncio.to_thread(store.get_conversation, session_id)
-        if conv is not None:
-            _restore(session_id, conv.labels)
+        async with session_lock(session_id):
+            conv = await asyncio.to_thread(store.get_conversation, session_id)
+            if conv is not None:
+                status = _session_status_cache.get(session_id, conv.live_status)
+                if _restore(session_id, conv.labels, status):
+                    await _persist(session_id)
         notify_idle(session_id)

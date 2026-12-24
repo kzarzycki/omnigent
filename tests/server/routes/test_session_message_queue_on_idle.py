@@ -647,6 +647,69 @@ async def test_a_quiet_pane_is_remembered_across_a_restart(
     assert runner.texts(worker) == ["one"]
 
 
+async def _restart_mid_turn(client: httpx.AsyncClient, db_uri: str, stored_status: str) -> str:
+    """Restart with a held message and a running turn saved, then store *stored_status*."""
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    await _send(client, worker, "first", delivery="queue_on_idle")
+    await _status(client, worker, "idle", "t1")
+    await _status(client, worker, "running", "t2")  # the handed-over message's turn
+    await _send(client, worker, "second", delivery="queue_on_idle")
+    store = SqlAlchemyConversationStore(db_uri)
+    await poll_until_async(lambda: _stored_status(store, worker) == "running")
+    await _settle()  # no drain from before the restart may run after it
+    _restart()
+    store.set_session_live_status(worker, stored_status)  # what the store holds at startup
+    return worker
+
+
+@pytest.mark.parametrize("stored_status", ["idle", "failed"])
+async def test_a_restart_drops_the_running_turn_of_a_session_no_longer_running(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str, stored_status: str
+) -> None:
+    worker = await _restart_mid_turn(client, db_uri, stored_status)
+
+    await idle_queue.resume_after_restart()
+    await _settle()
+
+    assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_a_restart_keeps_a_still_running_turn_reserved_until_its_idle_edge(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str
+) -> None:
+    worker = await _restart_mid_turn(client, db_uri, "running")
+
+    await idle_queue.resume_after_restart()
+    await _settle()
+    assert runner.texts(worker) == ["first"]
+    assert worker in idle_queue._reserved  # held by the hand-over, not only the stored status
+
+    await _status(client, worker, "idle", "t2")
+    assert runner.texts(worker) == ["first", "second"]
+
+
+@pytest.mark.parametrize("stored_status", ["running", "idle"])
+async def test_an_unconfirmed_idle_after_a_restart_releases_the_turn_once_quiet(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_status: str,
+) -> None:
+    monkeypatch.setattr(idle_queue, "_QUIET_TTL_S", 0.5)
+    worker = await _restart_mid_turn(client, db_uri, "running")
+    await idle_queue.resume_after_restart()
+    await _settle()
+    # "idle" stands for a lost runner, settled in the store before the idle edge is published.
+    SqlAlchemyConversationStore(db_uri).set_session_live_status(worker, stored_status)
+
+    await _status(client, worker, "idle", "t2", confirmed=False)
+    assert runner.texts(worker) == ["first"]  # a quiet pane may still be in its turn
+
+    await poll_until_async(lambda: runner.texts(worker) == ["first", "second"])
+
+
 async def test_a_quiet_pane_seen_by_a_cold_server_still_holds_new_messages(
     client: httpx.AsyncClient, runner: _Runner, db_uri: str
 ) -> None:
@@ -703,6 +766,26 @@ async def test_a_hand_over_is_remembered_across_a_restart(
 
     await _status(client, worker, "idle", "t2")
     assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_an_expired_reservation_found_while_checking_is_dropped_from_the_saved_state(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = await _worker(client)
+    await _send(client, worker, "wake", delivery="queue_on_idle")  # no turn ever shows
+    await _settle()
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(worker)
+    assert conv is not None
+    assert "handoff_at" in json.loads(conv.labels[idle_queue.STATE_LABEL])
+    monkeypatch.setattr(idle_queue, "_RESERVE_TTL_S", 0.0)
+
+    async with idle_queue.session_lock(worker):
+        assert not await idle_queue.is_busy(worker, conv)
+
+    saved = store.get_conversation(worker)
+    assert saved is not None
+    assert "handoff_at" not in json.loads(saved.labels.get(idle_queue.STATE_LABEL, "{}"))
 
 
 async def test_two_immediate_queue_on_idle_messages_enter_separate_turns(
