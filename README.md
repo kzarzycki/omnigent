@@ -887,7 +887,8 @@ Claude settings `autoCompactWindow`) > the agent spec's
 tokens as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (Claude Code clamps it to at least
 100k), and a launch with its own window is left alone.
 
-See the [policy guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/POLICIES.md) for the full catalog and trust model.
+See the [policy guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/POLICIES.md) for the full catalog and trust model. For commands that need root, see
+[running privileged commands](docs/PRIVILEGED_COMMANDS.md).
 
 ---
 
