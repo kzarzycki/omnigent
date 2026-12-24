@@ -9,32 +9,64 @@ the Inbox.
 
 ## Step-up: fresh re-authentication for every approval
 
-Approving a card never trusts the session cookie alone. The owner proves a
-fresh authentication bound to that card and its chosen duration, scope and
-target, with whichever method Omnigent's auth offers them (the card lists
-them in `step_up_methods`, fastest first):
+Approving a card never trusts the session cookie alone, nor does enrolling a
+passkey. The owner first re-authenticates through one flow, `/auth/reauth`, with
+whichever method Omnigent's auth offers them (a card lists them in
+`step_up_methods`, fastest first), and gets a single-use **proof** to send with
+the action:
 
 - **Passkey** (when one is enrolled, unless `OMNIGENT_APPROVAL_STEP_UP=oidc`):
-  a 1-tap WebAuthn assertion over a challenge derived from the card and the
-  grant options.
+  a 1-tap WebAuthn assertion with user verification, from the server's own origin
+  (or an Android app it vouches for) and RP ID. Its challenge is the binding below.
 - **OIDC / SSO** (`oidc` auth, not GitHub OAuth, not with
-  `OMNIGENT_OIDC_REAUTH_PROMPT=0`): `POST /v1/approvals/requests/{id}/step-up/oidc`
-  issues a single-use step-up ticket (5 minutes) bound to the user, the card and
-  the options, and returns a `/auth/login?reauth=1&step_up=…` URL. The IdP is sent
-  `prompt=login` and `max_age`; `/auth/callback` accepts the ticket only when the
-  id_token's identity is the ticket's user and its `auth_time` is not older than
-  the demand (always checked here, even with `OMNIGENT_OIDC_REQUIRE_REAUTH=0`),
-  and mints no session otherwise. The page then approves with `step_up_id`.
-- **Password** (`accounts` auth): the account password, sent with the approval.
+  `OMNIGENT_OIDC_REAUTH_PROMPT=0`): a sign-in the IdP is asked to make now
+  (`prompt=login&max_age=0`). `/auth/callback` accepts it only when the id_token's
+  identity is the owner and its `auth_time` is not older than the demand (always
+  checked here, even with `OMNIGENT_OIDC_REQUIRE_REAUTH=0`), and mints no session.
+  `OMNIGENT_OIDC_REAUTH_MAX_AGE` doesn't apply here. An IdP that ends the id_token at
+  `auth_time + max_age` (Microsoft Entra ID) leaves the browser 60 seconds to return.
+- **Password** (`accounts` auth): the account password. Five wrong ones within
+  5 minutes answer `429` until the window passes; a right one clears the count.
 
-Step-up and passkey enrolment are for the person, never the agent: every
-route that starts, completes or redeems one (`…/challenge`, `…/step-up/oidc`,
-`…/approve`, `/v1/passkeys/enrol/*`, passkey removal) refuses an agent's runner
-credentials. An OIDC step-up is also bound to the browser that started it, by
-an HttpOnly cookie (`omnigent_step_up_browser`, or `__Host-omnigent_step_up_browser` with `Secure` when the configured OIDC/accounts origin is HTTPS): `/auth/login` and
-`/auth/callback` only proceed for it in that browser, and only that browser can
-redeem it, so neither a ticket an agent starts nor one the owner verified can be
-used across clients. `auth_time` checks allow 5 seconds of IdP clock skew.
+| Call | Body | Answer |
+| --- | --- | --- |
+| `POST /auth/reauth/begin` | `purpose`: `approval` (with `request_id`, `duration`, `scope`, `target_pattern`) or `passkey_enrol` | `challenge_id`, `methods`, the WebAuthn `options`, the SSO `login_url` |
+| `POST /auth/reauth/finish` | `challenge_id` and a `credential` or `password`; neither after an SSO sign-in | `proof` |
+| `POST /v1/approvals/requests/{id}/approve` | the same options and `reauth_proof` | the grant |
+| `POST /v1/passkeys/enrol/begin` | `name` and `reauth_proof` | the registration options |
+
+Rules every method follows:
+
+- **Bound.** Challenge and proof are tied by a SHA-256 digest to the user, the
+  approval, everything it would grant (command, working directory, duration, scope,
+  target) and a random nonce. A proof tried on anything else is refused and used up.
+- **Once, within a minute.** A challenge lasts 60 seconds, and a proof 60 seconds
+  from the authentication. Each is spent atomically, so of two concurrent uses one
+  fails. An SSO sign-in may take 5 minutes at the IdP, like any other; meanwhile its
+  challenge accepts nothing else.
+- **For the person, never the agent.** Every route here refuses an agent's runner
+  credentials, and requests from a foreign `Origin`.
+- **In the browser that asked**, for SSO: an HttpOnly cookie
+  (`omnigent_step_up_browser`, or `__Host-omnigent_step_up_browser` with `Secure` when
+  the configured OIDC/accounts origin is HTTPS) must come along to `/auth/login`,
+  `/auth/callback` and `finish`, so a challenge an agent starts can't be completed by
+  luring the owner to a link. The server alone picks the page the browser comes back to.
+
+`auth_time` checks allow 5 seconds of IdP clock skew.
+
+### From a mobile app
+
+A WebView can't always run a passkey or an SSO sign-in, so an app may send the user
+through a system browser tab (Android Auth Tab, iOS `ASWebAuthenticationSession`):
+
+1. In its own session, the app calls `begin` with `redirect_uri` (an `omnigent://` link,
+   nothing else) and a PKCE `code_challenge` with `code_challenge_method=S256` added. The
+   answer has a `url`.
+2. It opens that `url` on the server's origin in the tab. The page needs no sign-in. It says
+   which account is confirming what, and the first browser to open it keeps it.
+3. The tab follows the app's link with `code` added. The app posts it with its
+   `code_verifier` to `POST /auth/reauth/exchange`, in the same user's session, and gets the
+   `proof`. The code works for one attempt, and the detour adds no time to the proof's minute.
 
 Whichever proof is used, the broker mints the same Ed25519 grant. A grant's
 `passkey_id` names the passkey, or `step_up:oidc` / `step_up:password`, and
@@ -79,16 +111,13 @@ approval and for enrolment, even for owners who enrolled one before:
 
 - Cards never list `passkey` in `step_up_methods`; on an `oidc` server they
   list only `oidc`.
-- `POST /v1/approvals/requests/{id}/challenge`, a passkey assertion on
-  `…/approve`, and `/v1/passkeys/enrol/step-up/oidc`, `…/proof-challenge`,
-  `…/begin` (including a one-time enrolment code) and `…/finish` answer `403`
-  naming the setting. Listing and removing passkeys still work.
+- A passkey on `/auth/reauth/finish`, re-authenticating to enrol one, and
+  `/v1/passkeys/enrol/begin` (including a one-time enrolment code) and `…/finish`
+  answer `403` naming the setting. Listing and removing passkeys still work.
 - `omnigent passkeys enroll-code` refuses to mint a code when the variable is
   set in its environment.
 
-The OIDC step-up is unchanged: `prompt=login` with `max_age`, an `auth_time`
-that is present and not older than the demand, bound by signed state, PKCE and
-the single-use step-up ticket. The setting removes only the passkey: on a
+The OIDC step-up is unchanged. The setting removes only the passkey: on a
 server whose sign-in cannot force a fresh OIDC login (GitHub OAuth,
 `OMNIGENT_OIDC_REAUTH_PROMPT=0`), an `accounts` deployment still confirms
 approvals with the account password, and any other deployment has no method
@@ -100,11 +129,10 @@ left, so its approvals fail closed. Check that your IdP's id_token carries
 Passkeys are optional: they make approvals a single tap (unless
 `OMNIGENT_APPROVAL_STEP_UP=oidc` turns them off). Owners enrol them via
 **Settings → Passkeys** (`/settings/passkeys`) or manage them with
-`omnigent passkeys`. Enrolling one needs the same kind of proof: the account
-password, an existing passkey, a one-time enrolment code, or a fresh OIDC
-sign-in (`POST /v1/passkeys/enrol/step-up/oidc`, then `step_up_id` on
-`/v1/passkeys/enrol/begin`), so an OIDC-only account with no password can enrol
-a passkey on each of its devices. Reusable
+`omnigent passkeys`. Enrolling one needs the same re-authentication (the account
+password, an existing passkey or a fresh SSO sign-in), so an OIDC-only account
+with no password can enrol a passkey on each of its devices. The first passkey of
+an account without a password can use a one-time enrolment code instead. Reusable
 grants can be inspected and revoked from the **Grants** page or
 `/v1/approvals/grants`.
 
@@ -145,11 +173,11 @@ them, so remove a passkey you no longer trust in Settings.
 - **Explicit WebAuthn origin in production:** Always configure
   `OMNIGENT_WEBAUTHN_ORIGIN` explicitly in production deployments instead of
   relying on the request `Origin` header.
-- **Single-process in-memory state:** Pending approval requests, WebAuthn
-  challenges, mobile sign-in codes and OIDC step-up tickets are stored in server
+- **Single-process in-memory state:** Pending approval requests, re-authentication
+  challenges and proofs, and mobile one-time codes are stored in server
   process memory in Stage 1. Multi-replica deployments are not supported for in-flight approval
-  requests, challenges or step-ups without routing all approval and
-  `/auth/callback` traffic to a single server process.
+  requests or re-authentications without routing all approval and
+  `/auth/*` traffic to a single server process.
 
 ## Stage 2: Passkey-gated `sudo` (`osudo` + `omnigent-sudo-gate`)
 

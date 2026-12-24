@@ -194,6 +194,7 @@ from omnigent.server.routes.proactive_agent_settings import (
     create_proactive_agent_settings_router,
 )
 from omnigent.server.routes.projects import create_projects_router
+from omnigent.server.routes.reauth import create_reauth_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
 from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
@@ -239,7 +240,11 @@ from omnigent.server.server_config import (
     admin_session_access,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
-from omnigent.server.step_up import oidc_step_up_available, passkeys_allowed
+from omnigent.server.step_up import (
+    REAUTH_PAGE_PATH,
+    oidc_step_up_available,
+    passkeys_allowed,
+)
 from omnigent.server.webauthn_service import WebAuthnService
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.stores import (
@@ -3450,7 +3455,7 @@ def create_app(
     def passkey_login_available() -> bool:
         return (
             resolved_approval_broker is not None
-            and resolved_approval_broker.passkeys_allowed
+            and resolved_approval_broker.step_up.passkeys_allowed
             and account_store is not None
             and auth_mode(auth_provider) == "accounts"
             and approval_broker_available()
@@ -5153,7 +5158,7 @@ def create_app(
     if resolved_approval_broker is not None:
         # Step-up for approvals and passkey enrolment rides on the deployment's
         # own sign-in: a fresh OIDC login, or the account password; passkeys unless turned off.
-        resolved_approval_broker.configure_step_up(
+        resolved_approval_broker.step_up.configure(
             oidc=oidc_step_up_available(auth_provider),
             passkeys=passkeys_allowed(),
             password_hash_lookup=(
@@ -5162,6 +5167,15 @@ def create_app(
                 and getattr(auth_provider, "_source", None) == "accounts"
                 else None
             ),
+        )
+        app.include_router(
+            create_reauth_router(
+                resolved_approval_broker,
+                enabled=approval_broker_available,
+                auth_provider=auth_provider,
+            ),
+            prefix="/auth",
+            tags=["auth"],
         )
         app.include_router(
             create_passkeys_router(
@@ -7001,6 +7015,8 @@ def _is_web_ui_api_fallback_path(path: str) -> bool:
     :param path: Static mount-relative path, e.g. ``"v1/sessions/x"``.
     :returns: True for paths that should never fall back to ``index.html``.
     """
+    if f"/{path.strip('/')}" == REAUTH_PAGE_PATH:
+        return False  # the one web UI page in the auth namespace
     first_segment = path.lstrip("/").split("/", 1)[0]
     return first_segment in _WEB_UI_API_FALLBACK_PREFIXES
 

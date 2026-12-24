@@ -1,4 +1,4 @@
-"""EdDSA (Ed25519) grant signing and WebAuthn challenge derivation.
+"""EdDSA (Ed25519) grant signing.
 
 Grants produced by the approval broker are signed as EdDSA JWTs using a
 server-side Ed25519 private key that never leaves the server. Enforcement
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import logging
 import os
 import stat
@@ -40,58 +39,6 @@ def _b64u_nopad(raw: bytes) -> str:
 def _b64u_decode(encoded: str) -> bytes:
     padding = "=" * (-len(encoded) % 4)
     return base64.urlsafe_b64decode(encoded + padding)
-
-
-def derive_approval_challenge(
-    *,
-    nonce: bytes,
-    request_id: str,
-    user_id: str,
-    action_kind: str,
-    target_pattern: str,
-    duration: str,
-    scope_type: str,
-    scope_value: str | None,
-    exec_constraints: dict[str, Any] | None = None,
-) -> bytes:
-    """Derive a 32-byte WebAuthn challenge cryptographically bound to one approval card.
-
-    Changing any bound field (request id, action, target pattern, duration,
-    scope, or structured sudo execution constraints) yields a different
-    challenge so an assertion signed for one card or narrower scope can never
-    verify for another.
-    """
-    body: dict[str, Any] = {
-        "v": 1,
-        "purpose": "approval",
-        "nonce": _b64u_nopad(nonce),
-        "request_id": request_id,
-        "user_id": user_id,
-        "action_kind": action_kind,
-        "target_pattern": target_pattern,
-        "duration": duration,
-        "scope_type": scope_type,
-        "scope_value": scope_value,
-    }
-    if exec_constraints is not None:
-        body["exec_constraints"] = exec_constraints
-    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).digest()
-
-
-def derive_add_passkey_challenge(*, nonce: bytes, user_id: str) -> bytes:
-    """Derive a 32-byte WebAuthn challenge for proving possession of an existing passkey."""
-    payload = json.dumps(
-        {
-            "v": 1,
-            "purpose": "add_passkey",
-            "nonce": _b64u_nopad(nonce),
-            "user_id": user_id,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(payload).digest()
 
 
 def _parse_private_key(raw: str) -> Ed25519PrivateKey:
@@ -229,7 +176,10 @@ def verify_grant_token(
 class GrantSigner:
     """Signs approval grants with EdDSA (Ed25519) and publishes the verifying public key."""
 
-    def __init__(self, private_key: Ed25519PrivateKey | None = None) -> None:
+    def __init__(
+        self,
+        private_key: Ed25519PrivateKey | None = None,  # gitleaks:allow - a type, not a key
+    ) -> None:
         self._private_key = private_key or Ed25519PrivateKey.generate()
         self._public_key = self._private_key.public_key()
         raw_public = self._public_key.public_bytes(
