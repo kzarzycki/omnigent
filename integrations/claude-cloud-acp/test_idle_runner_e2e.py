@@ -36,7 +36,11 @@ from tests._helpers.live_server import isolated_local_server
 from tests._helpers.polling import poll_until
 from tests._helpers.session import bundle_files, post_session_bundle
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+# The gate caps a test at 90 s; these wait out real idle windows and a real reminder.
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "linux", reason="reads /proc"),
+    pytest.mark.timeout(300),
+]
 
 _HERE = Path(__file__).parent
 _spec = importlib.util.spec_from_file_location("cloud_memory", _HERE / "memory.py")
