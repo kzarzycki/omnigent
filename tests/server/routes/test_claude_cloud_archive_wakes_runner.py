@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
 
-HOST = "6b9c07bfb42f687d53af44f018adebec"
+HOST = uuid.uuid4().hex
 CLOUD_ID = "session_01IdleExited9"
 
 

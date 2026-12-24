@@ -10,6 +10,7 @@ import hmac
 import importlib.util
 import json
 import sys
+import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path

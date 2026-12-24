@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -31,8 +32,8 @@ from tests.runner.helpers import NullServerClient, make_test_terminal_instance
 
 pytestmark = pytest.mark.asyncio
 
-SESSION = "a136ad3e8265e86eba8564d6cda81a14"
-OTHER = "b246ad3e8265e86eba8564d6cda81a14"
+SESSION = uuid.uuid4().hex
+OTHER = uuid.uuid4().hex
 WINDOW_S = 0.04
 
 
