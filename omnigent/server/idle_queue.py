@@ -168,6 +168,7 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
             return True
         # Nothing started, or the turn's pane has been quiet for too long.
         _reserved.pop(session_id, None)
+        await _persist(session_id)
     status = _session_status_cache.get(session_id, conv.live_status)
     if status == "running":
         return True
