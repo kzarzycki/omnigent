@@ -94,6 +94,43 @@ async def test_allowlisted_tool_runs_without_the_runner(
     assert nested_headers[0]["host"] == "test"
 
 
+async def test_no_server_executable_tool_reaches_the_runner(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    runner_requests: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Named here, so taking a tool off the server's list is a failure, not one case less.
+    tools = {
+        "sys_ask_user_question",
+        "sys_pr_unwatch",
+        "sys_pr_watch",
+        "sys_pr_watches",
+        "sys_read_answer",
+        "sys_resolve_question",
+        "sys_session_close",
+        "sys_session_get_history",
+        "sys_session_get_info",
+        "sys_session_keep",
+        "sys_session_list",
+        "sys_session_rename",
+        "sys_session_subscribe",
+        "sys_session_subscriptions",
+        "sys_session_unsubscribe",
+    }
+    session_id = await _bound_session(client, db_uri, "server-side-all")
+
+    async def execute_tool(**kwargs: Any) -> str:
+        return f"server ran {kwargs['tool_name']}"
+
+    monkeypatch.setattr(tool_dispatch, "execute_tool", execute_tool)
+    monkeypatch.setattr(tool_dispatch, "_ungranted_tool_reason", lambda *args: None)
+
+    for tool in sorted(tools | orchestration._SERVER_EXECUTABLE_TOOLS):
+        assert await _call(client, session_id, tool, {}) == f"server ran {tool}"
+    assert runner_requests == []
+
+
 @pytest.mark.parametrize("token", [None, "another-runner-token"])
 async def test_other_callers_keep_using_the_runner(
     client: httpx.AsyncClient,

@@ -16,7 +16,7 @@ import pytest
 
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native import hook_state
-from omnigent.native import policy_allow_cache
+from omnigent.native import native_policy_hook, policy_allow_cache
 from omnigent.native.native_policy_hook import post_relay_evaluate
 
 _POSIX = pytest.mark.skipif(sys.platform == "win32", reason="the guards are POSIX shell")
@@ -48,7 +48,7 @@ class _Relay(BaseHTTPRequestHandler):
 def relay_url() -> Iterator[str]:
     _Relay.statuses, _Relay.bodies = [], []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Relay)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
     server.server_close()
@@ -249,8 +249,13 @@ def test_claude_and_codex_guard_window_follows_invalidation(tmp_path: Path, even
     [([], 1, True), ([502, 429], 3, True), ([403], 1, False), ([302], 1, False)],
 )
 def test_relay_post_retries_only_transient_failures(
-    relay_url: str, statuses: list[int], posts: int, succeeds: bool
+    relay_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    posts: int,
+    succeeds: bool,
 ) -> None:
+    monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S", 0.0)
     _Relay.statuses = list(statuses)
 
     response, error = post_relay_evaluate(
