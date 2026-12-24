@@ -169,7 +169,7 @@ def test_retry_of_a_failed_first_turn_shows_the_line_once(said, monkeypatch, mod
 def test_reattach_after_a_seen_turn_shows_no_line(said, monkeypatch):
     log = [
         {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
-        {"sequence_num": "2", "payload": reply("set_permission_mode-x:bypassPermissions")},
+        {"sequence_num": "2", "payload": reply("set_permission_mode-x-bypassPermissions")},
         {"sequence_num": "3", "payload": RESULT},
     ]
     monkeypatch.setattr(bridge, "fetch_events", lambda *_: (log, None))

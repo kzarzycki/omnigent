@@ -598,7 +598,7 @@ def github_repo(remote_url: str) -> str | None:
 def control_event(request: dict) -> dict:
     request_id = f"{request['subtype']}-{uuid.uuid4()}"
     if request["subtype"] == "set_permission_mode":
-        request_id += f":{request['mode']}"  # the cloud's error reply does not name the mode
+        request_id += f"-{request['mode']}"  # the cloud's error reply does not name the mode
     return {"payload": {"type": "control_request", "request_id": request_id, "request": request}}
 
 
@@ -1065,7 +1065,8 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
         refused = response.get("subtype") == "error"
         if refused and request_id.startswith("set_permission_mode-"):
             reason = str(response.get("error") or "no reason given")
-            return [mode_not_set(request_id.partition(":")[2], reason)], False
+            mode = request_id.rsplit("-", 1)[-1]  # an earlier bridge's id ends in its uuid
+            return [mode_not_set(mode if mode in PERMISSION_MODES else "", reason)], False
     if kind == "system" and payload.get("subtype") == "task_notification":
         call_id = payload.get("tool_use_id")
         if call_id in _open_subagents:
