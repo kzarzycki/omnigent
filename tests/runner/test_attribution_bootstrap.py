@@ -56,7 +56,9 @@ async def test_claude_bootstrap_records_home_setup_and_cli_start(
 
 
 @pytest.mark.parametrize(
-    ("screen", "outcome"), [("ready", "ok"), ("booting", "timeout")], ids=["ready", "stuck"]
+    ("screen", "outcome"),
+    [("pane-composer", "ok"), ("pane-booting", "timeout")],
+    ids=["ready", "stuck"],
 )
 async def test_the_readiness_observer_records_harness_ready(
     monkeypatch: pytest.MonkeyPatch, screen: str, outcome: str
@@ -76,7 +78,7 @@ async def test_the_readiness_observer_records_harness_ready(
         harness="claude-native",
         readiness_signal="claude_composer",
         instance=cast(TerminalInstance, _Pane()),
-        is_interactive=lambda text: text == "ready",
+        is_interactive=lambda text: text == "pane-composer",
         timeout_s=0.0,
     )
 
