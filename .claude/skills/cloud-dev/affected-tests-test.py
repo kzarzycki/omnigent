@@ -44,7 +44,16 @@ def select(
 
 # every change runs ALWAYS, a docs-only or frontend-only one included, in both of the gate's modes
 ROOT = HERE.parents[2]
-always = sorted(affected_tests.ALWAYS)
+# named here, so taking a file off ALWAYS fails instead of comparing the list with itself
+always = [
+    "tests/harnesses/claude_native/test_serve_mcp_imports.py",
+    "tests/native/test_policy_hook_fast_path.py",
+    "tests/runtime/policies/test_compiled_policy_cache.py",
+    "tests/server/integration/test_mcp_server_side_tools.py",
+    "tests/server/integration/test_native_policy_next_call.py",
+    "tests/server/integration/test_policy_change_invalidation.py",
+]
+assert sorted(affected_tests.ALWAYS) == always
 assert [t for t in always if not (ROOT / t).is_file()] == []
 for only in ("docs/no-such-page.md", "web/src/no-such-file.tsx"):
     for floor in (False, True):

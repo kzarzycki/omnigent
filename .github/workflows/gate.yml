@@ -96,6 +96,8 @@ jobs:
         run: |
           set -euo pipefail
           files=$(python3 .claude/skills/cloud-dev/affected_tests.py --always)
+          # With no path pytest would run its default collection, not the guard.
+          [ -n "$files" ] || { echo "::error::affected_tests.py --always lists no guard tests"; exit 1; }
           # Four workers: `auto` counts physical cores, two on this 4-vCPU runner.
           # shellcheck disable=SC2086 # one path per word
           uv run --no-sync pytest -n 4 --dist=load --timeout=90 --durations=10 -p tests._helpers.required_tests $files
