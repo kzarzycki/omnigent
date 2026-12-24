@@ -176,7 +176,10 @@ def verify_grant_token(
 class GrantSigner:
     """Signs approval grants with EdDSA (Ed25519) and publishes the verifying public key."""
 
-    def __init__(self, private_key: Ed25519PrivateKey | None = None) -> None:
+    def __init__(
+        self,
+        private_key: Ed25519PrivateKey | None = None,  # gitleaks:allow - a type, not a key
+    ) -> None:
         self._private_key = private_key or Ed25519PrivateKey.generate()
         self._public_key = self._private_key.public_key()
         raw_public = self._public_key.public_bytes(
