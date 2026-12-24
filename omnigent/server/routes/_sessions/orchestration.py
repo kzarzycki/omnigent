@@ -2891,6 +2891,7 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                     is_error=tool_output_is_error(fields),
                     duration_s=exact_duration_s,
                     output_bytes=output_bytes,
+                    output=fields.get("output"),
                 )
         except Exception:  # noqa: BLE001 - activity telemetry must never fail an item write
             _logger.warning("activity telemetry observation failed", exc_info=True)
