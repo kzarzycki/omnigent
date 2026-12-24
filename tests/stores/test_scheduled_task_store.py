@@ -3310,6 +3310,9 @@ def test_a_timer_firing_is_handed_back_only_under_its_live_lease(
         new_host,
         _TIMER_FIRST_RUN + 1,
     )
+    # The next claim has its own key, so it makes a second run.
+    again = _claim_timer(store, reopened)
+    assert again is not None and again.scheduled_at == _TIMER_FIRST_RUN + 1
 
 
 def test_a_timer_claims_one_firing_at_a_time(store: SqlAlchemyScheduledTaskStore) -> None:

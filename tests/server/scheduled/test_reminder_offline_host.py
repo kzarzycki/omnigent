@@ -253,7 +253,11 @@ async def test_deleted_reminder_is_not_scheduled_again(store, monkeypatch) -> No
     assert store.update(reminder.task.id, state="deleted").next_run_at is None
 
 
-@pytest.mark.parametrize("edit", [_pause_resume, _change_timezone])
+def _pause(store: SqlAlchemyScheduledTaskStore, task_id: str) -> None:  # noqa: F811
+    store.update(task_id, state="paused")
+
+
+@pytest.mark.parametrize("edit", [_pause_resume, _change_timezone, _pause])
 async def test_edit_does_not_resend_a_delivered_reminder(
     store,  # noqa: F811
     monkeypatch,
@@ -262,6 +266,8 @@ async def test_edit_does_not_resend_a_delivered_reminder(
     reminder = await _waiting_reminder(store, monkeypatch)
     await _host_returns(reminder)
     edit(store, reminder.task.id)
+    # Spent: no edit gives it a next run again.
+    assert store.get(reminder.task.id).next_run_at is None
     await reminder.poll_after(3 * _MINUTE)
 
     assert reminder.delivered == [reminder.task.prompt]
