@@ -274,8 +274,8 @@ async def test_tool_call_allow_when_no_matching_policy(
     # No policies → ALLOW (the default engine result).
     assert body["result"] == "POLICY_ACTION_ALLOW"
     assert "reason" not in body
-    # The allow cache is opt-in: no window unless the operator configures one.
-    assert "allow_cache_seconds" not in body
+    # The allow cache is on by default.
+    assert 0 < body["allow_cache_seconds"] <= 15.0
 
 
 def _patch_allow_cache(

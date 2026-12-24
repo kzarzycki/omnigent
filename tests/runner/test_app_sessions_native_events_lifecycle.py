@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 from omnigent.entities.session_resources import SessionResourceView
+from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native.bridge import (
     bridge_dir_for_conversation_id,
@@ -129,7 +130,7 @@ class _RecordingCodexAppServerClient:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native", "antigravity-native"])
 async def test_events_policy_change_closes_native_allow_window(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -145,9 +146,13 @@ async def test_events_policy_change_closes_native_allow_window(
     from omnigent.native import policy_allow_cache
 
     conv_id = "6a0d7e1c2b3f4a5d9e8f7a6b5c4d3e2f"
-    bridge_module = claude_native_bridge if harness == "claude-native" else codex_native_bridge
+    bridge_module = {
+        "claude-native": claude_native_bridge,
+        "codex-native": codex_native_bridge,
+        "antigravity-native": antigravity_native_bridge,
+    }[harness]
     monkeypatch.setattr(bridge_module, "_BRIDGE_ROOT", tmp_path / "bridge")
-    # Without a bridge-id label both harnesses key the bridge by session id.
+    # Without a bridge-id label all harnesses key the bridge by session id.
     bridge_dir = bridge_module.bridge_dir_for_bridge_id(conv_id)
     bridge_dir.mkdir(parents=True)
     cache_file = bridge_dir / "policy_allow_until"
@@ -171,6 +176,19 @@ async def test_events_policy_change_closes_native_allow_window(
 
     assert resp.status_code == 204, resp.text
     assert int(cache_file.read_text().split()[0]) == 0
+
+
+@pytest.mark.asyncio
+async def test_events_policy_change_is_unconfirmed_for_an_unknown_harness() -> None:
+    """A runner that cannot name the harness must not claim its window is closed."""
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            "/v1/sessions/0000000000000000000000000000dead/events",
+            json={"type": "policy_change"},
+        )
+
+    assert resp.status_code == 503, resp.text
 
 
 @pytest.mark.asyncio

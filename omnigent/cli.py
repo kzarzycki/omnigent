@@ -188,7 +188,7 @@ def _parse_native_hook_allow_cache_seconds(raw: object) -> Callable[[], float] |
     :param raw: The configured window in seconds, e.g. ``60``; ``None`` when
         the key is absent.
     :returns: A resolver for ``RuntimeCaps.native_hook_allow_cache_seconds``,
-        or ``None`` to keep every native policy hook a server round trip.
+        or ``None`` for the default window.
     :raises click.ClickException: If the value is not a number.
     """
     if raw is None:

@@ -13,14 +13,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 import uuid
 from typing import Any
 
 from fastapi import APIRouter, Request
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.entities import Policy
+from omnigent.entities import Conversation, Policy
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.native import policy_allow_cache
 from omnigent.policies.registry import (
     get_entry,
     is_registered_handler,
@@ -119,57 +121,123 @@ def _spec_to_response(spec: PolicySpec, source: str) -> dict[str, Any]:
 #: Runner event that tells a session's native hooks a policy list changed.
 POLICY_CHANGE_EVENT = "policy_change"
 
-# Keeps scheduled notifications alive until they finish.
-# custom-lint: disable-next=workspace-scoped-cache -- holds task objects, not keyed data
-_policy_change_notifications: set[asyncio.Task[None]] = set()
+# How long one runner gets to confirm it closed its window.
+_POLICY_CHANGE_TIMEOUT_S = 5.0
+
+# Sessions this process granted an allow window to, by monotonic expiry, so a
+# server-wide policy change can tell their runners.
+# custom-lint: disable-next=workspace-scoped-cache -- ids and expiries only
+_allow_windows: dict[str, float] = {}
 
 
-async def _notify_runners_of_policy_change(
-    conversation_store: ConversationStore, session_id: str
-) -> None:
-    """Tell the runners of a session and its sub-agents that its policies changed.
+def note_allow_window(session_id: str, seconds: float) -> None:
+    """
+    Remember that *session_id*'s hooks may reuse an ALLOW for *seconds*.
 
-    Native hooks may be reusing a no-policy ALLOW
-    (``omnigent.native.policy_allow_cache``); the runner closes that window so
-    the change applies to the next hook. Sub-agents inherit the session's
-    policies, so their runners are told too. Best effort: a runner that is not
-    reached keeps its window, which expires on its own.
+    :param session_id: The evaluated session, e.g. ``"conv_abc123"``.
+    :param seconds: The granted window.
+    :returns: None.
+    """
+    now = time.monotonic()
+    for stale in [key for key, expiry in _allow_windows.items() if expiry <= now]:
+        del _allow_windows[stale]
+    _allow_windows[session_id] = now + seconds
 
-    :param conversation_store: Store used to list the session's sub-agents.
-    :param session_id: The session whose policies changed, e.g. ``"conv_abc123"``.
+
+async def _close_runner_window(session_id: str) -> bool:
+    """
+    Ask the session's runner to close its allow window.
+
+    :param session_id: The session, e.g. ``"conv_abc123"``.
+    :returns: ``True`` only when the runner confirmed it.
     """
     from omnigent.server.routes._sessions.common import get_server_runner_router
-    from omnigent.server.routes._sessions.helpers import (
-        _descendant_sessions,
-        _forward_session_change_to_runner,
-    )
+    from omnigent.server.routes._sessions.helpers import _forward_session_change_to_runner
 
     try:
-        descendants = await asyncio.to_thread(_descendant_sessions, conversation_store, session_id)
-    except Exception:  # A failed listing still notifies the session itself.
-        _logger.debug("policy change: could not list sub-agents of %s", session_id, exc_info=True)
-        descendants = []
-    runner_router = get_server_runner_router()
-    for target in [session_id, *(child.id for child in descendants)]:
-        try:
-            await _forward_session_change_to_runner(
-                target, runner_router, {"type": POLICY_CHANGE_EVENT}
-            )
-        except Exception:  # Best effort; the window expires on its own.
-            _logger.debug("policy change: runner not told for %s", target, exc_info=True)
+        result = await _forward_session_change_to_runner(
+            session_id,
+            get_server_runner_router(),
+            {"type": POLICY_CHANGE_EVENT},
+            timeout_s=_POLICY_CHANGE_TIMEOUT_S,
+        )
+    except Exception:  # Unconfirmed: the caller waits the window out.
+        _logger.warning("policy change: runner not told for %s", session_id, exc_info=True)
+        return False
+    return result is not None and 200 <= result.status_code < 300
 
 
-def schedule_policy_change_notification(
-    conversation_store: ConversationStore, session_id: str
-) -> None:
-    """Notify the session's runners in the background, off the request path.
-
-    :param conversation_store: Store used to list the session's sub-agents.
-    :param session_id: The session whose policies changed, e.g. ``"conv_abc123"``.
+async def _wait_out_allow_windows(changed_at: float) -> None:
     """
-    task = asyncio.ensure_future(_notify_runners_of_policy_change(conversation_store, session_id))
-    _policy_change_notifications.add(task)
-    task.add_done_callback(_policy_change_notifications.discard)
+    Sleep until every window granted before *changed_at* has expired.
+
+    A window runs from a policy read made no later than the change, so one
+    window after it none is open, on any replica or after a server restart.
+
+    :param changed_at: ``time.monotonic()`` just after the change was stored.
+    :returns: None.
+    """
+    window = policy_allow_cache.window_seconds(get_caps().native_hook_allow_cache_seconds)
+    if window > 0:
+        # One extra second covers the hook's whole-second expiry.
+        await asyncio.sleep(max(0.0, changed_at + window + 1.0 - time.monotonic()))
+
+
+async def notify_runners_of_policy_change(
+    conversation_store: ConversationStore, session_id: str, *, may_restrict: bool = True
+) -> None:
+    """
+    Close the allow windows of a session and its sub-agents before returning.
+
+    Native hooks may be reusing a no-policy ALLOW
+    (``omnigent.native.policy_allow_cache``). Sub-agents inherit the session's
+    policies, so their runners are told too. When the change can restrict and
+    any runner bound to the tree does not confirm, this waits the window out.
+
+    :param conversation_store: Store used to read the session and its sub-agents.
+    :param session_id: The session whose policies changed, e.g. ``"conv_abc123"``.
+    :param may_restrict: ``False`` for a removal, which no open window can violate.
+    :returns: None.
+    """
+    from omnigent.server.routes._sessions.helpers import _descendant_sessions
+
+    changed_at = time.monotonic()
+
+    def read_tree() -> list[Conversation]:
+        root = conversation_store.get_conversation(session_id)
+        children = _descendant_sessions(conversation_store, session_id)
+        return ([root] if root is not None else []) + children
+
+    try:
+        tree = await asyncio.to_thread(read_tree)
+    except Exception:  # Unknown tree: tell the session, then wait.
+        _logger.warning("policy change: could not list %s's tree", session_id, exc_info=True)
+        await _close_runner_window(session_id)
+        confirmed = False
+    else:
+        closed = await asyncio.gather(*(_close_runner_window(conv.id) for conv in tree))
+        # A session with no runner has no hooks holding a window.
+        confirmed = all(ok or not conv.runner_id for ok, conv in zip(closed, tree, strict=True))
+    if may_restrict and not confirmed:
+        await _wait_out_allow_windows(changed_at)
+
+
+async def notify_runners_of_default_policy_change(*, may_restrict: bool = True) -> None:
+    """
+    Close allow windows after a server-wide policy change, before returning.
+
+    Sessions this process granted a window are told at once. Another replica,
+    or this server before a restart, may have granted windows this process
+    cannot name, so a change that can restrict always waits one window out.
+
+    :param may_restrict: ``False`` for a removal, which no open window can violate.
+    :returns: None.
+    """
+    changed_at = time.monotonic()
+    live = [key for key, expiry in _allow_windows.items() if expiry > changed_at]
+    await asyncio.gather(*(_close_runner_window(session_id) for session_id in live))
+    if may_restrict:
+        await _wait_out_allow_windows(changed_at)
 
 
 def create_session_policies_router(
@@ -273,7 +341,7 @@ def create_session_policies_router(
                 code=ErrorCode.CONFLICT,
             ) from exc
         invalidate_session_policy_specs_cache(session_id)
-        schedule_policy_change_notification(conversation_store, session_id)
+        await notify_runners_of_policy_change(conversation_store, session_id)
         _logger.info(
             "session_policies/create: user=%s created policy_id=%s session_id=%s handler=%s",
             user_id or "(single-user)",
@@ -437,7 +505,7 @@ def create_session_policies_router(
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
         invalidate_session_policy_specs_cache(session_id)
-        schedule_policy_change_notification(conversation_store, session_id)
+        await notify_runners_of_policy_change(conversation_store, session_id)
         _logger.info(
             "session_policies/update: user=%s updated policy_id=%s session_id=%s",
             user_id or "(single-user)",
@@ -474,7 +542,7 @@ def create_session_policies_router(
             )
         store.delete(policy_id, session_id)
         invalidate_session_policy_specs_cache(session_id)
-        schedule_policy_change_notification(conversation_store, session_id)
+        await notify_runners_of_policy_change(conversation_store, session_id, may_restrict=False)
         _logger.info(
             "session_policies/delete: user=%s deleted policy_id=%s session_id=%s",
             user_id or "(single-user)",

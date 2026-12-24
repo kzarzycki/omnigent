@@ -658,6 +658,16 @@ def _first_party_origin_on_asgi(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.ASGITransport, "handle_async_request", _with_origin)
 
 
+@pytest.fixture(autouse=True)
+def skip_allow_window_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Policy changes wait out native hooks' allow window; no hook holds one here."""
+
+    async def skip(changed_at: float) -> None:
+        del changed_at
+
+    monkeypatch.setattr("omnigent.server.routes.session_policies._wait_out_allow_windows", skip)
+
+
 @pytest.fixture()
 def app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
     """

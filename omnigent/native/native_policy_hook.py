@@ -28,12 +28,14 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
-import httpx
+# httpx costs more than the whole relay round trip, so only the paths that post
+# to a server import it; the loopback relay uses the stdlib (post_relay_evaluate).
+if TYPE_CHECKING:
+    import httpx
 
-from omnigent.util.http_retry import bounded_retry_after_seconds
 
 # How long to keep retrying transient 429 / 5xx / connect errors on the
 # policy evaluate POST before failing closed. Keeps the pre-execution
@@ -53,10 +55,6 @@ _EVALUATE_POLICY_CONNECT_TIMEOUT_S = 5.0
 # sick server: it re-POSTs the same id at once and spends no budget.
 # Mirrors the PermissionRequest hook's held-poll floor.
 _EVALUATE_POLICY_HELD_POLL_FLOOR_S = 10.0
-# Transport errors that mean an established connection was torn down
-# mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
-# after the server held the poll for the whole read budget.
-_HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
 
 # Hook event names that gate tool execution and therefore carry policy
 # meaning. ``PreToolUse`` fires before the tool runs (can block);
@@ -706,6 +704,88 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+class RelayResponse:
+    """A 2xx answer from the runner's tool relay."""
+
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+
+    def json(self) -> Any:  # type: ignore[explicit-any]  # as httpx.Response.json
+        return json.loads(self.content)
+
+
+def post_relay_evaluate(
+    url: str,
+    headers: Mapping[str, str],
+    eval_request: Mapping[str, object],
+    read_timeout: float,
+    hook_label: str,
+) -> tuple[RelayResponse, None] | tuple[None, str]:
+    """
+    :func:`post_evaluate_with_retry` for the loopback tool relay, on the stdlib.
+
+    The relay is plain HTTP on this machine, so there is no proxy, TLS or
+    login redirect to handle. 429, 5xx and torn connections are retried under
+    one elicitation id within the retry budget, which a held poll re-arms; a
+    read timeout and any other status are final.
+
+    :param url: ``http://127.0.0.1:<port>/policies/evaluate``.
+    :param headers: The relay's auth headers.
+    :param eval_request: ``EvaluationRequest`` JSON body.
+    :param read_timeout: Per-attempt read timeout in seconds.
+    :param hook_label: Diagnostic label for stderr messages.
+    :returns: ``(response, None)``, or ``(None, error)`` for the caller to
+        fail closed on.
+    """
+    from http.client import HTTPConnection, HTTPException
+
+    parts = urlsplit(url)
+    if parts.scheme != "http" or not parts.hostname or not is_loopback_url(url):
+        return None, f"relay URL is not loopback HTTP: {url!r}"
+    body = json.dumps(
+        {**eval_request, "_omnigent_elicitation_id": f"elicit_evaluate_{secrets.token_hex(16)}"}
+    ).encode("utf-8")
+    deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+    while True:
+        started = time.monotonic()
+        connection = HTTPConnection(
+            parts.hostname, parts.port, timeout=_EVALUATE_POLICY_CONNECT_TIMEOUT_S
+        )
+        connected = False
+        try:
+            connection.connect()
+            connected = True
+            connection.sock.settimeout(read_timeout)
+            connection.request("POST", parts.path, body=body, headers=dict(headers))
+            response = connection.getresponse()
+            status, content = response.status, response.read()
+        except (OSError, HTTPException) as exc:
+            last_error = f"request error: {exc}"
+            if connected and isinstance(exc, TimeoutError):
+                return None, last_error
+            severed = connected
+        else:
+            if 200 <= status < 300:
+                return RelayResponse(content), None
+            preview = content[:200].decode("utf-8", "replace")
+            last_error = f"server returned {status}: {preview}"
+            if status != 429 and status < 500:
+                return None, last_error
+            severed = status >= 500
+        finally:
+            connection.close()
+        print(f"omnigent {hook_label}: {last_error}; retrying", file=sys.stderr)
+        if severed and time.monotonic() - started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S:
+            # A gateway cut a parked ASK poll: the same id re-attaches.
+            deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+            backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
+        if time.monotonic() + backoff_s >= deadline:
+            return None, f"retry budget exhausted (last error: {last_error})"
+        time.sleep(backoff_s)
+        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -771,6 +851,14 @@ def post_evaluate_with_retry(
         failure, ``(None, short_error_string)`` describing the last error so
         callers can surface it in the deny/block reason shown to the user.
     """
+    import httpx
+
+    from omnigent.util.http_retry import bounded_retry_after_seconds
+
+    # Transport errors that mean an established connection was torn down
+    # mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
+    # after the server held the poll for the whole read budget.
+    held_poll_sever_errors = (httpx.RemoteProtocolError, httpx.ReadError)
     # Mint one stable id for the whole retry sequence. Each retry re-sends
     # it so the server can re-park the SAME elicitation rather than opening
     # a second approval card. The ``elicit_evaluate_`` namespace is validated
@@ -879,7 +967,7 @@ def post_evaluate_with_retry(
                 f"omnigent {hook_label}: Omnigent request failed; retrying: {exc}",
                 file=sys.stderr,
             )
-        except _HELD_POLL_SEVER_ERRORS as exc:
+        except held_poll_sever_errors as exc:
             last_error = f"request error: {exc}"
             # Torn down after a held poll: the gateway severed it, so the same
             # id re-parks. Torn down fast: a restarting server, so retry it.

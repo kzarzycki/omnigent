@@ -30,6 +30,7 @@ from omnigent.runtime import get_caps
 from omnigent.runtime.policies.builder import invalidate_default_policy_specs_cache
 from omnigent.server.auth import AuthProvider, effective_admin
 from omnigent.server.routes._auth_helpers import get_user_id
+from omnigent.server.routes.session_policies import notify_runners_of_default_policy_change
 from omnigent.server.schemas import (
     _DOTTED_PATH_RE,
     CreateDefaultPolicyRequest,
@@ -229,6 +230,7 @@ def create_default_policies_router(
                 code=ErrorCode.CONFLICT,
             ) from exc
         invalidate_default_policy_specs_cache()
+        await notify_runners_of_default_policy_change()
         _logger.info(
             "policies/create: user=%s created policy_id=%s handler=%s",
             user_id or "(single-user)",
@@ -376,6 +378,7 @@ def create_default_policies_router(
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
         invalidate_default_policy_specs_cache()
+        await notify_runners_of_default_policy_change()
         _logger.info(
             "policies/update: user=%s updated policy_id=%s",
             user_id or "(single-user)",
@@ -404,6 +407,7 @@ def create_default_policies_router(
         user_id = await _require_admin(request, auth_provider, permission_store)
         store.delete_default(policy_id)
         invalidate_default_policy_specs_cache()
+        await notify_runners_of_default_policy_change(may_restrict=False)
         _logger.info(
             "policies/delete: user=%s deleted policy_id=%s",
             user_id or "(single-user)",

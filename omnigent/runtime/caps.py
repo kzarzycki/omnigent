@@ -84,9 +84,9 @@ class RuntimeCaps:
         native harness's policy hooks may reuse the server's answer that no
         policies apply to the session, e.g. ``lambda: 60.0``. The window is
         counted from the server's read of the policy lists and capped at
-        300 s, so a policy added mid-session reaches native hooks within it.
-        ``None`` or a non-positive or non-finite result keeps every hook a
-        server round trip (the default).
+        300 s. A policy change invalidates it, and waits it out where that
+        cannot be confirmed. ``None`` (the default) grants 15 s; a
+        non-positive or non-finite result keeps every hook a server round trip.
     """
 
     execution_timeout: int = 7200
