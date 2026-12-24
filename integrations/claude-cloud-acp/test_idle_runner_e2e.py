@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,11 +44,16 @@ _PR_URL = "https://github.com/example/repo/pull/1"
 
 
 class _Cloud(memory.FakeCloud):
-    """The fake sessions API, also recording each archive call."""
+    """The fake sessions API, also recording each archive call.
+
+    A prompt holding ``MESSAGE <session id>`` has its cloud agent call
+    ``sys_session_message`` for that session, over the bridge's MCP proxy.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.archived: list[str] = []
+        self.servers: dict[str, list[str]] = {}
 
         class Handler(memory._Handler):
             def do_POST(handler) -> None:
@@ -54,6 +62,37 @@ class _Cloud(memory.FakeCloud):
                 super().do_POST()
 
         self.RequestHandlerClass = Handler
+
+    def add(self, session: str, payload: dict, source: str = "worker") -> int:
+        request = payload.get("request") or {}
+        if request.get("subtype") == "mcp_set_servers" and request.get("servers"):
+            self.servers[session] = list(request["servers"])
+        return super().add(session, payload, source)
+
+    def turn(self, session: str, prompt: str, servers: list[str]) -> None:
+        if match := re.search(r"MESSAGE (\w{32})", prompt):
+            call = {
+                "name": "sys_session_message",
+                "arguments": {"session_id": match[1], "message": f"from {session}"},
+            }
+            self.add(
+                session,
+                {
+                    "type": "control_request",
+                    "request_id": str(uuid.uuid4()),
+                    "request": {
+                        "subtype": "mcp_message",
+                        "server_name": self.servers[session][0],
+                        "message": {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": call,
+                        },
+                    },
+                },
+            )
+        super().turn(session, prompt, servers)
 
     def heard(self, cloud_id: str, text: str) -> bool:
         """Whether a client sent *text* to the cloud session."""
@@ -293,3 +332,79 @@ def test_an_idle_cloud_session_holds_no_runner_and_wakes_into_the_same_one(
     assert response.status_code == 200, response.text
     assert stack.cloud.archived == [cloud_id, watched_cloud]
     stack.wait("the delete-woken runner stayed", lambda: not stack.runners(watched))
+
+
+def test_a_card_answer_a_session_message_and_a_scheduled_task_wake_an_exited_runner(
+    stack: _Stack,
+) -> None:
+    session = stack.create()
+    stack.send(session, "hello")
+    stack.wait("no first reply", lambda: stack.replies(session) == 1)
+    [cloud_id] = stack.cloud.events
+
+    # An answer to a question card.
+    card = stack.client.post(
+        f"/v1/sessions/{session}/questions",
+        json={"questions": [{"question": "Ship it?", "options": [{"label": "Yes"}]}]},
+    )
+    card.raise_for_status()
+    question_id = card.json()["question_id"]
+    stack.wait_idle_exit(session)
+    stack.client.post(
+        f"/v1/sessions/{session}/elicitations/{question_id}/resolve",
+        json={"action": "accept", "content": {"Ship it?": "Yes"}},
+    ).raise_for_status()
+    stack.wait("the answer never woke", lambda: stack.cloud.heard(cloud_id, question_id))
+    stack.wait("no reply to the answer", lambda: stack.replies(session) == 2)
+
+    # sys_session_message from another session's cloud agent.
+    sender = stack.create()
+    stack.send(sender, "hello")
+    stack.wait("no reply from the sender", lambda: stack.replies(sender) == 1)
+    [sender_cloud] = [c for c in stack.cloud.events if c != cloud_id]
+    stack.wait_idle_exit(session)
+    stack.send(sender, f"MESSAGE {session}")
+    stack.wait(
+        "the session message never woke",
+        lambda: stack.cloud.heard(cloud_id, f"from {sender_cloud}"),
+    )
+    stack.wait("no reply to the session message", lambda: stack.replies(session) == 3)
+
+    # A scheduled task that continues the session.
+    stack.wait_idle_exit(session)
+    task = stack.client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Look again",
+            "prompt": "scheduled look",
+            "rrule": "FREQ=YEARLY",
+            "timezone": "UTC",
+            "agent_id": stack.client.get(f"/v1/sessions/{session}").json()["agent_id"],
+            "session_mode": "continue",
+            "session_id": session,
+        },
+    )
+    assert task.status_code < 300, task.text
+    run = stack.client.post(f"/v1/scheduled-tasks/{task.json()['id']}/run")
+    assert run.status_code == 202, run.text
+    stack.wait("the task never woke", lambda: stack.cloud.heard(cloud_id, "scheduled look"))
+    stack.wait("no reply to the task", lambda: stack.replies(session) == 4)
+    assert len(stack.cloud.events) == 2
+
+
+def test_two_archives_while_the_runner_starts_end_the_cloud_session_once(stack: _Stack) -> None:
+    session = stack.create()
+    stack.send(session, "hello")
+    stack.wait("no first reply", lambda: stack.replies(session) == 1)
+    [cloud_id] = stack.cloud.events
+    stack.wait_idle_exit(session)
+
+    def archive(_: int) -> httpx.Response:
+        return stack.client.patch(f"/v1/sessions/{session}", json={"archived": True})
+
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(archive, range(2)))
+
+    assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
+    stack.wait_idle_exit(session)
+    assert stack.cloud.archived == [cloud_id]

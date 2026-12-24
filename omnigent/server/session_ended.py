@@ -143,6 +143,11 @@ def resolve_ended_harness(conv: Conversation, *, agent_store: Any = None) -> str
         return harness
 
 
+# Endings in flight, so calls that overlap (two archives while a runner starts) tell it once.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_ending: dict[str, asyncio.Task[SessionEndedResult]] = {}
+
+
 async def end_remote_session(
     conv: Conversation,
     *,
@@ -150,6 +155,31 @@ async def end_remote_session(
     agent_store: Any = None,
     conversation_store: Any = None,
     app_state: Any = None,
+) -> SessionEndedResult:
+    """:func:`_end_remote_session`, joining a call already running for this session."""
+    task = _ending.get(conv.id)
+    if task is None:
+        task = _ending[conv.id] = asyncio.create_task(
+            _end_remote_session(
+                conv,
+                runner_router=runner_router,
+                agent_store=agent_store,
+                conversation_store=conversation_store,
+                app_state=app_state,
+            )
+        )
+        task.add_done_callback(lambda _done: _ending.pop(conv.id, None))
+    # A caller that gives up must not cancel the ending the others wait on.
+    return await asyncio.shield(task)
+
+
+async def _end_remote_session(
+    conv: Conversation,
+    *,
+    runner_router: Any,
+    agent_store: Any,
+    conversation_store: Any,
+    app_state: Any,
 ) -> SessionEndedResult:
     """Post ``session_ended`` to the runner of *conv* and report whether the remote stop succeeded.
 

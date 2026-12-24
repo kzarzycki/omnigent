@@ -143,3 +143,29 @@ async def test_an_offline_host_fails_naming_the_cloud_session(
     assert host.launched == []
     kept = await client.get(f"/v1/sessions/{session_id}")
     assert kept.status_code == 200 and kept.json()["archived"] is False
+
+
+async def test_deleting_a_sub_agent_leaves_the_runner_it_shares_running(
+    client: httpx.AsyncClient, db_uri: str, host: _Host
+) -> None:
+    parent_id = await _exited_cloud_session(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.get_conversation(parent_id)
+    assert parent is not None
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent_id,
+        agent_id=parent.agent_id,
+        runner_id=_OLD_RUNNER_ID,
+        host_id=_HOST_ID,
+        workspace="/tmp/cloud-ws",
+    )
+    host.launched.append(parent_id)  # the shared runner is up
+
+    response = await client.delete(f"/v1/sessions/{child.id}")
+
+    assert response.status_code == 200, response.text
+    assert store.get_conversation(child.id) is None
+    # The end is told on the shared runner, which is not stopped under the parent.
+    assert any(body.get("type") == "session_ended" for _, _, body in host.requests)
+    host.stop_runner.assert_not_awaited()
