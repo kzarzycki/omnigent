@@ -88,7 +88,7 @@ def test_build_omnigent_mcp_server_rejects_non_string_values(
 def test_qualified_model_joins_provider_and_endpoint() -> None:
     res = OpenCodeGatewayResolution(
         base_url="https://ws/serving-endpoints",
-        api_key="tok",
+        api_key="tok",  # pragma: allowlist secret
         model_id="databricks-claude-sonnet-4-6",
         provider_id="databricks-gateway",
     )
@@ -102,7 +102,7 @@ def test_ask_all_permissions_is_single_wildcard_ask_rule() -> None:
 def test_build_provider_block_is_v2_shape() -> None:
     res = OpenCodeGatewayResolution(
         base_url="https://ws/serving-endpoints",
-        api_key="sekret",
+        api_key="sekret",  # pragma: allowlist secret
         model_id="databricks-claude-sonnet-4-6",
         model_ids=("databricks-claude-sonnet-4-6", "databricks-kimi-k3"),
     )
@@ -113,7 +113,7 @@ def test_build_provider_block_is_v2_shape() -> None:
             "package": OPENAI_COMPATIBLE_PACKAGE,
             "settings": {
                 "baseURL": "https://ws/serving-endpoints",
-                "apiKey": "sekret",
+                "apiKey": "sekret",  # pragma: allowlist secret
                 "provider": "databricks-gateway",
             },
             "models": {
@@ -129,7 +129,9 @@ def test_build_provider_block_is_v2_shape() -> None:
 
 def test_write_provider_config_is_0600_and_valid_json(tmp_path: Path) -> None:
     res = OpenCodeGatewayResolution(
-        base_url="https://ws/serving-endpoints", api_key="tok", model_id="databricks-x"
+        base_url="https://ws/serving-endpoints",
+        api_key="tok",  # pragma: allowlist secret
+        model_id="databricks-x",
     )
     path = write_opencode_provider_config(
         tmp_path, {"providers": build_opencode_provider_block(res)}
@@ -138,7 +140,8 @@ def test_write_provider_config_is_0600_and_valid_json(tmp_path: Path) -> None:
     # Token-bearing config must not be world/group readable.
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     parsed = json.loads(path.read_text())
-    assert parsed["providers"]["databricks-gateway"]["settings"]["apiKey"] == "tok"
+    settings = parsed["providers"]["databricks-gateway"]["settings"]
+    assert settings["apiKey"] == "tok"  # pragma: allowlist secret
 
 
 @pytest.mark.parametrize("client_surface", [None, "desktop"])
@@ -249,7 +252,7 @@ def test_resolve_gateway_success(monkeypatch: pytest.MonkeyPatch) -> None:
     res = resolve_databricks_gateway("oss", model_id="databricks-gpt-5-5")
     assert res is not None
     assert res.base_url == "https://ws.cloud.databricks.com/serving-endpoints"
-    assert res.api_key == "abc123"
+    assert res.api_key == "abc123"  # pragma: allowlist secret
     assert res.model_id == "databricks-gpt-5-5"
     assert res.qualified_model == "databricks-gateway/databricks-gpt-5-5"
 
@@ -507,7 +510,8 @@ def test_merge_converts_v1_provider_to_v2(monkeypatch: pytest.MonkeyPatch, tmp_p
         monkeypatch,
         tmp_path,
         '{"provider": {"my-openai": {"npm": "@ai-sdk/openai-compatible", "name": "Mine", '
-        '"options": {"baseURL": "https://gw/v1", "apiKey": "sk-", "headers": {"X-A": "1"}}, '
+        '"options": {"baseURL": "https://gw/v1", "apiKey": "sk-", '  # pragma: allowlist secret
+        '"headers": {"X-A": "1"}}, '
         '"models": {"gpt-4": {"name": "gpt-4", "id": "gpt-4-0613"}}}}}',
     )
     result = maybe_merge_user_provider_config({})
@@ -515,7 +519,7 @@ def test_merge_converts_v1_provider_to_v2(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert result["providers"]["my-openai"] == {
         "name": "Mine",
         "package": "aisdk:@ai-sdk/openai-compatible",
-        "settings": {"baseURL": "https://gw/v1", "apiKey": "sk-"},
+        "settings": {"baseURL": "https://gw/v1", "apiKey": "sk-"},  # pragma: allowlist secret
         "headers": {"X-A": "1"},
         "models": {"gpt-4": {"name": "gpt-4", "modelID": "gpt-4-0613"}},
     }
@@ -764,7 +768,7 @@ def test_merge_user_provider_config_deep_merges_all_user_config_files(
         tmp_path,
         {
             "config.json": '{"provider": {"my-gw": {"options": '
-            '{"baseURL": "https://old/v1", "apiKey": "sk-user"}}}}',
+            '{"baseURL": "https://old/v1", "apiKey": "sk-user"}}}}',  # pragma: allowlist secret
             "opencode.json": '{"provider": {"other": {"options": {"baseURL": "https://other/v1"}}}}',
             "opencode.jsonc": '{\n  // pin the default model\n  "model": "my-gw/gpt-4",\n'
             '  "provider": {"my-gw": {"options": {"baseURL": "https://new/v1"}}}\n}\n',
@@ -774,7 +778,12 @@ def test_merge_user_provider_config_deep_merges_all_user_config_files(
     result = maybe_merge_user_provider_config({})
 
     assert result["providers"] == {
-        "my-gw": {"settings": {"baseURL": "https://new/v1", "apiKey": "sk-user"}},
+        "my-gw": {
+            "settings": {
+                "baseURL": "https://new/v1",
+                "apiKey": "sk-user",  # pragma: allowlist secret
+            }
+        },
         "other": {"settings": {"baseURL": "https://other/v1"}},
     }
     assert result["model"] == "my-gw/gpt-4"
@@ -926,7 +935,10 @@ def _ucode_home(tmp_path: Path, base_url: str) -> Path:
                 "provider": {
                     "databricks-anthropic": {
                         "npm": "@ai-sdk/anthropic",
-                        "options": {"baseURL": base_url, "apiKey": "stale"},
+                        "options": {
+                            "baseURL": base_url,
+                            "apiKey": "stale",  # pragma: allowlist secret
+                        },
                         "models": {"system.ai.claude-opus-4-8": {"name": "Opus"}},
                     }
                 },
@@ -1072,7 +1084,9 @@ def test_build_opencode_config_minimal_is_ask_all() -> None:
 
 def test_build_opencode_config_full_v2_shape() -> None:
     gateway = OpenCodeGatewayResolution(
-        base_url="https://ws/serving-endpoints", api_key="tok", model_id="databricks-x"
+        base_url="https://ws/serving-endpoints",
+        api_key="tok",  # pragma: allowlist secret
+        model_id="databricks-x",
     )
     cfg = build_opencode_config(
         model="anthropic/claude-sonnet-4-5",
