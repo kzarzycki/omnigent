@@ -156,7 +156,7 @@ def main() -> int:
         expected_args = [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),

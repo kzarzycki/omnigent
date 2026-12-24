@@ -1,10 +1,15 @@
 """The ``serve-mcp`` stdio server every native harness launches.
 
 It advertises the tools in the runner's ``tool_relay.json`` and forwards each
-call to that relay. A CLI waits on this process at start-up, so it imports only
-the standard library and import-light Omnigent leaves: never the Claude bridge,
-``omnigent.spec`` or ``httpx``. ``claude_native.bridge serve-mcp`` dispatches
-here before loading itself, for MCP configs that name the older module.
+call to that relay. Every session keeps one, and a CLI waits on it at start-up,
+so it imports only a few small standard-library modules and import-light
+Omnigent leaves: never a harness bridge, ``omnigent.spec``, ``httpx``,
+``urllib.request`` or ``http.server``, whose HTTP stacks cost more memory than
+the rest of the process. ``tests/harnesses/claude_native/test_serve_mcp_imports.py``
+holds the import set to an allow list.
+
+``claude_native.bridge serve-mcp`` dispatches here before loading itself, for MCP
+configs that name the older module.
 """
 
 from __future__ import annotations
@@ -22,15 +27,23 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BufferedIOBase
 from pathlib import Path
-from typing import cast
-from urllib import request
+from typing import TypeVar
+from urllib.parse import urlsplit
 
-from omnigent._platform import IS_WINDOWS
 from omnigent.util.json_types import JsonObject as _JsonObject
+
+#: The module every harness's MCP config runs with ``serve-mcp``.
+SERVE_MCP_MODULE = "omnigent.harnesses.native_mcp_server"
+
+# Not ``omnigent._platform.IS_WINDOWS``: that module loads far more than this one flag.
+_IS_WINDOWS = sys.platform == "win32"
+
+_ServerT = TypeVar("_ServerT", bound=socketserver.TCPServer)
 
 # Mirrors ``omnigent.runtime.harnesses.paths``: importing it runs that package's
 # plugin registry, which dwarfs everything else here.
@@ -90,6 +103,10 @@ _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 # the relay separately enforces active execution time and cancels disconnected calls.
 _TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
 
+# Bounds for the headers either side of this process reads.
+_MAX_HEADER_LINES = 100
+_MAX_HEADER_LINE_BYTES = 65536
+
 # Backstop per-request threads above any expected client tool-call fan-out.
 _MAX_CONCURRENT_MCP_REQUESTS = 64
 
@@ -124,7 +141,7 @@ def _harness_tmp_parent() -> Path:
     configured = os.environ.get(HARNESS_TMP_PARENT_ENV_VAR)
     if configured:
         root = Path(configured).expanduser()
-    elif IS_WINDOWS:
+    elif _IS_WINDOWS:
         root = Path(tempfile.gettempdir()) / "omnigent"
     else:
         root = Path(f"/tmp/omnigent-{os.getuid()}")
@@ -246,11 +263,6 @@ def _ensure_private_dir(path: Path, my_uid: int | None) -> None:
         os.chmod(path, 0o700)
 
 
-def _http_server_host_port(httpd: ThreadingHTTPServer) -> tuple[str, int]:
-    """Return the IPv4 address shape requested by local bridge servers."""
-    return cast(tuple[str, int], httpd.server_address)
-
-
 def _routable_local_address() -> str | None:
     """Return this host's routable IPv4 source address, or ``None``.
 
@@ -317,27 +329,29 @@ def _bridge_port_pool() -> tuple[int, ...]:
     return tuple(ports) if ports else DEFAULT_BRIDGE_PORT_POOL
 
 
-def _start_bridge_http_server(
-    handler_cls: type[BaseHTTPRequestHandler],
-) -> tuple[ThreadingHTTPServer, str]:
+def _bind_bridge_server(
+    factory: Callable[[tuple[str, int]], _ServerT],
+) -> tuple[_ServerT, str]:
     """Bind a bridge HTTP server and return it with its advertised base URL.
 
     Tries each pool port in order (skipping ports already bound by other
     bridge servers or unrelated processes), then falls back to an
     OS-assigned port so local use never fails when the pool is exhausted —
     though a sandbox allowlisting only the pool cannot reach that fallback.
+
+    :param factory: Builds a bound, listening IPv4 server for one address.
     """
     bind_host, advertised_host = _bridge_bind_hosts()
-    httpd: ThreadingHTTPServer | None = None
+    httpd: _ServerT | None = None
     for port in _bridge_port_pool():
         try:
-            httpd = ThreadingHTTPServer((bind_host, port), handler_cls)
+            httpd = factory((bind_host, port))
         except OSError:
             continue
         break
     if httpd is None:
-        httpd = ThreadingHTTPServer((bind_host, 0), handler_cls)
-    _, port = _http_server_host_port(httpd)
+        httpd = factory((bind_host, 0))
+    port = httpd.socket.getsockname()[1]
     return httpd, f"http://{advertised_host}:{port}"
 
 
@@ -403,8 +417,10 @@ def _start_http_ingress(
         "updated_at": time.time(),
     }
     httpd: socketserver.BaseServer
-    if IS_WINDOWS or os.environ.get(BRIDGE_BIND_HOST_ENV_VAR, "").strip():
-        httpd, advertised_url = _start_bridge_http_server(handler_cls)
+    if _IS_WINDOWS or os.environ.get(BRIDGE_BIND_HOST_ENV_VAR, "").strip():
+        httpd, advertised_url = _bind_bridge_server(
+            lambda address: _TcpControlServer(address, handler_cls)
+        )
         server_info["url"] = advertised_url
     else:
         httpd, socket_path = _start_unix_control_server(handler_cls)
@@ -419,8 +435,15 @@ def _start_http_ingress(
     return httpd
 
 
+class _TcpControlServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """Threaded control server on TCP, for Windows and the bind-host override."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def _start_unix_control_server(
-    handler_cls: type[BaseHTTPRequestHandler],
+    handler_cls: type[socketserver.BaseRequestHandler],
 ) -> tuple[socketserver.BaseServer, Path]:
     """
     Bind the control server to a Unix domain socket and return it with the path.
@@ -466,59 +489,63 @@ def _start_unix_control_server(
     return httpd, socket_path
 
 
+def _read_headers(stream: BufferedIOBase) -> dict[str, str]:
+    """Read HTTP header lines up to the blank line, keyed by lower-case name."""
+    headers: dict[str, str] = {}
+    for _ in range(_MAX_HEADER_LINES):
+        line = stream.readline(_MAX_HEADER_LINE_BYTES)
+        if line in (b"\r\n", b"\n", b""):
+            return headers
+        name, _, value = line.decode("iso-8859-1").partition(":")
+        headers[name.strip().lower()] = value.strip()
+    raise ConnectionError("too many HTTP headers")
+
+
 def _handler_factory(
     token: str,
     notification_queue: queue.Queue[_JsonObject | None],
-) -> type[BaseHTTPRequestHandler]:
+) -> type[socketserver.BaseRequestHandler]:
     """
-    Create an HTTP handler class bound to the MCP notification queue.
+    Create a control request handler bound to the MCP notification queue.
+
+    It speaks just enough HTTP/1.0 for the runner's one request per connection.
 
     :param token: Bearer token expected in ``Authorization``.
     :param notification_queue: Queue receiving MCP notification
         payloads.
-    :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
+    :returns: A concrete :class:`socketserver.StreamRequestHandler` subclass.
     """
 
-    class _ControlHandler(BaseHTTPRequestHandler):
-        """HTTP handler for the local MCP control endpoint."""
+    class _ControlHandler(socketserver.StreamRequestHandler):
+        """HTTP handler for local control calls from the harness."""
 
-        def log_message(self, format: str, *args: object) -> None:
+        def handle(self) -> None:
             """
-            Suppress default HTTP server logging.
-
-            :param format: Log format string from
-                :class:`BaseHTTPRequestHandler`.
-            :param args: Format arguments.
-            :returns: None.
-            """
-            del format, args
-
-        def do_GET(self) -> None:
-            """
-            Serve the local health endpoint.
+            Answer ``GET /health`` or ``POST /tools-changed``.
 
             :returns: None.
             """
-            if self.path != "/health":
-                self.send_error(HTTPStatus.NOT_FOUND)
+            request_line = self.rfile.readline(_MAX_HEADER_LINE_BYTES).split()
+            if len(request_line) < 2:
                 return
-            self._send_json({"status": "ok"})
-
-        def do_POST(self) -> None:
-            """
-            Accept the local MCP control POST for tools/list_changed.
-
-            :returns: None.
-            """
-            if self.path != "/tools-changed":
-                self.send_error(HTTPStatus.NOT_FOUND)
+            method, path = request_line[0], request_line[1]
+            headers = _read_headers(self.rfile)
+            if method == b"GET" and path == b"/health":
+                self._reply(HTTPStatus.OK, {"status": "ok"})
                 return
-            if self.headers.get("Authorization") != f"Bearer {token}":
-                self.send_error(HTTPStatus.UNAUTHORIZED)
+            if method != b"POST" or path != b"/tools-changed":
+                self._reply(HTTPStatus.NOT_FOUND)
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            if headers.get("authorization") != f"Bearer {token}":
+                self._reply(HTTPStatus.UNAUTHORIZED)
+                return
+            try:
+                length = int(headers.get("content-length") or 0)
+            except ValueError:
+                self._reply(HTTPStatus.BAD_REQUEST)
+                return
             if not 0 <= length <= _TOOLS_CHANGED_BODY_MAX_BYTES:
-                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                self._reply(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
                 return
             # Drain the body before answering: the client writes it after the
             # headers, and closing first turns that write into EPIPE on a Unix
@@ -531,21 +558,23 @@ def _handler_factory(
                     "params": {},
                 }
             )
-            self._send_json({"ok": True})
+            self._reply(HTTPStatus.OK, {"ok": True})
 
-        def _send_json(self, payload: _JsonObject) -> None:
+        def _reply(self, status: HTTPStatus, payload: _JsonObject | None = None) -> None:
             """
-            Send a JSON response body.
+            Send one HTTP response.
 
-            :param payload: JSON-compatible response object.
+            :param status: Response status.
+            :param payload: JSON body, or ``None`` for an empty one.
             :returns: None.
             """
-            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            raw = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+            head = (
+                f"HTTP/1.0 {status.value} {status.phrase}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(raw)}\r\n\r\n"
+            )
+            self.wfile.write(head.encode("ascii") + raw)
 
     return _ControlHandler
 
@@ -969,6 +998,82 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
     return [tool for tool in raw_tools if isinstance(tool, dict)]
 
 
+class _RelayResponse:
+    """The relay's reply to one POST, read off its socket."""
+
+    def __init__(self, stream: BufferedIOBase) -> None:
+        parts = stream.readline(_MAX_HEADER_LINE_BYTES).decode("iso-8859-1").split(None, 2)
+        if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+            raise ConnectionError("Omnigent tool relay closed without an HTTP response")
+        self.status = int(parts[1])
+        self.reason = parts[2].strip() if len(parts) > 2 else ""
+        self.headers = _read_headers(stream)
+        self._stream = stream
+
+    def readline(self) -> bytes:
+        return self._stream.readline()
+
+    def read(self) -> bytes:
+        length = self.headers.get("content-length")
+        if length is None:
+            return self._stream.read()
+        body = self._stream.read(int(length))
+        if len(body) != int(length):
+            raise ConnectionError("Omnigent tool relay closed mid-response")
+        return body
+
+    def __enter__(self) -> _RelayResponse:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stream.close()
+
+
+def _proxy_may_apply(host: str) -> bool:
+    """Whether an environment proxy may stand between this process and the relay."""
+    if host == "localhost" or host.startswith("127."):
+        return False
+    return any(os.environ.get(name) for name in ("http_proxy", "HTTP_PROXY"))
+
+
+def _open_relay(url: str, body: bytes, token: str) -> _RelayResponse:
+    """POST one JSON body to the relay and return its reply once the headers arrive.
+
+    A bare socket, since the relay is a plain-HTTP server this package runs. A
+    relay an environment proxy may apply to (the bind-host sandbox posture) goes
+    through ``urllib.request``, loaded only then.
+
+    :raises OSError: When the relay can't be reached or answers with an error status.
+    """
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    target = urlsplit(url)
+    host = target.hostname or ""
+    if target.scheme != "http" or _proxy_may_apply(host):
+        from urllib import request
+
+        req = request.Request(url, data=body, method="POST", headers=headers)
+        return request.urlopen(req, timeout=_TOOL_RELAY_POST_TIMEOUT_S)
+    head = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+    # Bytes, so resolving the host doesn't load the IDNA codec and ``unicodedata``.
+    address = (host.encode("ascii"), target.port or 80)
+    with socket.create_connection(address, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as sock:  # pyrefly: ignore[bad-argument-type]
+        sock.sendall(
+            f"POST {target.path} HTTP/1.0\r\nHost: {target.netloc}\r\n{head}"
+            f"Content-Length: {len(body)}\r\n\r\n".encode("iso-8859-1")
+            + body
+        )
+        # The stream keeps the connection open after this block releases the socket.
+        stream = sock.makefile("rb")
+    try:
+        response = _RelayResponse(stream)
+        if response.status >= 400:
+            raise OSError(f"HTTP Error {response.status}: {response.reason}")
+    except BaseException:
+        stream.close()
+        raise
+    return response
+
+
 def _call_relay_tool(
     bridge_dir: Path,
     name: str,
@@ -989,23 +1094,13 @@ def _call_relay_tool(
     if not isinstance(token, str) or not isinstance(url, str):
         return _mcp_error("active Omnigent tool relay is missing url/token")
     payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
-    req = request.Request(
-        f"{url}/tool",
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
     try:
         cancelled = _MCP_CALL_CANCEL_EVENT.get()
         if cancelled is not None and cancelled.is_set():
             return _mcp_error("Omnigent tool call cancelled before dispatch")
-        with request.urlopen(req, timeout=_TOOL_RELAY_POST_TIMEOUT_S) as resp:
-            if resp.status >= 400:
-                return _mcp_error(f"tool relay POST failed with HTTP {resp.status}")
-            if resp.headers.get("X-Omnigent-Relay-Heartbeat") == "1":
+        with _open_relay(f"{url}/tool", payload, token) as resp:
+            headers = {name.lower(): value for name, value in resp.headers.items()}
+            if headers.get("x-omnigent-relay-heartbeat") == "1":
                 raw = ""
                 for line in iter(resp.readline, b""):
                     if cancelled is not None and cancelled.is_set():
@@ -1019,11 +1114,9 @@ def _call_relay_tool(
                     )
             else:
                 raw = resp.read().decode("utf-8")
-    # ``OSError`` (the base of ``error.URLError``) also covers the bare
-    # timeout / reset errors that ``urlopen`` raises mid-read —
-    # ``TimeoutError``, ``socket.timeout``, ``ConnectionResetError`` — which
-    # are NOT ``URLError`` instances. Catching the base class returns a clean
-    # MCP error for all of them instead of letting the exception propagate up
+    # ``OSError`` covers refused connections, error statuses and the timeout /
+    # reset errors raised mid-read, so each returns a clean
+    # MCP error instead of letting the exception propagate up
     # through ``_call_mcp_tool`` → ``_stdio_jsonrpc_loop`` and kill the MCP
     # server.
     except OSError as exc:
@@ -1089,13 +1182,6 @@ def _write_jsonrpc(
             sys.stdout.buffer.flush()
         else:
             print(raw, flush=True)
-
-
-def _mcp_response_from_tool_result(result: object) -> _JsonObject:
-    """Convert relay results without loading the runtime on observer hook imports."""
-    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
-
-    return mcp_response_from_tool_result(result)
 
 
 def main(argv: list[str] | None = None) -> None:

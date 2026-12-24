@@ -553,7 +553,7 @@ def test_build_kiro_mcp_config_targets_serve_mcp(tmp_path: Path) -> None:
     assert server["args"] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         str(bridge_dir),

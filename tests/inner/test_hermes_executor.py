@@ -187,7 +187,7 @@ class TestSetupHermesHome:
         assert omnigent_mcp["args"][:4] == [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
         ]
         assert "serve-mcp" in omnigent_mcp["args"]

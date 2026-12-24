@@ -1,69 +1,20 @@
-"""The slim ``serve-mcp`` server: what it imports and how it reads the relay file."""
+"""The slim ``serve-mcp`` server: the relay file, its relay client and the directory checks."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
-import subprocess
-import sys
+import socket
+import threading
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from omnigent.harnesses import native_mcp_server
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR, resolve_harness_tmp_parent
-
-_HEAVY = ("omnigent.spec", "httpx", "omnigent.harnesses.claude_native.bridge")
-
-
-@pytest.mark.parametrize(
-    "module",
-    ["omnigent.harnesses.native_mcp_server", "omnigent.harnesses.claude_native.bridge"],
-    ids=["direct", "dispatched-from-the-bridge"],
-)
-def test_serve_mcp_imports_no_heavy_module(tmp_path: Path, module: str) -> None:
-    bridge_dir = tmp_path / "root" / "bridge"
-    bridge_dir.mkdir(parents=True, mode=0o700)
-    (bridge_dir / "bridge.json").write_text(json.dumps({"token": "t"}))
-    (bridge_dir / "tool_relay.json").write_text(
-        json.dumps({"url": "http://127.0.0.1:1", "token": "t", "tools": [{"name": "probe"}]})
-    )
-    requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "probe"}},
-    ]
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-X",
-            "importtime",
-            "-m",
-            module,
-            "serve-mcp",
-            "--bridge-dir",
-            str(bridge_dir),
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, "TMPDIR": str(tmp_path)},
-    )
-    assert process.stdin is not None and process.stdout is not None
-    process.stdin.write("".join(json.dumps(request) + "\n" for request in requests))
-    process.stdin.flush()
-    replies = [json.loads(process.stdout.readline()) for _ in requests]
-    _, stderr = process.communicate(timeout=30)
-
-    assert sorted(reply["id"] for reply in replies) == [1, 2, 3]
-    imported = {
-        line.rsplit("|", 1)[1].strip()
-        for line in stderr.splitlines()
-        if line.startswith("import time:")
-    }
-    assert "omnigent.util.json_types" in imported
-    assert not [name for name in imported if name.startswith(_HEAVY)]
 
 
 def test_tool_relay_file_is_parsed_once_per_change(
@@ -164,3 +115,73 @@ def test_a_symlinked_ancestor_is_refused(tmp_path: Path, monkeypatch: pytest.Mon
 
     with pytest.raises(RuntimeError, match="symlink"):
         native_mcp_server._check_bridge_dir(tmp_path / "link" / "root" / "bridge")
+
+
+def _serve_once(reply: bytes) -> tuple[str, list[bytes]]:
+    """Answer one connection with *reply*; return the server URL and what it received."""
+    server = socket.create_server(("127.0.0.1", 0))
+    received: list[bytes] = []
+
+    def answer() -> None:
+        connection, _ = server.accept()
+        with server, connection:
+            received.append(connection.recv(65536))
+            connection.sendall(reply)
+
+    threading.Thread(target=answer, daemon=True).start()
+    return f"http://127.0.0.1:{server.getsockname()[1]}", received
+
+
+def _call(tmp_path: Path, url: str) -> dict[str, Any]:
+    (tmp_path / "tool_relay.json").write_text(json.dumps({"url": url, "token": "t"}))
+    return native_mcp_server._call_relay_tool(tmp_path, "probe", {"n": 1})
+
+
+def test_relay_client_posts_the_call_and_bypasses_a_proxy_on_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    url, received = _serve_once(b'HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{"content": []}')
+
+    assert _call(tmp_path, url) == {"content": []}
+    head, _, body = received[0].partition(b"\r\n\r\n")
+    assert head.startswith(b"POST /tool HTTP/1.0\r\n")
+    assert b"Authorization: Bearer t" in head
+    assert json.loads(body) == {"name": "probe", "arguments": {"n": 1}}
+
+
+@pytest.mark.parametrize(
+    ("reply", "detail"),
+    [
+        (b"HTTP/1.0 401 Unauthorized\r\n\r\n", "HTTP Error 401: Unauthorized"),
+        (b"", "closed without an HTTP response"),
+        (b"HTTP/1.0 200 OK\r\nContent-Length: 9\r\n\r\n{}", "closed mid-response"),
+    ],
+    ids=["error-status", "no-response", "short-body"],
+)
+def test_relay_client_reports_a_failed_call(tmp_path: Path, reply: bytes, detail: str) -> None:
+    url, _ = _serve_once(reply)
+
+    result = _call(tmp_path, url)
+
+    assert result["isError"]
+    assert detail in result["content"][0]["text"]
+
+
+def test_relay_behind_a_proxy_goes_through_urllib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bind-host sandbox posture advertises a routable address an env proxy may own."""
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:3128")
+    posted: list[str] = []
+
+    def urlopen(req: urllib.request.Request, timeout: float) -> io.BytesIO:
+        posted.append(req.full_url)
+        response = io.BytesIO(b'{"content": []}')
+        response.status, response.headers = 200, {}  # type: ignore[attr-defined]
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert _call(tmp_path, "http://203.0.113.9:28700") == {"content": []}
+    assert posted == ["http://203.0.113.9:28700/tool"]

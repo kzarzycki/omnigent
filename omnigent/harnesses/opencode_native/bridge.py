@@ -68,7 +68,7 @@ _STATE_FILE = "state.json"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
-# Token file the shared ``omnigent.harnesses.claude_native.bridge serve-mcp`` reads to
+# Token file the shared ``omnigent.harnesses.native_mcp_server serve-mcp`` reads to
 # boot (filename MUST match ``claude_native_bridge._CONFIG_FILE``). opencode
 # launches that serve-mcp as a ``{type:"local"}`` MCP server which relays the
 # Omnigent builtin tools (``sys_*``/``load_skill``/``web_fetch``) advertised in
@@ -391,7 +391,7 @@ def write_relay_bridge_config(bridge_dir: Path) -> None:
     """
     Write a minimal ``bridge.json`` so the shared ``serve-mcp`` can boot.
 
-    The shared ``omnigent.harnesses.claude_native.bridge serve-mcp`` stdio server (which
+    The shared ``omnigent.harnesses.native_mcp_server serve-mcp`` stdio server (which
     opencode launches as a ``{type:"local"}`` MCP server) reads this file for an
     auth token at startup; the relay tools themselves come from
     ``tool_relay.json`` (written by the runner's comment relay), so this carries

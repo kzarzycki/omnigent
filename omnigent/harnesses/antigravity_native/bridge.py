@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -334,7 +335,7 @@ def _agy_orphan_retention_expired(bridge_dir: Path) -> bool:
 # wires no MCP relay, so the wrapped agy cannot reach any ``sys_*`` tool (spawn
 # sub-agent sessions, drive Omnigent terminals, list agents/models, ``sys_os_*``).
 # This section wires the SAME relay cursor #742 uses — the shared
-# ``omnigent.harnesses.claude_native.bridge serve-mcp`` stdio server — into agy.
+# ``omnigent.harnesses.native_mcp_server serve-mcp`` stdio server — into agy.
 #
 # THE CONFIG-SCOPING FOOTGUN. agy has no ``--mcp-config`` flag and ignores every
 # ``ANTIGRAVITY_*`` env knob; it loads MCP servers from a single HOME-GLOBAL file,
@@ -506,7 +507,7 @@ def build_mcp_config(
     auto-approval is configured separately in isolated ``settings.json`` via
     :data:`_AGY_MCP_ALLOW_RULES`.
     The server command is the SAME shared relay claude/codex/cursor use:
-    ``<python> -I -m omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>``.
+    ``<python> -I -m omnigent.harnesses.native_mcp_server serve-mcp --bridge-dir <dir>``.
 
     **HOME pinning.** agy spawns this relay as a child. The relay validates its
     ``--bridge-dir`` against ``bridge_root()`` (``<data dir>/antigravity-native``),
@@ -530,7 +531,7 @@ def build_mcp_config(
                 "args": [
                     "-I",
                     "-m",
-                    "omnigent.harnesses.claude_native.bridge",
+                    SERVE_MCP_MODULE,
                     "serve-mcp",
                     "--bridge-dir",
                     str(bridge_dir),

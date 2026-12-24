@@ -3977,7 +3977,7 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert server["args"][:4] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
     ]
     assert str(bridge_dir) in server["args"]

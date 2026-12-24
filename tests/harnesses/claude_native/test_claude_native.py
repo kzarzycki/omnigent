@@ -163,7 +163,7 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
     assert mcp_config["mcpServers"]["omnigent"]["args"] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         str(bridge_dir),
@@ -278,7 +278,7 @@ def test_claude_terminal_request_omits_mcp_flags_under_managed_mcp_config(
 _RELAY_ARGS = [
     "-I",
     "-m",
-    "omnigent.harnesses.claude_native.bridge",
+    "omnigent.harnesses.native_mcp_server",
     "serve-mcp",
     "--bridge-dir",
     "${OMNIGENT_MCP_RELAY_BRIDGE_DIR}",

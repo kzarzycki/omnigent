@@ -57,7 +57,7 @@ def test_build_omnigent_mcp_server_emits_timeout(monkeypatch: pytest.MonkeyPatch
                     "command": "/usr/bin/python3",
                     "args": [
                         "-m",
-                        "omnigent.harnesses.claude_native.bridge",
+                        "omnigent.harnesses.native_mcp_server",
                         "serve-mcp",
                         "--bridge-dir",
                         str(bridge_dir),
