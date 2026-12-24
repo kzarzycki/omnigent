@@ -78,7 +78,7 @@ Put each multi-step root procedure in a small script that only root can change,
 and allow that script alone:
 
 ```bash
-sudo install -d -o root -g root -m 0755 /usr/local/sbin
+sudo mkdir -p /usr/local/sbin
 sudo install -o root -m 0755 restart-web.sh /usr/local/sbin/restart-web
 
 omnigent host osudo install \
@@ -86,9 +86,8 @@ omnigent host osudo install \
   --allow /usr/local/sbin/restart-web
 ```
 
-(On macOS, drop `-g root`: the root group there is `wheel`.) The agent then
-runs `osudo /usr/local/sbin/restart-web`. A rule with no trailing `*` allows
-no extra arguments.
+The agent then runs `osudo /usr/local/sbin/restart-web`. A rule with no
+trailing `*` allows no extra arguments.
 
 You get one card with a name you recognize instead of a string of long
 commands, which is what keeps you reading them. The card shows the script's
