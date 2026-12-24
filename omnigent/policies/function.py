@@ -39,6 +39,7 @@ import asyncio
 import importlib
 import inspect
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Protocol, cast
 
 from omnigent.policies.base import Policy
@@ -293,50 +294,102 @@ def resolve_function_policy(spec: FunctionPolicySpec) -> FunctionPolicy:
         parser should have rejected this — fail loud here
         rather than silently build a broken policy).
     """
-    func_ref = spec.function
-    if func_ref is None:
+    return compile_function_policy(spec).instantiate()
+
+
+@dataclass(frozen=True)
+class CompiledFunctionPolicy:
+    """
+    The immutable part of building a :class:`FunctionPolicy`.
+
+    Holds what a spec and its handler alone decide, so it can be reused across
+    evaluations. It never holds an evaluator: a factory is called again by every
+    :meth:`instantiate`, because the callable it returns may keep state in its
+    closure (per-turn counters, for one).
+
+    :param spec: The spec this was compiled from.
+    :param target: The resolved handler or factory.
+    :param is_factory: Whether *target* builds the evaluator.
+    :param runtime_state_keys: Reserved counters the handler may write.
+    """
+
+    spec: FunctionPolicySpec
+    target: object
+    is_factory: bool
+    runtime_state_keys: frozenset[str]
+
+    def instantiate(self) -> FunctionPolicy:
+        """
+        Build a fresh :class:`FunctionPolicy`.
+
+        :returns: A policy with its own evaluator.
+        :raises ValueError: When the evaluator is not callable.
+        """
+        func_ref = self.spec.function
+        assert func_ref is not None
+        callable_obj: object = self.target
+        if self.is_factory:
+            factory = cast(_DynamicCallable, self.target)
+            callable_obj = factory(**(func_ref.arguments or {}))
+        if not callable(callable_obj):
+            raise ValueError(
+                f"FunctionPolicy {self.spec.name!r}: resolved object at "
+                f"{func_ref.path!r} is not callable (got "
+                f"{type(callable_obj).__name__})",
+            )
+        # Deferred import avoids a circular init cycle:
+        # function.py → _omnigent_legacy_shim → policies.types →
+        # policies.__init__ → function.py (partially initialised).
+        from omnigent.spec._omnigent_legacy_shim import (
+            _has_legacy_signature,
+            _wrap_legacy,
+        )
+
+        if _has_legacy_signature(callable_obj):
+            callable_obj = _wrap_legacy(callable_obj)
+        return FunctionPolicy(self.spec, callable_obj, runtime_state_keys=self.runtime_state_keys)
+
+
+def resolve_handler(spec: FunctionPolicySpec) -> object:
+    """
+    Import the handler or factory *spec* names.
+
+    :param spec: Parsed :class:`FunctionPolicySpec`.
+    :returns: The attribute at ``spec.function.path``.
+    :raises ValueError: When ``spec.function`` is absent.
+    """
+    if spec.function is None:
         raise ValueError(
             f"FunctionPolicy {spec.name!r} has no function reference; "
             f"parser should have rejected this at spec load.",
         )
-    target = cast(_DynamicCallable, _resolve_dotted_path(func_ref.path))
-    # ``arguments is not None`` distinguishes factory form (dict,
-    # possibly empty ``{}``) from direct-callable form (``None``).
-    # Using truthiness (``if func_ref.arguments``) would treat
-    # ``{}`` as direct-callable, skipping the factory invocation
-    # and returning the factory function itself as the evaluator.
-    #
-    # When ``arguments is None`` (legacy DB rows, YAML short form),
-    # detect factories by signature: if the callable has no required
-    # positional parameters (only keyword-with-defaults), it's a
-    # factory — call it to produce the evaluator. Direct callables
-    # (e.g. ``ask_on_os_tools(event)``) have a required first param.
-    if func_ref.arguments is not None:
-        callable_obj = target(**func_ref.arguments)
-    elif _has_no_required_params(target):
-        # Factory with all-default params — invoke to get evaluator.
-        callable_obj = target()
-    else:
-        callable_obj = target
-    if not callable(callable_obj):
-        raise ValueError(
-            f"FunctionPolicy {spec.name!r}: resolved object at "
-            f"{func_ref.path!r} is not callable (got "
-            f"{type(callable_obj).__name__})",
-        )
-    # Deferred import avoids a circular init cycle:
-    # function.py → _omnigent_legacy_shim → policies.types →
-    # policies.__init__ → function.py (partially initialised).
-    from omnigent.spec._omnigent_legacy_shim import (
-        _has_legacy_signature,
-        _wrap_legacy,
-    )
+    return _resolve_dotted_path(spec.function.path)
 
-    if _has_legacy_signature(callable_obj):
-        callable_obj = _wrap_legacy(callable_obj)
+
+def compile_function_policy(
+    spec: FunctionPolicySpec, target: object | None = None
+) -> CompiledFunctionPolicy:
+    """
+    Compile *spec*: resolve its handler and decide how to build the evaluator.
+
+    :param spec: Parsed :class:`FunctionPolicySpec`.
+    :param target: The handler, when the caller already resolved it.
+    :returns: The reusable compiled form.
+    """
+    if target is None:
+        target = resolve_handler(spec)
+    func_ref = spec.function
+    assert func_ref is not None
+    # ``arguments is not None`` distinguishes factory form (dict, possibly empty
+    # ``{}``) from direct-callable form (``None``); truthiness would treat ``{}`` as
+    # direct and return the factory itself as the evaluator.
+    #
+    # When ``arguments is None`` (legacy DB rows, YAML short form), detect
+    # factories by signature: a callable with no required positional parameters is
+    # a factory. Direct callables (e.g. ``ask_on_os_tools(event)``) require one.
+    is_factory = func_ref.arguments is not None or _has_no_required_params(target)
     # Only the resolved builtin callable can grant counter-write authority;
     # policy names and factory arguments cannot grant it.
-
     runtime_state_keys = frozenset(
         key
         for factory, key in (
@@ -346,7 +399,7 @@ def resolve_function_policy(spec: FunctionPolicySpec) -> FunctionPolicy:
         )
         if target is factory
     )
-    return FunctionPolicy(spec, callable_obj, runtime_state_keys=runtime_state_keys)
+    return CompiledFunctionPolicy(spec, target, is_factory, runtime_state_keys)
 
 
 def _resolve_dotted_path(path: str) -> object:

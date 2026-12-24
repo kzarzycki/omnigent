@@ -857,7 +857,7 @@ def test_build_mcp_block_preserves_custom_timeout() -> None:
 
 
 def test_extract_progress_token_variants() -> None:
-    from omnigent.harnesses.claude_native.bridge import _extract_progress_token
+    from omnigent.harnesses.native_mcp_server import _extract_progress_token
 
     # Meta style (MCP standard)
     assert _extract_progress_token({"_meta": {"progressToken": "tok-123"}}) == "tok-123"
@@ -887,7 +887,7 @@ def test_mcp_progress_heartbeat_lifecycle() -> None:
         with stdout_lock:
             written_messages.append(payload)
 
-    import omnigent.harnesses.claude_native.bridge as bridge_mod
+    import omnigent.harnesses.native_mcp_server as bridge_mod
 
     orig_write = bridge_mod._write_jsonrpc
     bridge_mod._write_jsonrpc = fake_write

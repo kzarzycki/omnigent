@@ -748,6 +748,7 @@ def register_agent_routes(
                 actor=actor,
                 credential_user=user_id,
                 request=request,
+                conversation=conv,
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

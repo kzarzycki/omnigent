@@ -28,6 +28,7 @@ from types import SimpleNamespace as N
 import pytest
 
 import omnigent.harnesses.claude_native.bridge as claude_native_bridge
+from omnigent.harnesses import native_mcp_server
 from omnigent.harnesses.opencode_native.provider import (
     build_opencode_mcp_block,
     build_opencode_omnigent_mcp_server,
@@ -188,10 +189,10 @@ def test_handle_mcp_request_emits_progress_notifications(
         elif "id" in payload:
             responses_emitted.append(payload)
 
-    monkeypatch.setattr(claude_native_bridge, "_call_relay_tool", _slow_relay)
-    monkeypatch.setattr(claude_native_bridge, "_write_jsonrpc", _capturing_write)
+    monkeypatch.setattr(native_mcp_server, "_call_relay_tool", _slow_relay)
+    monkeypatch.setattr(native_mcp_server, "_write_jsonrpc", _capturing_write)
     monkeypatch.setattr(
-        claude_native_bridge,
+        native_mcp_server,
         "_read_relay_tool_names",
         lambda _path: {"sys_os_shell"},
     )
@@ -211,7 +212,7 @@ def test_handle_mcp_request_emits_progress_notifications(
     }
 
     t = threading.Thread(
-        target=claude_native_bridge._handle_and_write_mcp_request,
+        target=native_mcp_server._handle_and_write_mcp_request,
         args=(
             request_id,
             "tools/call",
@@ -269,9 +270,9 @@ def test_handle_mcp_request_no_heartbeat_for_unadvertised_tools(
         if payload.get("method") == "notifications/progress":
             notifications_emitted.append(payload)
 
-    monkeypatch.setattr(claude_native_bridge, "_write_jsonrpc", _capturing_write)
+    monkeypatch.setattr(native_mcp_server, "_write_jsonrpc", _capturing_write)
     # No relay advertises this tool.
-    monkeypatch.setattr(claude_native_bridge, "_read_relay_tool_names", lambda _path: set())
+    monkeypatch.setattr(native_mcp_server, "_read_relay_tool_names", lambda _path: set())
 
     # Slow handler: a wrongly-started heartbeat would emit its immediate first
     # tick during this window, making the assertion below deterministic.
@@ -279,11 +280,11 @@ def test_handle_mcp_request_no_heartbeat_for_unadvertised_tools(
         time.sleep(0.3)
         return {"content": [{"type": "text", "text": "done"}]}
 
-    monkeypatch.setattr(claude_native_bridge, "_handle_mcp_request", _slow_handle)
+    monkeypatch.setattr(native_mcp_server, "_handle_mcp_request", _slow_handle)
 
     request_slots = threading.BoundedSemaphore(4)
     request_slots.acquire()
-    claude_native_bridge._handle_and_write_mcp_request(
+    native_mcp_server._handle_and_write_mcp_request(
         7,
         "tools/call",
         {
