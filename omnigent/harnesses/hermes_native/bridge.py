@@ -41,6 +41,7 @@ from typing import TypeAlias
 
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.hermes_native.credentials import with_hermes_ci_request_tags
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.native.input_ready import PaneSettledProbe
 
 _logger = logging.getLogger(__name__)
@@ -394,7 +395,7 @@ def write_policy_hook_config(
                 # can't shadow the installed package (as every other bridge does).
                 "-I",
                 "-m",
-                "omnigent.harnesses.claude_native.bridge",
+                SERVE_MCP_MODULE,
                 "serve-mcp",
                 "--bridge-dir",
                 str(bridge_dir),

@@ -265,7 +265,7 @@ class TestBridge:
         assert server["args"] == [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(tmp_path),

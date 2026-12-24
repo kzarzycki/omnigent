@@ -113,14 +113,14 @@ from omnigent.harnesses.native_mcp_server import (
     _TOOL_CALL_TIMEOUT_S,
     _TOOL_RELAY_FILE,
     BRIDGE_DIR_ENV_VAR,
+    SERVE_MCP_MODULE,
+    _bind_bridge_server,
     _empty_object_schema,
     _ensure_private_dir,
     _handle_mcp_request,
     _is_relay_tool_call,
     _mcp_error,
-    _mcp_response_from_tool_result,
     _read_json_file,
-    _start_bridge_http_server,
 )
 from omnigent.harnesses.native_mcp_server import (
     _TOOL_RELAY_POST_TIMEOUT_S as _TOOL_RELAY_POST_TIMEOUT_S,
@@ -2453,7 +2453,7 @@ def _serve_mcp_entry(
         "args": [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            SERVE_MCP_MODULE,
             "serve-mcp",
             "--bridge-dir",
             bridge_dir,
@@ -9218,6 +9218,13 @@ def _wait_for_tmux_info(bridge_dir: Path, *, timeout_s: float) -> dict[str, str]
     )
 
 
+def _start_bridge_http_server(
+    handler_cls: type[BaseHTTPRequestHandler],
+) -> tuple[ThreadingHTTPServer, str]:
+    """Bind the tool relay's HTTP server; see :func:`_bind_bridge_server`."""
+    return _bind_bridge_server(lambda address: ThreadingHTTPServer(address, handler_cls))
+
+
 def start_tool_relay(
     *,
     bridge_dir: Path,
@@ -9903,7 +9910,9 @@ def _run_relay_tool(
     finally:
         if not future.done():
             future.cancel()
-    return _mcp_response_from_tool_result(result)
+    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
+
+    return mcp_response_from_tool_result(result)
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:

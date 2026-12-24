@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, TypedDict
 from omnigent._platform import stable_user_id
 from omnigent.debug_logging import build_session_identity_env
 from omnigent.harnesses.claude_native import bridge as claude_bridge
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -178,7 +179,7 @@ def build_kiro_mcp_config(
                 "args": [
                     "-I",
                     "-m",
-                    "omnigent.harnesses.claude_native.bridge",
+                    SERVE_MCP_MODULE,
                     "serve-mcp",
                     "--bridge-dir",
                     str(bridge_dir),

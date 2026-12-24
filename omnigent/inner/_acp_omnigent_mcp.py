@@ -2,8 +2,8 @@
 
 Shared by the ACP executors (``acp`` generic, ``goose``, ``qwen``). Reuses the
 *same* stdio ``serve-mcp`` relay the native harnesses use
-(:mod:`omnigent.harnesses.claude_native.bridge`): the ACP agent spawns
-``python -Im omnigent.harnesses.claude_native.bridge serve-mcp --bridge-dir <dir>`` as an
+(:mod:`omnigent.harnesses.native_mcp_server`): the ACP agent spawns
+``python -Im omnigent.harnesses.native_mcp_server serve-mcp --bridge-dir <dir>`` as an
 MCP server, which proxies each Omnigent tool call back through ``tool_executor``
 (→ :meth:`TurnContext.dispatch_tool` → the Omnigent server, where TOOL_CALL /
 TOOL_RESULT policy is enforced). The agent keeps its own filesystem/shell tools;

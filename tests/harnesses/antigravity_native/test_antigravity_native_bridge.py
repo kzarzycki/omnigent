@@ -2330,7 +2330,7 @@ def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
     assert server["args"] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         str(tmp_path),

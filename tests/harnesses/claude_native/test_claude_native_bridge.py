@@ -5904,7 +5904,7 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         [
             sys.executable,
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -8962,7 +8962,7 @@ async def test_channel_server_relays_active_omnigent_tools(
         [
             sys.executable,
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -9189,9 +9189,7 @@ def test_call_relay_tool_decodes_complete_or_uncertain_response(
         tmp_path / claude_native_bridge._TOOL_RELAY_FILE,
         {"url": "http://127.0.0.1:12345", "token": "test-token"},
     )
-    monkeypatch.setattr(
-        native_mcp_server.request, "urlopen", lambda *_args, **_kwargs: Response(payload)
-    )
+    monkeypatch.setattr(native_mcp_server, "_open_relay", lambda *_args: Response(payload))
     result = native_mcp_server._call_relay_tool(tmp_path, "sys_scheduled_task_create", {})
     if reason is None:
         assert result == {"content": [{"type": "text", "text": "created"}]}
@@ -9293,7 +9291,7 @@ async def test_serve_mcp_survives_handler_exception_and_keeps_serving(
         [
             sys.executable,
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -19520,7 +19518,7 @@ async def test_relay_mcp_cancellation_releases_pending_approval(
         [
             sys.executable,
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),

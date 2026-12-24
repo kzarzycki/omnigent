@@ -55,7 +55,7 @@ def test_build_omnigent_mcp_server_points_serve_mcp_at_bridge_dir() -> None:
     cmd = entry["command"]
     # Launches the SHARED serve-mcp relay, pointed at THIS bridge dir.
     assert cmd[-3:] == ["serve-mcp", "--bridge-dir", "/tmp/bridge-xyz"]
-    assert "omnigent.harnesses.claude_native.bridge" in cmd
+    assert "omnigent.harnesses.native_mcp_server" in cmd
     assert entry.get("environment", {}).get("PYTHONUNBUFFERED") == "1"
     assert entry["environment"]["OMNIGENT_DATA_DIR"] == str(data_dir())
 

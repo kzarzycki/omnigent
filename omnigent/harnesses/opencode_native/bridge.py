@@ -56,8 +56,8 @@ OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.opencode_native.bridge_id"
 
 # OpenCode server password env. v2 reads OPENCODE_PASSWORD and still honors
 # the legacy OPENCODE_SERVER_PASSWORD; both carry the per-session secret.
-OPENCODE_PASSWORD_ENV_VAR = "OPENCODE_PASSWORD"
-OPENCODE_SERVER_PASSWORD_ENV_VAR = "OPENCODE_SERVER_PASSWORD"
+OPENCODE_PASSWORD_ENV_VAR = "OPENCODE_PASSWORD"  # pragma: allowlist secret
+OPENCODE_SERVER_PASSWORD_ENV_VAR = "OPENCODE_SERVER_PASSWORD"  # pragma: allowlist secret
 # The v2 server's fixed basic-auth username.
 OPENCODE_DEFAULT_USERNAME = "opencode"
 # Per-session SQLite store ``opencode serve`` keeps sessions and credentials in.
@@ -65,10 +65,10 @@ OPENCODE_DB_ENV_VAR = "OPENCODE_DB"
 OPENCODE_DB_FILENAME = "opencode.db"
 
 _STATE_FILE = "state.json"
-_AUTH_SECRET_FILE = "auth.secret"
+_AUTH_SECRET_FILE = "auth.secret"  # pragma: allowlist secret
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
-# Token file the shared ``omnigent.harnesses.claude_native.bridge serve-mcp`` reads to
+# Token file the shared ``omnigent.harnesses.native_mcp_server serve-mcp`` reads to
 # boot (filename MUST match ``claude_native_bridge._CONFIG_FILE``). opencode
 # launches that serve-mcp as a ``{type:"local"}`` MCP server which relays the
 # Omnigent builtin tools (``sys_*``/``load_skill``/``web_fetch``) advertised in
@@ -391,7 +391,7 @@ def write_relay_bridge_config(bridge_dir: Path) -> None:
     """
     Write a minimal ``bridge.json`` so the shared ``serve-mcp`` can boot.
 
-    The shared ``omnigent.harnesses.claude_native.bridge serve-mcp`` stdio server (which
+    The shared ``omnigent.harnesses.native_mcp_server serve-mcp`` stdio server (which
     opencode launches as a ``{type:"local"}`` MCP server) reads this file for an
     auth token at startup; the relay tools themselves come from
     ``tool_relay.json`` (written by the runner's comment relay), so this carries
