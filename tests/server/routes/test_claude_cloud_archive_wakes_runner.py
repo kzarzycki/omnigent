@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -264,3 +264,31 @@ async def test_a_message_is_sent_again_only_once(
     assert _messages(host) == ["still there?", "still there?"]
     assert len(host.launched) == 1
     assert not session_revival.is_resending(session_id)
+
+
+async def test_a_runner_connect_init_during_a_resend_starts_no_recovery_turn(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, host: _Host, exiting: None
+) -> None:
+    session_id = await _exited_cloud_session(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    inits: list[str] = []
+
+    def connected(request: httpx.Request) -> httpx.Response:
+        inits.append(request.content.decode())
+        return httpx.Response(201, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(connected), base_url="http://runner"
+    ) as new_runner:
+        async with session_revival.relaunched_after_idle_exit(conv, store) as woken:
+            assert woken is not None
+            # The connect hook's init, which carries no suppress flag of its own.
+            await app.state.runner_session_initializer.initialize(
+                replace(conv, runner_id="d1b2c3d4e5f61234567890abcdef0123"),
+                new_runner,
+                timeout=5,
+            )
+
+    assert '"suppress_recovery_turn": true' in json.dumps(json.loads(inits[0]))

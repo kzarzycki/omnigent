@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from omnigent.entities import Conversation
 from omnigent.runtime import set_runner_router
 from omnigent.server import session_revival
 from omnigent.server.routes._sessions import common as _sessions_common
@@ -549,8 +550,17 @@ async def test_a_sub_agent_result_wakes_an_idle_exited_parent_without_counting(
     store: SqlAlchemyConversationStore,
     online_runners: set[str],
     relaunched: list[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     del online_runners
+    from omnigent.server.routes.sessions import routes_events
+
+    async def _launch(*, session_id: str, conversation: Conversation, **_: Any) -> None:
+        # The host launch's own last check, which refuses a stopped session.
+        await session_revival.check_launch(session_id, (conversation.runner_id,), store)
+        relaunched.append(session_id)
+
+    monkeypatch.setattr(routes_events, "_retry_session_single_flight", _launch)
     parent = _create_hosted_session(store, runner_id="runner-exit-0")
     child_id = _create_hosted_session(
         store, kind="sub_agent", parent_conversation_id=parent, runner_id="runner-child"
