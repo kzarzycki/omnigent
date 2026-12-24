@@ -6,7 +6,9 @@ WebAuthn code; nothing between the route and the database is stubbed.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -467,3 +469,32 @@ async def test_manifest_and_routes_follow_the_passkey_switch(login: _Login) -> N
     login.broker.configure_step_up(oidc=False, passkeys=False)
     assert await advertised() is False
     assert (await login.browser.post("/auth/passkey/begin", json={})).status_code == 404
+
+
+async def test_handoff_codes_survive_concurrent_issue_and_redeem() -> None:
+    """Worker threads issue while the event loop redeems, as step-up and exchange do."""
+    codes = mobile_handoff.MobileHandoffCodes()
+    # Many live codes keep each pruning pass long enough to be interrupted.
+    for _ in range(2000):
+        codes.issue("alice", "generation", _CHALLENGE)
+
+    def issue_and_redeem() -> None:
+        for _ in range(200):
+            code = codes.issue("alice", "generation", _CHALLENGE)
+            assert codes.redeem(code, _VERIFIER) == ("alice", "generation")
+
+    async def issue_and_redeem_on_loop() -> None:
+        for _ in range(200):
+            code = codes.issue("alice", "generation", _CHALLENGE)
+            assert codes.redeem(code, _VERIFIER) == ("alice", "generation")
+            await asyncio.sleep(0)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        await asyncio.gather(
+            issue_and_redeem_on_loop(),
+            *(asyncio.to_thread(issue_and_redeem) for _ in range(4)),
+        )
+    finally:
+        sys.setswitchinterval(interval)
