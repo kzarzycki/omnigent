@@ -124,7 +124,7 @@ async def test_enrolment_needs_proof(tmp_path) -> None:
         for body in ({}, {"reauth_proof": "proof_forged"}, {"enrolment_code": code}):
             refused = await client.post("/v1/passkeys/enrol/begin", json={"name": "Phone", **body})
             assert refused.status_code == 403, body
-        wrong = await reauth(client, ENROL, password="wrong-password-123")
+        wrong = await reauth(client, ENROL, password=_PASSWORD + "x")
         assert wrong.status_code == 403
 
         phone = await _enrol(client, "Phone", password=_PASSWORD)

@@ -68,7 +68,7 @@ def broker_proof(
             scope=scope,
             target_pattern=target_pattern,
         ),
-        browser_secret="browser",
+        browser_secret="browser",  # pragma: allowlist secret
         webauthn=(origin, rp_id),
     )
     assert challenge.passkey_options is not None

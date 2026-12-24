@@ -141,10 +141,6 @@ def test_well_known_prefix_is_not_spa_fallback() -> None:
     assert server_app._is_web_ui_api_fallback_path(".well-known/anything-else")
     # Sanity: a real client route still falls through to index.html.
     assert not server_app._is_web_ui_api_fallback_path("c/conv_abc123")
-    # /auth/reauth is a page; everything else under /auth stays the API's.
-    assert not server_app._is_web_ui_api_fallback_path("auth/reauth")
-    assert server_app._is_web_ui_api_fallback_path("auth/reauth/begin")
-    assert server_app._is_web_ui_api_fallback_path("auth/other")
 
 
 class _StubWebSocket:

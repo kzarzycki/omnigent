@@ -75,7 +75,7 @@ pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="osudo is POSIX-only (Linux and macOS)"
 )
 
-_PASSWORD = "correct-horse-battery-staple"
+_PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
 _HOST_NAME = "e2e-box"
 # Attribution walks real process ancestry and demands uid == SUDO_UID > 0, so when the suite
 # runs as root (CI containers, cloud VMs) the agent-side processes drop to an ordinary uid.
@@ -419,7 +419,7 @@ def test_password_step_up_round_trip_without_a_passkey(stack: Stack) -> None:
     # The ambient owner session alone never approves; a wrong password never approves.
     assert stack.owner.post(url, json=body).status_code == 403
     action = approval(card["id"], **body)
-    assert stack.reauth(action, password="nope").status_code == 403
+    assert stack.reauth(action, password="nope").status_code == 403  # pragma: allowlist secret
     assert run.executed == []
     assert len(stack.pending()) == 1
 

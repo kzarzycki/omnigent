@@ -200,7 +200,7 @@ export function SettingsPasskeysSection() {
   ];
   const effectiveAddMethod = addOptions.includes(addMethod) ? addMethod : addOptions[0];
   const ADD_METHOD_LABELS = {
-    password: "Account password",
+    password: "Account password", // pragma: allowlist secret
     oidc: "Sign in again",
     passkey: "Existing passkey",
   } as const;

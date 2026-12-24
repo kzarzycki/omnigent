@@ -35,6 +35,7 @@ from jwt.algorithms import RSAAlgorithm
 from starlette.responses import Response as StarletteResponse
 
 from omnigent.errors import OmnigentError
+from omnigent.server import app as server_app
 from omnigent.server import mobile_handoff, step_up
 from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.admin_list import AdminList
@@ -121,7 +122,7 @@ async def test_password_step_up_approves_without_a_passkey(tmp_path, monkeypatch
         # The ambient session cookie alone never approves.
         ambient = await client.post(url, json=_ONCE)
         assert ambient.status_code == 403
-        wrong = await reauth(client, approval(req["id"], **_ONCE), password="not-the-password")
+        wrong = await reauth(client, approval(req["id"], **_ONCE), password=_PASSWORD + "x")
         assert wrong.status_code == 403
         assert broker.list_pending("alice"), "a refused approval must leave the card pending"
 
@@ -215,7 +216,7 @@ def _oidc_config(**overrides: object) -> OIDCConfig:
     fields: dict[str, object] = {
         "issuer": _ISSUER,
         "client_id": _CLIENT_ID,
-        "client_secret": "secret",
+        "client_secret": "secret",  # pragma: allowlist secret
         "redirect_uri": "http://testserver/auth/callback",
         "cookie_secret": _COOKIE_SECRET,
         "scopes": "openid email profile",
@@ -828,6 +829,17 @@ def test_max_age_0_works_where_the_idp_caps_the_token_at_it(oidc: _OidcHarness) 
     assert oidc.sso_proof(ENROL)
 
 
+@pytest.mark.parametrize("oidc", [{"require_reauth": False}], indirect=True)
+def test_the_login_must_follow_the_trip_to_the_idp(oidc: _OidcHarness) -> None:
+    """A login after the challenge, but before the browser was sent to the IdP, is not fresh."""
+    service = oidc.broker.step_up
+    clock, service._clock = service._clock, lambda: int(time.time()) - 50
+    begun = oidc.begin(ENROL)
+    service._clock = clock
+    callback = oidc.visit_idp(begun["login_url"], email=_ALICE, auth_time=int(time.time()) - 30)
+    assert callback.status_code == 403
+
+
 def test_oidc_step_up_rejects_an_auth_time_in_milliseconds(oidc: _OidcHarness) -> None:
     """A far-future auth_time would otherwise read as fresh for ever."""
     challenge_id, callback = oidc.sso(ENROL, email=_ALICE, auth_time=int(time.time()) * 1000)
@@ -843,6 +855,12 @@ def test_a_challenge_at_the_idp_accepts_nothing_else(oidc: _OidcHarness) -> None
     credential = passkey.authenticate(begun["options"], origin=_ORIGIN)
     assert oidc.finish(begun["challenge_id"], credential=credential).status_code == 403
     assert oidc.finish(begun["challenge_id"]).status_code == 403
+
+
+def test_only_the_reauth_page_is_served_under_auth() -> None:
+    assert not server_app._is_web_ui_api_fallback_path("auth/reauth")
+    assert server_app._is_web_ui_api_fallback_path("auth/reauth/begin")
+    assert server_app._is_web_ui_api_fallback_path("auth/other")
 
 
 def test_sso_return_ignores_the_urls_own_return_to(oidc: _OidcHarness) -> None:
@@ -868,7 +886,7 @@ _APP_LINK = "omnigent://reauth/callback?state=s1"
 # The worked example of RFC 7636, Appendix B, so the server is checked against the standard.
 _VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"  # pragma: allowlist secret
 _PKCE = {
-    "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",  # pragma: allowlist secret
     "code_challenge_method": "S256",
 }
 
@@ -1106,7 +1124,9 @@ def test_a_signature_counter_never_goes_back(server: _Server) -> None:
     """A cloned passkey, whose counter fell behind, is refused, also when it races the real one."""
     server.prove("passkey", ENROL)
     server.passkey.sign_count = 0
-    assert server.finish_with("passkey", server.http.begin(ENROL)).status_code == 403
+    clone = server.finish_with("passkey", server.http.begin(ENROL))
+    assert clone.status_code == 403
+    assert "sign count" in clone.json()["detail"]
 
     store = server.http.broker.store
     (stored,) = store.list_passkeys(_ALICE)
@@ -1168,7 +1188,7 @@ def test_parallel_password_guesses_share_the_limit(
         challenge_id,
         user_id=_ALICE,
         browser_secret=None,
-        password="guess",
+        password="guess",  # pragma: allowlist secret
     )
     assert _race(guess) == []
     assert len(checked) == step_up.PASSWORD_ATTEMPTS
@@ -1350,8 +1370,11 @@ def test_a_web_challenge_cannot_be_opened_as_an_apps(server: _Server) -> None:
     """Only an app's challenge works without a session, so a leaked web one is useless."""
     begun = server.http.begin(ENROL)
     with _second_client(server.http) as other:
-        opened = other.post("/auth/reauth/open", json={"challenge_id": begun["challenge_id"]})
-        assert opened.status_code == 403
+        for browser in (other, server.http.client):
+            opened = browser.post(
+                "/auth/reauth/open", json={"challenge_id": begun["challenge_id"]}
+            )
+            assert opened.status_code == 403
 
 
 @pytest.mark.parametrize(
@@ -1449,6 +1472,10 @@ def test_step_up_ticket_needs_an_auth_time(oidc: _OidcHarness) -> None:
     service, challenge_id = _service(oidc)
     with pytest.raises(StepUpError, match="did not report when"):
         service.record_sso(challenge_id, identity=_ALICE, auth_time=None, browser_secret="b")
+    with pytest.raises(StepUpError, match="did not re-authenticate"):
+        service.record_sso(
+            challenge_id, identity=_ALICE, auth_time=int(time.time()) - 60, browser_secret="b"
+        )
     with pytest.raises(StepUpError, match="has not completed"):
         service.finish(challenge_id, user_id=_ALICE, browser_secret="b")
 
@@ -1590,4 +1617,4 @@ def test_https_step_up_ignores_an_unprefixed_cookie() -> None:
     assert browser_secret_from(tossed, secure=False) == "evil"
     # bind_browser does not adopt a tossed secret either.
     secret, _ = _bound_cookie(tossed, secure=True)
-    assert secret != "evil"
+    assert secret != "evil"  # pragma: allowlist secret

@@ -104,7 +104,7 @@ describe("HardApprovalCard", () => {
         <HardApprovalCard
           request={{
             ...SAMPLE_REQUEST,
-            host_id: "4673a77ef6ad4a169d5e86c10bafc5ee",
+            host_id: "raw-host-id",
             host_name: "dev-box",
           }}
         />
@@ -112,8 +112,8 @@ describe("HardApprovalCard", () => {
     );
     const host = screen.getByTestId("hard-approval-host");
     expect(host.textContent).toBe("Host: dev-box");
-    expect(host.getAttribute("title")).toBe("4673a77ef6ad4a169d5e86c10bafc5ee");
-    expect(screen.queryByText("4673a77ef6ad4a169d5e86c10bafc5ee")).toBeNull();
+    expect(host.getAttribute("title")).toBe("raw-host-id");
+    expect(screen.queryByText("raw-host-id")).toBeNull();
   });
 
   it("falls back to the raw host id when the host has no known name", () => {

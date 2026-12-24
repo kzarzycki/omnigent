@@ -470,7 +470,8 @@ class StepUpService:
         methods = self.methods(challenge.user_id)
         options = None
         if challenge.webauthn is None:
-            methods = [method for method in methods if method != "passkey"]
+            if "passkey" in methods:
+                methods.remove("passkey")
         elif "passkey" in methods:
             options = self._webauthn.build_authentication_options(
                 rp_id=challenge.webauthn[1],

@@ -37,7 +37,7 @@ pytestmark = pytest.mark.asyncio
 
 _ORIGIN = "https://omnigent.example.test"
 _RP_ID = "omnigent.example.test"
-_PASSWORD = "correct-horse-battery-staple"
+_PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
 
 
 @pytest.fixture(autouse=True)

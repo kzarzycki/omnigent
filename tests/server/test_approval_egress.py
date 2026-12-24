@@ -37,7 +37,7 @@ from tests.server.helpers import create_test_session
 
 _ORIGIN = "https://omnigent.example.test"
 _RP_ID = "omnigent.example.test"
-_PASSWORD = "correct-horse-battery-staple"
+_PASSWORD = "correct-horse-battery-staple"  # pragma: allowlist secret
 _SUBMIT = "/v1/approvals/egress-requests"
 
 
