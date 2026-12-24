@@ -307,6 +307,7 @@ from omnigent.server.routes._sessions.orchestration import (
     read_snapshot_extras,
 )
 from omnigent.server.runner_session_init import post_runner_session_init
+from omnigent.server.runner_wake import RunnerWaker
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
@@ -5774,8 +5775,10 @@ def register_core_routes(
                     conversation_store.get_conversation, session_id
                 )
             if archive_conv is not None and not archive_conv.archived:
-                from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
-                from omnigent.server.session_ended import stop_remote_session_or_raise
+                from omnigent.server.session_ended import (
+                    is_claude_cloud_session,
+                    stop_remote_session_or_raise,
+                )
 
                 try:
                     archive_harness = _resolve_harness(archive_conv, agent_store=agent_store)
@@ -5787,12 +5790,18 @@ def register_core_routes(
                         exc_info=True,
                     )
                     archive_harness = None
-                if archive_harness == CLOUD_SESSION_HARNESS:
+                if await asyncio.to_thread(
+                    is_claude_cloud_session,
+                    archive_conv,
+                    archive_harness,
+                    agent_store=agent_store,
+                ):
                     remote_session_ended = await stop_remote_session_or_raise(
                         archive_conv,
                         runner_router=runner_router,
                         agent_store=agent_store,
                         conversation_store=conversation_store,
+                        waker=RunnerWaker(request.app.state, conversation_store, runner_router),
                     )
         has_conversation_field_update = (
             body.title is not None
@@ -6167,6 +6176,7 @@ def register_core_routes(
                 host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
                 after_turn=self_archive,
                 skip_session_ended=remote_session_ended,
+                waker=RunnerWaker(request.app.state, conversation_store, runner_router),
             )
         elif body.archived is False:
             # Cancel local teardown immediately; the deferred flag check handles

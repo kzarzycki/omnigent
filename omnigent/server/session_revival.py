@@ -70,7 +70,7 @@ _reviving: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "omnigent_session_revival", default=None
 )
 # custom-lint: disable-next=workspace-scoped-cache -- task objects
-_tasks: dict[str, asyncio.Task[None]] = {}
+_tasks: dict[str, asyncio.Task[bool]] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- task objects keyed by unique host ids
 _host_revival_tasks: dict[str, asyncio.Task[None]] = {}
 # ponytail: per-process memory; a server restart forgets attempts and interrupted
@@ -321,12 +321,16 @@ async def check_launch(
         raise RevivalWithdrawn(session_id)
 
 
-def revive(conv: Conversation, *, why: str) -> bool:
+def revive(conv: Conversation, *, why: str, at_rest: bool = False) -> bool:
     """
     Start, or join, a relaunch of *conv*'s runner.
 
+    The hourly bound stops a crash loop. A session whose runner left with nothing
+    running is woken as often as it has results, so its relaunch counts only if it fails.
+
     :param conv: The session row, as last read; its ``runner_id`` is the dead runner.
     :param why: What the relaunch is for, for the log, e.g. ``"sub-agent conv_x lost"``.
+    :param at_rest: The session was idle, not mid-turn or failed, when its runner went.
     :returns: ``True`` while a relaunch is running for it; ``False`` when it won't be revived.
     """
     if _app is None or _store is None or conv.archived or not conv.host_id or not conv.runner_id:
@@ -350,7 +354,15 @@ def revive(conv: Conversation, *, why: str) -> bool:
     )
     task = asyncio.get_running_loop().create_task(_relaunch(conv.id), name=f"revive:{conv.id}")
     _tasks[conv.id] = task
-    task.add_done_callback(lambda _done: _tasks.pop(conv.id, None))
+
+    def _finished(done: asyncio.Task[bool]) -> None:
+        _tasks.pop(conv.id, None)
+        if at_rest and not done.cancelled() and done.exception() is None and done.result():
+            attempts = _attempts.get(conv.id, [])
+            if now in attempts:
+                attempts.remove(now)
+
+    task.add_done_callback(_finished)
     return True
 
 
@@ -451,7 +463,8 @@ def schedule_host_coordinator_revival(
     return task
 
 
-async def _relaunch(session_id: str) -> None:
+async def _relaunch(session_id: str) -> bool:
+    """Relaunch the session's runner; whether it came up."""
     from starlette.datastructures import Headers
 
     from omnigent.runtime import get_runner_router
@@ -476,6 +489,7 @@ async def _relaunch(session_id: str) -> None:
             user_id=owner,
             permission_store=_permissions,
         )
+        return True
     except RevivalWithdrawn:
         _logger.info(
             "Not relaunching session %s: it was stopped or archived",
@@ -489,3 +503,4 @@ async def _relaunch(session_id: str) -> None:
             exc_info=True,
             extra={"session_id": session_id},
         )
+    return False

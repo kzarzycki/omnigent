@@ -66,6 +66,7 @@ _RUNNER_VERSION = VERSION
 _RUNNER_CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
 _DEFAULT_RUNNER_IDLE_TIMEOUT_S = 60 * 60
 _DEFAULT_RUNNER_IDLE_HOLD_MAX_S = 4 * 60 * 60
+_DEFAULT_RUNNER_RELEASED_IDLE_TIMEOUT_S = 60
 _RUNNER_IDLE_MONITOR_MAX_POLL_INTERVAL_S = 60.0
 _AUTH_DISCOVERY_RETRY_INTERVAL_S = 5.0
 # The runner offloads short native-CLI/IPC ops via asyncio.to_thread. Python's
@@ -282,6 +283,20 @@ def _load_runner_idle_hold_max_s_from_config() -> float:
     return _load_runner_seconds_setting("idle_hold_max_s", float(_DEFAULT_RUNNER_IDLE_HOLD_MAX_S))
 
 
+def _load_runner_released_idle_timeout_s_from_config() -> float:
+    """Load how long a runner stays once the agent of every session it serves left idle.
+
+    Reads ``runner.released_idle_timeout_s``; defaults to 60 seconds and ``0``
+    leaves only ``runner.idle_timeout_s``, as does turning that one off.
+
+    :returns: Window in seconds, e.g. ``60.0``.
+    :raises RuntimeError: If ``runner.released_idle_timeout_s`` is invalid.
+    """
+    return _load_runner_seconds_setting(
+        "released_idle_timeout_s", float(_DEFAULT_RUNNER_RELEASED_IDLE_TIMEOUT_S)
+    )
+
+
 def _runner_keeps_idle_session(session_ids: Iterable[str]) -> bool:
     """Whether the host's stale-runner exclude list names one of *session_ids*.
 
@@ -486,6 +501,114 @@ def _start_idle_monitor(
         ),
         name=name,
     )
+
+
+def _app_keeps_released_runner(app: FastAPI) -> bool:
+    """Whether a terminal client or the host's exclude list keeps a released runner up.
+
+    Blocking (tmux probe and a config read); run off the event loop.
+    """
+    return app.state.terminal_has_attached_client() or _app_keeps_idle_runner(app)
+
+
+async def _run_released_monitor(
+    *,
+    timeout_s: float,
+    get_released_s: Callable[[], float | None],
+    get_last_activity: Callable[[], float],
+    get_hold: Callable[[], str | None],
+    keeps_runner: Callable[[], bool],
+    request_shutdown: Callable[[], None],
+) -> None:
+    """Request runner shutdown once every session here was released for *timeout_s*.
+
+    A session is released when its agent declared an idle exit and left. Any hold,
+    soft ones included, or activity inside the window keeps the runner.
+
+    :param timeout_s: ``runner.released_idle_timeout_s``, above ``0``.
+    :param get_released_s: Seconds since the last session was released, or ``None``
+        while one is not.
+    :param get_last_activity: Newest real activity time (event loop clock).
+    :param get_hold: Names the active hold, or ``None``.
+    :param keeps_runner: Blocking callback, ``True`` to keep the runner. Run off the
+        event loop.
+    :param request_shutdown: Graceful shutdown request.
+    """
+    loop = asyncio.get_running_loop()
+
+    def _remaining_s() -> float | None:
+        released_s = get_released_s()
+        if released_s is None or get_hold() is not None:
+            return None
+        return timeout_s - min(released_s, loop.time() - get_last_activity())
+
+    while True:
+        remaining_s = _remaining_s()
+        if remaining_s is not None and remaining_s <= 0:
+            if not await asyncio.to_thread(keeps_runner):
+                # The probe ran off the loop: work may have started meanwhile.
+                remaining_s = _remaining_s()
+                if remaining_s is not None and remaining_s <= 0:
+                    _logger.info(
+                        "every session's agent left idle over %.1fs ago; shutting down",
+                        timeout_s,
+                        extra={"session_id": runner_primary_session_id()},
+                    )
+                    request_shutdown()
+                    return
+            remaining_s = None
+        # A quarter of the window bounds how late a release is noticed.
+        await asyncio.sleep(min(timeout_s / 4, remaining_s or math.inf))
+
+
+def _start_idle_monitors(
+    *,
+    app: FastAPI,
+    event_dispatcher: Any,
+    idle_timeout_s: float,
+    idle_hold_max_s: float,
+    released_idle_timeout_s: float,
+    get_last_activity: Callable[[], float],
+    get_work_progress: Callable[[], float | None],
+    request_shutdown: Callable[[], None],
+    runner_id: str,
+) -> set[asyncio.Task[None]]:
+    """Start the monitors of the two idle windows, each off at ``0``.
+
+    Turning off ``runner.idle_timeout_s`` keeps the runner for good, so it turns off
+    the released window too.
+
+    :returns: The running monitor tasks.
+    """
+    if idle_timeout_s <= 0:
+        return set()
+    monitors = {
+        _start_idle_monitor(
+            app=app,
+            event_dispatcher=event_dispatcher,
+            idle_timeout_s=idle_timeout_s,
+            idle_hold_max_s=idle_hold_max_s,
+            get_last_activity=get_last_activity,
+            get_work_progress=get_work_progress,
+            request_shutdown=request_shutdown,
+            name=f"runner-idle-monitor:{runner_id}",
+        )
+    }
+    if released_idle_timeout_s > 0:
+        monitors.add(
+            asyncio.create_task(
+                _run_released_monitor(
+                    timeout_s=released_idle_timeout_s,
+                    get_released_s=app.state.released_for_s,
+                    get_last_activity=get_last_activity,
+                    get_hold=lambda: _app_active_work_hold(app, event_dispatcher),
+                    keeps_runner=lambda: _app_keeps_released_runner(app),
+                    request_shutdown=request_shutdown,
+                ),
+                name=f"runner-released-monitor:{runner_id}",
+            )
+        )
+    return monitors
 
 
 async def _run_inactivity_monitor(
@@ -2599,6 +2722,7 @@ async def _run_tunnel_from_env() -> None:
     app.state.runner_event_dispatcher = event_dispatcher
     idle_timeout_s = _load_runner_idle_timeout_s_from_config()
     idle_hold_max_s = _load_runner_idle_hold_max_s_from_config()
+    released_idle_timeout_s = _load_runner_released_idle_timeout_s_from_config()
     # starlette 1.x removed Router.startup/shutdown; drive the lifespan manually.
     _lifespan_cm = app.router.lifespan_context(app)
     await _lifespan_cm.__aenter__()
@@ -2776,33 +2900,32 @@ async def _run_tunnel_from_env() -> None:
         name=f"runner-ws-tunnel:{runner_id}",
     )
     stop_task = asyncio.create_task(stop_event.wait(), name="runner-signal-wait")
-    idle_task: asyncio.Task[None] | None = None
-    if idle_timeout_s > 0:
 
-        def _request_idle_shutdown() -> None:
-            """Attribute the exit to the idle watchdog, then drain gracefully.
+    def _request_idle_shutdown() -> None:
+        """Attribute the exit to the idle watchdog, then drain gracefully.
 
-            Signals the tunnel (not stop_event) so it flushes each session
-            stream's ``[DONE]`` and completes its close handshake before the
-            process exits; the tunnel task then returns on its own and the main
-            wait below unwinds. Does NOT set stop_event — that would trip the
-            abrupt-teardown path (cancel the tunnel mid-drain).
+        Signals the tunnel (not stop_event) so it flushes each session
+        stream's ``[DONE]`` and completes its close handshake before the
+        process exits; the tunnel task then returns on its own and the main
+        wait below unwinds. Does NOT set stop_event — that would trip the
+        abrupt-teardown path (cancel the tunnel mid-drain).
 
-            :returns: None.
-            """
-            _record_exit_reason("idle timeout reached")
-            tunnel_shutdown_event.set()
+        :returns: None.
+        """
+        _record_exit_reason("idle timeout reached")
+        tunnel_shutdown_event.set()
 
-        idle_task = _start_idle_monitor(
-            app=app,
-            event_dispatcher=event_dispatcher,
-            idle_timeout_s=idle_timeout_s,
-            idle_hold_max_s=idle_hold_max_s,
-            get_last_activity=_last_activity,
-            get_work_progress=_last_work_progress,
-            request_shutdown=_request_idle_shutdown,
-            name=f"runner-idle-monitor:{runner_id}",
-        )
+    idle_tasks = _start_idle_monitors(
+        app=app,
+        event_dispatcher=event_dispatcher,
+        idle_timeout_s=idle_timeout_s,
+        idle_hold_max_s=idle_hold_max_s,
+        released_idle_timeout_s=released_idle_timeout_s,
+        get_last_activity=_last_activity,
+        get_work_progress=_last_work_progress,
+        request_shutdown=_request_idle_shutdown,
+        runner_id=runner_id,
+    )
     if parent_pid is not None:
 
         def _request_parent_death_shutdown() -> None:
@@ -2847,9 +2970,7 @@ async def _run_tunnel_from_env() -> None:
             name=f"runner-parent-killer:{parent_pid}",
             daemon=True,
         ).start()
-    wait_tasks = {tunnel_task, stop_task}
-    if idle_task is not None:
-        wait_tasks.add(idle_task)
+    wait_tasks = {tunnel_task, stop_task, *idle_tasks}
     try:
         done, _ = await asyncio.wait(
             wait_tasks,
@@ -2860,9 +2981,9 @@ async def _run_tunnel_from_env() -> None:
             # own rather than a signal/idle/parent-death shutdown request.
             _record_exit_reason("websocket tunnel closed")
             await tunnel_task
-        elif idle_task is not None and idle_task in done and tunnel_shutdown_event.is_set():
+        elif idle_tasks & done and tunnel_shutdown_event.is_set():
             # Idle reaper fired: it signalled the tunnel to drain its session
-            # streams and close cleanly, then the monitor returned (so idle_task
+            # streams and close cleanly, then the monitor returned (so its task
             # is done). Wait for the tunnel to finish that graceful close —
             # bounded — instead of falling straight into the finally, which
             # would cancel it mid-drain and turn the clean end-of-stream back
@@ -2885,7 +3006,7 @@ async def _run_tunnel_from_env() -> None:
             await stop_task
         with contextlib.suppress(asyncio.CancelledError):
             await tunnel_task
-        if idle_task is not None:
+        for idle_task in idle_tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await idle_task
         if direct_attach_listener is not None:

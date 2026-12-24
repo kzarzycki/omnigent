@@ -121,6 +121,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.runner_wake import RunnerWaker
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentity,
     FireIdentityRevoked,
@@ -2885,6 +2886,7 @@ async def _send_prompt(
             created_by=task.user_id or RESERVED_USER_LOCAL,
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
+            waker=RunnerWaker(deps.app_state, deps.conversation_store, deps.runner_router),
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)

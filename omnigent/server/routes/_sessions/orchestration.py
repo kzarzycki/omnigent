@@ -481,6 +481,7 @@ from omnigent.server.runner_session_init import (
     RunnerSessionInitializer,
     post_runner_session_init,
 )
+from omnigent.server.runner_wake import RunnerWaker
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -1146,6 +1147,7 @@ async def _archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     skip_session_ended: bool = False,
+    waker: RunnerWaker | None = None,
 ) -> None:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1243,8 +1245,13 @@ async def _archive_stop(
     # The cloud session of a claude-cloud agent outlives its runner; its bridge ends it.
     if not skip_session_ended:
         await notify_session_ended(
-            conv, runner_router=runner_router, conversation_store=conversation_store
+            conv,
+            runner_router=runner_router,
+            conversation_store=conversation_store,
+            waker=waker,
         )
+        # Telling it may have started a runner, which the teardown below must stop.
+        conv = await asyncio.to_thread(_read_fresh_conv) or conv
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
     try:
@@ -1376,6 +1383,7 @@ def _spawn_archive_stop(
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
     skip_session_ended: bool = False,
+    waker: RunnerWaker | None = None,
 ) -> None:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1435,6 +1443,7 @@ def _spawn_archive_stop(
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
             skip_session_ended=skip_session_ended,
+            waker=waker,
         )
 
     task = asyncio.create_task(_stop_after_grace())
@@ -6631,13 +6640,15 @@ async def _revive_subagent_parent(
         and runner_router.runner_is_online(parent.runner_id)
     ):
         return True
-    if (
-        parent.parent_conversation_id is None
-        and _session_status_cache.get(parent.id, parent.live_status) in _MID_TURN_STATUSES
-    ):
+    parent_status = _session_status_cache.get(parent.id, parent.live_status)
+    if parent.parent_conversation_id is None and parent_status in _MID_TURN_STATUSES:
         # Its own loss may be processed after this relaunch initializes it.
         session_revival.note_interrupted(parent.id, parent.runner_id)
-    if session_revival.revive(parent, why=f"sub-agent {child_conv.id} has a result for it"):
+    if session_revival.revive(
+        parent,
+        why=f"sub-agent {child_conv.id} has a result for it",
+        at_rest=parent_status == "idle",
+    ):
         return True
     if (parent_id, child_conv.id) not in _unwoken_parent_logged:
         _unwoken_parent_logged.add((parent_id, child_conv.id))
@@ -8339,6 +8350,23 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     )
 
 
+async def _runner_owning_ancestor(
+    conv: Conversation, conversation_store: ConversationStore
+) -> Conversation | None:
+    """Return the host-bound ancestor whose runner a hostless sub-agent shares, if any."""
+    if conv.host_id is not None or conv.kind != "sub_agent" or _side_chat_source_id(conv):
+        return None
+    seen = {conv.id}
+    ancestor: Conversation | None = conv
+    while ancestor is not None and ancestor.host_id is None:
+        parent_id = ancestor.parent_conversation_id
+        if parent_id is None or parent_id in seen:
+            return None
+        seen.add(parent_id)
+        ancestor = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
+    return ancestor
+
+
 async def ensure_runner_connected(
     *,
     session_id: str,
@@ -8371,6 +8399,9 @@ async def ensure_runner_connected(
     * host online, runner truly dead → ``_launch_runner_on_host`` + connect wait;
     * host tunnel gone but managed/resumable → ``_maybe_relaunch_managed_sandbox``
       / ``_maybe_wake_stale_resumable_managed_sandbox``.
+
+    * a sub-agent without a host of its own → its host-bound ancestor's runner,
+      which it is bound to.
 
     Non-wakeable states (external host offline, not host-bound with a dead
     runner) return ``(None, conv)`` — the caller keeps its existing
@@ -8410,6 +8441,25 @@ async def ensure_runner_connected(
     )
     if runner_client is not None:
         return runner_client, conv
+
+    ancestor = await _runner_owning_ancestor(conv, conversation_store)
+    if ancestor is not None:
+        runner_client, ancestor = await ensure_runner_connected(
+            session_id=ancestor.id,
+            conv=ancestor,
+            app_state=app_state,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            raise_host_refusal=raise_host_refusal,
+            request=request,
+        )
+        if runner_client is None or ancestor.runner_id is None:
+            return None, conv
+        if conv.runner_id != ancestor.runner_id:
+            await asyncio.to_thread(
+                conversation_store.replace_runner_id, conv.id, ancestor.runner_id
+            )
+        return runner_client, await _reread()
 
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
@@ -10527,6 +10577,7 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
+    waker: RunnerWaker | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11030,10 +11081,18 @@ async def _forward_event_to_runner(
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
     try:
-        _forward_resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=runner_body,
-            timeout=_RUNNER_FORWARD_TIMEOUT,
+
+        async def _send(client: httpx.AsyncClient) -> httpx.Response:
+            return await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=runner_body,
+                timeout=_RUNNER_FORWARD_TIMEOUT,
+            )
+
+        _forward_resp = (
+            await waker.send_message(conv, runner_client, _send)
+            if waker is not None
+            else await _send(runner_client)
         )
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
@@ -11480,6 +11539,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     refuse_failure: bool = False,
+    waker: RunnerWaker | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11932,6 +11992,7 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
+        waker=waker,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

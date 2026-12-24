@@ -263,6 +263,52 @@ def test_revival_is_one_attempt_per_dead_runner_and_capped_per_hour(
     assert len(relaunches) == session_revival.MAX_REVIVES_PER_HOUR
 
 
+@pytest.mark.parametrize(
+    ("status", "comes_up", "relaunched"),
+    [
+        pytest.param("idle", True, 6, id="left-idle-is-woken-each-time"),
+        pytest.param("idle", False, 3, id="left-idle-but-cannot-start"),
+        pytest.param("failed", True, 3, id="crashed"),
+        pytest.param("running", True, 3, id="lost-mid-turn"),
+    ],
+)
+def test_results_wake_a_lead_whose_runner_left_idle_past_the_hourly_bound(
+    store: SqlAlchemyConversationStore,
+    relaunches: list[tuple[str, bool]],
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    comes_up: bool,
+    relaunched: int,
+) -> None:
+    """The bound stops a crash loop; a lead that rests between results is not one."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_events
+
+    lead, [lane] = _lead_with_lanes(store, 1)
+    store.replace_runner_id(lane, "runner-lane")
+    attempts: list[str] = []
+    retry = routes_events._retry_session_single_flight
+
+    async def _retry(*, session_id: str, **kwargs: Any) -> None:
+        attempts.append(session_id)
+        if not comes_up:
+            raise RuntimeError("the host cannot start a runner")
+        await retry(session_id=session_id, **kwargs)
+
+    monkeypatch.setattr(routes_events, "_retry_session_single_flight", _retry)
+
+    async def _run() -> None:
+        for n in range(6):
+            store.replace_runner_id(lead, f"runner-{n}")
+            store.set_session_live_status(lead, status)
+            await orchestration._revive_subagent_parent(store.get_conversation(lane), None, store)
+            await asyncio.gather(*session_revival._tasks.values())
+            await asyncio.sleep(0)
+
+    asyncio.run(_run())
+    assert attempts == [lead] * relaunched
+
+
 @pytest.mark.asyncio
 async def test_a_lane_of_a_deleted_lead_relaunches_nothing(
     store: SqlAlchemyConversationStore, relaunches: list[tuple[str, bool]]

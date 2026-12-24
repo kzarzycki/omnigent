@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from omnigent.inner.claude_model_access import ClaudeModelAccess
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
-    from omnigent.terminals.registry import TerminalRegistry
+    from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
 import httpx
 from fastapi import FastAPI, Query, Request
@@ -170,6 +170,7 @@ from omnigent.runner.native_controls import build_native_controls, ingest_ticket
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
+    OMNIGENT_REPL_TERMINAL_ROLE,
     SessionResourceRegistry,
     TerminalExitEvent,
     TerminalLifecycle,
@@ -2301,6 +2302,63 @@ def create_runner_app(
             for _, _, socket_path in terminals.native_panes()
         )
 
+    def _released_for_s() -> float | None:
+        """Seconds since the agent of every session here left idle, or ``None``.
+
+        ``None`` while a session still has something on this host: an agent that did
+        not leave idle, a message being taken in, a sub-agent dispatch without a
+        result, an unread inbox result (kept only in memory), or a shell of its own.
+        """
+        if process_manager is None:
+            return None
+        if any(
+            _ingest_now_serving.get(session_id, 0) != next_seq
+            for session_id, next_seq in _ingest_next_seq.items()
+        ):
+            return None
+        if _subagent_wake_pending or any(not inbox.empty() for inbox in _session_inboxes.values()):
+            return None
+        if any(
+            entry.status not in _SUBAGENT_TERMINAL_STATUSES
+            for entry in _subagent_work_by_child.values()
+        ):
+            return None
+        if any(
+            role != OMNIGENT_REPL_TERMINAL_ROLE and entry.instance.running
+            for role, entry in _terminals_with_roles()
+        ):
+            return None
+        return process_manager.left_idle_for_s(_served_session_ids())
+
+    def _terminals_with_roles() -> list[tuple[str | None, TerminalListEntry]]:
+        terminals = resource_registry.terminal_registry
+        if terminals is None:
+            return []
+        return [
+            (
+                resource_registry.terminal_resource_role(
+                    session_id, terminal_resource_id(entry.terminal_name, entry.session_key)
+                ),
+                entry,
+            )
+            for session_id in terminals.active_conversation_ids()
+            for entry in terminals.list_for_conversation(session_id)
+        ]
+
+    def _terminal_has_attached_client() -> bool:
+        """Whether a tmux client is on any terminal here, the embedded REPL included.
+
+        Blocking (runs ``tmux``); call it off the event loop.
+        """
+        from omnigent.native.native_cost_popup import tmux_client_attached
+
+        return any(
+            tmux_client_attached(str(entry.instance.socket_path), "main")
+            for _role, entry in _terminals_with_roles()
+        )
+
+    app.state.released_for_s = _released_for_s
+    app.state.terminal_has_attached_client = _terminal_has_attached_client
     app.state.served_session_ids = _served_session_ids
     app.state.native_pane_has_attached_client = _native_pane_has_attached_client
 

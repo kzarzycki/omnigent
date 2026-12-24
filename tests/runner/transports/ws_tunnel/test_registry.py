@@ -20,12 +20,16 @@ from collections.abc import Callable
 import pytest
 
 from omnigent.runner.transports.ws_tunnel.frames import (
+    RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     HelloFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    RunnerIdleShutdownError,
+    TunnelRegistry,
+)
 from tests.budgets import budget
 
 
@@ -286,6 +290,23 @@ async def test_deregister_aborts_inflight() -> None:
     assert state.head_future.done()
     with pytest.raises(ConnectionError, match="tunnel closed"):
         state.head_future.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "idle"), [(RUNNER_IDLE_SHUTDOWN_CLOSE_REASON, True), ("bye", False), (None, False)]
+)
+async def test_a_request_dropped_by_an_idle_shutdown_says_the_runner_never_ran_it(
+    reason: str | None, idle: bool
+) -> None:
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    state = reg.open_request("r1", "req1")
+    session.peer_close_reason = reason
+
+    reg.deregister("r1", session, retire=False)
+
+    assert isinstance(state.head_future.exception(), RunnerIdleShutdownError) is idle
 
 
 @pytest.mark.asyncio

@@ -328,6 +328,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.runner_wake import RunnerWaker
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -3978,6 +3979,16 @@ def register_events_routes(
                 # For SDK/non-native sub-agents the parent runner already
                 # holds the child's state — no re-initialization needed.
                 _runner_needs_session_init = _is_native_terminal_session(conv)
+            elif conv.host_id is None:
+                # The runner it shares left with every session on it at rest.
+                runner_client, conv = await ensure_runner_connected(
+                    session_id=session_id,
+                    conv=conv,
+                    app_state=request.app.state,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                )
+                _runner_needs_session_init = runner_client is not None
         if runner_client is None:
             # Side chats share the source's runner and have no host. A categorical
             # source relaunch refusal consumes the message with its actionable
@@ -4685,6 +4696,7 @@ def register_events_routes(
                 created_by=created_by,
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
+                waker=RunnerWaker(request.app.state, conversation_store, runner_router),
             )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
@@ -4715,6 +4727,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             refuse_failure=isinstance(request, _ServerEventContext),
+            waker=RunnerWaker(request.app.state, conversation_store, runner_router),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
@@ -5000,9 +5013,10 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        started_runner = False
         if not conv.archived:
-            from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
             from omnigent.server.session_ended import (
+                is_claude_cloud_session,
                 notify_session_ended,
                 stop_remote_session_or_raise,
             )
@@ -5017,13 +5031,22 @@ def register_events_routes(
                     exc_info=True,
                 )
                 delete_harness = None
-            if delete_harness == CLOUD_SESSION_HARNESS:
+            if await asyncio.to_thread(
+                is_claude_cloud_session, conv, delete_harness, agent_store=agent_store
+            ):
                 await stop_remote_session_or_raise(
                     conv,
                     runner_router=runner_router,
                     agent_store=agent_store,
                     conversation_store=conversation_store,
+                    waker=RunnerWaker(request.app.state, conversation_store, runner_router),
                 )
+                # Telling it may have started a runner, which nothing needs after this.
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is None:
+                    raise _session_not_found()
+                started_runner = current.runner_id != conv.runner_id
+                conv = current
             else:
                 await notify_session_ended(
                     conv,
@@ -5068,6 +5091,20 @@ def register_events_routes(
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(session_id)
+        if (
+            started_runner
+            and conv.host_id
+            and conv.runner_id
+            and await _owns_host_runner(conv, conversation_store)
+        ):
+            await _stop_host_runner_intentionally(
+                session_id,
+                conv.host_id,
+                conv.runner_id,
+                getattr(request.app.state, "host_registry", None),
+                conversation_store,
+                reason="delete",
+            )
         # Opt-in git worktree cleanup: only when delete_branch=true and
         # the session has a server-created worktree. Runs after runner
         # teardown but before the irreversible file cleanup below: an

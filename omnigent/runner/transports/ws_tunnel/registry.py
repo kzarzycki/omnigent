@@ -47,6 +47,7 @@ import httpx
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
+    RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     Frame,
     HelloFrame,
     ResponseBodyFrame,
@@ -55,6 +56,11 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     WSCloseFrame,
     WSFrame,
 )
+
+
+class RunnerIdleShutdownError(ConnectionError):
+    """The runner closed idle, dropping a request that arrived as it did."""
+
 
 _logger = logging.getLogger(__name__)
 _connection_generations = count(1)
@@ -423,7 +429,9 @@ class TunnelRegistry:
                 )
             self._abort_session_inflight(
                 removed,
-                ConnectionError("tunnel closed before request completed"),
+                RunnerIdleShutdownError("runner shut down idle before request completed")
+                if removed.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+                else ConnectionError("tunnel closed before request completed"),
             )
         # Report the deliberate retire before the close reaches the route's
         # disconnect hook, which reads it when deciding what the loss means.

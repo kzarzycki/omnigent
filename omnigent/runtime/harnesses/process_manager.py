@@ -30,7 +30,7 @@ import socket
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -524,6 +524,8 @@ class _SubprocessEntry:
         self.os_env_config = os_env_config
         self.last_used_at: float = 0.0
         self.ending_file: Path | None = None
+        # Monotonic time the worker's idle exit was first seen.
+        self.left_idle_at: float | None = None
 
     def ending_file_exists(self) -> bool:
         """Whether the worker has left its marker that it is ending itself."""
@@ -1130,6 +1132,35 @@ class HarnessProcessManager:
             or entry.process.returncode is not None
             or entry.ending_file_exists()
         )
+
+    def left_idle_for_s(self, conversation_ids: Iterable[str]) -> float | None:
+        """
+        Seconds since the last of these conversations' workers left idle.
+
+        Only a worker whose agent declared an idle exit leaves its ending marker, so
+        a crash, a stop or a kill never counts. A worker being started, or any other
+        conversation with a worker here, undoes it.
+
+        :param conversation_ids: Conversations that must all have been left idle.
+        :returns: The seconds, or ``None`` unless every worker left idle.
+        """
+        if any(lock.locked() for lock in self._spawn_locks.values()):
+            return None
+        now = time.monotonic()
+        left_at: list[float] = []
+        for conversation_id in {*conversation_ids, *self._entries}:
+            entry = self._entries.get(conversation_id)
+            if (
+                entry is None
+                or entry.process.returncode is None
+                or not entry.ending_file_exists()
+                or conversation_id in self._in_flight_response_ids
+            ):
+                return None
+            if entry.left_idle_at is None:
+                entry.left_idle_at = now
+            left_at.append(entry.left_idle_at)
+        return now - max(left_at) if left_at else None
 
     def has_session(self, conversation_id: str) -> bool:
         """

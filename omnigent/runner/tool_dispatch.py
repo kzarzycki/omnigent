@@ -9500,8 +9500,9 @@ async def _session_close_via_rest(
         patch = await server_client.patch(
             f"{_session_url(target_id)}",
             json=patch_body,
-            # Above the server's 65 s session-ended remote stop timeout.
-            timeout=75.0,
+            # Above the server's 65 s session-ended remote stop timeout plus the
+            # start of a runner that left idle.
+            timeout=120.0,
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_close failed: {exc}"})

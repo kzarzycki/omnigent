@@ -295,6 +295,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_wake import RunnerWaker
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     ChildSessionSummary,
@@ -9423,6 +9424,7 @@ async def _dispatch_skill_slash_command_to_runner(
     created_by: str | None,
     legacy_skill_names: Mapping[str, str] | None = None,
     startup_input: StartupInputContext | None = None,
+    waker: RunnerWaker | None = None,
 ) -> str:
     """
     Persist a skill slash command and forward hidden skill context.
@@ -9554,12 +9556,18 @@ async def _dispatch_skill_slash_command_to_runner(
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
 
-    try:
-        await runner_client.post(
+    async def _send(client: httpx.AsyncClient) -> httpx.Response:
+        return await client.post(
             f"/v1/sessions/{session_id}/events",
             json=runner_body,
             timeout=_RUNNER_FORWARD_TIMEOUT,
         )
+
+    try:
+        if waker is not None:
+            await waker.send_message(conv, runner_client, _send)
+        else:
+            await _send(runner_client)
         event = OutputItemDoneEvent(type="response.output_item.done", item=visible.to_api_dict())
         session_stream.publish(session_id, event.model_dump())
     except (httpx.HTTPError, ConnectionError) as exc:

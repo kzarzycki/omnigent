@@ -20,8 +20,15 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import httpx
 
 SESSION_ID_RE = re.compile(r"\b(?:conv_)?([0-9a-f]{32})\b")
 # First match wins; each pattern is searched in the space-joined command line.
@@ -179,6 +186,7 @@ class FakeCloud(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.events: dict[str, list[dict]] = defaultdict(list)
+        self.archived: list[str] = []
         self.changed = threading.Condition()
 
     def add(self, session: str, payload: dict, source: str = "worker") -> int:
@@ -246,6 +254,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if event["payload"].get("type") == "user":
                     self.server.turn(match[1], json.dumps(event), [])
         else:
+            if match := re.fullmatch(r"/v1/code/sessions/(\w+)/archive", path):
+                self.server.archived.append(match[1])
             self._json({})
 
     def do_GET(self) -> None:
@@ -275,24 +285,72 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({})
 
 
-def bench(counts: list[int], settle: float, out: Path) -> None:
-    """Measure *counts* sessions, working and idle, each on a fresh stack."""
-    repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(repo))
+@dataclass
+class Stack:
+    """A local server and bridge host whose cloud sessions live in *fake*."""
+
+    fake: FakeCloud
+    client: httpx.Client
+    host: Any
+    root: Path
+
+    def start(self, **metadata: Any) -> str:
+        """Create a claude-cloud session on the host; return its id."""
+        import yaml
+
+        from tests._helpers.session import bundle_files, post_session_bundle
+
+        workspace = self.root / "workspace"
+        workspace.mkdir(exist_ok=True)
+        spec = {
+            "spec_version": 1,
+            "name": "claude-cloud-bench",
+            "executor": {"type": "omnigent", "config": {"harness": "acp:claude-cloud"}},
+            "os_env": {"type": "caller_process", "sandbox": {"type": "none"}},
+        }
+        response = post_session_bundle(
+            self.client.post,
+            "/v1/sessions",
+            bundle_files({"config.yaml": yaml.safe_dump(spec).encode()}),
+            metadata={"host_id": self.host.host_id, "workspace": str(workspace), **metadata},
+        )
+        response.raise_for_status()
+        body = response.json()
+        return body.get("session_id") or body["id"]
+
+    def send(self, session_id: str, text: str) -> None:
+        self.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+            },
+        ).raise_for_status()
+
+    def processes(self) -> list[dict]:
+        """The host's Omnigent processes, classified."""
+        return classify(processes(self.host.proc.pid))
+
+
+@contextmanager
+def local_stack(
+    root: Path,
+    *,
+    bridge_idle_s: float = 5,
+    runner_idle_s: float = 5,
+    server_env: Mapping[str, str] | None = None,
+) -> Iterator[Stack]:
+    """Run a real server and host against a fake sessions API.
+
+    A bridge leaves *bridge_idle_s* after its turn, and the runner *runner_idle_s* after that.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     import httpx
-    import yaml
 
     from tests._helpers.host import isolated_host
     from tests._helpers.live_server import isolated_local_server
-    from tests._helpers.session import bundle_files, post_session_bundle
 
     bridge = Path(__file__).with_name("claude_cloud_acp.py")
-    spec = {
-        "spec_version": 1,
-        "name": "claude-cloud-bench",
-        "executor": {"type": "omnigent", "config": {"harness": "acp:claude-cloud"}},
-        "os_env": {"type": "caller_process", "sandbox": {"type": "none"}},
-    }
     fake = FakeCloud()
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     passed = ["CLAUDE_CLOUD_API_BASE", "CLAUDE_CLOUD_TOKEN", "CLAUDE_CLOUD_IDLE_EXIT_S"]
@@ -307,59 +365,44 @@ def bench(counts: list[int], settle: float, out: Path) -> None:
     env = {
         "CLAUDE_CLOUD_API_BASE": f"http://127.0.0.1:{fake.server_address[1]}",
         "CLAUDE_CLOUD_TOKEN": "bench",
-        "CLAUDE_CLOUD_IDLE_EXIT_S": "5",
+        "CLAUDE_CLOUD_IDLE_EXIT_S": f"{bridge_idle_s:g}",
         "CLAUDE_CLOUD_REMOTE_URL": "https://github.com/example/repo",
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH": ",".join(passed),
     }
+    config = {
+        "acp": {"agents": [entry]},
+        "runner": {"released_idle_timeout_s": runner_idle_s},
+    }
+    try:
+        with (
+            isolated_local_server(root / "server", env=server_env) as url,
+            isolated_host(root / "host", url, env=env, config=config) as host,
+            httpx.Client(base_url=url, timeout=60) as client,
+        ):
+            host.wait_online(client, timeout=60)
+            yield Stack(fake, client, host, root)
+    finally:
+        fake.shutdown()
+        fake.server_close()
+
+
+def bench(counts: list[int], settle: float, out: Path) -> None:
+    """Measure *counts* sessions, working and idle, each on a fresh stack."""
     results: dict[str, list[dict]] = {}
     for count in counts:
         for state in ("working", "idle"):
             root = out / f"{state}-{count}"
             root.mkdir(parents=True)
-            with (
-                isolated_local_server(root / "server") as url,
-                isolated_host(
-                    root / "host", url, env=env, config={"acp": {"agents": [entry]}}
-                ) as host,
-                httpx.Client(base_url=url, timeout=60) as client,
-            ):
-                host.wait_online(client, timeout=60)
+            with local_stack(root) as stack:
                 prompt = WORK_MARK if state == "working" else "hello"
-                ids = [
-                    _start(client, post_session_bundle, bundle_files, yaml, spec, host, root)
-                    for _ in range(count)
-                ]
+                ids = [stack.start() for _ in range(count)]
                 for session_id in ids:
-                    _send(client, session_id, prompt)
+                    stack.send(session_id, prompt)
                 time.sleep(settle)
-                procs = classify(processes(host.proc.pid))
+                procs = stack.processes()
                 results[f"{state} {count}"] = procs
                 print(f"\n### {count} {state}\n\n{table(procs)}", flush=True)
     print("\n" + summary(results))
-
-
-def _start(client, post, bundle, yaml, spec, host, root: Path) -> str:
-    workspace = root / "workspace"
-    workspace.mkdir(exist_ok=True)
-    response = post(
-        client.post,
-        "/v1/sessions",
-        bundle({"config.yaml": yaml.safe_dump(spec).encode()}),
-        metadata={"host_id": host.host_id, "workspace": str(workspace)},
-    )
-    response.raise_for_status()
-    body = response.json()
-    return body.get("session_id") or body["id"]
-
-
-def _send(client, session_id: str, text: str) -> None:
-    client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
-        },
-    ).raise_for_status()
 
 
 def summary(results: dict[str, list[dict]]) -> str:
