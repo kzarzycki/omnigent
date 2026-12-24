@@ -115,6 +115,8 @@ from omnigent.harnesses.native_mcp_server import (
     BRIDGE_DIR_ENV_VAR,
     _empty_object_schema,
     _ensure_private_dir,
+    _handle_mcp_request,
+    _is_relay_tool_call,
     _mcp_error,
     _mcp_response_from_tool_result,
     _read_json_file,

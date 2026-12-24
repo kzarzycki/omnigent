@@ -15,7 +15,7 @@ from types import ModuleType
 
 import pytest
 
-from omnigent.harnesses.claude_native import bridge as native_bridge
+from omnigent.harnesses import native_mcp_server
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 
@@ -96,10 +96,10 @@ def test_http_entry_answers_as_serve_mcp_does_without_a_child(
     notified = proxy.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     assert proxy.proc is None
-    assert started["result"] == native_bridge._handle_mcp_request("initialize", {}, bridge_dir)
-    served = native_bridge._handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
+    assert started["result"] == native_mcp_server._handle_mcp_request("initialize", {}, bridge_dir)
+    served = native_mcp_server._handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
     assert listed["result"]["tools"] == [t for t in served if t["name"] == "sys_agent_list"]
-    stdio_call = native_bridge._call_mcp_tool(
+    stdio_call = native_mcp_server._call_mcp_tool(
         {"name": "sys_agent_list", "arguments": {"a": 1}}, bridge_dir
     )
     assert called == {"jsonrpc": "2.0", "id": 3, "result": stdio_call}
