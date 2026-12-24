@@ -17,6 +17,7 @@ from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
@@ -34,6 +35,7 @@ class _Host:
     online: bool = True
     launched: list[str] = field(default_factory=list)
     requests: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
+    stop_runner: AsyncMock = field(default_factory=AsyncMock)
 
 
 @pytest.fixture
@@ -64,7 +66,7 @@ async def host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_
     monkeypatch.setattr(sessions_facade, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0)
     monkeypatch.setattr(sessions_facade, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.1)
     monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
-    monkeypatch.setattr(sessions_facade, "_stop_session_host_runner", AsyncMock())
+    monkeypatch.setattr(sessions_facade, "_stop_session_host_runner", state.stop_runner)
     monkeypatch.setattr(orchestration, "_launch_runner_on_host", launch)
     monkeypatch.setattr(orchestration, "_wait_for_host_bound_runner_client", bound_client)
     async with runner_client:
@@ -122,6 +124,8 @@ async def test_an_exited_runner_is_started_to_end_the_cloud_session(
     ]
     # The new runner learns the session before it is told the end.
     assert paths.index("/v1/sessions") < paths.index(ended)
+    # The runner started for this does not stay behind.
+    await poll_until_async(lambda: host.stop_runner.await_count, timeout_s=5)
 
 
 @pytest.mark.parametrize("action", ["archive", "delete"])

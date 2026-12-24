@@ -67,7 +67,7 @@ class _Runner:
             server_client=NullServerClient(),  # type: ignore[arg-type]
         )
         self.shutdowns: list[float] = []
-        self.last_activity = 0.0
+        self.last_activity = asyncio.get_running_loop().time()
         self.monitor: asyncio.Task[None] | None = None
 
     def start(self, window_s: float = _WINDOW_S) -> None:

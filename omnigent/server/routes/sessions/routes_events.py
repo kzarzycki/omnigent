@@ -5000,6 +5000,7 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        stops_cloud_runner = False
         if not conv.archived:
             from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
             from omnigent.server.session_ended import (
@@ -5019,6 +5020,7 @@ def register_events_routes(
                 )
                 delete_harness = None
             if delete_harness == CLOUD_SESSION_HARNESS:
+                stops_cloud_runner = True
                 await stop_remote_session_or_raise(
                     conv,
                     runner_router=runner_router,
@@ -5070,6 +5072,23 @@ def register_events_routes(
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(session_id)
+        # Ending the cloud session may have started a runner; stop it, as archive does.
+        if stops_cloud_runner:
+            bound = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if (
+                bound is not None
+                and bound.host_id
+                and bound.runner_id
+                and await _owns_host_runner(bound, conversation_store)
+            ):
+                await _stop_host_runner_intentionally(
+                    session_id,
+                    bound.host_id,
+                    bound.runner_id,
+                    getattr(request.app.state, "host_registry", None),
+                    conversation_store,
+                    reason="delete",
+                )
         # Opt-in git worktree cleanup: only when delete_branch=true and
         # the session has a server-created worktree. Runs after runner
         # teardown but before the irreversible file cleanup below: an
