@@ -28,8 +28,8 @@ def calls(monkeypatch, tmp_path):
     """Fake cloud that records, in order, what the bridge does to it."""
     made: list[tuple] = []
 
-    def create(text, *_args):
-        made.append(("create", text))
+    def create(text, *_args, servers=()):
+        made.append(("create", text, *servers))
         return "session_00000000000"
 
     monkeypatch.setattr(bridge, "STATE_FILE", tmp_path / "state" / "sessions.json")
@@ -56,10 +56,14 @@ def start(*events: dict, mcp: bool = True) -> bridge.Session:
     return session
 
 
-def test_mcp_session_gets_the_brief_as_its_initial_prompt_not_as_a_later_message(calls):
+def test_mcp_session_gets_servers_and_brief_at_creation_and_posts_nothing_after(
+    calls, monkeypatch
+):
+    for name in ("post_active", "post_event"):
+        monkeypatch.setattr(bridge, name, lambda *_: pytest.fail("posted after the create"))
     start(RESULT)
     assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
-    assert calls == [("create", BRIEF), ("mcp", "omnigent")]
+    assert calls == [("create", BRIEF, "omnigent")]
 
 
 def test_session_without_mcp_registers_nothing(calls):
@@ -75,17 +79,43 @@ def test_next_message_registers_mcp_before_it_is_sent(calls, monkeypatch):
     bridge.run_turn("acp-a", BRIEF)
     session.events.put({"sequence_num": "3", "payload": RESULT})
     assert bridge.run_turn("acp-a", "and then") == "end_turn"
-    assert calls[2:] == [("mcp", "omnigent"), ("send", "and then")]
+    assert calls[1:] == [("mcp", "omnigent"), ("send", "and then")]
 
 
-def test_failed_mcp_registration_does_not_fail_the_turn_already_running(calls, monkeypatch):
-    def refuse(*_args):
-        raise urllib.error.URLError("unreachable")
+def events_of(body: dict, legacy: bool) -> list[dict]:
+    """Each event's content, checking its wrapping on the way."""
+    key = "data" if legacy else "payload"
+    keys = {"type", "data"} if legacy else {"payload"}
+    assert all(set(event) == keys for event in body["events"]), body["events"]
+    return [event[key] for event in body["events"]]
 
-    monkeypatch.setattr(bridge, "register_mcp", refuse)
-    start(RESULT)
-    assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
-    assert calls == [("create", BRIEF)]
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("servers", [("omnigent", "echo"), ()])
+def test_creation_events_set_mcp_servers_ahead_of_the_prompt(monkeypatch, legacy, servers):
+    bodies: list[tuple[str, dict]] = []
+
+    def api(path, body=None, _method=None):
+        bodies.append((path, body))
+        if legacy and path == "/v1/code/sessions":
+            raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+        return {"id": "session_00000000000"}
+
+    monkeypatch.setattr(bridge, "call_api", api)
+    source = {"remote_url": "https://github.com/o/r", "environment_id": "env_x"}
+    bridge.create_cloud_session(BRIEF, "/repo", source=source, servers=servers)
+    path, body = bodies[-1]
+    assert path == ("/v1/sessions" if legacy else "/v1/code/sessions")
+    events = events_of(body, legacy)
+    wanted = {name: {"type": "sdk", "name": name} for name in servers}
+    requests = [event.get("request", {}) for event in events]
+    subtypes = [request.get("subtype") for request in requests]
+    expected = ["apply_flag_settings", *(["mcp_set_servers"] if servers else []), None]
+    assert subtypes == expected
+    assert events[-1]["type"] == "user" and events[-1]["message"]["content"] == BRIEF
+    if servers:
+        assert events[-2]["type"] == "control_request" and events[-2]["request_id"]
+        assert requests[-2]["servers"] == wanted
 
 
 @pytest.mark.usefixtures("calls")
@@ -120,7 +150,7 @@ def test_error_on_a_later_message_keeps_the_session(monkeypatch):
 def test_cancelled_first_turn_keeps_the_session(monkeypatch):
     session = start(SETUP_FAILED)
 
-    def cancelled(*_args):
+    def cancelled(*_args, **_kwargs):
         session.interrupted = True  # the interrupt ends the turn with an error result
         return "session_00000000000"
 

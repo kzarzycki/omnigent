@@ -51,7 +51,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -606,6 +606,7 @@ def creation_body(
     model: str | None,
     effort: str | None,
     *,
+    servers: Iterable[str] = (),
     legacy: bool = False,
 ) -> dict:
     """The create body: `/v1/code/sessions` (`config`), or `/v1/sessions` (`session_context`)."""
@@ -637,6 +638,8 @@ def creation_body(
     settings: dict = json.loads(NO_ATTRIBUTION_SETTINGS)
     # No `settings["env"]`: the Sessions API rejects it (HTTP 400, #3417).
     events.append(control_event({"subtype": "apply_flag_settings", "settings": settings}))
+    if servers:  # ahead of the prompt, so its first model call has their tools
+        events.append(control_event(mcp_set_servers(servers)))
     events.append(
         {
             "payload": {
@@ -663,18 +666,22 @@ def create_cloud_session(
     model: str | None = None,
     effort: str | None = None,
     source: dict[str, str] | None = None,
+    servers: Iterable[str] = (),
 ) -> str:
     """Create a cloud session whose first message is *text*; return its id.
 
     Posts straight to `POST /v1/code/sessions`, as the CLI does, with the repo as a git
     source the cloud VM clones itself: no local checkout, folder trust or terminal. On
     400, 404, 405 or 422 it retries on `POST /v1/sessions`. *source* names the repo (see
-    `resolve_source`); what it leaves out comes from *cwd*'s checkout.
+    `resolve_source`); what it leaves out comes from *cwd*'s checkout. *servers* names the
+    MCP servers this bridge serves to the session.
     """
     src = resolve_source(cwd, source)
     doing = "could not create the cloud session"
     try:
-        reply = call_api("/v1/code/sessions", creation_body(text, src, model, effort))
+        reply = call_api(
+            "/v1/code/sessions", creation_body(text, src, model, effort, servers=servers)
+        )
     except urllib.error.HTTPError as exc:
         message = describe_api_error(exc, doing)  # reads the API's error body once
         if exc.code not in FALLBACK_STATUSES:
@@ -682,7 +689,8 @@ def create_cloud_session(
         log(f"POST /v1/code/sessions failed ({message}); trying /v1/sessions")
         both = f"{message}; the /v1/sessions retry also failed: "
         try:
-            reply = call_api("/v1/sessions", creation_body(text, src, model, effort, legacy=True))
+            body = creation_body(text, src, model, effort, servers=servers, legacy=True)
+            reply = call_api("/v1/sessions", body)
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc2:
             raise RuntimeError(both + describe_api_error(exc2, "retry")) from exc2
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
@@ -879,6 +887,12 @@ def respond(session_id: str, request_id: str, response: dict) -> None:
     )
 
 
+def mcp_set_servers(names: Iterable[str]) -> dict:
+    """The control request that sets the session's MCP servers to this bridge's *names*."""
+    servers = {name: {"type": "sdk", "name": name} for name in names}
+    return {"subtype": "mcp_set_servers", "servers": servers}
+
+
 def register_mcp(session_id: str, servers: dict[str, McpProxy]) -> tuple[int, bool]:
     """(Re)register *servers* in the cloud session, like :func:`post_active`.
 
@@ -886,15 +900,15 @@ def register_mcp(session_id: str, servers: dict[str, McpProxy]) -> tuple[int, bo
     bridge rather than one that has gone.
     """
 
-    def request(wanted: dict) -> dict:
+    def request(names: Iterable[str]) -> dict:
         return {
             "type": "control_request",
             "request_id": str(uuid.uuid4()),
-            "request": {"subtype": "mcp_set_servers", "servers": wanted},
+            "request": mcp_set_servers(names),
         }
 
-    sent = post_active(session_id, request({}))
-    post_event(session_id, request({name: {"type": "sdk", "name": name} for name in servers}))
+    sent = post_active(session_id, request(()))
+    post_event(session_id, request(servers))
     return sent
 
 
@@ -1812,6 +1826,8 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     not the user's, and the session may refuse it.
     """
     extra = {"source": s.source} if s.source else {}
+    if s.mcp:
+        extra["servers"] = s.mcp
     s.cloud_id = create_cloud_session(prompt, s.cwd, s.model, s.effort, **extra)
     s.started_model = s.model or ""
     s.started_effort = s.effort or ""
@@ -1830,7 +1846,6 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         s.cloud_id, text = split_replay(text, s.cwd)
         if s.cloud_id is None:
             _create(acp_id, s, text)
-            _attach_mcp(acp_id, s)
             s.follow(0)
             return _continued(acp_id, s, _mirror(acp_id, s, 0))
         log(f"re-attaching to {s.cloud_id}")
@@ -1960,23 +1975,6 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
             s.mirrored, s.caught_up = int(event["sequence_num"]), True
             return "cancelled" if s.interrupted else "end_turn"
     raise AssertionError("events_while_alive raises rather than ends")
-
-
-def _attach_mcp(acp_id: str, s: Session) -> None:
-    """Register the MCP servers in a cloud session that is running its first prompt.
-
-    ponytail: they attach once that turn is under way, so its first model call may not see
-    their tools; if that bites, try `mcp_set_servers` among the creation events.
-    """
-    if not s.mcp:
-        return
-    try:
-        register_mcp(s.cloud_id, s.mcp)
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-        # The turn runs already: show it, and let the next message register them.
-        why = describe_api_error(exc, "could not attach the MCP servers")
-        log(why)
-        thought(acp_id, f"[cloud] {why}; the next message tries again\n")
 
 
 def _drop_failed_start(acp_id: str, s: Session, result: dict) -> None:
@@ -2794,7 +2792,7 @@ def self_check() -> None:
     globals()["CLAUDE_CLI"] = real_cli
     # Negotiation: the catalog, then a pick, reach creation; a later different pick refuses.
     picked: list[str | None] = []
-    globals()["create_cloud_session"] = lambda _p, _c, model=None, _effort=None: (
+    globals()["create_cloud_session"] = lambda _p, _c, model=None, _effort=None, **_: (
         picked.append(model) or "session_01PickedPicked"
     )
     globals()["remember"] = lambda *_: None
