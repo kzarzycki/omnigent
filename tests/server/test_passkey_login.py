@@ -25,6 +25,7 @@ from omnigent.server.android_asset_links import (
 )
 from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.passwords import hash_password
+from tests.server._reauth_test_helper import ENROL, reauth_proof
 from tests.server._webauthn_test_helper import VirtualPasskey, b64u_encode
 from tests.server.test_passkeys import _ORIGIN, _build_accounts_app
 
@@ -42,6 +43,11 @@ _HANDOFF = {
     "code_challenge": _CHALLENGE,
     "code_challenge_method": "S256",
 }
+
+
+@pytest.fixture(autouse=True)
+def _allow_test_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", _ORIGIN)
 
 
 @dataclass
@@ -91,8 +97,9 @@ class _Login:
 
 
 async def _enrol(client: httpx.AsyncClient, *, origin: str = _ORIGIN) -> VirtualPasskey:
+    proof = await reauth_proof(client, ENROL, password=_PASSWORD)
     begun = await client.post(
-        "/v1/passkeys/enrol/begin", json={"name": "Phone", "password": _PASSWORD}
+        "/v1/passkeys/enrol/begin", json={"name": "Phone", "reauth_proof": proof}
     )
     assert begun.status_code == 200, begun.text
     selection = begun.json()["options"]["authenticatorSelection"]
@@ -464,6 +471,6 @@ async def test_manifest_and_routes_follow_the_passkey_switch(login: _Login) -> N
 
     assert await advertised() is True
     # What OMNIGENT_APPROVAL_STEP_UP=oidc configures: no passkeys anywhere.
-    login.broker.configure_step_up(oidc=False, passkeys=False)
+    login.broker.step_up.configure(oidc=False, passkeys=False)
     assert await advertised() is False
     assert (await login.browser.post("/auth/passkey/begin", json={})).status_code == 404

@@ -8,7 +8,7 @@ import shlex
 from collections.abc import Callable
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,13 +32,6 @@ from omnigent.server.routes._auth_helpers import (
     require_human_caller,
     require_user,
 )
-from omnigent.server.step_up import (
-    bind_browser,
-    browser_secret_from,
-    oidc_step_up_login_url,
-    step_up_cookies_secure,
-)
-from omnigent.server.webauthn_service import WebAuthnError
 from omnigent.stores import ConversationStore
 from omnigent.stores.approval_store import (
     ApprovalAuditEvent,
@@ -111,44 +104,23 @@ class ApprovalCancelRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=512)
 
 
-class ApprovalChallengeRequest(BaseModel):
-    """Body for ``POST /v1/approvals/requests/{request_id}/challenge``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    duration: DurationKind = "once"
-    scope: ScopeType = "session"
-    target_pattern: str | None = Field(default=None, min_length=1, max_length=512)
-
-
 class ApprovalApproveRequest(BaseModel):
     """Body for ``POST /v1/approvals/requests/{request_id}/approve``.
 
-    ``challenge_id`` and ``credential`` are intentionally optional in the schema
-    so an unasserted request (for example authenticated only with a runner
+    ``reauth_proof`` is intentionally optional in the schema so an unproven
+    request (for example authenticated only with a session cookie or a runner
     token) is explicitly refused with 403 Forbidden rather than 422.
+
+    :param reauth_proof: The single-use proof ``/auth/reauth/finish`` returned for this
+        request and these grant options.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    challenge_id: str | None = Field(default=None, max_length=128)
     duration: DurationKind = "once"
     scope: ScopeType = "session"
     target_pattern: str | None = Field(default=None, min_length=1, max_length=512)
-    credential: dict[str, Any] | None = None
-    password: str | None = Field(default=None, max_length=1024)
-    step_up_id: str | None = Field(default=None, max_length=128)
-
-
-class ApprovalOidcStepUpRequest(BaseModel):
-    """Body for ``POST /v1/approvals/requests/{request_id}/step-up/oidc``."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    duration: DurationKind = "once"
-    scope: ScopeType = "session"
-    target_pattern: str | None = Field(default=None, min_length=1, max_length=512)
-    return_to: str | None = Field(default=None, max_length=2048)
+    reauth_proof: str | None = Field(default=None, max_length=128)
 
 
 class ApprovalDenyRequest(BaseModel):
@@ -586,7 +558,7 @@ def create_approvals_router(
         host_names = await _host_names_for(
             owner, {req.host_id for req in pending if req.host_id is not None}
         )
-        methods = await asyncio.to_thread(broker.step_up_methods, owner) if pending else []
+        methods = await asyncio.to_thread(broker.step_up.methods, owner) if pending else []
         cards = []
         for req in pending:
             card = {**req.to_dict(), "step_up_methods": methods}
@@ -596,101 +568,23 @@ def create_approvals_router(
             cards.append(card)
         return {"data": cards, "step_up_methods": methods}
 
-    @router.post("/approvals/requests/{request_id}/challenge")
-    async def create_approval_challenge(
-        request: Request,
-        request_id: str,
-        body: ApprovalChallengeRequest,
-    ) -> dict[str, Any]:
-        """Issue a WebAuthn challenge bound to *request_id* and the selected grant options."""
-        owner = _human_owner(request, "Approving a privileged request")
-        try:
-            broker.require_passkeys_allowed()
-            origin, rp_id = broker.webauthn.resolve_origin_and_rp_id(
-                request_origin=request.headers.get("origin"),
-                request_base_url=str(request.base_url),
-            )
-            return await asyncio.to_thread(
-                broker.begin_approve_challenge,
-                request_id=request_id,
-                user_id=owner,
-                duration=body.duration,
-                scope=body.scope,
-                target_pattern=body.target_pattern,
-                origin=origin,
-                rp_id=rp_id,
-            )
-        except ApprovalNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ApprovalConflictError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        except ApprovalForbiddenError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except (ApprovalInvalidInputError, WebAuthnError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @router.post("/approvals/requests/{request_id}/step-up/oidc")
-    async def begin_oidc_step_up(
-        request: Request,
-        response: Response,
-        request_id: str,
-        body: ApprovalOidcStepUpRequest,
-    ) -> dict[str, Any]:
-        """Start a fresh OIDC re-authentication bound to the card, its options and this browser."""
-        owner = _human_owner(request, "Approving a privileged request")
-        browser_secret = bind_browser(
-            request, response, secure=step_up_cookies_secure(auth_provider)
-        )
-        try:
-            ticket = await asyncio.to_thread(
-                broker.begin_oidc_step_up,
-                request_id=request_id,
-                user_id=owner,
-                duration=body.duration,
-                scope=body.scope,
-                target_pattern=body.target_pattern,
-                browser_secret=browser_secret,
-            )
-        except ApprovalNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ApprovalConflictError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        except ApprovalForbiddenError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ApprovalInvalidInputError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {
-            "step_up_id": ticket.id,
-            "login_url": oidc_step_up_login_url(
-                base_path=getattr(request.app.state, "base_path", ""),
-                ticket_id=ticket.id,
-                return_to=body.return_to,
-            ),
-        }
-
     @router.post("/approvals/requests/{request_id}/approve")
     async def approve_request(
         request: Request,
         request_id: str,
         body: ApprovalApproveRequest,
     ) -> dict[str, Any]:
-        """Approve a pending request with a fresh card-bound re-authentication; mint a grant."""
+        """Approve a pending request by spending its re-authentication proof; mint a grant."""
         owner = _human_owner(request, "Approving a privileged request")
         try:
             grant = await asyncio.to_thread(
                 broker.complete_approve,
                 request_id=request_id,
                 user_id=owner,
-                challenge_id=body.challenge_id,
                 duration=body.duration,
                 scope=body.scope,
                 target_pattern=body.target_pattern,
-                credential=body.credential,
-                password=body.password,
-                step_up_id=body.step_up_id,
-                browser_secret=browser_secret_from(
-                    request, secure=step_up_cookies_secure(auth_provider)
-                ),
+                reauth_proof=body.reauth_proof,
             )
         except ApprovalNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

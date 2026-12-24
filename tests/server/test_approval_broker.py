@@ -35,6 +35,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server._reauth_test_helper import ENROL, approval, reauth_proof
 from tests.server._webauthn_test_helper import VirtualPasskey
 from tests.server.helpers import create_test_session
 from tests.server.routes.test_sessions_mcp_proxy_policy_retry import _FixedPolicyEngine
@@ -177,7 +178,10 @@ def _install_ask_policy(monkeypatch, broker: ApprovalBroker | None = None) -> No
 async def _enrol_passkey(client: httpx.AsyncClient, name: str = "Phone") -> VirtualPasskey:
     begin = await client.post(
         "/v1/passkeys/enrol/begin",
-        json={"name": name, "password": _PASSWORD},
+        json={
+            "name": name,
+            "reauth_proof": await reauth_proof(client, ENROL, password=_PASSWORD),
+        },
     )
     assert begin.status_code == 200, begin.text
     passkey = VirtualPasskey(name=name)
@@ -288,21 +292,14 @@ async def test_gateway_call_waits_for_passkey_approval(tmp_path, monkeypatch) ->
         # Tool has NOT executed while parked.
         backend.call_tool.assert_not_awaited()
 
-        # Owner fetches challenge, signs with passkey, and approves.
-        ch_resp = await client.post(
-            f"/v1/approvals/requests/{req['id']}/challenge",
-            json={"duration": "once", "scope": "session"},
+        # Owner re-authenticates with the passkey, and approves.
+        choice = {"duration": "once", "scope": "session"}
+        proof = await reauth_proof(
+            client, approval(req["id"], **choice), passkey=passkey, origin=_ORIGIN
         )
-        assert ch_resp.status_code == 200, ch_resp.text
-        assertion = passkey.authenticate(ch_resp.json()["options"], origin=_ORIGIN)
         approve_resp = await client.post(
             f"/v1/approvals/requests/{req['id']}/approve",
-            json={
-                "challenge_id": ch_resp.json()["challenge_id"],
-                "duration": "once",
-                "scope": "session",
-                "credential": assertion,
-            },
+            json={**choice, "reauth_proof": proof},
         )
         assert approve_resp.status_code == 200, approve_resp.text
 
@@ -377,14 +374,15 @@ async def test_owner_token_alone_cannot_approve(tmp_path, monkeypatch) -> None:
 
             attempt_fake = await runner_client.post(
                 f"/v1/approvals/requests/{req_id}/approve",
-                json={
-                    "challenge_id": "ach_forged",
-                    "duration": "once",
-                    "scope": "session",
-                    "credential": {"id": "fake", "response": {}},
-                },
+                json={"duration": "once", "scope": "session", "reauth_proof": "proof_forged"},
             )
             assert attempt_fake.status_code == 403
+
+            # Nor can it start a re-authentication, whatever it goes on to do with it.
+            attempt_begin = await runner_client.post(
+                "/auth/reauth/begin", json=approval(req_id, duration="once", scope="session")
+            )
+            assert attempt_begin.status_code == 403
 
         # No grant was created and the request is still pending.
         assert broker.list_live_grants("alice") == []
@@ -396,8 +394,8 @@ async def test_owner_token_alone_cannot_approve(tmp_path, monkeypatch) -> None:
         await call_task
 
 
-async def test_assertion_is_bound_to_the_card(tmp_path, monkeypatch) -> None:
-    """An assertion signed for one request fails on another request or wider scope/duration."""
+async def test_proof_is_bound_to_the_card(tmp_path, monkeypatch) -> None:
+    """A proof for one request fails on another request or a wider scope or duration."""
     app, broker, backend, owner_headers, runner_headers = _build_gateway_app(tmp_path)
     _install_ask_policy(monkeypatch)
     transport = httpx.ASGITransport(app=app)
@@ -416,60 +414,26 @@ async def test_assertion_is_bound_to_the_card(tmp_path, monkeypatch) -> None:
         pending = await _wait_for_pending(client, expected=2)
         req_a = next(r for r in pending if r["target"] == "tracker__read_ticket")
         req_b = next(r for r in pending if r["target"] == "tracker__delete_ticket")
+        once = {"duration": "once", "scope": "session"}
 
-        # 1. Challenge issued for req_a (once, session); replayed against req_b -> 403.
-        ch1 = await client.post(
-            f"/v1/approvals/requests/{req_a['id']}/challenge",
-            json={"duration": "once", "scope": "session"},
-        )
-        assert ch1.status_code == 200
-        assertion1 = passkey.authenticate(ch1.json()["options"], origin=_ORIGIN)
-        replay_other_req = await client.post(
-            f"/v1/approvals/requests/{req_b['id']}/approve",
-            json={
-                "challenge_id": ch1.json()["challenge_id"],
-                "duration": "once",
-                "scope": "session",
-                "credential": assertion1,
-            },
-        )
-        assert replay_other_req.status_code == 403
-
-        # 2. Challenge issued for req_a (once, session); submitted with wider duration -> 403.
-        ch2 = await client.post(
-            f"/v1/approvals/requests/{req_a['id']}/challenge",
-            json={"duration": "once", "scope": "session"},
-        )
-        assert ch2.status_code == 200
-        assertion2 = passkey.authenticate(ch2.json()["options"], origin=_ORIGIN)
-        wider_duration = await client.post(
-            f"/v1/approvals/requests/{req_a['id']}/approve",
-            json={
-                "challenge_id": ch2.json()["challenge_id"],
-                "duration": "until_revoked",
-                "scope": "session",
-                "credential": assertion2,
-            },
-        )
-        assert wider_duration.status_code == 403
-
-        # 3. Challenge issued for req_a (once, session); submitted with wider scope -> 403.
-        ch3 = await client.post(
-            f"/v1/approvals/requests/{req_a['id']}/challenge",
-            json={"duration": "once", "scope": "session"},
-        )
-        assert ch3.status_code == 200
-        assertion3 = passkey.authenticate(ch3.json()["options"], origin=_ORIGIN)
-        wider_scope = await client.post(
-            f"/v1/approvals/requests/{req_a['id']}/approve",
-            json={
-                "challenge_id": ch3.json()["challenge_id"],
-                "duration": "once",
-                "scope": "everywhere",
-                "credential": assertion3,
-            },
-        )
-        assert wider_scope.status_code == 403
+        for request, choice in (
+            (req_b, once),
+            (req_a, {**once, "duration": "until_revoked"}),
+            (req_a, {**once, "scope": "everywhere"}),
+            (req_a, {**once, "target_pattern": "tracker__*"}),
+        ):
+            url = f"/v1/approvals/requests/{request['id']}/approve"
+            proof = await reauth_proof(
+                client, approval(req_a["id"], **once), passkey=passkey, origin=_ORIGIN
+            )
+            misused = await client.post(url, json={**choice, "reauth_proof": proof})
+            assert misused.status_code == 403, choice
+            # Trying it on something else used it up.
+            retried = await client.post(
+                f"/v1/approvals/requests/{req_a['id']}/approve",
+                json={**once, "reauth_proof": proof},
+            )
+            assert retried.status_code == 403, choice
 
         assert broker.list_live_grants("alice") == []
         backend.call_tool.assert_not_awaited()
@@ -483,7 +447,7 @@ async def test_no_passkey_fails_closed(tmp_path, monkeypatch) -> None:
     """With no step-up method at all (no passkey, password or OIDC), a gated call fails closed."""
     app, broker, backend, owner_headers, runner_headers = _build_gateway_app(tmp_path)
     # Take away the account-password step-up the accounts app offers by default.
-    broker.configure_step_up()
+    broker.step_up.configure()
     _install_ask_policy(monkeypatch)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
@@ -512,6 +476,7 @@ async def test_flag_off_keeps_today(tmp_path, monkeypatch) -> None:
         assert (await client.get("/v1/passkeys")).status_code == 404
         assert (await client.get("/v1/approvals/requests")).status_code == 404
         assert (await client.get("/v1/approvals/grants")).status_code == 404
+        assert (await client.post("/auth/reauth/begin", json=ENROL)).status_code == 404
 
         session_id = await _setup_gateway_session(client)
         resp = await _gateway_call(client, session_id)
@@ -542,43 +507,36 @@ async def test_timeout_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch
         pending = await _wait_for_pending(client)
         req_id = pending[0]["id"]
 
-        ch_resp = await client.post(
-            f"/v1/approvals/requests/{req_id}/challenge",
-            json={"duration": "until_revoked", "scope": "everywhere"},
+        choice = {"duration": "until_revoked", "scope": "everywhere"}
+        proof = await reauth_proof(
+            client, approval(req_id, **choice), passkey=passkey, origin=_ORIGIN
         )
-        assert ch_resp.status_code == 200, ch_resp.text
-        assertion = passkey.authenticate(ch_resp.json()["options"], origin=_ORIGIN)
 
-        # Pause complete_approve mid-flight inside WebAuthn verification until timeout wins.
-        entered_verify = threading.Event()
-        release_verify = threading.Event()
-        real_verify = broker.webauthn.verify_authentication
+        # Pause complete_approve mid-flight as it spends the proof until timeout wins.
+        entered_consume = threading.Event()
+        release_consume = threading.Event()
+        real_consume = broker.step_up.consume
 
-        def paused_verify(*args, **kwargs):
-            entered_verify.set()
-            assert release_verify.wait(timeout=5.0)
-            return real_verify(*args, **kwargs)
+        def paused_consume(*args, **kwargs):
+            entered_consume.set()
+            assert release_consume.wait(timeout=5.0)
+            return real_consume(*args, **kwargs)
 
-        monkeypatch.setattr(broker.webauthn, "verify_authentication", paused_verify)
+        monkeypatch.setattr(broker.step_up, "consume", paused_consume)
 
         approve_task = asyncio.create_task(
             client.post(
                 f"/v1/approvals/requests/{req_id}/approve",
-                json={
-                    "challenge_id": ch_resp.json()["challenge_id"],
-                    "duration": "until_revoked",
-                    "scope": "everywhere",
-                    "credential": assertion,
-                },
+                json={**choice, "reauth_proof": proof},
             )
         )
-        await asyncio.to_thread(entered_verify.wait, 5.0)
-        assert entered_verify.is_set()
+        await asyncio.to_thread(entered_consume.wait, 5.0)
+        assert entered_consume.is_set()
 
-        # Wait for the parked MCP call to time out first, then let approve finish verifying.
+        # Wait for the parked MCP call to time out first, then let approve go on.
         rpc_timed_out = await call_task
         assert "timed out" in rpc_timed_out.json()["error"]["message"].lower()
-        release_verify.set()
+        release_consume.set()
 
         approve_resp = await approve_task
         assert approve_resp.status_code == 410, approve_resp.text
@@ -609,12 +567,10 @@ async def test_deny_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch) -
         pending = await _wait_for_pending(client)
         req_id = pending[0]["id"]
 
-        ch_resp = await client.post(
-            f"/v1/approvals/requests/{req_id}/challenge",
-            json={"duration": "1h", "scope": "everywhere"},
+        choice = {"duration": "1h", "scope": "everywhere"}
+        proof = await reauth_proof(
+            client, approval(req_id, **choice), passkey=passkey, origin=_ORIGIN
         )
-        assert ch_resp.status_code == 200, ch_resp.text
-        assertion = passkey.authenticate(ch_resp.json()["options"], origin=_ORIGIN)
 
         deny_resp = await client.post(
             f"/v1/approvals/requests/{req_id}/deny",
@@ -626,12 +582,7 @@ async def test_deny_vs_approve_race_does_not_mint_grant(tmp_path, monkeypatch) -
 
         approve_resp = await client.post(
             f"/v1/approvals/requests/{req_id}/approve",
-            json={
-                "challenge_id": ch_resp.json()["challenge_id"],
-                "duration": "1h",
-                "scope": "everywhere",
-                "credential": assertion,
-            },
+            json={**choice, "reauth_proof": proof},
         )
         assert approve_resp.status_code == 409, approve_resp.text
         assert broker.list_live_grants("alice") == []
