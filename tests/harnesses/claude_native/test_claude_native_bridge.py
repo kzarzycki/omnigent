@@ -9143,7 +9143,7 @@ def test_call_relay_tool_returns_mcp_error_on_read_timeout(
     # Force a sub-second read timeout so the test is fast; the production
     # value is minutes. The point under test is the exception TYPE handling,
     # not the duration.
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(native_mcp_server, "_TOOL_RELAY_POST_TIMEOUT_S", 0.3)
 
     try:
         result = native_mcp_server._call_relay_tool(

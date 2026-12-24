@@ -165,14 +165,18 @@ def _check_bridge_dir(bridge_dir: Path) -> None:
         if path
     }
     for depth, path in enumerate((target, *target.parents)):
-        if str(path) in trusted or path == path.parent:
+        # A trusted root passed as the bridge directory itself is still checked.
+        if depth and (str(path) in trusted or path == path.parent):
             return
         if depth < 2:
             _ensure_private_dir(path, uid)
             continue
-        owner = os.lstat(path).st_uid
-        if owner not in (uid, 0):
-            raise RuntimeError(f"refusing to use {path!s}: owned by uid {owner}")
+        info = os.lstat(path)
+        if info.st_uid not in (uid, 0):
+            raise RuntimeError(f"refusing to use {path!s}: owned by uid {info.st_uid}")
+        # Only the system's own links (macOS ``/var``) may redirect the path.
+        if stat.S_ISLNK(info.st_mode) and info.st_uid != 0:
+            raise RuntimeError(f"refusing to use {path!s}: is a symlink")
 
 
 def _write_server_info(bridge_dir: Path, payload: _JsonObject) -> None:

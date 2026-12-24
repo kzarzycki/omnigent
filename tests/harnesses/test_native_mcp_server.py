@@ -116,3 +116,37 @@ def test_server_info_is_not_written_through_a_symlink(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="symlink"):
         native_mcp_server._write_server_info(link, {"token": "t"})
     assert not list(real.iterdir())
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX ownership checks")
+def test_a_shared_temp_root_is_not_a_bridge_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    monkeypatch.setenv("TMPDIR", str(shared))
+
+    native_mcp_server._check_bridge_dir(shared)
+
+    assert shared.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX ownership checks")
+def test_a_symlinked_ancestor_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "real" / "root" / "bridge").mkdir(parents=True, mode=0o700)
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    # An unprivileged user owning all of it: root's own links are the system's.
+    real_lstat = os.lstat
+
+    def lstat(path: str | Path) -> os.stat_result:
+        info = real_lstat(path)
+        if str(path).startswith(str(tmp_path)):
+            return os.stat_result((*info[:4], 1000, *info[5:10]))
+        return info
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+
+    with pytest.raises(RuntimeError, match="symlink"):
+        native_mcp_server._check_bridge_dir(tmp_path / "link" / "root" / "bridge")
