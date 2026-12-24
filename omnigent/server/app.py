@@ -5925,6 +5925,7 @@ def create_app(
             ),
         )
         if idle_shutdown:
+            await session_revival.record_idle_exit(runner_id)
             # Relays decide at the same deadline as the grace timer below and
             # would fail a stale mid-turn status first; mark them now.
             _note_runner_idle_shutdown(runner_id)

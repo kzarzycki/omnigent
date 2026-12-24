@@ -53,6 +53,8 @@ from omnigent.util.session_lifecycle import is_session_closed
 _logger = logging.getLogger(__name__)
 
 MAX_REVIVES_PER_HOUR = 3
+# Names the session's runner that exited because it was idle: nothing crashed.
+IDLE_EXIT_LABEL_KEY = "omnigent.runner_idle_exit"
 DEFAULT_COORDINATOR_REVIVE_DELAY_S = 2.0
 _HOST_COORDINATOR_PAGE_SIZE = 100
 _TRUTHY_LABEL_VALUES = frozenset({"true", "1", "yes"})
@@ -184,6 +186,32 @@ def _is_truthy_label(value: str | None) -> bool:
     return isinstance(value, str) and value.strip().lower() in _TRUTHY_LABEL_VALUES
 
 
+async def record_idle_exit(runner_id: str) -> None:
+    """Save on each session of *runner_id* that the runner exited idle, across restarts."""
+    store = _store
+    if store is None:
+        return
+
+    def mark() -> None:
+        for conv in store.list_conversations_by_runner_id(runner_id):
+            store.set_labels(conv.id, {IDLE_EXIT_LABEL_KEY: runner_id})
+
+    try:
+        await asyncio.to_thread(mark)
+    except Exception:
+        _logger.warning("Could not record the idle exit of runner %s", runner_id, exc_info=True)
+
+
+def _exited_idle(runner_id: str | None, labels: Mapping[str, str] | None) -> bool:
+    """Whether *runner_id* exited idle and nobody has stopped the session since."""
+    labels = labels or {}
+    return (
+        runner_id is not None
+        and labels.get(IDLE_EXIT_LABEL_KEY) == runner_id
+        and not _is_truthy_label(labels.get(INTENTIONALLY_STOPPED_LABEL_KEY))
+    )
+
+
 def is_auto_revive_coordinator(conv: Conversation, store: ConversationStore) -> str | None:
     """
     Return the coordinator auto-revival reason for *conv*, or ``None`` if ineligible.
@@ -198,6 +226,8 @@ def is_auto_revive_coordinator(conv: Conversation, store: ConversationStore) -> 
         or not conv.host_id
         or not conv.runner_id
         or _stopped(conv.id, conv.runner_id, labels=conv.labels)
+        # It held nothing when it left, so nothing is waiting for it to come back.
+        or _exited_idle(conv.runner_id, conv.labels)
     ):
         return None
     labels = conv.labels or {}
@@ -373,7 +403,10 @@ async def check_launch(
     if (
         row is None
         or row.archived
-        or any(_stopped(session_id, r, labels=row.labels) for r in runner_ids)
+        or any(
+            _stopped(session_id, r, labels=row.labels) and not _exited_idle(r, row.labels)
+            for r in runner_ids
+        )
     ):
         raise RevivalWithdrawn(session_id)
 
@@ -389,7 +422,10 @@ def revive(conv: Conversation, *, why: str) -> bool:
     if _app is None or _store is None or conv.archived or not conv.host_id or not conv.runner_id:
         return False
     cause = (conv.id, conv.runner_id)
-    if _stopped(*cause, labels=conv.labels):
+    # An idle exit is marked stopped so it settles quietly, but it may be woken, and
+    # waking it is not a crash relaunch.
+    idle_exit = _exited_idle(conv.runner_id, conv.labels)
+    if not idle_exit and _stopped(*cause, labels=conv.labels):
         return False
     if conv.id in _tasks:
         return True
@@ -397,10 +433,11 @@ def revive(conv: Conversation, *, why: str) -> bool:
         return False
     now = time.monotonic()
     recent = [t for t in _attempts.get(conv.id, []) if now - t < 3600]
-    if len(recent) >= MAX_REVIVES_PER_HOUR:
-        _attempts[conv.id] = recent
-        return False
-    _attempts[conv.id] = [*recent, now]
+    if not idle_exit:
+        if len(recent) >= MAX_REVIVES_PER_HOUR:
+            _attempts[conv.id] = recent
+            return False
+        _attempts[conv.id] = [*recent, now]
     _tried_runners.add(cause)
     _logger.info(
         "Relaunching session %s's runner: %s", conv.id, why, extra={"session_id": conv.id}

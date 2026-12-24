@@ -12,6 +12,10 @@ import pytest
 from omnigent.runtime import set_runner_router
 from omnigent.server import session_revival
 from omnigent.server.routes._sessions import common as _sessions_common
+from omnigent.server.routes._sessions.orchestration import (
+    _note_runner_idle_shutdown,
+    _revive_subagent_parent,
+)
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     INTENTIONALLY_STOPPED_LABEL_KEY,
@@ -515,3 +519,59 @@ async def test_settle_delay_waits_before_scanning_host_coordinators(
     assert list_calls >= 1
     assert relaunched == []
     assert reconnecting not in relaunched
+
+
+@pytest.mark.asyncio
+async def test_an_idle_exit_is_not_revived_by_the_host_sweep_after_a_restart(
+    store: SqlAlchemyConversationStore,
+    online_runners: set[str],
+    relaunched: list[str],
+) -> None:
+    del online_runners
+    pinned = _create_hosted_session(
+        store, runner_id="runner-idle-exit", labels={PINNED_LABEL_KEY: "1700000000"}
+    )
+    await session_revival.record_idle_exit("runner-idle-exit")
+    # A restart forgets everything the server held in memory.
+    session_revival.configure(object(), store)
+
+    assert await session_revival.revive_host_coordinators(_HOST_ID, delay_s=0.0) == []
+
+    # The mark is the exited runner's only: its successor dying is a crash again.
+    store.replace_runner_id(pinned, "runner-next")
+    assert await session_revival.revive_host_coordinators(_HOST_ID, delay_s=0.0) == [pinned]
+    await _drain_revivals()
+    assert relaunched == [pinned]
+
+
+@pytest.mark.asyncio
+async def test_a_sub_agent_result_wakes_an_idle_exited_parent_without_counting(
+    store: SqlAlchemyConversationStore,
+    online_runners: set[str],
+    relaunched: list[str],
+) -> None:
+    del online_runners
+    parent = _create_hosted_session(store, runner_id="runner-exit-0")
+    child_id = _create_hosted_session(
+        store, kind="sub_agent", parent_conversation_id=parent, runner_id="runner-child"
+    )
+    child = store.get_conversation(child_id)
+    assert child is not None
+
+    # Twice the hourly budget of crash relaunches.
+    exits = session_revival.MAX_REVIVES_PER_HOUR * 2
+    for number in range(exits):
+        runner_id = f"runner-exit-{number}"
+        store.replace_runner_id(parent, runner_id)
+        await session_revival.record_idle_exit(runner_id)
+        _note_runner_idle_shutdown(runner_id, [store.get_conversation(parent)])
+        assert await _revive_subagent_parent(child, None, store)
+        await _drain_revivals()
+
+    assert relaunched == [parent] * exits
+
+    # A Stop after the exit still keeps the parent down.
+    store.set_labels(parent, {INTENTIONALLY_STOPPED_LABEL_KEY: "true"})
+    stopped = store.get_conversation(parent)
+    assert stopped is not None
+    assert not session_revival.revive(stopped, why="test")

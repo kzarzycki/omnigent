@@ -26,7 +26,7 @@ import pytest
 import yaml
 from starlette.datastructures import Headers
 
-from omnigent.server import idle_queue
+from omnigent.server import idle_queue, session_revival
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_pull_request_store import PullRequestReport, SessionPullRequestStore
@@ -297,6 +297,13 @@ def test_an_idle_cloud_session_holds_no_runner_and_wakes_into_the_same_one(
     [cloud_id] = stack.cloud.events
     assert stack.runners(session)
     stack.wait_idle_exit(session)
+
+    # The server records why it left, so it is never counted as a crash.
+    def recorded() -> bool:
+        snapshot = stack.client.get(f"/v1/sessions/{session}").json()
+        return snapshot["labels"].get(session_revival.IDLE_EXIT_LABEL_KEY) == snapshot["runner_id"]
+
+    stack.wait("the idle exit was not recorded", recorded)
 
     # A typed message.
     stack.send(session, "second message")
