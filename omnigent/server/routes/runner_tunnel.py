@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from ipaddress import ip_address
 from typing import cast
 
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
 from omnigent.debug_logging import add_audit_attrs, debug_event, set_current_user_id
@@ -59,6 +59,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
+from omnigent.util.readiness import MAX_STATUS_HOLD_S, hold_until
 
 _logger = logging.getLogger(__name__)
 
@@ -332,7 +333,11 @@ def create_runner_tunnel_router(
         return {"data": data}
 
     @router.get("/runners/{runner_id}/status")
-    async def runner_status(request: Request, runner_id: str) -> dict[str, str | bool]:
+    async def runner_status(
+        request: Request,
+        runner_id: str,
+        wait_s: float = Query(default=0.0, ge=0.0, le=MAX_STATUS_HOLD_S),
+    ) -> dict[str, str | bool]:
         """Return whether a runner currently has an open tunnel.
 
         When auth is active, a runner owned by a different user
@@ -341,28 +346,45 @@ def create_runner_tunnel_router(
         :param request: The incoming FastAPI request (for auth).
         :param runner_id: Stable runner id, e.g.
             ``"runner_0123456789abcdef"``.
+        :param wait_s: Hold the answer up to this long while the runner is
+            offline, returning the moment its tunnel registers or its host
+            reports that it died. ``0`` answers at once.
         :returns: A JSON object with ``runner_id`` and ``online``.
         """
         user_id = _get_user_id_from_request(request)
-        session = registry.get(runner_id)
-        online = session is not None
-        # Hide runners owned by other users.
-        if (
-            session is not None
-            and user_id is not None
-            and session.owner is not None
-            and session.owner != user_id
-        ):
-            online = False
-        add_audit_attrs(runner_id=runner_id, runner_online=online)
-        result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
-        if not online and runner_exit_reports is not None:
-            # Host-daemon report that the runner process died (exit code
-            # + log tail). Owner-scoped inside get_visible, so other
-            # users' runners reveal nothing (same W6-2 posture as above).
-            error = runner_exit_reports.get_visible(runner_id, user_id)
-            if error is not None:
-                result["error"] = error
+
+        async def read_status() -> dict[str, str | bool]:
+            session = registry.get(runner_id)
+            online = session is not None
+            # Hide runners owned by other users. A held request waits those out
+            # too, so its timing does not tell one from a missing runner.
+            if (
+                session is not None
+                and user_id is not None
+                and session.owner is not None
+                and session.owner != user_id
+            ):
+                online = False
+            result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
+            if not online and runner_exit_reports is not None:
+                # Host-daemon report that the runner process died (exit code
+                # + log tail). Owner-scoped inside get_visible, so other
+                # users' runners reveal nothing (same W6-2 posture as above).
+                error = runner_exit_reports.get_visible(runner_id, user_id)
+                if error is not None:
+                    result["error"] = error
+            return result
+
+        signals = [(registry.connected, runner_id)]
+        if runner_exit_reports is not None:
+            signals.append((runner_exit_reports.reported, runner_id))
+        result = await hold_until(
+            read_status,
+            lambda status: bool(status["online"]) or "error" in status,
+            *signals,
+            timeout_s=wait_s,
+        )
+        add_audit_attrs(runner_id=runner_id, runner_online=result["online"])
         return result
 
     @router.post("/runners/{runner_id}/token")

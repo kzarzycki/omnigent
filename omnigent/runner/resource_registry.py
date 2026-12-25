@@ -48,6 +48,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
+from omnigent.util.readiness import ReadinessSignal
 
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
@@ -642,6 +643,8 @@ class SessionResourceRegistry:
             ttl=_IS_ALIVE_CACHE_TTL_S,
         )
         self._lock = threading.Lock()
+        # Fires with the session id each time one of its terminals starts.
+        self.terminal_started = ReadinessSignal()
         # Optional callback ``(session_id, terminal_id) -> None`` invoked
         # (on the event loop) when a terminal's pane produces output, so
         # the runner can emit a ``session.terminal.activity`` SSE event.
@@ -1726,7 +1729,7 @@ class SessionResourceRegistry:
                 before_observation=True,
             )
             raise
-        return await self._observe_terminal_with_lifecycle(
+        view = await self._observe_terminal_with_lifecycle(
             lifecycle,
             session_id=session_id,
             terminal_name=terminal_name,
@@ -1734,6 +1737,8 @@ class SessionResourceRegistry:
             instance=instance,
             resource_role=resource_role,
         )
+        self.terminal_started.notify(session_id)
+        return view
 
     async def observe_required_terminal(
         self,

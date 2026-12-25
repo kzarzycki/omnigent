@@ -7468,10 +7468,11 @@ async def _auto_create_antigravity_terminal(
     which would silently disable the per-tool prompt for a watching web
     user.
 
-    Fresh sessions launch with no ``--conversation``: the runner cold-starts
-    the conversation over connect-RPC (11a) so the reader binds agy's real id
-    directly. Resume sessions launch ``--conversation <external_session_id>``
-    (agy's real id, persisted by a prior run).
+    Fresh sessions launch with no ``--conversation``: the reader adopts the
+    conversation the TUI mints on the first turn, while a background task
+    cold-starts one over connect-RPC so an idle session has a real id too.
+    Resume sessions launch ``--conversation <external_session_id>`` (agy's real
+    id, persisted by a prior run).
 
     :param session_id: Session/conversation identifier, e.g.
         ``"conv_abc123"``.
@@ -7829,22 +7830,10 @@ async def _auto_create_antigravity_terminal(
         resource_registry, session_id, "antigravity", "main"
     )
 
-    # Cold-start the conversation over connect-RPC on a FRESH launch so the
-    # executor's turn-1 has a real cascade id (no send-keys, no waiting for the
-    # TUI to lazily mint one): the runner mints the cascade via ``StartCascade``,
-    # writes that real id into bridge state (replacing the ``agy_conv_*``
-    # placeholder seeded above), and PATCHes it onto the session as
-    # ``external_session_id`` so a later ``--resume`` continues it. The pane
-    # (resolved above) scopes the ``StartCascade`` port to THIS session's agy.
-    # Resume launches already hold agy's real id (``external_session_id``), so
-    # cold-starting would create a second empty conversation — skip it.
-    # Best-effort and NON-RAISING (see ``_cold_start_agy_conversation``): a failure
-    # leaves the placeholder and the reader simply keeps polling discovery until a
-    # real id appears, so this stays inside the "nothing fallible between terminal
-    # registration and reader start" window. Done BEFORE the reader spawns so the
-    # reader binds the real id.
     attribution_spans.end_phase()
-    if not resume:
+
+    async def _cold_start() -> None:
+        """Bind a real cascade id while the reader already watches for the TUI's own."""
         with attribution_spans.span(
             "harness.cascade_adopt",
             harness="antigravity-native",
@@ -7862,6 +7851,28 @@ async def _auto_create_antigravity_terminal(
             if cascade_id is None:
                 adopt.set(outcome="placeholder")
 
+    async def _cold_start_and_read() -> None:
+        # Session init does not wait for the cold start: agy needs seconds to
+        # settle before StartCascade, and nothing in a turn needs its cascade.
+        # Turns are typed into the TUI, which mints its own; whichever id is
+        # bound first stands (``expect_placeholder``). Resume launches already
+        # hold agy's real id, so cold-starting would create a second empty one.
+        cold_start = None if resume else asyncio.create_task(_cold_start())
+        try:
+            await _run_antigravity_reader(
+                base_url=server_url,
+                headers=runner_headers,
+                auth=_RunnerDatabricksAuth(auth_factory),
+                session_id=session_id,
+                bridge_dir=bridge_dir,
+                resume=resume,
+            )
+        finally:
+            if cold_start is not None:
+                # A terminal re-create reseeds the state this one would write to.
+                cold_start.cancel()
+                await asyncio.gather(cold_start, return_exceptions=True)
+
     # Start the RPC streaming reader + interaction bridge server-side (the read
     # path that replaced the retired transcript forwarder). It mirrors agy's
     # conversation over connect-RPC and surfaces WAITING interactions as web
@@ -7871,14 +7882,7 @@ async def _auto_create_antigravity_terminal(
     # background-task registry, so a session never runs two readers at once and a
     # terminal re-create cancels the prior reader.
     _reader_task = asyncio.create_task(
-        _run_antigravity_reader(
-            base_url=server_url,
-            headers=runner_headers,
-            auth=_RunnerDatabricksAuth(auth_factory),
-            session_id=session_id,
-            bridge_dir=bridge_dir,
-            resume=resume,
-        ),
+        _cold_start_and_read(),
         name=f"antigravity-reader-{session_id}",
     )
     _register_auto_forwarder_task(session_id, _reader_task)
@@ -8133,6 +8137,10 @@ async def _cold_start_agy_conversation(
                 return None
             await _agy_cold_start_poll_sleep(_AGY_COLD_START_PORT_POLL_INTERVAL_S)
     await _agy_cold_start_poll_sleep(_AGY_COLD_START_MODEL_STABILIZATION_S)
+    # The reader may have adopted the TUI's cascade while agy settled.
+    state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+    if state is not None and not is_placeholder_conversation_id(state.conversation_id):
+        return state.conversation_id
     cascade_id = str(uuid.uuid4())
     try:
         await asyncio.to_thread(start_cascade, port, cascade_id)

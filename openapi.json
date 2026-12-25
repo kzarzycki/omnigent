@@ -25379,6 +25379,19 @@
               ],
               "title": "Include"
             }
+          },
+          {
+            "description": "Hold the answer up to this long while the host is missing or offline, returning the moment its tunnel registers.",
+            "in": "query",
+            "name": "wait_s",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "title": "Wait S",
+              "type": "number"
+            }
           }
         ],
         "responses": {
@@ -28776,6 +28789,19 @@
             "schema": {
               "title": "Runner Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Hold the answer up to this long while the runner is offline, returning the moment its tunnel registers or its host reports that it died. `0` answers at once.",
+            "in": "query",
+            "name": "wait_s",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "title": "Wait S",
+              "type": "number"
             }
           }
         ],
@@ -36267,6 +36293,19 @@
             "schema": {
               "title": "Terminal Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Have the runner hold a miss up to this long, answering the moment the terminal starts.",
+            "in": "query",
+            "name": "wait_s",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "title": "Wait S",
+              "type": "number"
             }
           }
         ],

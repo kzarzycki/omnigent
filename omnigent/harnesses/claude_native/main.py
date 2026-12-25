@@ -125,10 +125,12 @@ from omnigent.harnesses.launch_args import (
     without_flags_before_separator,
 )
 from omnigent.host.daemon_launch import (
+    TERMINAL_HOLD_S,
     daemon_poll_intervals,
     error_text,
     launch_or_reuse_daemon_runner,
     open_daemon_client,
+    pace_probe,
     wait_for_host_online,
     wait_for_runner_online,
 )
@@ -221,7 +223,7 @@ _TERMINAL_SESSION_KEY = "main"
 _UCODE_CLAUDE_AGENT_NAME = "claude"
 _UCODE_CLAUDE_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 _ANTHROPIC_MODEL_ENV = "ANTHROPIC_MODEL"
-_ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
+_ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"  # pragma: allowlist secret
 _ANTHROPIC_BEDROCK_BASE_URL_ENV = "ANTHROPIC_BEDROCK_BASE_URL"
 _AWS_BEARER_TOKEN_BEDROCK_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 _CLAUDE_CODE_USE_BEDROCK_ENV = "CLAUDE_CODE_USE_BEDROCK"
@@ -229,7 +231,9 @@ _CLAUDE_CODE_USE_BEDROCK_ENV = "CLAUDE_CODE_USE_BEDROCK"
 # provider ``auth_command`` is resolved to a concrete token at launch.
 _BEDROCK_AUTH_COMMAND_TIMEOUT_S = 15.0
 _CLAUDE_CODE_NESTED_SESSION_ENV = "CLAUDECODE"
-_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
+_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV = (
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"  # pragma: allowlist secret
+)
 _CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS_ENV = "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"
 _CLAUDE_CODE_USE_GATEWAY_ENV = "CLAUDE_CODE_USE_GATEWAY"
 #: Kill-switch for Claude Code's server-side advisor tool, which runs only when the
@@ -620,7 +624,8 @@ def _endpoint_origin(url: str) -> str:
     """
     Reduce an endpoint URL to its scheme and host, for log lines.
 
-    :param url: An endpoint URL, e.g. ``"https://user:pw@gw.example/anthropic?sig=1"``.
+    :param url: An endpoint URL, e.g.
+        ``"https://user:pw@gw.example/anthropic?sig=1"``.  # pragma: allowlist secret
     :returns: The origin only, e.g. ``"https://gw.example"``; the URL itself
         when it has no scheme.
     """
@@ -4892,8 +4897,10 @@ async def _wait_for_claude_terminal_ready(
             return None
         return error[1]
 
-    while asyncio.get_event_loop().time() < deadline:
-        terminal_id = await _find_running_claude_terminal(client, session_id)
+    while (started_at := asyncio.get_event_loop().time()) < deadline:
+        terminal_id = await _find_running_claude_terminal(
+            client, session_id, wait_s=min(TERMINAL_HOLD_S, deadline - started_at)
+        )
         if terminal_id is not None:
             return terminal_id
         failure = _launch_failure(await _newest_session_error_item(client, session_id))
@@ -4901,7 +4908,7 @@ async def _wait_for_claude_terminal_ready(
             raise click.ClickException(
                 f"The runner could not start the Claude terminal for {session_id!r}:\n\n{failure}"
             )
-        await asyncio.sleep(next(intervals))
+        await pace_probe(started_at, intervals)
     failure = _launch_failure(await _newest_session_error_item(client, session_id))
     if failure is not None:
         raise click.ClickException(
@@ -7182,6 +7189,8 @@ async def _launch_claude_terminal(
 async def _find_running_claude_terminal(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    wait_s: float = 0.0,
 ) -> str | None:
     """
     Return the existing running ``claude/main`` terminal id if present.
@@ -7196,6 +7205,8 @@ async def _find_running_claude_terminal(
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Session/conversation id, e.g.
         ``"conv_abc123"``.
+    :param wait_s: Have the runner hold a miss up to this long, answering the
+        moment the terminal starts. ``0`` looks once.
     :returns: The deterministic Claude terminal id, or ``None`` when
         the wrapper should launch a new terminal.
     :raises click.ClickException: If the server rejects the lookup for
@@ -7207,6 +7218,7 @@ async def _find_running_claude_terminal(
             f"/v1/sessions/{url_component(session_id)}"
             f"/resources/terminals/{url_component(terminal_id)}"
         ),
+        params={"wait_s": round(wait_s, 3)} if wait_s else None,
         timeout=30.0,
     )
     if resp.status_code == 200:

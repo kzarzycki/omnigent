@@ -3777,36 +3777,34 @@ def create_runner_app(
             harness_name = "runner-test-default"
             spawn_env = None
 
-        try:
-            await process_manager.get_client(
-                session_id,
-                harness_name,
-                env=spawn_env,
-            )
-        except RuntimeError as exc:
-            _logger.error(
-                "Runner session initialization failed",
-                extra=debug_event(
-                    "runner_session_init_failed",
-                    stage="session_init",
+        async def _spawn_harness() -> JSONResponse | None:
+            """Start the session's harness process; the error response if it can't."""
+            try:
+                await process_manager.get_client(
+                    session_id,
+                    harness_name,
+                    env=spawn_env,
+                )
+            except RuntimeError as exc:
+                _logger.error(
+                    "Runner session initialization failed",
+                    extra=debug_event(
+                        "runner_session_init_failed",
+                        stage="session_init",
+                        status_code=503,
+                        error_code="harness_spawn_failed",
+                    ),
+                )
+                return JSONResponse(
                     status_code=503,
-                    error_code="harness_spawn_failed",
-                ),
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "harness_spawn_failed",
-                    "detail": _client_safe_error_detail(exc, context="harness spawn"),
-                },
-            )
+                    content={
+                        "error": "harness_spawn_failed",
+                        "detail": _client_safe_error_detail(exc, context="harness spawn"),
+                    },
+                )
+            return None
 
-        _session_start_cache.setdefault(session_id, time.time())
-        # Keep the binding and cached spec in the same generation; an older
-        # initialization must not restore the superseded agent after a reset.
-        if _session_cache_generation_is_current(session_id, spec_cache_generation):
-            _session_agent_ids[session_id] = agent_id
-        else:
+        async def _release_superseded_harness() -> None:
             # The reset that fenced this binding ran before init registered
             # the harness, so it could not release the subprocess spawned
             # above with the superseded spec's environment baked in. With
@@ -3824,6 +3822,22 @@ def create_runner_app(
             # never torn down out from under it; the entry init itself just
             # registered predates the cutoff and is released.
             await process_manager.release(session_id, only_if_idle_cutoff=time.monotonic())
+
+        _native_agent = native_coding_agent_for_harness(harness_name)
+        if _native_agent is None:
+            spawn_failure = await _spawn_harness()
+            if spawn_failure is not None:
+                return spawn_failure
+        # A native harness process only relays to the terminal, so the two start
+        # together below; everything up to there is in-memory bookkeeping.
+
+        _session_start_cache.setdefault(session_id, time.time())
+        # Keep the binding and cached spec in the same generation; an older
+        # initialization must not restore the superseded agent after a reset.
+        if _session_cache_generation_is_current(session_id, spec_cache_generation):
+            _session_agent_ids[session_id] = agent_id
+        elif _native_agent is None:
+            await _release_superseded_harness()
         if session_id not in _session_event_queues:
             _session_event_queues[session_id] = asyncio.Queue()
         if session_id not in _session_inboxes:
@@ -3843,7 +3857,6 @@ def create_runner_app(
 
         terminal_ready: bool | None = None
 
-        _native_agent = native_coding_agent_for_harness(harness_name)
         if _native_agent is not None:
             # Each native harness contributes only its launch parameters here;
             # a single _launch_native_terminal call at the end runs them. The
@@ -4079,14 +4092,41 @@ def create_runner_app(
                     session_id
                 )
 
-            _launch_result = await _launch_native_terminal(
-                harness_name,
-                _launch_ctx,
-                ensure_locks=_launch_locks,
-                pre_launch=_launch_pre,
-                build_context=_launch_build,
-                resolve_agent_spec=_launch_resolve_spec,
+            _had_terminal = (
+                resource_registry.terminal_registry is not None
+                and resource_registry.terminal_registry.get(
+                    session_id, _native_agent.terminal_name, "main"
+                )
+                is not None
             )
+            _harness_spawn = asyncio.create_task(
+                _spawn_harness(), name=f"harness-spawn-{session_id}"
+            )
+            try:
+                _launch_result = await _launch_native_terminal(
+                    harness_name,
+                    _launch_ctx,
+                    ensure_locks=_launch_locks,
+                    pre_launch=_launch_pre,
+                    build_context=_launch_build,
+                    resolve_agent_spec=_launch_resolve_spec,
+                )
+                spawn_failure = await _harness_spawn
+            finally:
+                if not _harness_spawn.done():
+                    _harness_spawn.cancel()
+                    await asyncio.wait({_harness_spawn})
+            if not _session_cache_generation_is_current(session_id, spec_cache_generation):
+                await _release_superseded_harness()
+            if spawn_failure is not None:
+                # Without its harness the session is not initialized: leave no
+                # terminal behind, as when the harness started first.
+                if _launch_result and not _had_terminal:
+                    await _native_runtime._cancel_auto_forwarder_task(session_id)
+                    await resource_registry.close_terminal(
+                        session_id, terminal_resource_id(_native_agent.terminal_name, "main")
+                    )
+                return spawn_failure
             # Only claude reported terminal_ready in the create-session response.
             if harness_name == "claude-native":
                 terminal_ready = _launch_result

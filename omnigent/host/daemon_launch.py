@@ -29,32 +29,61 @@ from omnigent.host.session_env import (
     session_env_handoff_pending,
 )
 from omnigent.process_logging import display_log_path, process_log_dir
+from omnigent.util.readiness import MAX_STATUS_HOLD_S
 
-# Steady-state poll cadence while waiting for a daemon-spawned runner to
-# connect its tunnel or for a resource to appear.
+# The server holds a readiness request open and answers the moment the state
+# changes. These intervals only pace a server that answers at once: one too old
+# to hold, unreachable, or with no runner to ask yet.
 DAEMON_POLL_INTERVAL_S = 0.5
 
-# Readiness usually lands on the first probe or two, so open tight and ease
-# off to the steady cadence for the long tail.
+# Open tight and ease off to the steady cadence for the long tail.
 DAEMON_POLL_INITIAL_INTERVAL_S = 0.1
 DAEMON_POLL_BACKOFF_FACTOR = 1.5
+
+# A terminal wait re-asks this often, so a failed launch is noticed too.
+TERMINAL_HOLD_S = 1.0
 
 
 def daemon_poll_intervals() -> Iterator[float]:
     """
-    Yield successive sleeps between daemon readiness probes.
+    Yield the least time between the starts of successive readiness probes.
 
     Starts at :data:`DAEMON_POLL_INITIAL_INTERVAL_S` and grows
     geometrically to :data:`DAEMON_POLL_INTERVAL_S`, then holds there.
     Infinite: callers stop on their own deadline.
 
-    :returns: Iterator of sleep durations in seconds, e.g.
+    :returns: Iterator of durations in seconds, e.g.
         ``0.1, 0.15, 0.225, ... 0.5, 0.5``.
     """
     interval = DAEMON_POLL_INITIAL_INTERVAL_S
     while True:
         yield interval
         interval = min(interval * DAEMON_POLL_BACKOFF_FACTOR, DAEMON_POLL_INTERVAL_S)
+
+
+async def pace_probe(started_at: float, intervals: Iterator[float]) -> None:
+    """
+    Sleep out the rest of the current interval before the next readiness probe.
+
+    A probe the server held open has used its interval up, so the next one
+    starts at once.
+
+    :param started_at: Event-loop time the finished probe started at.
+    :param intervals: From :func:`daemon_poll_intervals`.
+    """
+    left = next(intervals) - (asyncio.get_running_loop().time() - started_at)
+    if left > 0:
+        await asyncio.sleep(left)
+
+
+async def _held_status(client: httpx.AsyncClient, path: str, deadline: float) -> httpx.Response:
+    """GET a status endpoint, asking the server to hold it until ready or *deadline*."""
+    left = max(0.0, deadline - asyncio.get_running_loop().time())
+    return await client.get(
+        path,
+        params={"wait_s": round(min(left, MAX_STATUS_HOLD_S), 3)},
+        timeout=MAX_STATUS_HOLD_S + 10.0,
+    )
 
 
 def _json_body(resp: httpx.Response) -> dict[str, object]:
@@ -147,7 +176,7 @@ async def wait_for_host_online(
     timeout_s: float,
 ) -> None:
     """
-    Poll the host status endpoint until the daemon is registered.
+    Wait until the daemon is registered, woken by its tunnel connecting.
 
     ``_ensure_host_daemon`` spawns the connect daemon as a subprocess that
     connects to the server asynchronously, so the runner-launch endpoint
@@ -167,15 +196,15 @@ async def wait_for_host_online(
     deadline = asyncio.get_event_loop().time() + timeout_s
     intervals = daemon_poll_intervals()
     last_error: httpx.TransportError | None = None
-    while asyncio.get_event_loop().time() < deadline:
+    while (started_at := asyncio.get_event_loop().time()) < deadline:
         try:
-            resp = await client.get(f"/v1/hosts/{url_component(host_id)}")
+            resp = await _held_status(client, f"/v1/hosts/{url_component(host_id)}", deadline)
         except httpx.TransportError as exc:
             last_error = exc
         else:
             if resp.status_code == 200 and _json_body(resp).get("status") == "online":
                 return
-        await asyncio.sleep(next(intervals))
+        await pace_probe(started_at, intervals)
     message = (
         f"The connect daemon for host {host_id!r} did not come online within {timeout_s:.0f}s."
     )
@@ -207,7 +236,7 @@ async def wait_for_runner_online(
     timeout_s: float,
 ) -> None:
     """
-    Poll until a daemon-spawned runner has connected its tunnel.
+    Wait until a daemon-spawned runner has connected its tunnel.
 
     Fails fast when the status endpoint reports the runner process
     died (the host daemon watches its spawned runners and reports
@@ -231,9 +260,11 @@ async def wait_for_runner_online(
     deadline = asyncio.get_event_loop().time() + timeout_s
     intervals = daemon_poll_intervals()
     last_error: httpx.TransportError | None = None
-    while asyncio.get_event_loop().time() < deadline:
+    while (started_at := asyncio.get_event_loop().time()) < deadline:
         try:
-            resp = await client.get(f"/v1/runners/{url_component(runner_id)}/status")
+            resp = await _held_status(
+                client, f"/v1/runners/{url_component(runner_id)}/status", deadline
+            )
         except httpx.TransportError as exc:
             last_error = exc
         else:
@@ -249,7 +280,7 @@ async def wait_for_runner_online(
                     raise click.ClickException(
                         f"Runner {runner_id!r} failed to start: {exit_error}"
                     )
-        await asyncio.sleep(next(intervals))
+        await pace_probe(started_at, intervals)
     message = f"Runner {runner_id!r} did not connect within {timeout_s:.0f}s."
     if last_error is not None:
         message += f" Last connection error: {last_error!r}."

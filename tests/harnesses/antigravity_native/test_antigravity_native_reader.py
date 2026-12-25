@@ -51,8 +51,10 @@ import contextlib
 import copy
 import json
 import logging
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -4180,6 +4182,66 @@ async def test_discover_fallback_warning_waits_for_a_round_that_reaches_the_reso
 
     assert await reader._discover(bridge_dir, poll_interval_s=0.0, stop=_stop_after(3)) is None
     assert warn_flags == [True, False]
+
+
+def _discovery_clock(monkeypatch: pytest.MonkeyPatch, on_sleep: Callable[[int], float]) -> None:
+    """Freeze the recovery clock; *on_sleep* gets each poll's number and returns
+    the seconds to advance it by."""
+    clock = {"now": 100.0, "sleeps": 0}
+
+    async def _sleep(_seconds: float) -> None:
+        clock["sleeps"] += 1
+        clock["now"] += on_sleep(int(clock["sleeps"]))
+
+    monkeypatch.setattr(
+        reader, "time", SimpleNamespace(monotonic=lambda: clock["now"], time_ns=time.time_ns)
+    )
+    monkeypatch.setattr(reader, "_sleep", _sleep)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "writes_store",
+    [
+        pytest.param(True, id="store-write-wakes-the-scan"),
+        pytest.param(False, id="silent-change-waits-for-the-interval"),
+    ],
+)
+async def test_discover_adopts_the_first_turn_without_the_recovery_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writes_store: bool
+) -> None:
+    """The TUI mints its cascade three polls in. agy's write to this session's
+    store triggers the scan with the 3 s interval nowhere near over; a store that
+    shows nothing new is still scanned once the interval is."""
+    bridge_dir = _placeholder_bridge_dir(tmp_path)
+    if not writes_store:
+        _own_conversation_db(bridge_dir, _CASCADE_ID)
+    summaries: list[dict[str, Any]] = [{"trajectorySummaries": {}}]
+    scans = 0
+
+    def _scan(_port: int) -> dict[str, Any]:
+        nonlocal scans
+        scans += 1
+        return summaries[-1]
+
+    def _on_sleep(count: int) -> float:
+        if count == 3:
+            summaries.append(_typed_body(_CASCADE_ID))
+            if writes_store:
+                _own_conversation_db(bridge_dir, _CASCADE_ID)
+        # The store case stays frozen: adopting at all proves no interval was waited.
+        return 0.0 if writes_store else 1.0
+
+    _discovery_clock(monkeypatch, _on_sleep)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kw: _PORT)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _scan)
+    monkeypatch.setattr(reader, "_resolve_rpc_port", lambda _cid, *, bridge_dir: _PORT)
+
+    result = await reader._discover(bridge_dir, poll_interval_s=0.25, stop=_stop_after(20))
+
+    assert result == (_CASCADE_ID, _PORT)
+    # Idle polls cost no port resolve or RPC: only the opening scan and the wakes.
+    assert scans == 2
 
 
 def _recovering_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, _PostSink]:

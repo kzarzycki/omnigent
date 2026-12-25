@@ -11,6 +11,9 @@ refused status poll killed ``omnigent run`` with a bare
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
+
 import click
 import httpx
 import pytest
@@ -25,6 +28,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
+from tests.fake_clock import run_on_fake_clock
 
 
 @pytest.mark.parametrize("online", [True, False])
@@ -674,3 +678,59 @@ async def test_launch_frame_the_server_gave_up_on_cannot_take_the_retrys_values(
         "timed_out": {},
         "retry": {"ARCATERM_CAPABILITY": "capability-for-pane-b"},
     }
+
+
+class _HoldingServer:
+    """Status endpoint that answers when ready, or when the asked hold runs out.
+
+    :param ready_at: Event-loop time the runner or host comes online.
+    :param honours_wait: ``False`` mimics an older server, which answers at once.
+    """
+
+    def __init__(self, ready_at: float, *, honours_wait: bool = True) -> None:
+        self.ready_at = ready_at
+        self.honours_wait = honours_wait
+        self.asked_at: list[float] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        loop = asyncio.get_running_loop()
+        self.asked_at.append(loop.time())
+        if self.honours_wait:
+            held = float(request.url.params["wait_s"])
+            await asyncio.sleep(max(0.0, min(held, self.ready_at - loop.time())))
+        online = loop.time() >= self.ready_at - 1e-9
+        return httpx.Response(200, json={"online": online, "status": "online" if online else ""})
+
+
+@pytest.mark.parametrize("wait", [wait_for_runner_online, wait_for_host_online])
+@pytest.mark.parametrize(("ready_at", "requests"), [(1.37, 1), (6.0, 2)])
+def test_online_wait_wakes_with_the_event_and_never_sleeps(
+    wait: Callable[..., Awaitable[None]], ready_at: float, requests: int
+) -> None:
+    """The wait ends exactly when the server announces the connection: no poll
+    interval is added, and a hold that ran out is re-asked at once."""
+    server = _HoldingServer(ready_at)
+
+    async def main() -> float:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(server), base_url="http://test"
+        ) as client:
+            await wait(client, "id_abc123", timeout_s=60.0)
+        return asyncio.get_running_loop().time()
+
+    assert run_on_fake_clock(main()) == pytest.approx(ready_at)
+    assert len(server.asked_at) == requests
+
+
+def test_online_wait_paces_a_server_that_does_not_hold() -> None:
+    """An older server answers at once; the wait falls back to the poll cadence."""
+    server = _HoldingServer(0.4, honours_wait=False)
+
+    async def main() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(server), base_url="http://test"
+        ) as client:
+            await wait_for_runner_online(client, "runner_abc123", timeout_s=60.0)
+
+    run_on_fake_clock(main())
+    assert server.asked_at == pytest.approx([0.0, 0.1, 0.25, 0.475])

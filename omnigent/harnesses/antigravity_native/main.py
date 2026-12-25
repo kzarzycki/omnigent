@@ -132,6 +132,7 @@ from omnigent.harnesses.claude_native.main import (
     attach_local_terminal,
 )
 from omnigent.host.daemon_launch import (
+    TERMINAL_HOLD_S,
     error_text,
     launch_or_reuse_daemon_runner,
     open_daemon_client,
@@ -744,12 +745,17 @@ async def _await_runner_antigravity_terminal(
     """
     deadline = time.monotonic() + timeout_s
     while True:
-        found = await _find_running_antigravity_terminal(client, session_id)
+        started_at = time.monotonic()
+        found = await _find_running_antigravity_terminal(
+            client, session_id, wait_s=min(TERMINAL_HOLD_S, max(0.0, deadline - started_at))
+        )
         if found is not None:
             return found
-        if time.monotonic() >= deadline:
+        now = time.monotonic()
+        if now >= deadline:
             return None
-        await asyncio.sleep(_RUNNER_TERMINAL_POLL_INTERVAL_S)
+        # The runner held the miss open; only pace one that was answered at once.
+        await asyncio.sleep(max(0.0, _RUNNER_TERMINAL_POLL_INTERVAL_S - (now - started_at)))
 
 
 async def _prepare_antigravity_terminal_via_daemon(
@@ -1686,12 +1692,16 @@ def _launched_antigravity_terminal_from_payload(payload: object) -> LaunchedAnti
 async def _find_running_antigravity_terminal(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    wait_s: float = 0.0,
 ) -> LaunchedAntigravityTerminal | None:
     """
     Return the existing running agy terminal id if present.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
+    :param wait_s: Have the runner hold a miss up to this long, answering the
+        moment the terminal starts. ``0`` looks once.
     :returns: Terminal details, or ``None`` when the wrapper should launch
         a new terminal (missing, stopped, or runner unavailable).
     :raises click.ClickException: If the server rejects the lookup for a
@@ -1700,7 +1710,8 @@ async def _find_running_antigravity_terminal(
     terminal_id = antigravity_terminal_resource_id()
     resp = await client.get(
         f"/v1/sessions/{url_component(session_id)}"
-        f"/resources/terminals/{url_component(terminal_id)}"
+        f"/resources/terminals/{url_component(terminal_id)}",
+        params={"wait_s": round(wait_s, 3)} if wait_s else None,
     )
     if resp.status_code in {404, 409, 502, 503}:
         return None
