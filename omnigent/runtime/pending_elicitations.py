@@ -46,6 +46,7 @@ from typing import Any, Literal
 
 from cachetools import LRUCache
 
+from omnigent.db.utils import now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.hot_read_cache import bump_live_state_generation
 
@@ -158,6 +159,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
     (re-publishing the same id overwrites the payload) and drops are
     no-ops for unknown ids.
 
+    A request without a ``created_at`` gets one written into *event*, so the
+    live stream, the index and any ancestor mirror all carry the same time.
+    Re-publishing a still-pending id keeps the time it was first posted.
+
     After updating the index, a registered observer (if any — see
     :func:`set_elicitation_observer`) is notified with the same
     ``(conversation_id, event)`` so cross-session consumers (the
@@ -177,6 +182,9 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             return
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
+            if event.get("created_at") is None:
+                first_posted = ids.get(elicitation_id, {}).get("created_at")
+                event["created_at"] = now_epoch() if first_posted is None else first_posted
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             count = len(ids)

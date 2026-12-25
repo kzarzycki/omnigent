@@ -1099,8 +1099,10 @@ async def test_automation_workflows_cannot_wait_for_user_input(
 
 
 async def test_a_retried_workflow_question_reuses_its_status_and_question(
-    client: httpx.AsyncClient, db_uri: str
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.runtime import pending_elicitations
+
     session_id = _session(db_uri)
     journal = f"/v1/sessions/{session_id}/journal"
     plan = await client.post(
@@ -1110,9 +1112,14 @@ async def test_a_retried_workflow_question_reuses_its_status_and_question(
     body = {"step": "deploy", "questions": [_DEPLOY_QUESTION], "idempotency_key": "tool:ask"}
     url = f"{journal}/input-requests"
     first = await client.post(url, json=body, headers=_runner(session_id))
+    # A restart empties the pending index; the retry keeps the first ask's time.
+    pending_elicitations.reset_for_tests()
+    monkeypatch.setattr(pending_elicitations, "now_epoch", lambda: 1)
     again = await client.post(url, json=body, headers=_runner(session_id))
     assert first.status_code == 200, first.text
     assert again.json() == first.json()
+    [event] = pending_elicitations.snapshot_for(session_id)
+    assert event["created_at"] == first.json()["entry"]["created_at"]
     assert first.json()["elicitation_id"].startswith("elicit_journal_")
     # Only the session's own runner asks.
     refused = await client.post(url, json=body, headers=_headers())

@@ -2717,7 +2717,7 @@ class SessionResponse(BaseModel):
         the Omnigent server's in-memory
         :mod:`omnigent.runtime.pending_elicitations` index.
     :param pending_questions: Unanswered ``sys_ask_user_question`` calls,
-        each ``{"question_id", "questions"}``, so a supervisor sees them
+        each ``{"question_id", "questions", "created_at"}``, so a supervisor sees them
         without parsing history. A subset of ``pending_elicitations``.
     :param pending_inputs: Accepted messages awaiting consumption, each
         ``{"pending_id", "content"}``. Includes durable managed-startup
@@ -6109,6 +6109,9 @@ class ElicitationRequestEvent(_SSEEventBase):
         ``omnigent/runtime/policies/approval.py``).
     :param params: The MCP-shaped params block carrying the
         prompt and (form-mode only) the requested schema.
+    :param created_at: Unix epoch seconds when the prompt was first posted,
+        e.g. ``1767225600``. The server fills it in on publish when the
+        producer leaves it ``None``.
     """
 
     type: Literal["response.elicitation_request"]
@@ -6118,6 +6121,7 @@ class ElicitationRequestEvent(_SSEEventBase):
     # different method literal will fail validation loudly.
     method: Literal["elicitation/create"] = "elicitation/create"
     params: ElicitationRequestParams
+    created_at: int | None = None
 
 
 class UiOpenFileEvent(_SSEEventBase):

@@ -679,7 +679,7 @@ def register_elicitations_routes(
             e.g. ``"elicit_abc123"``.
         :returns: JSON with ``status`` (``"pending"`` or
             ``"resolved"``), and when pending: ``message``,
-            ``phase``, ``policy_name``, ``content_preview``. Native requests
+            ``phase``, ``policy_name``, ``content_preview``, ``created_at``. Native requests
             may include ``resolution`` (``"unanswered"`` or ``"confirmed"``)
             after clearing; absence alone does not prove native confirmation.
         :raises OmnigentError: 404 if the session does not exist.
@@ -709,6 +709,7 @@ def register_elicitations_routes(
             "phase": params.get("phase", ""),
             "policy_name": params.get("policy_name", ""),
             "content_preview": params.get("content_preview", ""),
+            "created_at": event.get("created_at"),
             **{
                 key: params[key]
                 for key in (
