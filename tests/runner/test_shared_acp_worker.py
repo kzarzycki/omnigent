@@ -27,6 +27,7 @@ import pytest_asyncio
 
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, SandboxResourcesSpec
 from omnigent.runner import session_limits
+from omnigent.runtime.harnesses._shared_worker_pool import SharedWorkerHandle, SharedWorkerPool
 from omnigent.runtime.harnesses.process_manager import (
     HarnessProcessManager,
     post_event,
@@ -625,6 +626,29 @@ async def test_sessions_that_may_not_share_get_a_worker_each(
     for name in ("c", "d"):
         await stack.manager.get_client(name, "acp", env=stack.env(name, **settings))
     assert len(stack.workers()) == 3
+
+
+async def test_an_attach_given_up_halfway_leaves_no_worker_after_the_shutdown(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attaching = asyncio.Event()
+
+    async def never_taken_in(*_: Any) -> None:
+        attaching.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(SharedWorkerPool, "_take_in", staticmethod(never_taken_in))
+    monkeypatch.setattr(SharedWorkerHandle, "terminate", lambda _self: None)  # its stop is lost
+    attach = asyncio.create_task(stack.manager.get_client("a", "acp", env=stack.env("a")))
+    await attaching.wait()
+    attach.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attach
+    assert len(stack.workers()) == 1
+
+    await stack.manager.shutdown()
+
+    assert stack.workers() == []
 
 
 async def test_agents_that_differ_in_more_than_the_session_get_a_worker_each(stack: Stack) -> None:
