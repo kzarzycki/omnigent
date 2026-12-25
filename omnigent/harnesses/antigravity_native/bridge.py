@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, cast
 from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.pane_poll import pane_poll_steps
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 from omnigent.runtime import attribution_spans
 from omnigent.spec.tool_restrictions import executor_tool_names
@@ -1537,7 +1538,7 @@ _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_POLL_INTERVAL_S = 0.2
 # How long to wait for the pasted draft to render in the input box before Enter.
 _PASTE_COMMIT_TIMEOUT_S = 5.0
-# Settle pause after the draft renders, before the submit Enter.
+# Settle pause before the submit Enter when no rendered draft proves the paste landed.
 _PASTE_SETTLE_S = 0.2
 # How long one submit Enter is given to start a turn before it is re-sent.
 _SUBMIT_VERIFY_TIMEOUT_S = 5.0
@@ -1947,6 +1948,13 @@ def _agy_input_region(pane: str) -> str:
     return "\n".join(lines[-8:])
 
 
+def _agy_composer_visible(pane: str) -> bool:
+    """Return whether *pane* shows agy's composer: a prompt row, or either composer footer."""
+    return _agy_prompt_footer_visible(pane) or any(
+        line.strip().startswith(">") for line in _agy_input_region(pane).splitlines()
+    )
+
+
 def _agy_separator_line(line: str) -> bool:
     """Return whether *line* is one of agy's composer separator rules.
 
@@ -2186,6 +2194,8 @@ def _submit_and_verify(
             )
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
+        steps = pane_poll_steps(_TMUX_POLL_INTERVAL_S)
+        boxless_captures = 0
         while time.monotonic() < deadline:
             if not _session_alive(socket_path, tmux_target):
                 raise RuntimeError(
@@ -2197,8 +2207,14 @@ def _submit_and_verify(
             if pane and not _draft_in_input_region(
                 pane, needle, baseline_region, extra_needles=extra_needles
             ):
-                return
-            time.sleep(_TMUX_POLL_INTERVAL_S)
+                # A frame caught mid-repaint can lack the composer, and so the draft in
+                # it. Only a second such capture shows the draft is really gone.
+                if _agy_composer_visible(pane) or boxless_captures:
+                    return
+                boxless_captures += 1
+            else:
+                boxless_captures = 0
+            time.sleep(next(steps))
     draft_visible = _draft_in_input_region(
         last_pane, needle, baseline_region, extra_needles=extra_needles
     )
@@ -2228,6 +2244,7 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
     :returns: ``True`` when the turn was rejected and should be re-delivered.
     """
     deadline = time.monotonic() + _VERIFY_PROBE_TIMEOUT_S
+    steps = pane_poll_steps(_TMUX_POLL_INTERVAL_S)
     pane = ""
     while True:
         pane = _capture_pane(socket_path, tmux_target) or pane
@@ -2235,7 +2252,7 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
             return False
         if time.monotonic() >= deadline:
             return _AGY_VERIFYING_MARKER in pane.lower() and _AGY_IDLE_MARKER in pane
-        time.sleep(_TMUX_POLL_INTERVAL_S)
+        time.sleep(next(steps))
 
 
 def _paste_and_submit(
@@ -2310,6 +2327,7 @@ def _paste_and_submit(
         seen = False
         active_turn = _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target)
         last_pane = ""
+        steps = pane_poll_steps(_TMUX_POLL_INTERVAL_S)
         commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
         while time.monotonic() < commit_deadline:
             pane = _capture_pane(socket_path, tmux_target)
@@ -2317,7 +2335,7 @@ def _paste_and_submit(
             if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
                 seen = True
                 break
-            time.sleep(_TMUX_POLL_INTERVAL_S)
+            time.sleep(next(steps))
         return seen, active_turn, last_pane
 
     draft_seen, mid_turn, last_commit_pane = _poll_paste_commit()
@@ -2338,7 +2356,10 @@ def _paste_and_submit(
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
     pasting.end()
-    time.sleep(_PASTE_SETTLE_S)
+    if not draft_seen:
+        # A rendered draft proves agy finished reading the paste, so an Enter cannot join
+        # it. A mid-turn steer may not render one, so give its paste time to commit.
+        time.sleep(_PASTE_SETTLE_S)
     _submit_and_verify(
         socket_path,
         tmux_target,

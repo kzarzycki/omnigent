@@ -188,6 +188,7 @@ from omnigent.server import (
     idle_queue,
     open_questions,
     orphaned_background_work,
+    owner_notify,
     pr_watches,
     question_answers,
     scheduled_task_proposals,
@@ -286,6 +287,8 @@ from omnigent.server.routes._session_create_validation import (
 # ``__all__`` and the facade's explicit re-exports, preserving its real runtime
 # bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
+    _ANTIGRAVITY_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_HARNESS,
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
@@ -308,7 +311,9 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    _confirm_native_terminal,
     _deferred_elicitation_clear_tasks,
+    _forget_native_terminal,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
@@ -321,6 +326,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_mirror_locks,
     _native_popup_forward_tasks,
+    _native_terminal_confirmed,
+    _native_terminal_epoch,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
     _policy_evaluation_locks,
@@ -4407,6 +4414,7 @@ async def _post_question_card(
             code=ErrorCode.INVALID_INPUT,
         ) from exc
     session_stream.publish(session_id, event_payload)
+    owner_notify.card_posted(session_id, question_id, ask_payload.get("ask"))
     await asyncio.to_thread(
         _publish_elicitation_request_to_ancestors,
         conversation_store,
@@ -11658,9 +11666,18 @@ async def _dispatch_session_event_to_runner_impl(
         # for syntactically valid user messages; assistant/system-shaped
         # inputs should still fail locally without creating terminals.
         _build_native_terminal_message_event(conv, body)
+        terminal_harness = _native_terminal_runtime(conv)[2]
+        terminal_confirmed = (
+            not native_terminal_ready
+            and terminal_harness in _WARM_TERMINAL_HARNESSES
+            and _native_terminal_confirmed(
+                session_id, runner_id=conv.runner_id, harness=terminal_harness
+            )
+        )
+        terminal_epoch = _native_terminal_epoch(session_id)
         ensure_outcome = (
             _NativeTerminalEnsureOutcome(error=None)
-            if native_terminal_ready
+            if native_terminal_ready or terminal_confirmed
             else await _ensure_native_terminal_ready(
                 runner_client,
                 session_id,
@@ -11668,6 +11685,13 @@ async def _dispatch_session_event_to_runner_impl(
                 runner_router=runner_router,
             )
         )
+        if ensure_outcome.error is None and not terminal_confirmed:
+            _confirm_native_terminal(
+                session_id,
+                runner_id=conv.runner_id,
+                harness=terminal_harness,
+                epoch=terminal_epoch,
+            )
         if ensure_outcome.error is not None:
             if startup_input is not None:
                 raise OmnigentError(str(ensure_outcome.error), code=ErrorCode.RUNNER_UNAVAILABLE)
@@ -11919,7 +11943,8 @@ async def _dispatch_session_event_to_runner_impl(
             )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
-            await _forward_native_terminal_message(
+            forward = functools.partial(
+                _forward_native_terminal_message,
                 runner_client,
                 session_id,
                 conv,
@@ -11935,6 +11960,20 @@ async def _dispatch_session_event_to_runner_impl(
                 agent_revision=agent_revision,
                 native_shell_authorized=native_shell_authorized,
             )
+            try:
+                await forward()
+            except HTTPException as exc:
+                _forget_native_terminal(session_id)
+                # A ConnectError was never sent. The skipped probe is what waits for an
+                # offline runner to reconnect, so run it now and send once.
+                if not (terminal_confirmed and isinstance(exc.__cause__, httpx.ConnectError)):
+                    raise
+                late_outcome = await _ensure_native_terminal_ready(
+                    runner_client, session_id, conv, runner_router=runner_router
+                )
+                if late_outcome.error is not None:
+                    raise
+                await forward()
             forwarded = True
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
@@ -12025,6 +12064,10 @@ _RELAY_TELEMETRY_SCHEMA = "runner_stream_recovery.v1"
 # stalled and re-registers once it can (observed: 24 s). Hold the message that
 # long before failing it instead of discarding it on a drop the runner outlives.
 _NATIVE_TERMINAL_ENSURE_RECONNECT_GRACE_S: float = 30.0
+# Harnesses whose turns may skip the probe while the relay vouches for the terminal: the
+# runner re-creates a missing pane before each turn. Codex's probe also carries its
+# policy notice, so it always runs.
+_WARM_TERMINAL_HARNESSES = frozenset({_CLAUDE_NATIVE_HARNESS, _ANTIGRAVITY_NATIVE_HARNESS})
 # Per-request budget for the runner's native-terminal ensure. It must exceed the
 # slowest legitimate cold start the runner finishes inside that request (agy's
 # connect-RPC port + model-catalog poll of 20 s plus a 4 s settle, then
@@ -12580,6 +12623,8 @@ async def _relay_runner_stream(
             )
             return
         except _RelayTransportLost as lost:
+            # The terminal can close unseen until the stream is back.
+            _forget_native_terminal(session_id)
             now = loop.time()
             # A ready heartbeat confirms recovery, even on a brief connection.
             # Its next disconnect starts a new outage with a full grace window.
@@ -12898,6 +12943,13 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    if (relay := _runner_relay_tasks.get(session_id)) is not None:
+                        relay.last_frame_at = time.monotonic()
+                    if (
+                        evt_type == "session.resource.deleted"
+                        and event.get("resource_type") == "terminal"
+                    ):
+                        _forget_native_terminal(session_id)
                     # The runner emits session.status events
                     # directly.
                     # Re-publish via _publish_status so the event
@@ -13880,7 +13932,6 @@ async def _ensure_runner_relay_ready(*args: Any, **kwargs: Any) -> _RelayHandle 
     return await _facade._ensure_runner_relay_ready(*args, **kwargs)
 
 
-@attribution_spans.traced("api.relay_init")
 async def _ensure_runner_relay_ready_impl(
     session_id: str,
     runner_id: str | None,
@@ -13911,6 +13962,31 @@ async def _ensure_runner_relay_ready_impl(
     :raises OmnigentError: If the relay cannot observe the
         runner stream's ready heartbeat before the timeout.
     """
+    active = _runner_relay_tasks.get(session_id)
+    if (
+        active is not None
+        and runner_client is not None
+        and active.runner_id == runner_id
+        and active.ready.is_set()
+        and not active.task.done()
+        and _intentional_stop_sessions.get(session_id) in (None, runner_id)
+    ):
+        return active  # a warm turn: nothing to start and nothing to wait for
+    return await _start_runner_relay_ready(
+        session_id, runner_id, runner_client, conversation_store, conversation=conversation
+    )
+
+
+@attribution_spans.traced("api.relay_init")
+async def _start_runner_relay_ready(
+    session_id: str,
+    runner_id: str | None,
+    runner_client: httpx.AsyncClient | None,
+    conversation_store: ConversationStore | None,
+    *,
+    conversation: Conversation | None,
+) -> _RelayHandle | None:
+    """Start or replace the relay, then wait for its ready heartbeat."""
     handle = _ensure_runner_relay(
         session_id,
         runner_id,

@@ -135,6 +135,7 @@ from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
+from omnigent.native.pane_poll import pane_poll_steps
 from omnigent.runtime import attribution_spans
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -5682,7 +5683,10 @@ def _paste_and_submit(
         empty_captures=empty_captures,
     )
     delivery_diagnostics.record_submit_composer(pane=pane, box_reader=_composer_box, baseline=True)
-    time.sleep(_PASTE_SETTLE_S)
+    if not draft_seen:
+        # A rendered draft proves Claude Code finished reading the paste, so an Enter
+        # cannot join it. Without that proof, give the paste time to commit.
+        time.sleep(_PASTE_SETTLE_S)
     delivery_diagnostics.set_stage("checking_pending_prompt")
     if has_pending_user_prompt(bridge_dir):
         raise ClaudeUserPromptPending(
@@ -5803,6 +5807,7 @@ def _paste_and_await_draft(
     empty_captures = 0
     wait_started = time.monotonic()
     deadline = wait_started + _PASTE_COMMIT_TIMEOUT_S
+    steps = pane_poll_steps(_CLAUDE_READY_POLL_INTERVAL_S)
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
         polls += 1
@@ -5810,7 +5815,7 @@ def _paste_and_await_draft(
         if _draft_in_input_box(pane, needle, tail_needle=tail_needle):
             draft_seen = True
             break
-        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+        time.sleep(next(steps))
     if not draft_seen:
         attribution_spans.annotate(outcome="draft_unseen")
     return draft_seen, pane, polls, empty_captures, wait_started
@@ -5837,6 +5842,7 @@ def _wait_for_prompt_recorded(submitted: _SubmittedPrompt) -> None:
     delivery_diagnostics.set_stage("waiting_for_record")
     boundary = submitted.boundary
     deadline = time.monotonic() + _SUBMIT_RECORD_TIMEOUT_S
+    steps = pane_poll_steps(_CLAUDE_READY_POLL_INTERVAL_S)
     while True:
         if boundary is None:
             boundary = _transcript_start_boundary(submitted.bridge_dir, submitted.submitted_at)
@@ -5854,7 +5860,7 @@ def _wait_for_prompt_recorded(submitted: _SubmittedPrompt) -> None:
             )
             attribution_spans.annotate(outcome="timeout")
             return
-        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+        time.sleep(next(steps))
 
 
 def _transcript_start_boundary(bridge_dir: Path, submitted_at: float) -> SubmitBoundary | None:
@@ -5922,8 +5928,11 @@ def _verify_submit_accepted(
     retries = 0
     polls = 0
     pane = ""
+    steps = pane_poll_steps(_CLAUDE_READY_POLL_INTERVAL_S)
+    boxless_captures = 0
     while time.monotonic() - start < _SUBMIT_VERIFY_TIMEOUT_S:
-        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+        if polls:
+            time.sleep(next(steps))
         pane = _capture_pane(socket_path, tmux_target)
         polls += 1
         delivery_diagnostics.record_submit_composer(pane=pane, box_reader=_composer_box)
@@ -5950,8 +5959,14 @@ def _verify_submit_accepted(
         # An empty capture can be a repaint or failed tmux read. It proves
         # neither that the draft cleared nor that another Enter is safe.
         if not pane.strip():
+            boxless_captures = 0
             continue
         if not _draft_in_input_box(pane, needle, tail_needle=tail_needle):
+            # A frame caught mid-repaint can lack the input box, and so the draft in it.
+            # Only a second such capture shows the box, with the draft, is really gone.
+            if _composer_box(pane) is None and boxless_captures == 0:
+                boxless_captures += 1
+                continue
             delivery_diagnostics.record_verification(
                 draft_still_present=False,
                 pane=pane,
@@ -5968,6 +5983,7 @@ def _verify_submit_accepted(
                     time.monotonic() - start,
                 )
             return True
+        boxless_captures = 0
         now = time.monotonic()
         if not warned and now - start >= _SUBMIT_SLOW_ACCEPT_WARN_S:
             warned = True

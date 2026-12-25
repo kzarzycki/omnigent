@@ -182,7 +182,8 @@ _POLL_DEAD_PORT_MAX_BACKOFF_S = 2.0
 # immediate clean trailer repeatedly (plausible right after cold-start before any
 # turn, or a transient non-streamable state), which would otherwise re-POST the
 # stream at zero delay and pin a CPU — the poll fallback only triggers on an
-# exception, never a clean immediate return.
+# exception, never a clean immediate return. A stream that stayed open longer than
+# this spaced the re-POSTs by itself, so it is re-entered at once.
 _STREAM_REENTRY_BACKOFF_S = 0.5
 
 # Teardown drain passes for the interaction bridge + chained re-scan tasks. Cancelling
@@ -219,6 +220,9 @@ _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
 # Consecutive idle observations required before the backstop closes a turn. One
 # reading can catch the gap between delivering a turn and agy starting it.
 _QUIESCENT_TICKS_TO_CLOSE = 2
+# Wait before confirming a first idle reading while a turn is still open, in place of a
+# whole rotation interval. Two readings are still needed.
+_QUIESCENT_CONFIRM_S = 1.0
 # Terminal-failure session status (a valid ``external_session_status``; see the
 # ``Literal["idle", "running", "failed"]`` schema). Emitted when an agy turn
 # closes on a model/turn ERROR so the web UI shows the turn FAILED instead of a
@@ -658,6 +662,11 @@ def _is_cascade_uuid(cascade_id: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _monotonic() -> float:
+    """Monotonic clock, patched on this module so tests can drive it."""
+    return time.monotonic()
 
 
 async def _sleep(seconds: float) -> None:
@@ -1168,6 +1177,7 @@ async def _watch_for_rotation(
     on_rotation: Callable[[str], None],
     on_quiescent: Callable[[], Awaitable[None]] | None = None,
     get_port: Callable[[], int] | None = None,
+    turn_open: Callable[[], bool] | None = None,
 ) -> None:
     """
     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
@@ -1210,11 +1220,16 @@ async def _watch_for_rotation(
         a session can go idle and busy again many times over its life. It exists
         so a turn the step-based close missed cannot strand the session forever —
         the cost of a miss becomes one interval, not a permanent hang.
+    :param turn_open: Whether Omnigent still has a turn open. While it does, a first
+        idle reading is confirmed after :data:`_QUIESCENT_CONFIRM_S`.
     :returns: None.
     """
     idle_ticks = 0
     while True:
-        await _sleep(interval_s)
+        confirming = 0 < idle_ticks < _QUIESCENT_TICKS_TO_CLOSE and (
+            turn_open is not None and turn_open()
+        )
+        await _sleep(min(interval_s, _QUIESCENT_CONFIRM_S) if confirming else interval_s)
         active_port = get_port() if get_port is not None else port
         try:
             body = await asyncio.to_thread(get_all_cascade_trajectories, active_port)
@@ -1513,6 +1528,7 @@ async def supervise_reader(
             on_rotation=_on_rotation,
             on_quiescent=_close_turn_if_stranded,
             get_port=lambda: state.port,
+            turn_open=lambda: state.turn_active,
         ),
         name="antigravity-rotation-detector",
     )
@@ -2069,12 +2085,13 @@ async def _stream_loop(
     The stream is consumed and then RE-ENTERED while ``stop`` stays falsy (a real
     connect stream returns when the turn settles, so re-entry resumes live updates
     for the next turn). ``stop`` is consulted once per re-entry, mirroring the
-    poll loop, and a small :data:`_STREAM_REENTRY_BACKOFF_S` sleep separates
-    re-entries so an immediate clean trailer cannot busy-spin re-POSTing the
-    stream at zero delay (the steady-state stream blocks awaiting frames, so the
-    delay is paid only once per turn-settle). A transport ``httpx.HTTPError`` or a
-    connect-trailer ``AntigravityRpcError`` propagates to the caller, which falls
-    back to the poll loop.
+    poll loop, and a small :data:`_STREAM_REENTRY_BACKOFF_S` sleep follows a
+    stream that ended sooner than that, so an immediate clean trailer cannot
+    busy-spin re-POSTing the stream at zero delay. A longer-lived stream is
+    re-entered at once: its next connection replays a snapshot, so steps committed
+    in between are mirrored, and ``state.seen`` drops the ones already posted. A
+    transport ``httpx.HTTPError`` or a connect-trailer ``AntigravityRpcError``
+    propagates to the caller, which falls back to the poll loop.
 
     :param port: Validated connect-RPC port.
     :param cascade_id: agy cascade id (equal to the conversation id).
@@ -2090,6 +2107,7 @@ async def _stream_loop(
         falls back).
     """
     while not stop():
+        stream_opened_at = _monotonic()
         async for frame in stream_agent_state_updates(port, cascade_id):
             # NOTE on /clear rotation: this stream is bound to ONE cascade and only
             # ever reports THAT cascade's id, so it can NEVER observe a sibling
@@ -2120,7 +2138,7 @@ async def _stream_loop(
         # Backoff before re-opening the stream so an immediate clean trailer
         # (no frames) cannot busy-spin re-POSTing at zero delay. Skipped when
         # asked to stop so a shutdown is not delayed by the settle backoff.
-        if not stop():
+        if _monotonic() - stream_opened_at < _STREAM_REENTRY_BACKOFF_S and not stop():
             await _sleep(_STREAM_REENTRY_BACKOFF_S)
 
 

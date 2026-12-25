@@ -61,7 +61,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
-from omnigent.harnesses.claude_native.status import sync_raw_status_context
+from omnigent.harnesses.claude_native.status import CONTEXT_RAW_FILE, sync_raw_status_context
 from omnigent.harnesses.claude_native.submit_verification import transcript_timestamp
 from omnigent.harnesses.claude_native.transcript_reader import (
     IncrementalTranscriptReader,
@@ -100,6 +100,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
+from omnigent.util.file_watch import FileChangeWaiter, FileSignature, file_signatures
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -181,6 +182,13 @@ def _subagent_id_from_meta_path(meta_path: Path) -> str:
 
 
 _DEFAULT_POLL_INTERVAL_S = 0.25
+# With OS file events the poll is only a safety net. It keeps its normal pace this long
+# after a change, for work that spans passes, then slows to the idle interval.
+_FILE_EVENT_ACTIVE_S = 5.0
+_FILE_EVENT_IDLE_POLL_S = 1.0
+# Shortest time between two passes that file events start, so a streamed reply's many
+# small writes are read in groups.
+_FILE_EVENT_MIN_PASS_S = 0.05
 # An observer hook can legitimately report late — Claude Code's own startup and
 # first tool call sit in front of it — so a slow start is not a failure. Notice
 # it early at WARNING and only call it broken once the hook has stayed silent
@@ -1201,6 +1209,10 @@ class _PostRetryTracker:
             return None
         return remaining
 
+    def has_pending_retries(self) -> bool:
+        """Return whether any failed post still awaits a retry."""
+        return bool(self._entries)
+
     def has_retry_state(self, key: str) -> bool:
         """Return whether ``key`` has a recorded failure awaiting retry."""
         return key in self._entries
@@ -1451,7 +1463,8 @@ async def forward_claude_transcript_to_session(
         cold-resume path: the exact prefix is known before launch, where a
         live end-offset measured after Claude boots can skip a prompt the
         executor injected in the meantime.
-    :param poll_interval_s: Seconds between transcript polls.
+    :param poll_interval_s: Seconds between transcript polls. OS file events
+        start a pass sooner; see :func:`_forward_wait_s`.
     :param auth: Optional httpx Auth that mints a fresh bearer token
         per request, e.g. ``_server_auth(profile)`` for a Databricks
         Apps deployment. ``None`` for local servers that don't need
@@ -1513,6 +1526,7 @@ async def forward_claude_transcript_to_session(
     from omnigent.cli_auth import open_server_client
 
     async with (
+        contextlib.AsyncExitStack() as cleanup,
         _forward_claude_diagnostics(bridge_dir, session_id, poll_interval_s) as diagnostic_health,
         open_server_client(
             base_url,
@@ -1531,7 +1545,15 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        file_changes = FileChangeWaiter()
+        cleanup.callback(file_changes.close)
+        last_change_at = time.monotonic()
+        watched_transcript: Path | None = None
+        # Child history and cost read whole files, so they keep the poll's pace.
+        next_side_pass_at = 0.0
         while True:
+            pass_started_at = time.monotonic()
+            inputs_seen: dict[Path, FileSignature | None] = {}
             try:
                 if subagent_task is not None and subagent_task.done():
                     try:
@@ -1548,6 +1570,11 @@ async def forward_claude_transcript_to_session(
                         )
                     subagent_task = None
                 async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
+                    # Taken before the pass reads anything: a write during it starts
+                    # the next one.
+                    inputs_seen = await asyncio.to_thread(
+                        file_signatures, _forward_input_paths(bridge_dir, watched_transcript)
+                    )
                     current_session_id = read_active_session_id(bridge_dir) or session_id
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
@@ -1619,6 +1646,7 @@ async def forward_claude_transcript_to_session(
                         # subagents/ dir, so prior cost entries are dead; drop
                         # them so cost is recomputed fresh for the new session.
                         cost_cache = {}
+                        next_side_pass_at = 0.0
                         await asyncio.sleep(poll_interval_s)
                         continue
                     rotation = await _maybe_rotate_session_on_fork(
@@ -1663,6 +1691,7 @@ async def forward_claude_transcript_to_session(
                         # subagents/ dir, so prior cost entries are dead; drop
                         # them so cost is recomputed fresh for the new session.
                         cost_cache = {}
+                        next_side_pass_at = 0.0
                         await asyncio.sleep(poll_interval_s)
                         continue
                     if (
@@ -1687,6 +1716,10 @@ async def forward_claude_transcript_to_session(
                     # context.json (one stat when nothing changed).
                     status_raw_sig = sync_raw_status_context(bridge_dir, status_raw_sig)
                     transcript_path = read_transcript_path(bridge_dir)
+                    watched_transcript = transcript_path
+                    if transcript_path is not None:
+                        # A path first seen now has no earlier signature: read it again.
+                        inputs_seen.setdefault(transcript_path, None)
                     _observe_transcript_discovery(
                         bridge_dir=bridge_dir,
                         session_id=current_session_id,
@@ -1801,7 +1834,10 @@ async def forward_claude_transcript_to_session(
                             )
                         # Child history is an independent lane: a large backlog
                         # must never delay the next parent delta/transcript poll.
-                        if subagent_task is None:
+                        side_pass_due = time.monotonic() >= next_side_pass_at
+                        if side_pass_due:
+                            next_side_pass_at = time.monotonic() + poll_interval_s
+                        if side_pass_due and subagent_task is None:
                             subagent_state = await asyncio.to_thread(
                                 _read_subagent_forward_state, bridge_dir
                             )
@@ -1826,15 +1862,16 @@ async def forward_claude_transcript_to_session(
                             )
                         # Cost uses the latest completed child scan. A running
                         # history scan checkpoints its cursor independently.
-                        await _forward_session_cost(
-                            client=client,
-                            session_id=current_session_id,
-                            bridge_dir=bridge_dir,
-                            parent_transcript_path=transcript_path,
-                            subagent_state=subagent_state,
-                            dedupe=dedupe,
-                            cost_cache=cost_cache,
-                        )
+                        if side_pass_due:
+                            await _forward_session_cost(
+                                client=client,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                parent_transcript_path=transcript_path,
+                                subagent_state=subagent_state,
+                                dedupe=dedupe,
+                                cost_cache=cost_cache,
+                            )
                         # Mirror the live statusLine model EVERY poll (not just
                         # when a turn produced new transcript items, which
                         # _forward_available_items early-returns without). This
@@ -1893,10 +1930,70 @@ async def forward_claude_transcript_to_session(
                     )
                 loop_failures = 0
             try:
-                await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                if loop_failures:
+                    await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                else:
+                    now = time.monotonic()
+                    if now < pass_started_at + min(_FILE_EVENT_MIN_PASS_S, poll_interval_s):
+                        await asyncio.sleep(
+                            pass_started_at + min(_FILE_EVENT_MIN_PASS_S, poll_interval_s) - now
+                        )
+                    changed = await file_changes.wait(
+                        inputs_seen,
+                        _forward_wait_s(
+                            poll_interval_s,
+                            event_driven=file_changes.event_driven,
+                            quiet_s=now - last_change_at,
+                            work_pending=(
+                                any(
+                                    entry.last_status == "running"
+                                    for entry in subagent_state.subagents.values()
+                                )
+                                or any(
+                                    tracker.has_pending_retries()
+                                    for tracker in (
+                                        item_retries,
+                                        status_retries,
+                                        compaction_retries,
+                                        subagent_start_retries,
+                                        subagent_item_retries,
+                                        subagent_status_retries,
+                                    )
+                                )
+                            ),
+                        ),
+                    )
+                    if changed:
+                        last_change_at = time.monotonic()
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
+
+
+def _forward_input_paths(bridge_dir: Path, transcript_path: Path | None) -> list[Path]:
+    """Return the files whose growth gives the forwarder loop something to post."""
+    paths = [
+        bridge_dir / name
+        for name in (_HOOKS_FILE, MESSAGE_DELTAS_FILE, CONTEXT_RAW_FILE, OBSERVER_HOOK_STDERR_FILE)
+    ]
+    return paths if transcript_path is None else [*paths, transcript_path]
+
+
+def _forward_wait_s(
+    poll_interval_s: float, *, event_driven: bool, quiet_s: float, work_pending: bool
+) -> float:
+    """
+    Return how long the loop waits for a file change before it polls anyway.
+
+    :param poll_interval_s: The configured poll interval.
+    :param event_driven: Whether the OS announces file changes.
+    :param quiet_s: Seconds since an input file last changed.
+    :param work_pending: Whether a retry or a sub-agent needs passes no file announces.
+    :returns: ``poll_interval_s``, or the slower idle poll when only files can bring work.
+    """
+    if not event_driven or work_pending or quiet_s < _FILE_EVENT_ACTIVE_S:
+        return poll_interval_s
+    return max(poll_interval_s, _FILE_EVENT_IDLE_POLL_S)
 
 
 def _loop_retry_delay_s(poll_interval_s: float, consecutive_failures: int) -> float:

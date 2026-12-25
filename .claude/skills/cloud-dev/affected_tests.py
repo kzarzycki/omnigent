@@ -54,9 +54,11 @@ NOT_RUN = {"e2e", "e2e_ui", "e2e_live", "browser_ui", "integration", "android_e2
 ALWAYS = (
     "tests/harnesses/claude_native/test_serve_mcp_imports.py",
     "tests/native/test_policy_hook_fast_path.py",
+    "tests/native/test_warm_turn_waits.py",
     "tests/runtime/policies/test_compiled_policy_cache.py",
     "tests/server/integration/test_mcp_server_side_tools.py",
     "tests/server/integration/test_native_policy_next_call.py",
+    "tests/server/integration/test_native_warm_turn_dispatch.py",
     "tests/server/integration/test_policy_change_invalidation.py",
 )
 EVERYTHING = (
