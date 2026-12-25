@@ -71,6 +71,8 @@ _ATTACH_TIMEOUT_S = 30.0
 # A detach ends one conversation's turn and executor; the process manager's own grace period
 # escalates before this does.
 _DETACH_TIMEOUT_S = 20.0
+# A broken stream is seen a moment before the exit of the process behind it.
+_DEATH_SEEN_WITHIN_S = 5.0
 
 
 class _Worker(Protocol):
@@ -208,6 +210,7 @@ class SharedWorkerHandle:
         self._detach_task: asyncio.Task[None] | None = None
         self._detached_with: int | None = None
         self._detached = asyncio.Event()
+        self._let_go = False  # ended from here, so its end is not the worker's death
 
     @property
     def returncode(self) -> int | None:
@@ -229,10 +232,19 @@ class SharedWorkerHandle:
         assert code is not None
         return code
 
+    async def worker_died(self) -> bool:
+        """Whether the worker ended under this conversation: not let go, nor left by itself."""
+        try:
+            await asyncio.wait_for(self.worker.process.wait(), _DEATH_SEEN_WITHIN_S)
+        except TimeoutError:
+            return False
+        return not (self._let_go or self.worker.entry.ending_file_exists())
+
     def terminate(self) -> None:
         """Detach; the last conversation out ends the worker."""
         if self.returncode is not None or self._detach_task is not None:
             return
+        self._let_go = True
         self.worker.handles.discard(self)
         if self.worker.handles:
             self._detach_task = asyncio.create_task(self._detach())
@@ -243,6 +255,7 @@ class SharedWorkerHandle:
         """Let go at once: the worker finishes a slow detach without anyone waiting for it."""
         if self.returncode is not None:
             return
+        self._let_go = True
         self.worker.handles.discard(self)
         if self._detach_task is None and not self.worker.handles:
             self.worker.stop(force=True)

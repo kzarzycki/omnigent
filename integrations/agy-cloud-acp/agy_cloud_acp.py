@@ -51,6 +51,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -76,12 +77,16 @@ STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "
 )
 ANSWERS_DIR = STATE_FILE.parent / "answers"
 CREATE_LOCK_FILE = STATE_FILE.parent / "create.lock"
+AGY_SETTINGS_FILE = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 
 PROTOCOL_VERSION = 1
 API_CALL_TIMEOUT_S = 30
 STREAM_IDLE_S = 90
 RECONNECT_MAX_S = 30
 CREATE_TIMEOUT_S = 90
+GIT_REMOTE_TIMEOUT_S = 10
+PTY_TAIL_BYTES = 16384
+PTY_EXCERPT_CHARS = 400
 STALL_TIMEOUT_S = float(os.environ.get("AGY_CLOUD_STALL_TIMEOUT_S", "1800"))
 APPROVAL_TIMEOUT_S = 1800
 IDLE_EXIT_S = float(os.environ.get("AGY_CLOUD_IDLE_EXIT_S", "60"))
@@ -109,6 +114,17 @@ REPLAY_TAIL = (
 )
 GITHUB_REMOTE_RE = re.compile(
     r"(?:git@github\.com:|https?://(?:[^@/]+@)?github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[ -/]*[0-~])"
+)
+URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)[?#]\S+")
+SECRET_RE = re.compile(
+    r"(?i:(bearer\s+|(?:token|secret|password|api_?key)[\"']?\s*[=:]\s*[\"']?))[^\s&'\",}]+"
+    r"|ya29\.[\w.-]+|1//[\w-]+|AIza[\w-]{30,}|gh[pousr]_\w{20,}|github_pat_\w{20,}"
+    r"|eyJ[\w-]+\.[\w-]+\.[\w-]+"
 )
 
 # Models are resolved dynamically from GET /v1alpha/remote:listAvailableModels.
@@ -490,8 +506,36 @@ def parse_github_repo(remote_url: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _branch_on_origin(cwd: str, branch: str) -> bool:
+    """Whether ``origin`` has *branch*; the local tracking ref answers when it is unreachable."""
+    try:
+        remote = subprocess.run(
+            ["git", "-C", cwd, "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}"],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=GIT_REMOTE_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        if remote.returncode in (0, 2):  # 2: reached origin, no such ref
+            return remote.returncode == 0
+    tracking = subprocess.run(
+        ["git", "-C", cwd, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+        capture_output=True,
+        check=False,
+    )
+    return tracking.returncode == 0
+
+
 def detect_checkout_github(cwd: str) -> tuple[str | None, str | None]:
-    """Return ``(owner/repo, branch)`` for *cwd* (or ``AGY_CLOUD_REPO`` override)."""
+    """Return ``(owner/repo, branch)`` for *cwd* (or ``AGY_CLOUD_REPO`` override).
+
+    *branch* is ``None`` unless ``origin`` has it, so the Devbox is never told to clone a
+    local-only branch.
+    """
     override = os.environ.get("AGY_CLOUD_REPO", "").strip()
     branch: str | None = None
     if Path(cwd).is_dir():
@@ -503,6 +547,8 @@ def detect_checkout_github(cwd: str) -> tuple[str | None, str | None]:
         )
         if br.returncode == 0 and br.stdout.strip() and br.stdout.strip() != "HEAD":
             branch = br.stdout.strip()
+            if not _branch_on_origin(cwd, branch):
+                branch = None
         if not override:
             rem = subprocess.run(
                 ["git", "-C", cwd, "remote", "get-url", "origin"],
@@ -614,9 +660,60 @@ def ensure_project(
 # ── Remote session lifecycle ───────────────────────────────
 
 
+def _trust_workspace(workspace: str) -> None:
+    """Add *workspace* to agy's ``trustedWorkspaces``, keeping every other setting.
+
+    A settings file that can't be read as a JSON object is left untouched.
+    """
+    path = AGY_SETTINGS_FILE.resolve()  # write through a symlinked (dotfiles) settings file
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        trusted = data.get("trustedWorkspaces", []) if isinstance(data, dict) else None
+        if not isinstance(trusted, list):
+            log(f"not trusting the launch directory: unexpected content in {path}")
+            return
+        if workspace in trusted:
+            return
+        data["trustedWorkspaces"] = [*trusted, workspace]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+        fd, tmp = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        log(f"not trusting the launch directory: {exc}")
+
+
+def _prepare_launch_dir() -> str:
+    """Return the empty, pre-trusted directory ``agy --remote-agent`` is launched in.
+
+    The conversation runs in the remote container, so the local checkout is not needed,
+    and launching there blocks on agy's folder-trust prompt until it has been trusted.
+    """
+    launch_dir = STATE_FILE.parent / "launch-cwd"
+    launch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    workspace = str(launch_dir.resolve())
+    _trust_workspace(workspace)
+    return workspace
+
+
+def _pty_excerpt(raw: bytes) -> str:
+    """Return the end of agy's terminal output, safe to put in an error message."""
+    text = raw.decode("utf-8", "replace")
+    text = ANSI_ESCAPE_RE.sub(" ", ANSI_SGR_RE.sub("", text))
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    text = URL_QUERY_RE.sub(r"\1?***", text)
+    text = SECRET_RE.sub(lambda m: f"{m.group(1) or ''}***", text)
+    return text[-PTY_EXCERPT_CHARS:]
+
+
 def create_remote_conversation(
     prompt: str,
-    cwd: str,
     *,
     project_id: str,
     model: str | None = None,
@@ -640,6 +737,7 @@ def create_remote_conversation(
         if cli_model := resolve_cli_model(model):
             cmd.extend(["--model", cli_model])
         cmd.extend(["-i", f"{prompt}\n\n{launch_tag}"])
+        launch_dir = _prepare_launch_dir()
 
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
@@ -650,7 +748,7 @@ def create_remote_conversation(
                 raise RuntimeError("bridge is shutting down before creating a conversation")
             proc = subprocess.Popen(
                 cmd,
-                cwd=cwd if Path(cwd).is_dir() else str(Path.home()),
+                cwd=launch_dir,
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
@@ -684,8 +782,8 @@ def create_remote_conversation(
                         chunk = os.read(master, 16384)
                         if chunk:
                             pty_tail.extend(chunk)
-                            if len(pty_tail) > 2048:
-                                del pty_tail[:-2048]
+                            if len(pty_tail) > PTY_TAIL_BYTES:
+                                del pty_tail[:-PTY_TAIL_BYTES]
                 now = time.monotonic()
                 if now >= next_poll:
                     next_poll = now + 1.0
@@ -694,11 +792,7 @@ def create_remote_conversation(
                 if proc.poll() is not None:
                     if tid := _find_new_tid():
                         return tid
-                    detail = re.sub(
-                        r"\x1b\[[0-9;?]*[A-Za-z]",
-                        "",
-                        pty_tail.decode("utf-8", "replace"),
-                    ).strip()[-400:]
+                    detail = _pty_excerpt(bytes(pty_tail))
                     suffix = f": {detail}" if detail else ""
                     raise RuntimeError(
                         f"`agy --remote-agent` exited with code {proc.returncode} "
@@ -706,8 +800,10 @@ def create_remote_conversation(
                     )
             if tid := _find_new_tid():
                 return tid
+            detail = _pty_excerpt(bytes(pty_tail))
+            suffix = f": {detail}" if detail else ""
             raise RuntimeError(
-                f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation"
+                f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation{suffix}"
             )
         finally:
             with contextlib.suppress(ProcessLookupError, OSError):
@@ -1652,7 +1748,7 @@ def run_turn(acp_id: str, text: str) -> tuple[str, dict | None, int]:
             if s.mcp:
                 first_text = McpTunnel("", s.mcp).prompt_preamble() + text
             s.cloud_id = create_remote_conversation(
-                first_text, s.cwd, project_id=s.project_id, model=s.model
+                first_text, project_id=s.project_id, model=s.model
             )
             remember(acp_id, s.cloud_id)
             remember(first_prompt_key(s.cwd, text), s.cloud_id)
@@ -1957,8 +2053,6 @@ def readiness_check() -> None:
 
 
 def self_check() -> None:
-    import tempfile
-
     global STATE_FILE, ANSWERS_DIR
     orig_state, orig_answers = STATE_FILE, ANSWERS_DIR
     with tempfile.TemporaryDirectory() as td:

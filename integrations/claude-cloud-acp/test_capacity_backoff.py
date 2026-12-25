@@ -114,7 +114,7 @@ def test_env_manager_log_too_many_tasks_fails_fast_without_600s_wait(env, monkey
     assert "concurrency/rate limit" in msg
     assert "Too many tasks at once" in msg
     assert "1 attempt(s)" in msg
-    assert not bridge.recall()
+    assert bridge.recall() == {"abandoned:session_00000000000": "1"}
     assert bridge.SESSIONS["acp-a"].cloud_id is None
     assert env["api_calls"] == ["/v1/code/sessions/session_00000000000/archive"]
 
@@ -202,7 +202,7 @@ def test_exhausted_retries_fail_fast_with_actionable_error_and_clean_state(env, 
     assert len(env["sleeps"]) == 3
     assert all(0 < d <= bridge.CAPACITY_RETRY_MAX_S for d in env["sleeps"]), env["sleeps"]
     assert sum(env["sleeps"]) <= bridge.CAPACITY_RETRY_BUDGET_S
-    assert not bridge.recall()
+    assert bridge.recall() == {f"abandoned:{cid}": "1" for cid in env["created"]}
     assert bridge.SESSIONS["acp-a"].cloud_id is None
 
 

@@ -84,6 +84,7 @@ from omnigent.server.schemas import (
     InProgressEvent,
     OutputItemDoneEvent,
     PolicyEvaluationRequestEvent,
+    PromptResendableEvent,
     ResponseObject,
     RetryErrorDetail,
     RetryEvent,
@@ -600,7 +601,7 @@ class TurnContext:
         # the idle window open then — via the idle-only hook, so the
         # absolute ceiling stays the hard cap even for an ignored approval.
         if not isinstance(event, HeartbeatEvent):
-            if not isinstance(event, RetryEvent) and not (
+            if not isinstance(event, (RetryEvent, PromptResendableEvent)) and not (
                 isinstance(event, PolicyEvaluationRequestEvent)
                 and event.phase == "PHASE_LLM_REQUEST"
             ):
