@@ -1020,6 +1020,12 @@ class _RelayHandle:
         current stop marker was pending; reset by each Stop request.
     :param running_event_count: Running notifications observed by this relay,
         used to preserve intervening activity when a Stop is rejected.
+    :param native_terminal: Harness whose terminal the runner confirmed while
+        this stream was up, e.g. ``"claude-native"``. The stream reports a
+        closed terminal, so the confirmation holds only while it delivers.
+    :param native_terminal_epoch: Counts withdrawn confirmations, so a probe
+        that overlaps a close cannot restore one.
+    :param last_frame_at: Monotonic time of the stream's latest frame.
     """
 
     runner_id: str
@@ -1028,9 +1034,58 @@ class _RelayHandle:
     status_snapshot: _RelayStatusSnapshot | None = None
     intentional_stop_turn_ended: bool = False
     running_event_count: int = 0
+    native_terminal: str | None = None
+    native_terminal_epoch: int = 0
+    last_frame_at: float = 0.0
 
 
 _runner_relay_tasks: WorkspaceScopedCache[str, _RelayHandle] = WorkspaceScopedCache()
+
+# The runner's stream sends a heartbeat every 15 s when idle. A quieter stream may
+# belong to a stalled runner, which must be probed before it is sent a message.
+_NATIVE_TERMINAL_STREAM_FRESH_S = 20.0
+
+
+def _forget_native_terminal(session_id: str) -> None:
+    """Withdraw a session's terminal confirmation; the next message probes the runner."""
+    handle = _runner_relay_tasks.get(session_id)
+    if handle is not None:
+        handle.native_terminal = None
+        handle.native_terminal_epoch += 1
+
+
+def _native_terminal_epoch(session_id: str) -> int | None:
+    """Return the epoch to pass to :func:`_confirm_native_terminal` after a probe."""
+    handle = _runner_relay_tasks.get(session_id)
+    return handle.native_terminal_epoch if handle is not None else None
+
+
+def _confirm_native_terminal(
+    session_id: str, *, runner_id: str | None, harness: str, epoch: int | None
+) -> None:
+    """Record that the runner has the session's terminal up, unless it closed meanwhile."""
+    handle = _runner_relay_tasks.get(session_id)
+    if handle is not None and handle.runner_id == runner_id:
+        if handle.native_terminal_epoch == epoch:
+            handle.native_terminal = harness
+
+
+def _native_terminal_confirmed(session_id: str, *, runner_id: str | None, harness: str) -> bool:
+    """
+    Return whether a message may skip the runner's terminal probe.
+
+    True only while the stream that would report the terminal closing is live, bound
+    to the same runner, and recently heard from. Any doubt answers ``False``.
+    """
+    handle = _runner_relay_tasks.get(session_id)
+    return (
+        handle is not None
+        and handle.runner_id == runner_id
+        and handle.native_terminal == harness
+        and handle.ready.is_set()
+        and not handle.task.done()
+        and time.monotonic() - handle.last_frame_at < _NATIVE_TERMINAL_STREAM_FRESH_S
+    )
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
@@ -1386,7 +1441,9 @@ __all__ = [
     "_browser_action_owners",
     "_browser_action_registry",
     "_catalog_prefetch_tasks",
+    "_confirm_native_terminal",
     "_deferred_elicitation_clear_tasks",
+    "_forget_native_terminal",
     "_intentional_runner_stop_locks",
     "_intentional_stop_sessions",
     "_interrupt_fenced_sessions",
@@ -1398,6 +1455,8 @@ __all__ = [
     "_model_options_stale",
     "_native_ask_gate_locks",
     "_native_popup_forward_tasks",
+    "_native_terminal_confirmed",
+    "_native_terminal_epoch",
     "_pending_policy_ask_writes",
     "_pushed_model_options_cache",
     "_read_explicit_unread",

@@ -201,7 +201,8 @@ def test_delivery_diagnostics(
         assert attrs["draft_wait_ms"] == 0
         assert attrs["draft_pane_rows"] == 1
         assert attrs["draft_pane_max_columns"] == len("❯ " + secret)
-        assert attrs["submit_polls"] == (6 if scenario == "empty_capture" else 1)
+        # The box is unframed here, so a cleared draft takes a second capture to confirm.
+        assert attrs["submit_polls"] == (7 if scenario == "empty_capture" else 2)
         assert attrs["submit_wait_ms"] == (60 if scenario == "empty_capture" else 10)
         assert attrs["submit_pane_rows"] == (0 if scenario == "empty_capture" else 1)
         assert attrs["submit_pane_max_columns"] == (0 if scenario == "empty_capture" else 2)

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.harnesses.claude_native import forwarder
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
@@ -263,3 +264,70 @@ async def test_forwarder_posts_web_injected_terminal_transcript_items(tmp_path: 
         "agent": "claude-native-ui",
         "content": [{"type": "output_text", "text": "owned by executor"}],
     }
+
+
+@pytest.mark.asyncio
+async def test_transcript_lines_are_posted_on_the_write_not_the_poll(tmp_path: Path) -> None:
+    """Lines appended to an idle transcript arrive once each, long before the next poll."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("")
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=600.0,
+        )
+    )
+    try:
+        texts = []
+        for turn in range(3):
+            line = {
+                "type": "assistant",
+                "uuid": f"assistant-{turn}",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": f"{turn}"}]},
+            }
+            with transcript_path.open("a") as handle:
+                handle.write(json.dumps(line) + "\n")
+            posted = await _get_recorded_item_request(server, timeout_s=10.0)
+            texts.append(posted["body"]["data"]["item_data"]["content"][0]["text"])
+        assert texts == ["0", "1", "2"]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    "event_driven,quiet_s,work_pending,expected",
+    [
+        (True, 60.0, False, forwarder._FILE_EVENT_IDLE_POLL_S),
+        (True, 0.0, False, 0.25),
+        (True, 60.0, True, 0.25),
+        (False, 60.0, False, 0.25),
+    ],
+    ids=["idle", "just-changed", "retry-or-subagent", "no-events"],
+)
+def test_the_poll_slows_only_when_a_write_is_all_that_can_bring_work(
+    event_driven: bool, quiet_s: float, work_pending: bool, expected: float
+) -> None:
+    waited = forwarder._forward_wait_s(
+        0.25, event_driven=event_driven, quiet_s=quiet_s, work_pending=work_pending
+    )
+    assert waited == expected
