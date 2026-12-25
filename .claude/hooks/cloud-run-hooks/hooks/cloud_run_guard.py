@@ -5,19 +5,19 @@ It reads the tool call's JSON on stdin and refuses (exit 2, the reason on stderr
 contract takes it) a command one of whose segments is heavy (``heavy``), when all of these hold:
 
 - the session is not a cloud one (``CLAUDE_CODE_REMOTE`` is not ``true``);
-- the call's ``cwd`` is inside a git checkout whose cloud environment is pinned (``remote.defaultEnvironmentId`` in
-  ``.claude/settings.local.json``, what ``claude_cloud.py setup`` writes): the pin is the opt-in, since an unpinned
-  ``claude --cloud`` would start in another project's environment, so a checkout without one is left alone with one line
-  on stderr naming the setup;
-- the package's own setting (``guard`` in ``.agents/cloud-run.yml``, a ``cloud-run.local.yml`` layer over it, then
-  ``~/.agents/``) is not ``off``, and the checked-out branch is not one its ``ignore_branches`` names. It reads no loop
+- the call's ``cwd`` is inside a git checkout of a project that opted in (``opted_in``): it or, for a linked worktree,
+  its main checkout pins a cloud environment (``remote.defaultEnvironmentId`` in ``.claude/settings.local.json``), or it
+  holds the project's definition, ``.claude/claude-cloud-environment.json``. The file being in the checkout counts as
+  committed, since asking git takes a subprocess. Any other checkout is left alone with one stderr line naming the setup;
+- the package's own setting (``guard`` in ``.agents/cloud-run.yml``, a ``cloud-run.local.yml`` layer over it, a linked
+  worktree's main checkout's included, then ``~/.agents/``) is not ``off``, and the checked-out branch is not one its ``ignore_branches`` names. It reads no loop
   config, no Omnigent and no gatekeeper file, so it acts with the loop off and without Omnigent;
 - the segment is not prefixed ``LOOP_HOST_RUN=<reason>`` (nor the whole command), the host fallback: the cloud route
   failed, or the run needs this host.
 
 The refusal names the cloud-run skill's ``claude_cloud.py run`` call for that exact command and the fallback. Anything it
 can't read or parse is allowed (exit 0), so a bug here never blocks work; a setting it can't read for sure keeps the guard
-on. Stdlib only (PyYAML where it is there), no subprocess: it runs on every Bash call. Its shell parsing is the guards
+on. Stdlib only (PyYAML where it is there), files only, no subprocess and no network: it runs on every Bash call. Its shell parsing is the guards
 skill's ``_guard_common.py``, found beside these hooks.
 """
 
@@ -74,9 +74,11 @@ from _guard_common import (  # noqa: F401  (shell parsing shared with the guards
     SEPARATORS,
     SHELL_DEPTH,
     SHELLS,
+    UNREAD,  # a setting the hook can't read for sure: the guard stays on
     chdir,
     drop_heredocs,
     head_branch,
+    ignore_branches_of,
     repo_root,
     segments,
     shell_string,
@@ -142,7 +144,7 @@ LOCAL_YML = Path(".agents") / "cloud-run.local.yml"
 SETTINGS = (
     Path(".claude") / "settings.local.json"
 )  # where `claude_cloud.py setup` pins the environment
-UNREAD = "\0unread"  # a setting the hook can't read for sure: the guard stays on
+DEFINITION = Path(".claude") / "claude-cloud-environment.json"  # the project's committed definition
 SCRIPT = Path("skills") / "cloud-run" / "scripts" / "claude_cloud.py"
 NOTICE = (
     "cloud_run_guard: this test or check run stayed on this machine, since this checkout has no pinned cloud"
@@ -151,18 +153,40 @@ NOTICE = (
 )
 
 
+def main_checkout(root: Path) -> Path | None:
+    """The main checkout of the linked worktree at ``root``, read from its ``.git`` file and that gitdir's ``commondir``;
+    None for a main checkout, a submodule (no ``commondir``) and a worktree of a bare repository, which has none."""
+    dotgit = root / ".git"
+    try:
+        if not dotgit.is_file():
+            return None
+        found = re.match(r"gitdir:[ \t]*(.+)", dotgit.read_text(errors="replace"))
+        if not found:
+            return None
+        gitdir = root / found[1].strip()
+        common = Path(os.path.realpath(gitdir / (gitdir / "commondir").read_text().strip()))
+    except (OSError, ValueError):
+        return None
+    return common.parent if common.name == ".git" else None
+
+
 def layers(root: Path) -> list[Path]:
+    """The settings files, highest first. A linked worktree has no copy of the untracked local one, so its main
+    checkout's comes after its own."""
     home = Path.home()
-    return [root / LOCAL_YML, root / CLOUD_YML, home / LOCAL_YML, home / CLOUD_YML]
+    main = main_checkout(root)
+    local = [root / LOCAL_YML] + ([main / LOCAL_YML] if main else [])
+    return [*local, root / CLOUD_YML, home / LOCAL_YML, home / CLOUD_YML]
 
 
 def setting(text: str, key: str):
     """``key`` at the top level of a cloud-run.yml's ``text``: its value, None where it sets none, UNREAD where it can't
-    be read for sure. PyYAML where it is installed, else a read of ``key: value`` and ``key: [a, b]`` lines."""
+    be read for sure. PyYAML where it is installed, else a line read: ``guard: value``, and ``ignore_branches`` as the
+    guards' own reader takes it (a block or a flow list of strings)."""
     try:
         import yaml  # optional: the hook stays stdlib only without it
     except ImportError:
-        return _by_line(text, key)
+        return ignore_branches_of(text) if key == "ignore_branches" else _by_line(text, key)
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError:
@@ -173,16 +197,12 @@ def setting(text: str, key: str):
 
 
 def _by_line(text: str, key: str):
+    """A top-level scalar ``key: value``, lowercased and unquoted."""
     lines = [ln for ln in text.splitlines() if re.match(rf"^{key}:", ln)]
     if len(lines) != 1 or any(re.match(r"^[\[{]", ln) for ln in text.splitlines()):
         return None if not lines else UNREAD
     value = re.sub(r"(?:^|[ \t]+)#.*$", "", lines[0][len(key) + 1 :]).strip()
-    if key == "guard":
-        return value.strip("'\"").lower() or UNREAD
-    flow = re.fullmatch(r"\[([^\[\]{}]*)\]", value)
-    if not flow:
-        return UNREAD  # a block list or another shape: YAML's to read
-    return [item.strip().strip("'\"") for item in flow[1].split(",") if item.strip()]
+    return value.strip("'\"").lower() or UNREAD
 
 
 def layered(root: Path, key: str):
@@ -222,9 +242,19 @@ def branch_ignored(root: Path) -> bool:
 
 def pinned(root: Path) -> bool:
     try:
-        return bool(json.loads((root / SETTINGS).read_text())["remote"]["defaultEnvironmentId"])
+        found = json.loads((root / SETTINGS).read_text())["remote"]["defaultEnvironmentId"]
     except (OSError, ValueError, KeyError, TypeError):
         return False
+    return isinstance(found, str) and bool(found)
+
+
+def opted_in(root: Path) -> bool:
+    """Whether the project of ``root`` sends its heavy runs to the cloud: a pin here or in the main checkout, or the
+    environment definition here."""
+    if pinned(root) or (root / DEFINITION).is_file():
+        return True
+    main = main_checkout(root)
+    return main is not None and pinned(main)
 
 
 def cloud_repo(cwd: Path) -> Path | None:
@@ -328,7 +358,7 @@ def heavy(words: list[str], here: Path) -> bool:
 
 
 def find_heavy(command: str, cwd: Path, depth: int = 0) -> Path | None:
-    """The directory a heavy segment of ``command`` runs in, inside a pinned checkout (``cloud_repo``),
+    """The directory a heavy segment of ``command`` runs in, in a checkout where the guard is on (``cloud_repo``),
     following each ``cd`` from ``cwd`` and judging a ``sh -c`` string as a command of its own; None
     when there is none. A segment after a ``cd`` it can't follow is not judged."""
     here: Path | None = cwd
@@ -448,8 +478,8 @@ def refusal(command: str, cwd: Path, root: Path) -> str:
 
 
 def verdict(payload: dict, env: dict[str, str]) -> tuple[int, str]:
-    """The hook's exit code and stderr line for this tool call: ``(2, <refusal>)`` for a heavy run in a pinned checkout,
-    ``(0, NOTICE)`` for one in a checkout with no pin, else ``(0, "")``."""
+    """The hook's exit code and stderr line for this tool call: ``(2, <refusal>)`` for a heavy run in a checkout that
+    ``opted_in``, ``(0, NOTICE)`` for one in any other, else ``(0, "")``."""
     if payload.get("tool_name", "Bash") != "Bash" or env.get("CLAUDE_CODE_REMOTE") == "true":
         return 0, ""
     command = (payload.get("tool_input") or {}).get("command")
@@ -465,7 +495,7 @@ def verdict(payload: dict, env: dict[str, str]) -> tuple[int, str]:
     root = cloud_repo(place)
     if root is None:
         return 0, ""
-    return (2, refusal(command, cwd, root)) if pinned(root) else (0, NOTICE)
+    return (2, refusal(command, cwd, root)) if opted_in(root) else (0, NOTICE)
 
 
 def main() -> int:

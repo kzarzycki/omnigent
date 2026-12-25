@@ -12,7 +12,7 @@ topology:
   lead_placement: top_level_under_project
   # CoS is not a singleton: multiple CoS sessions may share board/registry/decisions/memory.
   session_concurrency: multi_session_shared_state
-  # Only the async event sink (supervisor wakeups, lead DONE/USER NEEDED callbacks, sweeps)
+  # Only the async event sink (session and PR notices, lead DONE/USER NEEDED callbacks, sweeps)
   # is a single replaceable on-duty target resolved by pointer rather than hardcoded IDs.
   async_event_sink: single_replaceable_on_duty_pointer
 

@@ -37,11 +37,15 @@ The shim makes each machine keep its own count, and the report names the caller.
   - `counts [--minutes N] [LOG ...]` prints the same tally as tab-separated lines, small
     enough to post in a report or comment from a machine whose log no one else reads (a cloud
     VM); `report --counts FILE` adds such files into one ranking.
-  - `rate [--minutes N] [--every S] [--bucket core|graphql]` samples `gh api rate_limit`,
-    which costs no quota, every S seconds (default 60) for N minutes (default 10) and prints
-    the account's spend in calls/min, across a reset too. A step between two windows whose count
-    grew counts nothing (a reply from another bucket looks the same), so the rate errs low. Being the account's spend, it counts
-    every machine, logged or not.
+  - `rate [--minutes N] [--every S] [--bucket core|graphql]` reads the `X-RateLimit-*` headers of
+    a real call (`gh api user`, or a one-field GraphQL query), a refused one included, every S seconds
+    (default 60) for N minutes (default 10), and prints the account's spend in calls/min, across a
+    reset too. Each sample costs up to one call, left out of the total. A step between two windows
+    whose count grew counts nothing (a reply from another bucket looks the same), so the rate errs
+    low. Being the account's spend, it counts every machine, logged or not.
+  - `gh api rate_limit` costs no quota but can disagree with the counter GitHub enforces: it can show
+    most of the bucket left while every call is refused. Read headers (`gh api -i user`) to know what
+    is left.
 
 ## Naming a burn
 

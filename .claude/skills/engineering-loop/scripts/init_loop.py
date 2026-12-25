@@ -50,6 +50,7 @@ NEXT_STEPS = [
     (
         "Add the loop's activation line at the top of AGENTS.md: > Before any change, read `CLAUDE.local.md` and"
         " `AGENTS.local.md` if they exist; unless `workflow.enabled: false` is set in `.agents/loop.local.yml`, load the `engineering-loop` skill."
+        " In a linked worktree, read the main checkout's too; the worktree's own win."
     ),
     "Fill in `.agents/loop.md` with what agents here need that no setting says.",
 ]

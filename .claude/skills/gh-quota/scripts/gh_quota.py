@@ -5,7 +5,8 @@
   gh_quota.py report [--minutes N] [LOG ...] gh calls per caller (host, session, parent command) over the last N minutes
   gh_quota.py counts [--minutes N] [LOG ...] the same as tab-separated counts, to post from a host or cloud VM
                                              and read back with `report --counts FILE`
-  gh_quota.py rate [--minutes N] [--every S] the account's spend in calls/min, from `gh api rate_limit` (costs no quota)
+  gh_quota.py rate [--minutes N] [--every S] the account's spend in calls/min, from the X-RateLimit-* headers of real
+                                             calls (up to one call a sample, left out of the total)
 
 The shim writes one tab-separated line per gh call: UTC time, host, session, cwd, parent command, gh arguments.
 """
@@ -14,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import json
 import os
 import re
 import shlex
@@ -26,6 +26,7 @@ import time
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 SHIM = Path(__file__).resolve().with_name("gh")
 MARK = "gh-quota's logging shim"
@@ -245,43 +246,70 @@ def report(
     return "\n".join(lines)
 
 
-def rate_limit() -> dict[str, dict[str, int]]:
-    """`gh api rate_limit`, which costs no quota. The real gh is run, not the shim, so a sample logs nothing."""
+# the cheap call each bucket is sampled with. `gh api rate_limit` costs nothing, but it can answer from another counter
+# than the one GitHub enforces (#4963), so only a real call's headers are believed
+SAMPLE_CALLS = {
+    "core": ("api", "-i", "user"),
+    "graphql": ("api", "graphql", "-i", "-f", "query=query{viewer{login}}"),
+}
+
+
+class Sample(NamedTuple):
+    at: float
+    used: int
+    reset: int
+    own: int = 0  # 1 when GitHub counted the sample's own call, which `used` then includes
+
+
+def read_headers(bucket: str) -> tuple[dict[str, int], int]:
+    """(limit, remaining, used, reset) from the headers of one call on `bucket`, a refused one included, and 1 when the
+    call was answered, so counted. The real gh is run, not the shim, so a sample logs nothing."""
     reals = real_ghs(os.environ.get("PATH", ""))
-    out = subprocess.run(
-        [str(reals[0]) if reals else "gh", "api", "rate_limit"],
+    done = subprocess.run(
+        [str(reals[0]) if reals else "gh", *SAMPLE_CALLS[bucket]],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
         timeout=30,
-    ).stdout
-    return json.loads(out)["resources"]
+    )
+    head = done.stdout.replace("\r", "").split("\n\n", 1)[0]
+    found = {
+        name.lower(): int(value)
+        for name, value in re.findall(
+            r"(?im)^x-ratelimit-(limit|remaining|used|reset):\s*(\d+)\s*$", head
+        )
+    }
+    if len(found) < 4:
+        raise ValueError(f"no X-RateLimit headers: {done.stderr.strip()[:200] or 'no error text'}")
+    return found, int(done.returncode == 0)
 
 
-def spent(samples: list[tuple[float, int, int]]) -> int:
-    """Calls spent across (time, used, reset) samples: the growth of `used` within one window, and after a reset (a
-    later reset time and a smaller count) its new count. Two samples of different windows whose count grew are not one
-    bucket (a proxy may answer from another token's), so that step counts nothing rather than a whole bucket; a real
-    reset whose new window already used more than the old one is undercounted the same way, which errs low."""
+def spent(samples: list[tuple[float, int, int] | Sample]) -> int:
+    """Others' calls spent across the samples: the growth of `used` within one window, and after a reset (a later reset
+    time and a smaller count) its new count, each less the later sample's own call. Two samples of different windows
+    whose count grew are not one bucket (a proxy may answer from another token's), so that step counts nothing rather
+    than a whole bucket; a real reset whose new window already used more than the old one is undercounted the same way,
+    which errs low."""
     total = 0
-    for (_, used, reset), (_, now_used, now_reset) in zip(samples, samples[1:]):
-        if now_reset == reset:
-            total += max(now_used - used, 0)
-        elif now_reset > reset and now_used < used:
-            total += now_used
+    for before, after in zip(samples, samples[1:]):
+        old, new = Sample(*before), Sample(*after)
+        if new.reset == old.reset:
+            total += max(new.used - old.used - new.own, 0)
+        elif new.reset > old.reset and new.used < old.used:
+            total += max(new.used - new.own, 0)
     return total
 
 
 def rate(minutes: float, every: float, bucket: str) -> int:
-    samples: list[tuple[float, int, int]] = []
+    samples: list[Sample] = []
     end = time.monotonic() + minutes * 60
     while True:
         try:
-            found = rate_limit()[bucket]
-        except (subprocess.SubprocessError, OSError, ValueError, KeyError) as err:
-            print(f"rate_limit not read: {err}", file=sys.stderr, flush=True)
+            found, own = read_headers(bucket)
+        except (subprocess.SubprocessError, OSError, ValueError) as err:
+            print(f"{bucket} not read: {err}", file=sys.stderr, flush=True)
         else:
-            samples.append((time.monotonic(), found["used"], found["reset"]))
+            samples.append(Sample(time.monotonic(), found["used"], found["reset"], own))
             when = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
             print(
                 f"{when} {bucket} used {found['used']}/{found['limit']}, {found['remaining']} left",
@@ -291,9 +319,9 @@ def rate(minutes: float, every: float, bucket: str) -> int:
             break
         time.sleep(min(every, max(end - time.monotonic(), 0)))
     if len(samples) < 2:
-        print("too few rate_limit samples to measure a rate", file=sys.stderr)
+        print("too few samples to measure a rate", file=sys.stderr)
         return 1
-    span = (samples[-1][0] - samples[0][0]) / 60
+    span = (samples[-1].at - samples[0].at) / 60
     total = spent(samples)
     print(
         f"{bucket}: {total} calls in {span:.1f} min = {total / span:.1f} calls/min (~{total / span * 60:.0f}/h)"
@@ -319,10 +347,10 @@ def main(argv: list[str] | None = None) -> int:
                 "--counts", nargs="*", type=Path, default=[], help="files `counts` wrote, added in"
             )
             verb.add_argument("--top", type=int, default=20)
-    sample = verbs.add_parser("rate", help="the account's calls/min from gh api rate_limit")
+    sample = verbs.add_parser("rate", help="the account's calls/min from rate limit headers")
     sample.add_argument("--minutes", type=float, default=10)
     sample.add_argument("--every", type=float, default=60)
-    sample.add_argument("--bucket", default="core")
+    sample.add_argument("--bucket", default="core", choices=sorted(SAMPLE_CALLS))
     args = parser.parse_args(argv)
     if args.verb == "install":
         return install(args.dir, os.environ.get("PATH", ""))

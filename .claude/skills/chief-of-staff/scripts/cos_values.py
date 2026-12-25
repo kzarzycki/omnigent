@@ -7,7 +7,7 @@
 
 A setup (one chief of staff and its home folder) keeps its own settings in one YAML file,
 ``cos.yml``, in that home folder, never in a project repo: a project repo holds no
-coordinator instructions (SKILL.md, "A tree of coordinators"). A setup with no file gets the pack
+coordinator instructions (references/coordinators.md, "A tree of coordinators"). A setup with no file gets the pack
 defaults below. The file holds only what differs from them; the owner edits it by hand.
 
 Scripts import this module::
@@ -94,7 +94,7 @@ class Key:
     base: str = ""  # a path key resolves against "home" or "board" (the board's folder)
 
 
-# What the owner never delegates (SKILL.md, "What stays on the card").
+# What the owner never delegates (references/coordinators.md, "What stays on the card").
 OWNER_ONLY = (
     "money",
     "credentials-and-2fa",
@@ -117,7 +117,7 @@ def _keys() -> dict[str, Key]:
             "cos_session",
             "str",
             None,
-            "Session for supervisor posts and relays; None: the CoS's own",
+            "Session that notices and relays go to; None: the CoS's own",
             (S, F),
         ),
         Key(
@@ -207,40 +207,55 @@ def _keys() -> dict[str, Key]:
             (),
         ),
         Key("dashboard.port", "int", 8765, "Port the dashboard serves on", ()),
+        Key(
+            "dashboard.initiatives",
+            "str",
+            "initiatives.yml",
+            "Optional structured initiatives manifest path (beside home); missing file is ignored",
+            (),
+            base="home",
+        ),
+        Key(
+            "dashboard.stale_hours",
+            "int",
+            24,
+            "Hours of unparked silence before an active initiative is marked stale",
+            (),
+        ),
         Key("pin.tag_prefix", "str", None, "Release-tag prefix; None: no pin updater", (S,)),
         Key(
             "direct_idle_minutes",
             "nonneg",
             240,
-            "Minutes a direct session has had no owner turn before waking the coordinator once per idle stretch, so a thread that looks abandoned (0 turns it off)",
+            "Read by nothing since the supervisor was retired (#4290); accepted so a file that sets it still loads",
             (),
         ),
         Key(
             "verifier_host",
             "str",
             None,
-            "Host a followed cloud lead's verifier runs on; None: the READY line is handed back to the manager (with verifier_checkout)",
+            "Host a cloud lead's verifier runs on: its capability tags go in the brief's `Verifier needs:` line; None: the verifier runs in the lead's worker's VM",
             (),
         ),
         Key(
             "verifier_checkout",
             "str",
             None,
-            "Absolute path of a clone of the repo on the verifier host (what the verifier's --far and --workspace take); None: no supervisor-started verifier",
+            "Absolute path of a clone of the repo on the verifier host: the brief's `Verifier workspace:` line; None: the verifier runs in the lead's worker's VM",
             (),
         ),
         Key(
             "verifier_local_checkout",
             "str",
             None,
-            "Absolute path of a clone of the repo on the supervisor's own machine, for the origin probe and the brief's cwd; None: verifier_checkout (host and supervisor share it)",
+            "Read by nothing since the supervisor was retired (#4290); accepted so a file that sets it still loads",
             (),
         ),
         Key(
             "queue_duty",
             "strs",
             None,
-            "Repos (owner/name) this coordinator watches repo-wide: queue and PR stalls, red nightly, approved specs with no build, unowned dequeues; any other repo raises only its own leads' PRs. None: every watched repo",
+            "Repos (owner/name) `intake_dispatcher.py` watches: unclaimed bugs and approved specs, dequeued or red PRs with no live lead. beside those of `hygiene.repos`",
             (),
         ),
     ]

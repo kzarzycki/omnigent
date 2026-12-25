@@ -1,6 +1,6 @@
 # Approvals and merge
 
-The gatekeeper evaluates every rule this file names, and its skill states each one in full: policy.md has every key, its type and its default, and verbs.md, The policy block and its rules, and `check build`, `check merge`, `land` and the other verbs, say how the gate reads them. Read those sections before you rate a change or set up a queue; this file keeps what the lead does.
+The gatekeeper evaluates every rule this file names, and its skill states each one in full: policy.md has every key, its type and its default, and verbs-policy-block.md, The policy block and its rules, and `check build`, `check merge`, `land` and the other verbs, say how the gate reads them. Read those sections before you rate a change or set up a queue; this file keeps what the lead does.
 
 ## Policy keys and levels
 
@@ -10,9 +10,9 @@ The gatekeeper evaluates every rule this file names, and its skill states each o
 - A `paths` term in the `spec.auto` list (`- paths: [mise.toml, docs/**]`) approves the spec of an issue labelled `spec:paths`. Add the label only when the spec's change stays inside those globs, since the label is the claim: the gate can't read where a change lands from the spec, and judges it on every path the PR touches, so a move across the boundary voids it. The label without the term approves nothing.
 - `risk.levels` is the table of levels, lowest first: a change takes the highest level whose `when` (terms `labels`, `paths`, `always`, `verifier`: the last reads the verifier's `Risk:` line, verifier.md) or `label` holds, else the first. loop.md § Risk criteria adds the project's own criteria in words, which the verifier reads.
 - Each `risk.levels` row says what its rating asks of the spec (`policy` or `approval`) and of the merge (`gates`, `go` or `approval`, an approver's go on the head into any branch, no label counting). Defaults: `low` {policy, gates}, `high` {policy, go}, `critical` {policy, approval}. `check merge` and `land` print the level and the action they applied on stderr.
-- `verifier.cross_family` (`required`, opt-in; omitted, nothing is asked; `preferred` belongs in a developer's loop.yml, #4632) decides when a verdict from the author's own model family may land (SKILL.md, Independent verification); its legacy name is `verifier.same_family`.
+- `verifier.cross_family` (opt-in: `required`, or `preferred`, which lands a same-family verdict only when its `Harnesses:` record shows every other family unavailable; `off` or omitted asks nothing) decides when a verdict from the author's own model family may land (SKILL.md, Independent verification); its legacy name is `verifier.same_family`.
 - `plan` asks for the owner's approval of a matching plan.
-- `bot_lanes.<login>`: a PR that bot opens, or under `branch` an updater opens with a person's token, needs no verifier review when every commit and file matches the section, under its `verifier: exempt` (the default); a PR labelled `verify` (a major update) needs it either way. `verifier: required` keeps the lane's waivers (`waive: [issue, evidence]`, as a Renovate lane sets) but still needs a satisfied verdict on the head, and `verifier: tag-pin` (with `branch`) skips the review only for a PR whose files are a released tag's byte for byte, never on who committed, so a pack-bump lane can't skip it on who pushed it (the `gatekeeper` skill's policy.md, `bot_lanes.<login>`). A pack bump (an `apm.yml` change of only `ref:` lines of this repository's packs, each to a release of its own pack, stable or `-dev`, the rest being lock and generated files) also needs no spec approval, since the releases it pins were reviewed and tagged: name its branch `claude/ready-pack-bump-<tag>`, which a cloud session may push.
+- `bot_lanes.<login>`: a PR that bot opens, or under `branch` an updater opens with a person's token, needs no verifier review when every commit and file matches the section, under its `verifier: exempt` (the default); a PR labelled `verify` (a major update) needs it either way. `verifier: required` keeps the lane's waivers (`waive: [issue, evidence]`, as a Renovate lane sets) but gives no review exemption, so the PR follows its risk level's `reviewed_by` (set `verifier` there for a verdict every time), and `verifier: tag-pin` (with `branch`) skips the review only for a PR whose files are a released tag's byte for byte, never on who committed, so a pack-bump lane can't skip it on who pushed it (the `gatekeeper` skill's policy-keys.md, `bot_lanes.<login>`). A pack bump (an `apm.yml` change of only `ref:` lines of this repository's packs, each to a release of its own pack, stable or `-dev`, the rest being lock and generated files) also needs no spec approval, since the releases it pins were reviewed and tagged: name its branch `claude/ready-pack-bump-<tag>`, which a cloud session may push.
 - `signoff`: the owner signs off a matching change in use after it lands, which no gate can do for them. The spec records `Sign-off: owner` or `Sign-off: none`. Link such an issue with `Implements #<n>`, which GitHub does not close, so it stays open for the sign-off, and every other issue with `Closes #<n>`; `check build` and `check merge` refuse the wrong keyword.
 
 ## Rating a change and the go
@@ -27,7 +27,7 @@ When a spec or plan needs the owner, add `needs-owner`, comment what to approve,
 
 ## Landing and the local merge queue
 
-An agent merges only with `uv run <gatekeeper>/scripts/approvals.py land [<pr>...]` (the project's `loop:land` task), through the base's merge queue: GitHub's where the ruleset requires it (references/adopting.md, Adopting the loop), Mergify's under `land.queue: mergify`, else the local one. The local queue takes a lock any host sees, merges the candidates' heads onto the base oldest first, and runs no test on the result, since the verifier's e2e proof on each head was the run before the merge and the nightly runs the full suite. Its lock, candidates, `pre_land` and `Landed` comment: the gatekeeper skill's verbs.md, `check build`, `check merge`, `land` and the other verbs. What the lead does:
+An agent merges only with `uv run <gatekeeper>/scripts/approvals.py land [<pr>...]` (the project's `loop:land` task), through the base's merge queue: GitHub's where the ruleset requires it (references/adopting.md, Adopting the loop), Mergify's under `land.queue: mergify`, else the local one. The local queue takes a lock any host sees, merges the candidates' heads onto the base oldest first, and runs no test on the result, since the verifier's e2e proof on each head was the run before the merge and the nightly runs the full suite. Its lock, candidates, `pre_land` and `Landed` comment: the gatekeeper skill's verbs-land.md, `check build`, `check merge`, `land` and the other verbs. What the lead does:
 
 - Never run `gh pr ready` or `gh pr merge` by hand, because `land` is what refuses a PR whose proof is missing: `land <pr>` marks a named draft ready, never on a missing proof, since ready starts CI.
 - With .gatekeeper.yml's `land.head_proof`, record each head's proof, the PR's own acceptance tests named by their test classes, on a clean checkout of the head: `GATE_UI_TESTS=<the PR's acceptance test classes> uv run <gatekeeper>/scripts/approvals.py local-ci --record --head-proof`. A full UI or e2e suite is never a gate step, since it tests far more than the change and holds every landing for its run.
@@ -55,6 +55,14 @@ rule: no verdict on H' until a verifier reviews it, and the go carries only on `
 changes no line the PR wrote, so only what the old pass would have read for how main's new code meets the PR's is left,
 to a merge queue's batch check where the base has one and else to the nightly (references/check-rules.md, Merge model).
 
+A verdict alone, never the go, has one more route (`same_patch`), for a head where that proof does not hold, as after a
+squash and rebase: `git patch-id --verbatim` of the PR's diff against its merge base is unchanged, the old head's newest
+pass is satisfied with no blocker or major, and the required checks are green on the new head (each condition: the
+gatekeeper skill's verbs-records.md, local-ci, records, selection and verdict).
+
+A second pass of one family on a head it already reviewed is refused by `record verdict`; `--force` posts it anyway
+(the same section).
+
 ## PRs: concerns, stacks and takeovers
 
 One concern per PR and who owns a PR: SKILL.md, One concern per PR. Beyond it:
@@ -67,4 +75,4 @@ One concern per PR and who owns a PR: SKILL.md, One concern per PR. Beyond it:
 
 ## Opting out with required: false
 
-With `land.require_trail: false` in .gatekeeper.yml, a developer keeps their own PRs out of the loop by `workflow.enabled: false` in their own `.agents/loop.local.yml` and nothing on the PR. `check merge` then exits 4 on a PR with no loop trail, which the project's `loop:approvals` status maps to success, and `land` never takes it, so its author merges it their usual way; a risk rule still holds it until a person adds `approved:merge` after the head's last push. What counts as a trail: the gatekeeper skill's verbs.md, `check build`, `check merge`, `land` and the other verbs, and policy.md's `required` row.
+With `land.require_trail: false` in .gatekeeper.yml, a developer keeps their own PRs out of the loop by `workflow.enabled: false` in their own `.agents/loop.local.yml` and nothing on the PR. `check merge` then exits 4 on a PR with no loop trail, which the project's `loop:approvals` status maps to success, and `land` never takes it, so its author merges it their usual way; a risk rule still holds it until a person adds `approved:merge` after the head's last push. What counts as a trail: the gatekeeper skill's verbs-check.md, `check build`, `check merge`, `land` and the other verbs, and policy.md's `required` row.

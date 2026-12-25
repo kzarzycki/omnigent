@@ -266,17 +266,19 @@ def _ignore_branches_by_line(text: str):
             return _flow_list(value)
         if value:
             return UNREAD
-        found = []
+        found, indents = [], set()
         for sub in lines[at + 1 :]:
             if not sub.strip() or sub.lstrip().startswith("#"):
                 continue
             if re.match(r"\S", sub) and not sub.startswith("-"):
                 break  # the next key
-            entry = re.match(r"^[ \t]*-(?:[ \t]+(.*))?$", sub)
+            entry = re.match(r"^([ \t]*)-(?:[ \t]+(.*))?$", sub)
             if not entry:
                 return UNREAD
-            glob = _scalar(_uncommented(entry[1] or ""))
-            if glob is UNREAD:
+            indents.add(entry[1])
+            glob = _scalar(_uncommented(entry[2] or ""))
+            # a row indented unlike the first continues it or nests under it in YAML: no item of this list
+            if glob is UNREAD or len(indents) > 1:
                 return UNREAD
             found.append(glob)
         return found or None

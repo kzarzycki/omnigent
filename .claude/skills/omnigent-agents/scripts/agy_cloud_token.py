@@ -3,7 +3,7 @@
 
     python3 scripts/agy_cloud_token.py [--checkout PATH]...
 
-Docs: omnigent-agents' SKILL.md (agy proxy auth) and engineering-loop's references/cloud-worker.md (agy verifier in
+Docs: omnigent-agents' references/cloud.md (agy proxy auth) and the loop's references/cloud-worker.md (agy verifier in
 the worker's VM, which states when it refreshes, what it pushes and its exit codes); tests in
 omnigent/tests/test_agy_cloud_token.py.
 

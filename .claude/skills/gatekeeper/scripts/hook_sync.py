@@ -13,8 +13,9 @@ A pack path is one under an APM-deployed tree, `<.claude|.agents|.codex>/<hooks|
 entry naming one that does not exist:
 
 - in the two JSON files, the entry is dropped when another entry of the same event already runs the same `<rest>` from
-  a package that has it (the install wrote the new entry beside the stale one) or when no package has it (pruned), and
-  otherwise its path is rewritten to the one package that has it;
+  a package that has it (the install wrote the new entry beside the stale one), when such an entry runs the
+  `dispatch.py` of the package that has it, which names the script and so runs it (#4288), or when no package has it
+  (pruned), and otherwise its path is rewritten to the one package that has it;
 - in `.pre-commit-config.yaml`, the path is rewritten to the one package that has `<rest>`, and the hook item naming it
   is removed when none has it.
 
@@ -88,6 +89,13 @@ def refusal(where: str, path: str, copies: list[str]) -> str:
     )
 
 
+def dispatched(root: Path, path: str, live: set[str]) -> bool:
+    """Whether one of the `live` pack paths is a `dispatch.py` beside `path` that names it, and so runs it (#4288)."""
+    folder, _, name = path.rpartition("/")
+    dispatcher = f"{folder}/dispatch.py"
+    return dispatcher in live and f'"{name}"' in (root / dispatcher).read_text()
+
+
 def missing(root: Path, text: str) -> list[str]:
     return [p for p in dict.fromkeys(PACK_PATH.findall(text)) if not (root / p).exists()]
 
@@ -109,9 +117,9 @@ class Sync:
         for event, groups in list(data.items()):
             if not isinstance(groups, list):
                 continue
-            # what the live entries of this event run, by `<rest>`: a stale entry beside one of these is a duplicate
+            # the pack paths the live entries of this event run: a stale entry for the same `<rest>` is a duplicate
             live = {
-                rest(p)
+                p
                 for group in groups
                 if isinstance(group, dict)
                 for hook in group.get("hooks") or []
@@ -152,7 +160,7 @@ class Sync:
         """The hook rewritten to its moved scripts, or None when it is dropped."""
         command = hook["command"]
         for path in gone:
-            if rest(path) in live:
+            if rest(path) in {rest(p) for p in live}:
                 self.changes.append(
                     f"{name}: {event}: dropped {path} (another entry already runs {rest(path)})"
                 )
@@ -169,12 +177,17 @@ class Sync:
                     f"{name}: {event}: {path} is missing and {', '.join(found)} all ship it: edit the entry"
                 )
                 return hook
+            if dispatched(self.root, found[0], live):
+                self.changes.append(
+                    f"{name}: {event}: dropped {path} (the dispatch.py beside {found[0]} runs it)"
+                )
+                return None
             command = command.replace(path, found[0])
             old_package, new_package = path.split("/")[2], found[0].split("/")[2]
             # the fail-open warning names the package: keep it naming the one that runs
             command = command.replace(f"{old_package}: ", f"{new_package}: ")
             self.changes.append(f"{name}: {event}: rewrote {path} -> {found[0]}")
-            live.add(rest(path))  # a later stale entry for the same script is then a duplicate
+            live.add(found[0])  # a later stale entry for the same script is then a duplicate
         return {**hook, "command": command}
 
     def json_file(self, name: Path, nested: bool, check: bool) -> None:

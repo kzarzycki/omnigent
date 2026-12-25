@@ -9,9 +9,9 @@ ask joins its session's project, else the area it names (``- 🔴 **voice_note:*
 A background poll reads the sessions every ``POLL_SECONDS`` through ``omnigent_agent.py``'s client
 and token, and classifies each by rules: a pending prompt (its own or a sub-agent's), its last
 message's ending (``USER NEEDED``, ``PARKED``, ``DONE``) or named wait, its status. Only an idle
-session the rules can't place goes to the supervisor's small model (``triage``), once per last
-item id, at most ``MODEL_HOURLY`` calls an hour. On each request it adds what the supervisor
-writes next to its registry (``leads.state.json``: events routed ``owner``; ``leads.events.jsonl``)
+session the rules can't place goes to a small model (``portfolio.triage``), once per last
+item id, at most ``MODEL_HOURLY`` calls an hour. On each request it adds what ``portfolio.py``
+writes next to the registry (``leads.state.json``: leads that wait on the owner; ``leads.events.jsonl``)
 and the handover board's ``## Needs the owner``. It writes nothing anywhere.
 
 A chief of staff with project managers is a tree: beside the board, each ``projects/<repo>/board.md``
@@ -44,25 +44,21 @@ from typing import Callable
 sys.dont_write_bytecode = True  # no __pycache__ beside the skill's scripts
 
 
-def _resolver() -> ModuleType:
-    """This folder's `_installed.py`, the one lookup of a skill another package ships, loaded by path under a name of
-    this module's: this script is imported from anywhere, and another skill's copy may already be loaded."""
-    name = f"{__name__}_installed"
-    if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(
-            name, Path(__file__).resolve().with_name("_installed.py")
-        )
-        assert spec and spec.loader
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        sys.modules[name] = module
-    return sys.modules[name]
+def _portfolio() -> ModuleType:
+    """This folder's `portfolio.py`, which reads a session's words and holds the Omnigent client, loaded by path."""
+    name = f"{__name__}_portfolio"
+    spec = importlib.util.spec_from_file_location(
+        name, Path(__file__).resolve().with_name("portfolio.py")
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-_OA = _resolver().installed("omnigent-agents") / "omnigent_agent.py"
-_spec = importlib.util.spec_from_file_location("omnigent_agent", _OA)
-OA = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(OA)
+PORTFOLIO = _portfolio()
+OA = PORTFOLIO.OA
 
 EVENTS = 30
 POLL_SECONDS = 60.0
@@ -149,7 +145,7 @@ if(x.id in open)x.open=open[x.id];x.addEventListener('toggle',()=>{open[x.id]=x.
 
 
 def read(path: Path) -> tuple[object, str | None]:
-    """The file's JSON, or None and why it could not be read: the supervisor may be mid-write."""
+    """The file's JSON, or None and why it could not be read: its writer may be mid-write."""
     try:
         return json.loads(path.read_text()), None
     except (OSError, ValueError) as e:
@@ -167,7 +163,7 @@ def events(path: Path) -> tuple[list[dict], str | None]:
         try:
             out.append(json.loads(line))
         except ValueError:
-            pass  # a line the supervisor is still appending
+            pass  # a line still being appended
     return [x for x in out[::-1] if isinstance(x, dict)], None
 
 
@@ -190,8 +186,8 @@ def tree(registry: Path, board: Path | None) -> list[tuple[str, Path, Path | Non
 
 
 def supervised(registry: Path, root: bool) -> tuple[dict, list[dict], list[str]]:
-    """A node's supervisor state and recent events, and what could not be read. A manager whose
-    registry does not exist yet has no supervisor to read, so it warns of nothing."""
+    """A node's ``portfolio.py`` state and recent events, and what could not be read. A manager whose
+    registry does not exist yet has no state to read, so it warns of nothing."""
     if not root and not registry.exists():
         return {}, [], []
     state, err = read(registry.with_suffix(".state.json"))
@@ -250,15 +246,15 @@ def collect(
     og: object,
     leads: dict,
     memo: dict,
-    triage: Callable[..., tuple[str, str]] = OA.triage,
+    triage: Callable[..., tuple[str, str]] = PORTFOLIO.triage,
     now: float | None = None,
     decisions: str = "",
 ) -> list[dict]:
     """One row per non-archived top-level session: its project, host, level, what to do and why.
     ``memo`` carries the last messages read (by ``updated_at``), the model's answers (by last item
-    id) and its calls this hour across polls. ``leads`` is the supervisor's state, which marks a
+    id) and its calls this hour across polls. ``leads`` is ``portfolio.py``'s state, which marks a
     followed lead; every session is judged on its own last message, or the report it names, as the
-    supervisor reads it (``OA.ending_of``, ``OA.wait_of``). ``decisions`` are the owner's standing ones, for the model. What it could not read it says in
+    state file has it (``OA.ending_of``, ``PORTFOLIO.wait_of``). ``decisions`` are the owner's standing ones, for the model. What it could not read it says in
     ``memo["warnings"]``."""
     now = time.time() if now is None else now
     hosts = og.hosts()
@@ -322,7 +318,7 @@ def collect(
                 said = OA.last_said(items).strip()
                 if OA.REPORT_PATH.fullmatch(said):  # only a report's path: its report speaks
                     try:
-                        said = og.read_file(sid, said).strip()[: OA.MODEL_CHARS] or said
+                        said = og.read_file(sid, said).strip()[: PORTFOLIO.MODEL_CHARS] or said
                     except Exception:  # noqa: BLE001, S110 - unread: the path goes to the rules
                         pass
                 mine = [i for i in items if i.get("role") == "assistant"]
@@ -333,7 +329,7 @@ def collect(
                     mine[-1].get("created_at") if mine else None,  # a wait is judged from then
                 )
             text, last_id = cached[1], cached[2]
-            ending, wait = OA.ending_of(text), OA.wait_of(text, cached[3])
+            ending, wait = OA.ending_of(text), PORTFOLIO.wait_of(text, cached[3])
             line = line or first(text)
             if ending == "USER NEEDED":
                 m = re.search(r"^\W*USER NEEDED\b", text, re.MULTILINE)
@@ -344,7 +340,7 @@ def collect(
             elif ending == "DONE":
                 signals.append(("grey", first(text), "it says DONE"))
             elif wait not in ("unknown", None):
-                signals.append(("green", OA.waits(wait), "it names its wait"))
+                signals.append(("green", PORTFOLIO.waits(wait), "it names its wait"))
             elif not text:
                 signals.append(("grey", "no reply yet", "nothing said"))
             else:
@@ -386,7 +382,7 @@ def render(
         return html.escape(str(x))
 
     errors = [x for x in (snap.get("error"),) if x]
-    state: dict = {}  # the root's, for its write time and post rate
+    state: dict = {}  # the root's, for its write time
     leads: dict = {}
     attention: list[dict] = []
     recent: list[dict] = []
@@ -406,13 +402,13 @@ def render(
     if snap.get("at") is None and not snap.get("error"):
         errors.append("Reading the Omnigent sessions: the first poll has not finished yet.")
 
-    # The poll's rows, plus what the supervisor and the board say, which raise a row's level.
+    # The poll's rows, plus what the state files and the board say, which raise a row's level.
     rows = {r["id"]: dict(r) for r in snap.get("rows") or []}
     loose = []  # board asks that name no listed session: (level, group, text)
 
     def raise_(sid: str, level: str, what: str, why: str) -> None:
         row = rows.get(sid)
-        if row is None:  # Omnigent unread: the supervisor's own record of the lead
+        if row is None:  # Omnigent unread: the state file's record of the lead
             lead = leads.get(sid) or {}
             wait = lead.get("wait")
             row = rows[sid] = {
@@ -422,11 +418,13 @@ def render(
                 "host": lead.get("host") or "—",
                 "level": "grey",
                 "what": first(lead.get("last_line")),
-                "why": f"supervisor: {lead.get('state') or '?'}",
+                "why": f"state file: {lead.get('state') or '?'}",
                 "line": " · ".join(
                     x
                     for x in (
-                        OA.waits(wait) if isinstance(wait, str) and wait != "unknown" else "",
+                        PORTFOLIO.waits(wait)
+                        if isinstance(wait, str) and wait != "unknown"
+                        else "",
                         first(lead.get("last_line")),
                     )
                     if x
@@ -434,12 +432,12 @@ def render(
                 "at": lead.get("progress_at"),
                 "lead": True,
             }
-        # The model's guess yields to what the board or the supervisor knows, either way.
+        # The model's guess yields to what the board or the state file knows, either way.
         if RANK[level] < RANK[row["level"]] or row["why"].startswith(("model:", "unclassified")):
             row.update(level=level, what=what, why=why)
 
     for sid, lead in leads.items():
-        if sid not in rows:  # from its state alone; the supervisor's events add the rest
+        if sid not in rows:  # from its state alone; its attention entries add the rest
             st = {"blocked": "red", "failed": "amber", "running": "green"}.get(
                 str(lead.get("state"))
             )
@@ -450,7 +448,7 @@ def render(
     for a in attention:
         if a.get("route") == "owner" and a.get("session"):
             raise_(
-                str(a["session"]), "red", first(a.get("line")), f"supervisor: {a.get('why') or ''}"
+                str(a["session"]), "red", first(a.get("line")), f"state file: {a.get('why') or ''}"
             )
     names = list(
         dict.fromkeys([*(snap.get("projects") or []), *(r["project"] for r in rows.values())])
@@ -561,20 +559,14 @@ def render(
     ev_rows = "".join(
         f"<tr><td class=n>{utc(ev.get('at'))}</td><td>{link(ev.get('session', ''), title(ev.get('session', '')))}</td>"
         f"<td class=n>{e(ev.get('kind') or '')}</td>"
-        f"<td class=n>{e(ev.get('settled') or '')}{' → ' + e(ev['action']) if ev.get('action') else ''}</td>"
-        f"<td>{e(ev.get('why') or '')}</td></tr>"
+        f"<td>{e(ev.get('line') or '')}</td></tr>"
         for ev in recent
     )
     ev_html = (
-        "<div class=wrap><table><tr><th>When (UTC)</th><th>Session</th><th>Kind</th><th>Settled → route</th>"
-        f"<th>Why</th></tr>{ev_rows}</table></div>"
+        "<div class=wrap><table><tr><th>When (UTC)</th><th>Session</th><th>Kind</th>"
+        f"<th>What it said</th></tr>{ev_rows}</table></div>"
         if ev_rows
         else "<p class=mute>No events yet.</p>"
-    )
-    rate = state.get("rate") if isinstance(state.get("rate"), dict) else {}
-    # a post time already past says nothing: the supervisor posts as soon as it has news
-    next_post = (
-        f" · next post {utc(rate['next_post_at'])}" if num(rate.get("next_post_at")) > now else ""
     )
     chips = "".join(
         f"<span class='b {k}'>{LEVELS[k][0]} {counts[k]} {LEVELS[k][1].lower()}</span>"
@@ -596,8 +588,8 @@ def render(
 {f"<div>{now_html}</div>" if now_html else "<p class=mute>Nothing waits on you.</p>"}
 <h2>By project</h2>{legend}
 {"".join(groups_html) or "<p class=mute>No sessions read yet.</p>"}
-<details id=events><summary><h2 style=display:inline>Supervisor events</h2></summary>
-<p class=mute>State written {age(state.get("written_at"), now)} ago{next_post}</p>
+<details id=events><summary><h2 style=display:inline>Lead events</h2></summary>
+<p class=mute>State written {age(state.get("written_at"), now)} ago</p>
 {ev_html}</details>
 <p class=mute>Sessions read {age(snap.get("at"), now)} ago · refreshes every 30s</p>
 <script>{JS}</script>
@@ -614,7 +606,7 @@ def poll(snap: dict, registry: Path, board: Path | None, server: str = "") -> No
             leads: dict = {}
             for repo, reg, _ in tree(registry, board):
                 leads.update(leads_of(supervised(reg, not repo)[0]))
-            rows = collect(og, leads, memo, decisions=OA.standing(board) if board else "")
+            rows = collect(og, leads, memo, decisions=PORTFOLIO.standing(board) if board else "")
             snap.update(
                 rows=rows,
                 at=time.time(),
@@ -647,7 +639,7 @@ def main() -> None:
                 return
             try:
                 page = render(a.registry, a.board, a.omnigent, dict(snap))
-            except Exception as x:  # noqa: BLE001 - a shape the supervisor never wrote: say so, keep serving
+            except Exception as x:  # noqa: BLE001 - a shape portfolio.py never wrote: say so, keep serving
                 page = f"<!doctype html><title>Chief of staff</title><p>Cannot render: {html.escape(repr(x))}"
             body = page.encode()
             self.send_response(200)

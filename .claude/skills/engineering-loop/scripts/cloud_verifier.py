@@ -488,11 +488,10 @@ def seed(
         except Refused as e:
             raise Refused(f"no usable Codex login: {where}; and {e}")
     headers = claude_headers()
-    snapshot = base64.b64encode(snapshot_text().encode()).decode()
     failed = []
     for env in envs or [configured_environment()]:
         try:
-            store(env, auth, headers, snapshot)
+            store(env, auth, headers)
         except (
             Refused,
             OSError,
@@ -506,9 +505,9 @@ def seed(
     return 1 if failed else 0
 
 
-def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
-    """Put the login's reader copy, OpenAI's hosts and the setup's loop config (`snapshot`, base64 of
-    `loop_config.py export`, which a pass in the VM writes to ~/.agents/loop.yml) into one cloud environment."""
+def store(env: str, auth: dict, headers: dict) -> None:
+    """Put the login's reader copy and OpenAI's hosts into one cloud environment, and drop the retired copy of a
+    loop.yml it may still carry."""
     url = f"{environments_client().base()}/v1/environment_providers/{env}"
     current = post_json(url, None, headers)
     config = current["config"]
@@ -517,8 +516,8 @@ def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
     config["environment"] = {
         **(config.get("environment") or {}),
         VAR: copy,
-        **({SNAPSHOT_VAR: snapshot} if snapshot else {}),
     }
+    config["environment"].pop(environments_client().RETIRED_VARIABLE, None)
     net = config.setdefault("network_config", {})
     net["allowed_hosts"] = sorted(set(net.get("allowed_hosts") or []) | set(HOSTS))
     post_json(
@@ -1069,6 +1068,7 @@ def linked_report(final: str, root: Path) -> tuple[str, str] | None:
 
 
 RELAYED: list[str] = [""]  # the tail of what the last relayed CLI printed, for `child_usage`
+RAN: list[str] = [""]  # the model Codex's header named for that run, '' when it named none
 SERVER_URL = "OMNIGENT_SERVER_URL"  # the Omnigent server's base URL; off unless the deployment sets it: usage leaves the VM only then
 TOKENS = re.compile(r"(?:tokens used|total tokens)\D{0,12}([\d,]+)", re.IGNORECASE)
 COST = re.compile(r"(?:total )?cost\D{0,6}\$\s*([\d.]+)", re.IGNORECASE)
@@ -1093,11 +1093,8 @@ def agy_result(raw: str) -> tuple[str, dict | None]:
     """`agy -p --output-format json`'s stdout as (final message, usage). Not JSON, or JSON without a message, the
     raw text is the message, so a plain-text run still reads as before. The key names are an `agy` reviewer's
     reading of its structured output (`usage.total_tokens`), not checked against a run."""
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return raw, None
-    if not isinstance(doc, dict):
+    doc = json_object(raw)
+    if doc is None:
         return raw, None
     message = next(
         (doc[k] for k in ("result", "response", "text", "output") if isinstance(doc.get(k), str)),
@@ -1111,6 +1108,41 @@ def agy_result(raw: str) -> tuple[str, dict | None]:
     if isinstance(use.get("cost_usd"), (int, float)):
         got["cost_usd"] = float(use["cost_usd"])
     return message, got
+
+
+def json_object(raw: str) -> dict | None:
+    """`raw` as a JSON object, None when it is none."""
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def json_model(raw: str) -> str:
+    """The model a CLI's JSON result says ran: `claude -p`'s `modelUsage` entry with the most output (a small model
+    does its side tasks), else a `model` string; '' when it names none."""
+    doc = json_object(raw) or {}
+    usage = doc.get("modelUsage")
+    if isinstance(usage, dict) and usage:
+
+        def output(name: str) -> int:
+            entry = usage[name]
+            return entry.get("outputTokens") or 0 if isinstance(entry, dict) else 0
+
+        return max(usage, key=output)
+    return doc["model"] if isinstance(doc.get("model"), str) else ""
+
+
+def named_model(body: str, model: str, effort: str | None, harness: str) -> str:
+    """The report naming `model`, the harness default that ran: in its `Verifier:` line where that left it `?`,
+    else in a line of its own at the end."""
+    short = signature(model, effort, harness).split("/")[1]
+    name = {"claude": "cc"}.get(harness, harness)
+    body, found = re.subn(
+        rf"^(Verifier: {name}/)\?(?=/)", lambda m: m[1] + short, body, count=1, flags=re.MULTILINE
+    )
+    return body if found else f"{body.rstrip()}\n\nModel: {model} (the harness default)\n"
 
 
 def post_child_usage(usage: dict | None, parent: str | None = None, run: str | None = None) -> bool:
@@ -1173,6 +1205,9 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
             to.write(line)
             to.flush()
             RELAYED[0] = (RELAYED[0] + line)[-4000:]
+            # the first such line is Codex's header, ahead of anything a command it ran prints
+            if not RAN[0] and (found := re.match(r"model: (\S+)", line)):
+                RAN[0] = found[1]
             if into is not None:
                 into.append(line)
 
@@ -1190,7 +1225,7 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
         )
     for thread in threads:
         thread.start()
-    RELAYED[0] = ""
+    RELAYED[0] = RAN[0] = ""
     code = child.wait()
     # a background descendant of the CLI can hold the pipe open long after it exits: wait only briefly for the tail
     for thread in threads:
@@ -1443,8 +1478,9 @@ def review(
         )
     if harness == "claude":
         # the VM is the sandbox, as for Codex below; the final message is what `-p` prints on stdout
-        cmd = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "text"]
-        cmd += ["--model", model] if model else []
+        cmd = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format"]
+        # with no model named, only the JSON result says which one ran
+        cmd += ["text", "--model", model] if model else ["json"]
     elif harness == "agy":
         # the VM is the sandbox; `agy -p` ignores stdin, so the brief is its prompt argument (#3052), and the final
         # message is what `-p` prints
@@ -1466,7 +1502,7 @@ def review(
         cmd += ["-c", f"model_reasoning_effort={effort}"] if effort else []
     # an earlier pass's file is not this pass's answer: one counts only when this pass wrote it
     before = {p: written(p) for p in (report, question) if p}
-    code, wrote, stuck, started, ended = 1, {}, "", None, None
+    code, wrote, stuck, started, ended, ran = 1, {}, "", None, None, ""
     try:
         started = time.time()
         code = (
@@ -1475,17 +1511,20 @@ def review(
             else codex_exec([*cmd, "-"], brief)
         )
         ended = time.time()
-        if (
-            harness == "agy"
-        ):  # JSON on stdout: the final message back into `final`, its usage posted
+        if not model:
+            ran = RAN[0] if harness == "codex" else json_model(text(final))
+        if harness == "agy" or (harness == "claude" and not model):
+            # JSON on stdout: the final message back into `final`, agy's usage posted
             message, found = agy_result(text(final))
             final.write_text(message)
             post_child_usage(
-                found and {"harness": harness, "model": model or "?", **found},
+                found and {"harness": harness, "model": model or ran or "?", **found},
                 run=f"{harness}/{started}",
             )
         else:
-            post_child_usage(child_usage(harness, model, RELAYED[0]), run=f"{harness}/{started}")
+            post_child_usage(
+                child_usage(harness, model or ran, RELAYED[0]), run=f"{harness}/{started}"
+            )
         print(f"{harness} exited {code} after {ended - started:.0f} s", flush=True)
         # read before the checkout back, which rewrites a report path that both commits track
         wrote = {
@@ -1531,6 +1570,8 @@ def review(
             )
             print(pass_line(pr, phases))
             return 4 if stuck else 1
+        if ran:
+            body = named_model(body, ran, effort, harness)
         event.url = send(pr, folded_report(body), phases)
         event.ended(body)
     except (Refused, OSError, ValueError) as e:  # not posted, so a failed pass
@@ -2071,49 +2112,6 @@ def loop_config():
     return module
 
 
-# the setup's loop.yml for a cloud VM (`loop_config.py export`, base64), which `seed` puts in the environment and a
-# pass in the VM writes to ~/.agents/loop.yml: the file is what the resolver reads, never this variable
-SNAPSHOT_VAR = "AGENTS_LOOP_YML"
-SNAPSHOT_HEAD = "# loop_config.py export"
-
-
-def snapshot_text() -> str:
-    """The setup's loop config as `loop_config.py export` prints it, for the cloud environment; a config that does not
-    validate is refused, so a malformed one never reaches a VM."""
-    config_module = loop_config()
-    root = run("git", "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
-    try:
-        text, dropped = config_module.export(config_module.load_config(root))
-    except config_module.ConfigError as e:
-        raise Refused(f"loop config: {e}") from None
-    if dropped:
-        print(
-            f"cloud_verifier: left out of the VM's loop.yml: {', '.join(dropped)}", file=sys.stderr
-        )
-    return text
-
-
-def materialize_snapshot(home: Path | None = None) -> Path | None:
-    """Write `$AGENTS_LOOP_YML` (what `seed` stored) to ~/.agents/loop.yml in this VM, unless a loop.yml there is not
-    an earlier snapshot (a host's own setup is never overwritten). The path written, else None."""
-    if not (seeded := os.environ.get(SNAPSHOT_VAR)):
-        return None
-    try:
-        text = base64.b64decode(seeded, validate=True).decode()
-    except (ValueError, UnicodeDecodeError):
-        raise Refused(f"${SNAPSHOT_VAR} is not a base64 loop.yml: seed again on the host") from None
-    target = (home or Path.home()) / ".agents" / "loop.yml"
-    if target.is_file() and not target.read_text().startswith(SNAPSHOT_HEAD):
-        print(
-            f"cloud_verifier: {target} is this machine's own, so ${SNAPSHOT_VAR} is not written",
-            file=sys.stderr,
-        )
-        return None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text)
-    return target
-
-
 def pr_risk(pr: int | None) -> str | None:
     """The PR's risk as the gatekeeper's `check rerun` rates it (what a `by_risk` entry matches), None unrated."""
     if not pr:
@@ -2141,22 +2139,33 @@ def pr_risk(pr: int | None) -> str | None:
     return found[1] if found else None
 
 
+def refuse_unlisted(harness: str, config_module=None, config=None) -> None:
+    """Refuse a harness outside the loop config's `harnesses:` (`loop_config.harness_refusal`), as omnigent_agent.py
+    does for the sessions it creates."""
+    if config is None:
+        config_module = loop_config()
+        root = run("git", "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
+        try:
+            config = config_module.load_config(root)
+        except config_module.ConfigError as e:
+            raise Refused(f"loop config: {e}") from None
+    if why := config_module.harness_refusal(config, harness):
+        raise Refused(why)
+
+
 def configured(args: argparse.Namespace) -> None:
     """Fill the model and effort a pass was not given from the loop config's `agents.verifier` (`loop_config.py`: the
     layers over each other, `by_risk` by the PR's rating), on the pass's harness: the entry's own where it runs that
     harness, else its `fallback` entry on it. A config that does not parse or validate is refused (exit 2), never
-    passed over; a `verify` (the VM's pass) on which no model resolves is refused too, since the CLI's own default
-    would spend the quota on a model nobody chose."""
-    if args.command == "verify":
-        materialize_snapshot()
+    passed over. Where no model resolves none is passed, so the CLI runs its own default, and a line says so."""
     harness = getattr(args, "harness", None) or "codex"
     config_module = loop_config()
-    here = os.getcwd()
     root = run("git", "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
     try:  # read even when the flags name everything: a malformed config fails closed whatever the flags
         config = config_module.load_config(root)
     except config_module.ConfigError as e:
         raise Refused(f"loop config: {e}") from None
+    refuse_unlisted(harness, config_module, config)
     if args.model and (args.effort or harness != "codex"):
         return
     got = config_module.resolve(config, "verifier", lambda: {"risk": pr_risk(args.pr)})
@@ -2166,10 +2175,7 @@ def configured(args: argparse.Namespace) -> None:
     if harness != "claude":  # the claude CLI takes no effort flag
         args.effort = args.effort or effort
     if args.command == "verify" and not args.model:
-        raise Refused(
-            f"no model resolves for {harness} in {here}: set agents.verifier.model (or a fallback entry on {harness})"
-            " in ~/.agents/loop.yml, which `seed` puts in the VM, or pass --model"
-        )
+        print("model: the harness default (no --model, and no config names one)", file=sys.stderr)
     if filled:
         print(
             f"model: {args.model or 'the harness default'}, effort: {args.effort or 'the harness default'}"
@@ -2315,6 +2321,7 @@ def command(argv: list[str] | None) -> int:
                 landed_incomplete=args.landed_incomplete,
             )
         if args.command == "thread-exec":
+            refuse_unlisted("codex")
             code, said = thread_exec(
                 Rpc(host_token()),
                 args.thread,

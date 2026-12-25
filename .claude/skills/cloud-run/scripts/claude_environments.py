@@ -253,6 +253,9 @@ AGY_SECRET_HOSTS = (
 )
 # the old route's variable, the agy login with its refresh token inside the VM: an opted-in environment drops it
 AGY_OLD_VARIABLE = "AGY_OAUTH_JSON"
+# the copy of the host's ~/.agents/loop.yml an environment used to carry: nothing refreshed it, so every environment
+# brought up to its definition drops it
+RETIRED_VARIABLE = "AGENTS_LOOP_YML"
 TOKEN_PREFIXES = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "sk-", "xox")
 LONG_SECRET = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # a long base64 or hex run, as a token is
 
@@ -354,8 +357,9 @@ def merged(config: dict, script: str, definition: dict) -> dict:
         out["network_config"] = {**net, "allowed_hosts": list(dict.fromkeys(hosts))}
     if definition.get("variables"):
         out["environment"] = {**(config.get("environment") or {}), **definition["variables"]}
-    if agy and AGY_OLD_VARIABLE in (out.get("environment") or {}):
-        out["environment"] = {k: v for k, v in out["environment"].items() if k != AGY_OLD_VARIABLE}
+    dropped = {RETIRED_VARIABLE, *([AGY_OLD_VARIABLE] if agy else [])}
+    if dropped & set(out.get("environment") or {}):
+        out["environment"] = {k: v for k, v in out["environment"].items() if k not in dropped}
     return out
 
 

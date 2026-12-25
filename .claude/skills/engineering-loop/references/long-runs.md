@@ -5,7 +5,7 @@
   runs at once is each developer's own choice for their machine, not the loop's or the repo's: every
   check the gatekeeper runs (each `local-ci` and `land` step, `pre_land`, `affected-tests`, `shards
   --record`) and each of `mutate.py`'s test runs goes behind the caller's `GATEKEEPER_RUN_PREFIX` when
-  it is set, a command prefix the gatekeeper never reads into (its skill's verbs.md, `local-ci`).
+  it is set, a command prefix the gatekeeper never reads into (its skill's verbs-records.md, `local-ci`).
   Unset, every check runs at once.
 - The resources package's `heavy` (its `agent-limits` skill) is the queue that prefix usually names:
   `queue.slots` in `~/.agents/resources.yml` caps how many heavy runs the host has at once (the first

@@ -708,6 +708,8 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
     omnigent_agent = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = omnigent_agent
     spec.loader.exec_module(omnigent_agent)
+    # Which harnesses may start depends on the machine's loop config and login, not on this test.
+    monkeypatch.setattr(omnigent_agent, "harness_refusal", lambda *_args: "")
 
     created: list[tuple[str, str | None]] = []
     sent: list[str] = []
@@ -717,7 +719,10 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
             self.host_id = _HOST_ID
             self.base = "http://test"
             self.headers: dict[str, str] = {}
-            self._harnesses = {"antigravity-native-ui": "antigravity-native"}
+
+        def harness(self, name: str) -> str:
+            assert name == "antigravity-native-ui"
+            return "antigravity-native"
 
         def hosts(self) -> dict[str, str]:
             return {_HOST_ID: _HOST_NAME}

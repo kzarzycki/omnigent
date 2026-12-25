@@ -1,10 +1,11 @@
 # Factory Dashboard
 
-One page for what runs across the factory: what needs the owner, the owner's own threads, every repo's epics and PRs with their stage and who holds them, the claim gaps, the backlog, what was completed in the last 48 h, the session tree, spend and the circuit breaker, and which sessions and hosts are busy. `factory.py` collects and serves it, so nothing but that process keeps it fresh: no agent, no LLM tokens.
+One page for what runs across the factory: an unclogged **Needs You Now** action queue (live approvals & grouped question cards, with board reminders separated into a collapsed drawer), **Active Initiatives** with stage pills and estimated `%` progress (combining deterministic auto-discovery with an optional `initiatives.yml` manifest), and below-the-fold **Ops tabs** (work by repo, claim gaps, backlog, recently completed 48 h, spend and circuit breaker, session tree and hosts). `factory.py` collects and serves it, so nothing but that process keeps it fresh: no agent, no LLM tokens.
 
     uv run scripts/factory.py --home <setup>           # serve on dashboard.bind:dashboard.port
     uv run scripts/factory.py --home <setup> --once    # collect once, print the JSON
-    uv run scripts/factory.py --check                  # offline self-check of the stage rules
+    uv run scripts/factory.py --check                  # offline self-check of the stage & progress rules
+    uv run scripts/initiatives.py --home <setup> list  # manage optional initiatives.yml manifest
 
 ## Values
 
@@ -13,13 +14,32 @@ The setup's `cos.yml` configures it, so every setup runs the same page:
 | Key | What |
 |---|---|
 | `server` | the Omnigent server; else the session's own (`RUNNER_SERVER_URL`) |
-| `board` | the board whose "Needs the owner" bullets the page shows |
+| `board` | the root board whose "Needs the owner" bullets go to the Parked / Reminders drawer (manager boards in `managers[*].board` are read too) |
 | `dashboard.repos` | `owner/name: short-name` of each repo on the page; required |
 | `dashboard.aliases` | older repo names: a workspace folder name maps to a short name (`old: app`), an `owner/name` to an `owner/name` (`me/old: me/app`) |
 | `dashboard.projects` | Omnigent project ids and the repo name of each |
 | `dashboard.redact` | words (regular expressions) shown as `[private]` in every title |
 | `dashboard.prometheus` | Prometheus API URL for the spend tables; unset: no Prometheus calls and no such tables |
+| `dashboard.initiatives` | optional structured initiatives manifest path (default `initiatives.yml`, beside home); missing file is ignored |
+| `dashboard.stale_hours` | hours of unparked silence before an active initiative is marked stale (default `24`) |
 | `dashboard.bind`, `dashboard.port` | where it serves, `127.0.0.1:8765` by default; a setup whose titles name private repos keeps 127.0.0.1 |
+
+## Action Queue ("Needs You Now")
+
+The top-fold action queue separates live gates from free-text board reminders so stale bullets never pile up:
+
+- **Quick approvals**: blocking elicitations, single-gate merge/spec question cards (showing `header`, `question`, and recommended first option), ready `risk:high` PRs with passing CI, and `needs-owner` PRs/issues (deduplicated against open cards).
+- **Open question cards (grouped)**: non-blocking multi-question cards grouped **1 row per session** with count, oldest age, and inline expandable preview of each card's header and recommended option.
+- **Parked / Board reminders**: `## Needs the owner` bullets from root `board.md` and `managers[*].board` sit in a collapsed drawer. Any bullet whose referenced `#N` issue/PR is closed/merged or whose referenced session is archived is flagged `stale` with its reason and hidden behind a nested toggle.
+
+## Active Initiatives & Estimated Progress
+
+A 2-layer hybrid guarantees nothing drops even if no manifest is maintained, while allowing coordinators to curate cross-repo or pre-repo initiatives:
+
+1. **Optional manifest (`initiatives.yml`)**: managed atomically via `scripts/initiatives.py` (`upsert`, `pause`, `resume`, `prune`, `validate`). Each entry names `id`, `title`, optional `owner`, `summary`, `label`, `epics`, `issues`, `prs`, `sessions`, `paused`, and `progress_override`. Live GitHub and Omnigent state overlays every entry on each 60 s pass; a `progress_override` older than 48 h or older than the latest live transition automatically decays back to the deterministic rubric.
+2. **Deterministic auto-discovery (zero-drop fallback)**: any unclaimed work is automatically grouped by `inherit.initiative` / `omni.initiative` label, active GitHub Epics, owner-interactive / `--direct` sessions (`omni.keep`, `omni.role=direct`, open cards, or recent `mine` threads — excluding coordinator roots: role `manager`, or a title that is only `CoS`, `Chief of Staff`, `PM` or `Project Manager`), and unattached active leads/PRs. A manifest entry counts as done only when it lists work and all of it is closed or merged.
+
+**Estimated `%` rubric:** `Brainstorm (10%, 15% with open cards) → Spec (25%) → Build (50%) → Verify (75%) → Merge (90%) → Done (100%)`. Multi-item and epic initiatives roll up across closed stories (100%) and open items. A session's `status.progress` label (0–100) or fresh manifest `progress_override` overrides the rubric. Unparked initiatives idle beyond `dashboard.stale_hours` (or with cards unanswered that long) show an amber `stale` badge; explicit `paused` suppresses it.
 
 ## Sources
 

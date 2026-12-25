@@ -11,6 +11,7 @@ for any agent or person, Codex-only installs included. The Claude Code PreToolUs
 heavy-run, secret and approve guards) is the `guards-hooks` package's, which depends on this skill.
 
 - `scripts/smart_read.py`: the smart reader (below), which the `mega_file_guard` hook names in its refusal.
+- `scripts/condense_output.py`: the output condenser (below).
 - `scripts/leak_guard.py`: the leak guard (below); `--hook` is the `guards-hooks` wrapper's mode.
 - `scripts/push_merge_guard.py` and `scripts/hold_guard.py`: the two push guards; `scripts/_guard_common.py` is the
   shell parser and repo discovery they share (stdlib only, Python 3.9+, so git's hook runs them with no `uv`).
@@ -131,6 +132,21 @@ It reads Python (by `ast`), Swift, TypeScript, JavaScript, Go, Rust, C, C++, Jav
 braces outside comments and strings) and SQL `CREATE ... VIEW`, `TABLE` and `FUNCTION`. Every match of `<symbol>` is
 printed. Exit 1: no such symbol; 2: a file it can't read or a language it doesn't know. The brace and SQL reading is no
 parser, so a macro-heavy or unusual declaration can be missed: read its line range then.
+
+## Output condenser (`condense_output.py`)
+
+Cuts a long test, lint or diff output down to what failed. Stdlib only, no `uv`.
+
+```sh
+set -o pipefail; <cmd> 2>&1 | python3 scripts/condense_output.py   # pipefail keeps <cmd>'s exit code
+python3 scripts/condense_output.py <log> [--max-bytes 8192] [--spill-dir <dir>]
+```
+
+Output of at most `--max-bytes` passes through unchanged. Longer output goes whole to a spill file, whose path the last
+line names; read it, or part of it, when the condensed lines don't explain a failure. Kept, within the same limit:
+from pytest each failure's `E` lines and location, the short summary and the result line; from ruff one
+`path:line:col: CODE message` per finding and its totals; from `git diff --stat` the totals and the 40 files with most
+changes; from anything else the start and end. The last 5 lines are kept too, since a later step may have failed.
 
 ## Mega-file read guard
 

@@ -6,15 +6,15 @@ targets:
 dependencies:
   apm:
   - git: kzarzycki/agent-skills/engineering
-    ref: engineering-v0.37.128-dev
+    ref: engineering-v0.37.183-dev
   - git: kzarzycki/agent-skills/gatekeeper
-    ref: gatekeeper-v0.37.128-dev
+    ref: gatekeeper-v0.37.183-dev
   - git: kzarzycki/agent-skills/loop
-    ref: loop-v0.37.128-dev
+    ref: loop-v0.37.183-dev
   - git: kzarzycki/agent-skills/github
-    ref: github-v0.37.128-dev
+    ref: github-v0.37.183-dev
   - git: kzarzycki/agent-skills/chief-of-staff
-    ref: chief-of-staff-v0.37.128-dev
+    ref: chief-of-staff-v0.37.183-dev
   - git: kzarzycki/agent-skills/omnigent
-    ref: omnigent-v0.37.128-dev
+    ref: omnigent-v0.37.183-dev
   mcp: []

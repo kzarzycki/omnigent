@@ -23,6 +23,8 @@ rules, by id:
     SPEC-003 After merge says none or lists what happens after merge
     SPEC-004 with a signoff policy: a Sign-off: owner or Sign-off: none line
     SPEC-005 a body opening with a Part of #<n> (row <name>) line writes it as the gatekeeper's ROW reads it
+    FRM-001  kind:enhancement of size:M, L or XL: a Framing section with its Prior Art / Adopt-vs-Build, Generalization &
+             Boundary and YAGNI points, each saying something (kind:bug, size:XS and size:S are exempt)
     SPEC-006 (warning) every Before merge bullet cites the same one meta or lint check on a non-doc change
 
 Exempt: a `wayfinder:*` item, and one carrying a label or kind the policy's `exempt_labels` or `exempt_kinds` names.
@@ -48,6 +50,9 @@ ERROR, WARNING = "error", "warning"
 READY, EPIC, DOCS = "approved:spec", "epic", "kind:documentation"
 SIZES = ("size:XS", "size:S", "size:M", "size:L", "size:XL")
 TIERED = {"size:M", "size:L"}
+# FRM-001: the kind and sizes whose spec frames the ask before it proposes a build; a bug of any size never does
+ENHANCEMENT, BUG = "kind:enhancement", "kind:bug"
+FRAMED = TIERED | {"size:XL"}
 # the sticky comment lint-issue keeps on an item: found by this marker on its first line, edited in place
 STICKY = "<!-- issue-lint -->"
 VERDICT_HEADING = "Spec Verdict"
@@ -90,6 +95,7 @@ CANONICAL = {
     "problem statement": "Problem",
     "solution": "Solution",
     "outcome": "Outcome",
+    "framing": "Framing",
     "acceptance": "Acceptance",
     "out of scope": "Out of Scope",
     "implementation decisions": "Implementation Decisions",
@@ -139,6 +145,25 @@ EVIDENCE = re.compile(r"\bEvidence\**:", re.IGNORECASE)
 # SPEC-006: a check that proves the repo's shape, not the change's behaviour
 META = re.compile(
     r"lint|check-fast|check:fast|ruff|format|test_skill_|test_meta|pre-?commit", re.IGNORECASE
+)
+# FRM-001: the points a `## Framing` section makes, each on a line that opens with its name as a bullet, a heading or
+# bold text, or that has a colon, so a wrapped sentence that only mentions a name opens no point
+FRAMING = (
+    (
+        "Prior Art / Adopt-vs-Build",
+        re.compile(r"prior[- ]art\b|adopt[- ](?:vs\.?|or)[- ]build\b", re.IGNORECASE),
+    ),
+    (
+        "Generalization & Boundary",
+        re.compile(r"generali[sz]ation\b|boundar(?:y|ies)\b", re.IGNORECASE),
+    ),
+    ("YAGNI", re.compile(r"yagni\b", re.IGNORECASE)),
+)
+POINT = re.compile(r"^[ \t]*((?:#{1,6}[ \t]+|(?:[-*+]|\d+[.)])[ \t]+)?[*_`]*)(.*)$")
+# the point's own name, where no colon ends it: what follows is what the point says
+POINT_NAME = re.compile(
+    r"^(?:(?:prior|art|adopt|vs|or|build|generali[sz]ation|boundar(?:y|ies)|yagni|and|check)\b|[\W_])+",
+    re.IGNORECASE,
 )
 # titles the loop files itself, which pass intent on hygiene alone
 AUTOFILED = re.compile(r"^\s*(?:Flaky:|Nightly red\b)", re.IGNORECASE)
@@ -394,6 +419,7 @@ def lint(
         )
     if stage == "spec":
         (epic_profile if EPIC in names else spec_rules)(result, policy)
+        framing_rule(result)
     return result
 
 
@@ -461,6 +487,46 @@ def labels_rule(result: Result, known: Mapping[str, set[str]] | None, strict: bo
     ):
         result.add(
             "LBL-001", f".gatekeeper.yml's `tracker:` knows no label {', '.join(unknown)}", severity
+        )
+
+
+def framing_due(labels: Iterable[str]) -> bool:
+    """Whether an item's spec owes its framing: `kind:enhancement` of `size:M`, `size:L` or `size:XL`, never a
+    `kind:bug`. The one test of it: FRM-001 and the loop's spec challenge both ask here."""
+    names = set(labels)
+    return ENHANCEMENT in names and BUG not in names and bool(FRAMED & names)
+
+
+def framing_gaps(section: str) -> list[str]:
+    """The FRAMING points a `## Framing` section lacks, or names and says nothing under."""
+    said: dict[str, str] = {}
+    current: str | None = None
+    for line in unfenced(COMMENT.sub("", section)):
+        point = POINT.match(line)
+        assert point  # every line matches: each part of POINT may be empty
+        opens = next((name for name, named in FRAMING if named.match(point[2])), None)
+        if opens is not None and (point[1] or ":" in line):
+            _, colon, rest = point[2].partition(":")
+            current, line = opens, rest if colon else POINT_NAME.sub("", point[2])
+        if current is not None:
+            said[current] = said.get(current, "") + line
+    return [name for name, _ in FRAMING if not re.search(r"\w", said.get(name, ""))]
+
+
+def framing_rule(result: Result) -> None:
+    """FRM-001: a spec that owes its framing (framing_due) has a `## Framing` section making each FRAMING point."""
+    if not framing_due(result.labels):
+        return
+    gaps = framing_gaps(result.sections.get("Framing", ""))
+    if gaps:
+        where = (
+            "`## Framing` lacks" if "Framing" in result.sections else "the spec lacks `## Framing`:"
+        )
+        result.add(
+            "FRM-001",
+            f"{where} {', '.join(gaps)} (a `{ENHANCEMENT}` of size M or up says each on a bullet or subsection"
+            " opening with that name)",
+            section="Framing",
         )
 
 
