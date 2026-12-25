@@ -1090,6 +1090,42 @@ async def test_sys_session_list_checks_runner_status_only_for_returned_rows() ->
     assert len(raw) <= 100_000
 
 
+@pytest.mark.parametrize(
+    ("listing", "status_calls_per_runner"),
+    [
+        (httpx.Response(200, json={"data": [{"runner_id": "r1"}, {"runner_id": "other"}]}), 0),
+        (httpx.Response(404), 1),
+        (httpx.Response(200, json={"data": [{"id": "r1"}]}), 1),
+        (httpx.Response(200, text="not json"), 1),
+    ],
+    ids=["listed", "no-route", "unknown-shape", "malformed"],
+)
+@pytest.mark.asyncio
+async def test_runner_connectivity_costs_one_request_for_many_runners(
+    listing: httpx.Response, status_calls_per_runner: int
+) -> None:
+    """One runner listing answers every row; without it, each runner is asked once."""
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v1/runners":
+            return listing
+        return httpx.Response(200, json={"online": request.url.path == "/v1/runners/r1/status"})
+
+    rows: list[dict[str, Any]] = [{"runner_id": rid} for rid in ("r1", "r2", "r3", "r1", None)]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        online = await tool_dispatch._resolve_runner_online_map(rows, client)
+        assert online == {"r1": True, "r2": False, "r3": False}
+        assert len(calls) == 1 + 3 * status_calls_per_runner
+
+        calls.clear()
+        assert await tool_dispatch._resolve_runner_online_map(rows[:1], client) == {"r1": True}
+        assert calls == ["/v1/runners/r1/status"]
+
+
 @pytest.mark.asyncio
 async def test_sys_agent_list_reports_oversized_local_config_row(tmp_path: Path) -> None:
     """A single local row cannot escape the discovery output budget."""

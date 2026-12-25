@@ -316,7 +316,7 @@ def _create_engine(db_uri: str) -> Engine:
 
         # Apply WAL + busy_timeout on every fresh DBAPI connection
         # so AsyncSession instances and any other consumer all
-        # benefit — the per-session PRAGMA in
+        # benefit — the per-connection PRAGMA in
         # :func:`make_managed_session_maker` only fires for code
         # paths that go through that helper.
         import sqlite3
@@ -862,6 +862,8 @@ def clear_engine_cache() -> None:
 # always-COMMIT behaviour: a nested session there shares the outer
 # transaction, so rolling it back would discard the outer session's writes.
 
+# Connection-record ``info`` key set once a managed session has applied the PRAGMAs.
+_SQLITE_CONFIGURED_KEY = "omnigent.sqlite_configured"
 # Connection-record ``info`` key, reset at every transaction begin.
 _TRANSACTION_WROTE_KEY = "omnigent.transaction_wrote"
 # Execution option for per-session setup statements (SQLite PRAGMAs) whose
@@ -1031,9 +1033,20 @@ def _close_managed_connection(connection: Connection) -> None:
 
 
 def _configure_sqlite_session(session: Session) -> None:
+    """Apply the SQLite settings when a pooled connection serves its first session.
+
+    They last as long as the connection, so repeating them for every session only
+    adds two statements to each store call. The engine's connect hook is not
+    enough: a connection that ran migrations can come back with foreign keys off.
+    """
+    connection = session.bind
+    if isinstance(connection, Connection) and connection.info.get(_SQLITE_CONFIGURED_KEY):
+        return
     setup = {_SESSION_SETUP_OPTION: True}
     session.execute(text("PRAGMA foreign_keys = ON"), execution_options=setup)
     session.execute(text("PRAGMA busy_timeout = 20000"), execution_options=setup)  # 20s
+    if isinstance(connection, Connection):
+        connection.info[_SQLITE_CONFIGURED_KEY] = True
 
 
 # Ambient per-engine sessions for a read-only "share one checkout" scope. When
@@ -1118,9 +1131,9 @@ def make_managed_session_maker(
     raises. Engines whose pool shares one DBAPI connection (StaticPool,
     SingletonThreadPool) keep sessions bound to the Engine and always COMMIT,
     so a nested session cannot roll back an outer session's writes.
-    When the underlying dialect is SQLite, each session additionally
-    enables ``PRAGMA foreign_keys`` and sets a 20-second
-    ``busy_timeout``.
+    When the underlying dialect is SQLite, each session runs with
+    ``PRAGMA foreign_keys`` enabled and a 20-second ``busy_timeout``,
+    set by the first session on each pooled connection.
 
     :param engine: The SQLAlchemy engine to bind sessions to.
     :param immediate: When ``True`` and the dialect is SQLite, starts

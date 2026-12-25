@@ -45,8 +45,10 @@ never ``gemini``.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import time
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -593,23 +595,59 @@ def _config_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".omnigent", "config.yaml")
 
 
+# A file written this recently is parsed but not cached: a second write within the
+# filesystem's timestamp granularity would leave its identity unchanged.
+_CONFIG_CACHE_MIN_AGE_NS = 2_000_000_000
+
+
+@dataclass(frozen=True)
+class _ParsedConfig:
+    """One parse of the config file, and the file identity it was read from."""
+
+    path: str
+    identity: tuple[int, int, int, int, int]
+    config: dict[str, object]
+
+
+_parsed_config: _ParsedConfig | None = None
+
+
+def _file_identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What changes whenever a file is edited in place or replaced."""
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 def _load_config() -> dict[str, object]:
-    """Load and parse the global config file.
+    """Load the global config file, parsing it again only when it changed.
+
+    The server reads it on every policy-engine build, where a YAML parse costs
+    milliseconds of GIL-bound CPU. Each caller gets its own copy.
 
     :returns: The parsed YAML mapping, or ``{}`` when the file is missing,
         empty, or unreadable.
     """
+    global _parsed_config
+    path = _config_path()
+    try:
+        identity = _file_identity(os.stat(path))
+    except OSError:
+        return {}
+    cached = _parsed_config
+    if cached is not None and cached.path == path and cached.identity == identity:
+        return copy.deepcopy(cached.config)
+
     import yaml
 
-    path = _config_path()
-    if not os.path.exists(path):
-        return {}
     try:
         with open(path) as f:
+            stat = os.fstat(f.fileno())
             raw = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError):
         return {}
-    return raw if isinstance(raw, dict) else {}
+    config = raw if isinstance(raw, dict) else {}
+    if time.time_ns() - max(stat.st_mtime_ns, stat.st_ctime_ns) >= _CONFIG_CACHE_MIN_AGE_NS:
+        _parsed_config = _ParsedConfig(path, _file_identity(stat), copy.deepcopy(config))
+    return config
 
 
 def _expand(key: str, value: str) -> str:

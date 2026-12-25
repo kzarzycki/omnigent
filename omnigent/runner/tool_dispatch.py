@@ -8954,6 +8954,33 @@ async def _collect_sub_agents(
     return result
 
 
+async def _online_runner_ids_or_none(server_client: httpx.AsyncClient) -> set[str] | None:
+    """
+    List the caller's online runners via ``GET /v1/runners``.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: Every online runner id the caller may see, or ``None`` when the
+        server gave no usable list.
+    """
+    try:
+        resp = await server_client.get("/v1/runners", timeout=30.0)
+        if resp.status_code != 200:
+            return None
+        body = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+    rows = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        return None
+    online: set[str] = set()
+    for row in rows:
+        runner_id = row.get("runner_id") if isinstance(row, dict) else None
+        if not isinstance(runner_id, str):
+            return None
+        online.add(runner_id)
+    return online
+
+
 async def _resolve_runner_online_map(
     rows: list[_JsonObject],
     server_client: httpx.AsyncClient,
@@ -8961,10 +8988,10 @@ async def _resolve_runner_online_map(
     """
     Resolve live connectivity for the unique runners bound across rows.
 
-    Checks each distinct ``runner_id`` once (sessions frequently share a
-    runner) so the status round-trips scale with the number of runners,
-    not the number of sessions. Best-effort per runner via
-    :func:`_runner_online_or_none`.
+    Several runners are answered by one ``GET /v1/runners``, which applies the
+    same online and ownership rules as the per-runner status route. A single
+    runner, or a server that can't list them, uses one
+    :func:`_runner_online_or_none` per distinct runner, best-effort.
 
     :param rows: Session rows from ``GET /v1/sessions``.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -8978,6 +9005,10 @@ async def _resolve_runner_online_map(
         if isinstance(rid, str) and rid and rid not in seen:
             seen.add(rid)
             unique_ids.append(rid)
+    if len(unique_ids) > 1:
+        online_ids = await _online_runner_ids_or_none(server_client)
+        if online_ids is not None:
+            return {rid: rid in online_ids for rid in unique_ids}
     # Spread the lookups so one tool call can't burst the server (and the
     # caller's per-user rate limit) with a status call per runner at once.
     concurrency = asyncio.Semaphore(_RUNNER_STATUS_CONCURRENCY)
