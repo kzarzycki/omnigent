@@ -87,6 +87,7 @@ from omnigent.runtime import (
     attribution_spans,
     pending_elicitations,
     session_stream,
+    telemetry,
     user_session_stream,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -3661,7 +3662,10 @@ def register_core_routes(
             pre_row_seq = (
                 sql_conv_store.current_row_content_seq() if sql_conv_store is not None else 0
             )
-            with shared_read_scope():
+            with (
+                telemetry.span("sessions.list.read", attributes={"limit": limit}),
+                shared_read_scope(),
+            ):
                 page = (
                     _list_store_page(limit, refresh_cache=refresh_cache)
                     if include_side_chats or use_sql_list_fast_path
@@ -3681,6 +3685,7 @@ def register_core_routes(
                 )
                 from omnigent.server.session_families import project_families
 
+                grants_by_session: dict[str, list[SessionPermission]] = {}
                 page.data, family_info = project_families(
                     conversation_store,
                     permission_store,
@@ -3689,6 +3694,7 @@ def register_core_routes(
                     expand=expand_families and not normalized_query,
                     include_archived=include_archived_param,
                     archived_only=archived_only_param,
+                    grants_by_session=grants_by_session,
                 )
                 user_is_admin = (
                     permission_store.is_admin(user_id)
@@ -3707,11 +3713,9 @@ def register_core_routes(
                         _SessionBatchReads(
                             conversations=list(list_batch),
                             conv_ids=conv_ids,
-                            perms_by_conv=(
-                                permission_store.list_for_sessions(conv_ids)
-                                if permission_store is not None
-                                else {}
-                            ),
+                            perms_by_conv={
+                                conv_id: grants_by_session.get(conv_id, []) for conv_id in conv_ids
+                            },
                             agents_by_id=_session_agents(list_batch),
                             child_ids_by_parent=(
                                 conversation_store.list_child_conversation_ids_by_parent(conv_ids)
@@ -3981,9 +3985,15 @@ def register_core_routes(
             patched = _try_incremental_page_patch()
             if patched is not None:
                 return patched, True
-            encoded, pr_refresh_ids, fallback_reads, cached_page = await asyncio.to_thread(
-                _read_page_and_serialize
-            )
+            # Against its "sessions.list.read" child, this span shows the time
+            # spent building and encoding rows after the last query.
+            with telemetry.span("sessions.list.page", attributes={"limit": limit}):
+                (
+                    encoded,
+                    pr_refresh_ids,
+                    fallback_reads,
+                    cached_page,
+                ) = await asyncio.to_thread(_read_page_and_serialize)
             if encoded is not None:
                 if cached_page is not None:
                     post_structural_gen = _state_generation(

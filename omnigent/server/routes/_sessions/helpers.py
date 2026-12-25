@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.parse
 import weakref
-from collections import deque
+from collections import Counter, deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -2136,29 +2136,45 @@ def _pending_elicitation_snapshot_for_session(
     :returns: Pending elicitation event dicts suitable for
         :class:`SessionResponse.pending_elicitations`.
     """
-    open_questions.restore([conv])
-    events = pending_elicitations.snapshot_for(conv.id)
-    other_pending = [
-        session_id
-        for session_id in pending_elicitations.pending_session_ids()
-        if session_id != conv.id
-    ]
-    if not other_pending:
-        return events
-    seen = {
-        event.get("elicitation_id")
-        for event in events
-        if isinstance(event.get("elicitation_id"), str)
-    }
-    for child_id in _pending_descendant_session_ids(conv_store, conv, other_pending):
-        for event in pending_elicitations.snapshot_for(child_id):
-            elicitation_id = event.get("elicitation_id")
-            if isinstance(elicitation_id, str) and elicitation_id in seen:
-                continue
-            if isinstance(elicitation_id, str):
-                seen.add(elicitation_id)
-            events.append(_targeted_elicitation_event(event, target_session_id=child_id))
-    return events
+    return _pending_elicitation_snapshots(conv_store, [conv])[conv.id]
+
+
+def _pending_elicitation_snapshots(
+    conv_store: ConversationStore,
+    convs: Sequence[Conversation],
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Batch form of :func:`_pending_elicitation_snapshot_for_session`.
+
+    The ancestor walk is shared, so the number of reads follows the depth of
+    the deepest pending sub-agent, not the number of sessions asked about.
+
+    :param conv_store: Store used to read the pending sessions' ancestors.
+    :param convs: Sessions to snapshot.
+    :returns: Each session's pending events by session id.
+    """
+    open_questions.restore(convs)
+    descendants = _pending_descendants_by_session(
+        conv_store, convs, pending_elicitations.pending_session_ids()
+    )
+    snapshots: dict[str, list[dict[str, Any]]] = {}
+    for conv in convs:
+        events = pending_elicitations.snapshot_for(conv.id)
+        seen = {
+            event.get("elicitation_id")
+            for event in events
+            if isinstance(event.get("elicitation_id"), str)
+        }
+        for child_id in descendants[conv.id]:
+            for event in pending_elicitations.snapshot_for(child_id):
+                elicitation_id = event.get("elicitation_id")
+                if isinstance(elicitation_id, str) and elicitation_id in seen:
+                    continue
+                if isinstance(elicitation_id, str):
+                    seen.add(elicitation_id)
+                events.append(_targeted_elicitation_event(event, target_session_id=child_id))
+        snapshots[conv.id] = events
+    return snapshots
 
 
 def _pending_descendant_session_ids(
@@ -2182,50 +2198,77 @@ def _pending_descendant_session_ids(
         prompt. Returned in this order.
     :returns: The ``candidate_ids`` below ``conv``.
     """
+    return _pending_descendants_by_session(conv_store, [conv], candidate_ids)[conv.id]
+
+
+def _pending_descendants_by_session(
+    conv_store: ConversationStore,
+    convs: Sequence[Conversation],
+    candidate_ids: list[str],
+) -> dict[str, list[str]]:
+    """
+    Batch form of :func:`_pending_descendant_session_ids`: one walk for all *convs*.
+
+    :param conv_store: Store used to batch-read conversations.
+    :param convs: Sessions whose descendants are wanted.
+    :param candidate_ids: Sessions to test.
+    :returns: For each session id in *convs*, the ``candidate_ids`` below it.
+    """
+    requested = {conv.id: conv for conv in convs}
+    # How many requested sessions each tree holds.
+    roots: Counter[str | None] = Counter(conv.root_conversation_id for conv in requested.values())
 
     def on_visible_path(node: ConversationLineage | Conversation) -> bool:
         return (
-            node.kind == "sub_agent"
-            and not node.archived
-            and node.root_conversation_id == conv.root_conversation_id
+            node.kind == "sub_agent" and not node.archived and node.root_conversation_id in roots
         )
 
     fetch_lineage: Callable[[list[str]], Mapping[str, ConversationLineage]] | None = getattr(
         conv_store, "get_conversation_lineage", None
     )
-    known: dict[str, ConversationLineage | Conversation | None] = {}
-    frontier = list(dict.fromkeys(candidate_ids))
+    # The requested rows are already read, so only other sessions are fetched.
+    known: dict[str, ConversationLineage | Conversation | None] = dict(requested)
+    walked: set[str] = set()
+    candidates = list(dict.fromkeys(candidate_ids))
+    frontier = candidates
     while frontier:
-        fetched: Mapping[str, ConversationLineage | Conversation] = (
-            fetch_lineage(frontier)
-            if callable(fetch_lineage)
-            else conv_store.get_conversations(frontier)
-        )
-        known.update({session_id: fetched.get(session_id) for session_id in frontier})
+        missing = [session_id for session_id in frontier if session_id not in known]
+        if missing:
+            fetched: Mapping[str, ConversationLineage | Conversation] = (
+                fetch_lineage(missing)
+                if callable(fetch_lineage)
+                else conv_store.get_conversations(missing)
+            )
+            known.update({session_id: fetched.get(session_id) for session_id in missing})
+        walked.update(frontier)
         next_ids: list[str] = []
         for session_id in frontier:
             node = known[session_id]
             if node is None or not on_visible_path(node):
                 continue
+            if session_id in requested and roots[node.root_conversation_id] == 1:
+                continue  # No other requested session can be above this one.
             parent_id = node.parent_conversation_id
-            if parent_id is not None and parent_id != conv.id and parent_id not in known:
+            if parent_id is not None and parent_id not in walked:
                 next_ids.append(parent_id)
         frontier = list(dict.fromkeys(next_ids))
 
-    def below_conv(session_id: str) -> bool:
+    below: dict[str, list[str]] = {session_id: [] for session_id in requested}
+    for candidate_id in candidates:
         visited: set[str] = set()
-        current: str | None = session_id
+        current: str | None = candidate_id
         while current is not None and current not in visited:
             visited.add(current)
             node = known.get(current)
             if node is None or not on_visible_path(node):
-                return False
-            if node.parent_conversation_id == conv.id:
-                return True
+                break
             current = node.parent_conversation_id
-        return False
-
-    return [session_id for session_id in dict.fromkeys(candidate_ids) if below_conv(session_id)]
+            if (
+                current in requested
+                and requested[current].root_conversation_id == node.root_conversation_id
+            ):
+                below[current].append(candidate_id)
+    return below
 
 
 def _publish_input_consumed(
@@ -14328,6 +14371,7 @@ __all__ = [
     "_parse_session_create_metadata",
     "_parse_skill_slash_command",
     "_pending_elicitation_snapshot_for_session",
+    "_pending_elicitation_snapshots",
     "_permission_level_from_grants",
     "_persist_external_assistant_message",
     "_persist_external_codex_approval_mode_change",

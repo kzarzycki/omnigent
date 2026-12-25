@@ -227,6 +227,8 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Summaries are five plain columns per member, so many families fit in one read.
+_FAMILY_SUMMARY_BATCH_SIZE = 500
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -3202,7 +3204,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         miss_ids = [key[1] for key in miss_keys]
         gen = self._family_summary_cache.generation()
         fetched: dict[str, list[FamilyMemberSummary]] = {fid: [] for fid in miss_ids}
-        for family_batch in batched(miss_ids, _FAMILY_READ_BATCH_SIZE):
+        for family_batch in batched(miss_ids, _FAMILY_SUMMARY_BATCH_SIZE):
             if self._conv_engine is self._engine:
                 with self._session("read_session_family_summaries") as session:
                     joined = session.execute(
@@ -6189,8 +6191,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         # A permission-scoped page only lists sessions the viewer has a grant
         # on, so a cursor without one didn't come from a page. Resolving it
         # anyway would reveal where that session sorts.
+        # Single-DB, the cursor lookup below checks the grant in the same query.
         cursor_viewer = accessible_by if accessible_by is not None else owned_by
-        if cursor_viewer is not None:
+        if cursor_viewer is not None and not acl_pushdown:
             for cursor_id in (after, before):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
@@ -6473,6 +6476,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=True,
+                    viewer=cursor_viewer if acl_pushdown else None,
                 )
             if before:
                 stmt = self._apply_cursor(
@@ -6483,6 +6487,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
+                    viewer=cursor_viewer if acl_pushdown else None,
                 )
             stmt = stmt.order_by(
                 sort_fn(sort_col),
@@ -6859,6 +6864,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
+        viewer: str | None = None,
     ) -> Select[tuple[SqlConversation]]:
         """
         Add a cursor-based WHERE clause to the query.
@@ -6886,18 +6892,30 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``__init__`` for the SQLite/non-SQLite choice.
         :param forward: ``True`` for ``after`` cursors, ``False`` for
             ``before`` cursors.
+        :param viewer: When set, the cursor row must also carry a grant for
+            this user, checked in the same lookup. Needs permissions and
+            conversations on one database; see :meth:`_require_cursor_grant`.
         :returns: The statement with the cursor WHERE clause applied.
         :raises StaleCursorError: If the cursor row no longer exists (it
-            was deleted between two page fetches).
+            was deleted between two page fetches), or *viewer* has no grant on it.
         """
         # Point lookup on the (workspace_id, id) key. For the non-SQLite id
         # tiebreaker this re-selects cursor_id; for SQLite it fetches rowid.
-        cursor_row = session.execute(
-            select(sort_col, tiebreaker_col).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == cursor_id,
+        cursor_lookup = select(sort_col, tiebreaker_col).where(
+            SqlConversation.workspace_id == current_workspace_id(),
+            SqlConversation.id == cursor_id,
+        )
+        if viewer is not None:
+            cursor_lookup = cursor_lookup.where(
+                select(SqlSessionPermission.conversation_id)
+                .where(
+                    SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                    SqlSessionPermission.conversation_id == SqlConversation.id,
+                    SqlSessionPermission.user_id == viewer,
+                )
+                .exists()
             )
-        ).first()
+        cursor_row = session.execute(cursor_lookup).first()
         if cursor_row is None:
             raise StaleCursorError(cursor_id)
         sort_val, tiebreaker_val = cursor_row

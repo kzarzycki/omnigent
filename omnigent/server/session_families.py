@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from itertools import batched
 
 from fastapi import Request
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, SessionPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import Feature
@@ -25,7 +25,9 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.permission_store import PermissionStore
 
-_FAMILY_GRANT_BATCH_SIZE = 1000
+# Holds a full list page and its families, so they take one query, and stays below
+# SQLite's limit of 32766 bound values.
+_FAMILY_GRANT_BATCH_SIZE = 10_000
 _logger = logging.getLogger(__name__)
 
 
@@ -223,10 +225,27 @@ def project_families(
     include_archived: bool = False,
     archived_only: bool = False,
     known_ownership: Mapping[str, bool] | None = None,
+    grants_by_session: MutableMapping[str, list[SessionPermission]] | None = None,
 ) -> tuple[list[Conversation], dict[str, SessionFamily]]:
-    """Annotate rows; only explicitly opted-in sidebar lists expand their families."""
+    """
+    Annotate rows; only explicitly opted-in sidebar lists expand their families.
+
+    :param grants_by_session: When given, filled with every grant on the
+        returned rows. Family members are read first, so the rows' and the
+        members' grants come from one query and the caller needs no second read.
+    """
     candidates = [item for item in sessions if item.family_id is not None]
+
+    def read_all_grants(session_ids: list[str]) -> None:
+        if permissions is None or grants_by_session is None:
+            return
+        missing = [sid for sid in dict.fromkeys(session_ids) if sid not in grants_by_session]
+        for batch in batched(missing, _FAMILY_GRANT_BATCH_SIZE):
+            grants_by_session.update(permissions.list_for_sessions(list(batch)))
+
+    session_ids = [item.id for item in sessions]
     if permissions is not None and user_id is None:
+        read_all_grants(session_ids)
         return sessions, {}
 
     def owned_ids(session_ids: list[str]) -> set[str]:
@@ -234,6 +253,13 @@ def project_families(
             return set(session_ids)
         if not session_ids:
             return set()
+        if grants_by_session is not None:
+            return {
+                sid
+                for sid in session_ids
+                for grant in grants_by_session.get(sid, ())
+                if grant.level == LEVEL_OWNER and grant.user_id == user_id
+            }
         owned: set[str] = set()
         unknown: list[str] = []
         if known_ownership is not None:
@@ -255,12 +281,15 @@ def project_families(
             )
         return owned
 
-    candidate_owners = owned_ids([item.id for item in candidates])
+    read_together = grants_by_session is not None and permissions is not None
+    # Reading grants together needs the members first, so a family is read before
+    # its row's ownership is known; the loops below still drop rows not owned.
+    candidate_owners = set() if read_together else owned_ids([item.id for item in candidates])
     family_ids = list(
         dict.fromkeys(
             item.family_id
             for item in candidates
-            if item.family_id is not None and item.id in candidate_owners
+            if item.family_id is not None and (read_together or item.id in candidate_owners)
         )
     )
     use_summaries = bool(family_ids) and hasattr(
@@ -268,6 +297,12 @@ def project_families(
     )
     if use_summaries:
         summaries_by_family = conversations.get_session_family_summaries(family_ids)  # type: ignore[attr-defined]
+        if read_together:
+            read_all_grants(
+                session_ids
+                + [member.id for members in summaries_by_family.values() for member in members]
+            )
+            candidate_owners = owned_ids([item.id for item in candidates])
         member_owners = owned_ids(
             [member.id for members in summaries_by_family.values() for member in members]
         )
@@ -331,6 +366,12 @@ def project_families(
             members_by_family = get_families(family_ids)
     else:
         members_by_family = {}
+    if read_together:
+        read_all_grants(
+            session_ids
+            + [member.id for members in members_by_family.values() for member in members]
+        )
+        candidate_owners = owned_ids([item.id for item in candidates])
     member_owners = owned_ids(
         [member.id for members in members_by_family.values() for member in members]
     )

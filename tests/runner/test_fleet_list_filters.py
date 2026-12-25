@@ -82,7 +82,9 @@ _SNAPSHOTS: dict[str, list[dict[str, object]]] = {
 }
 
 
-def _session_server(requests: list[tuple[str, dict[str, str]]]) -> httpx.MockTransport:
+def _session_server(
+    requests: list[tuple[str, dict[str, str]]], *, batch_status: int = 200
+) -> httpx.MockTransport:
     async def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         requests.append((path, dict(request.url.params)))
@@ -103,6 +105,13 @@ def _session_server(requests: list[tuple[str, dict[str, str]]]) -> httpx.MockTra
                     "has_more": len(rows) > len(page),
                     "last_id": page[-1]["id"] if page else None,
                 },
+            )
+        if path == "/v1/sessions/pending-elicitations":
+            if batch_status != 200:
+                return httpx.Response(batch_status, json={})
+            wanted = json.loads(request.content)["session_ids"]
+            return httpx.Response(
+                200, json={"pending_elicitations": {sid: _SNAPSHOTS[sid] for sid in wanted}}
             )
         session_id = path.removeprefix("/v1/sessions/")
         if session_id in _SNAPSHOTS:
@@ -159,10 +168,14 @@ async def test_session_list_active_only_keeps_running_and_waiting_sessions() -> 
     assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}
 
 
-async def test_session_list_include_pending_elicitations_lists_open_cards() -> None:
+# 405: a server older than the batch route, whose snapshots are read instead.
+@pytest.mark.parametrize("batch_status", [200, 405])
+async def test_session_list_include_pending_elicitations_lists_open_cards(
+    batch_status: int,
+) -> None:
     requests: list[tuple[str, dict[str, str]]] = []
     async with httpx.AsyncClient(
-        transport=_session_server(requests), base_url="http://server"
+        transport=_session_server(requests, batch_status=batch_status), base_url="http://server"
     ) as client:
         result = await _call(client, "sys_session_list", {"include_pending_elicitations": True})
         combined = await _call(
@@ -183,9 +196,13 @@ async def test_session_list_include_pending_elicitations_lists_open_cards() -> N
     assert rows["conv_04"]["pending_elicitations"] == [
         {"elicitation_id": "elicit_bbb", "prompt": "Approve running tests?"}
     ]
-    # Only sessions with an open prompt cost a snapshot read.
+    # One batch read per call; only an older server is read a snapshot at a time.
     snapshot_paths = {path for path, _ in requests if path.startswith("/v1/sessions/conv_0")}
-    assert snapshot_paths == {"/v1/sessions/conv_01", "/v1/sessions/conv_04"}
+    batch_reads = [path for path, _ in requests if path == "/v1/sessions/pending-elicitations"]
+    assert len(batch_reads) == 2
+    assert snapshot_paths == (
+        set() if batch_status == 200 else {"/v1/sessions/conv_01", "/v1/sessions/conv_04"}
+    )
     assert [row["session_id"] for row in combined["sessions"]] == ["conv_00", "conv_01", "conv_04"]
     assert combined["sessions"][1]["pending_elicitations"][0]["elicitation_id"] == "question_aaa"
 
