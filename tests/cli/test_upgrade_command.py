@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-from omnigent.cli import cli
+import omnigent
+from omnigent.cli import _capture_upgrade_host_service, cli
 from omnigent.host.local_server import LocalServerInfo
+from omnigent.host.service import enable_user_host_service
 from omnigent.update_check import (
     _build_nightly_upgrade_suggestion,
     _build_upgrade_suggestion,
@@ -168,12 +173,8 @@ def test_upgrade_refreshes_installed_host_service(
         lambda _service: events.append("service-stop"),
     )
     monkeypatch.setattr(
-        "omnigent.host.service.enable_user_host_service",
-        lambda server_url, *, environment: events.append("service-enable") or service,
-    )
-    monkeypatch.setattr(
-        "omnigent.cli._build_host_daemon_env",
-        lambda **_kwargs: {"PATH": "/new/bin"},
+        "omnigent.cli._refresh_upgrade_host_service",
+        lambda _server_url: events.append("service-enable"),
     )
     monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda *_a, **_k: "0.2.0")
     monkeypatch.setattr("omnigent.update_check._run_upgrade_command", lambda *_a, **_k: 0)
@@ -190,6 +191,76 @@ def test_upgrade_refreshes_installed_host_service(
     assert result.exit_code == 0, result.output
     assert events == ["drain", "service-stop", "service-enable"]
     assert "Refreshed and restarted" in result.output
+
+
+def _install_newer_package(site: Path, *, system: str) -> None:
+    """Lay down a copy of omnigent whose service templates differ from the imported ones."""
+    installed = Path(omnigent.__file__).parent
+    package = site / "omnigent"
+    package.mkdir(parents=True)
+    for entry in installed.iterdir():
+        if entry.name not in ("host", "__pycache__"):
+            (package / entry.name).symlink_to(entry)
+    shutil.copytree(
+        installed / "host", package / "host", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    with (package / "host" / "service.py").open("a") as module:
+        module.write(
+            "\n_old_launchd, _old_systemd = _launchd_payload, _systemd_unit\n"
+            "def _launchd_payload(*args, **kwargs):\n"
+            "    return _old_launchd(*args, **kwargs) + b'<!-- newer template -->\\n'\n"
+            "def _systemd_unit(**kwargs):\n"
+            "    return _old_systemd(**kwargs) + b'# newer template\\n'\n"
+        )
+    (site / "sitecustomize.py").write_text(
+        f"import platform\nplatform.system = lambda: {system!r}\n"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Host services are macOS and Linux only.")
+@pytest.mark.parametrize("system", ["Linux", "Darwin"])
+def test_upgrade_writes_newly_installed_host_service_definition(
+    system: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _wheel_install: None
+) -> None:
+    """The refresh uses the service module on disk, not the one imported before the upgrade."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # `launchctl print` failing means "not loaded"; every other call succeeds.
+    for name, script in (("systemctl", "exit 0"), ("launchctl", '[ "$1" != print ]')):
+        (bin_dir / name).write_text(f"#!/bin/sh\n{script}\n")
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("OMNIGENT_WRAPPER_COMMAND", raising=False)
+    monkeypatch.setattr("platform.system", lambda: system)
+    installed = enable_user_host_service("https://example.com", environment={"PATH": "/old/bin"})
+    assert "newer template" not in installed.path.read_text()
+    monkeypatch.setattr(
+        "omnigent.cli._capture_upgrade_host_service", _capture_upgrade_host_service
+    )
+
+    def _upgrade(*_args: object) -> int:
+        site = tmp_path / "site"
+        _install_newer_package(site, system=system)
+        monkeypatch.setenv("PYTHONPATH", str(site))
+        return 0
+
+    monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda *_a, **_k: "0.2.0")
+    monkeypatch.setattr("omnigent.update_check._run_upgrade_command", _upgrade)
+    monkeypatch.setattr(
+        "omnigent.update_check._probe_installed_distribution", lambda: ("0.2.0", None)
+    )
+
+    result = CliRunner().invoke(cli, ["upgrade", "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert "Refreshed and restarted" in result.output, result.output
+    definition = installed.path.read_text()
+    assert "newer template" in definition
+    assert "https://example.com" in definition
 
 
 def test_upgrade_failure_restarts_installed_host_service(
@@ -604,8 +675,8 @@ def test_upgrade_git_refreshes_installed_host_service(
         lambda _service: events.append("service-stop"),
     )
     monkeypatch.setattr(
-        "omnigent.host.service.enable_user_host_service",
-        lambda server_url, *, environment: events.append("service-enable") or service,
+        "omnigent.cli._refresh_upgrade_host_service",
+        lambda _server_url: events.append("service-enable"),
     )
     monkeypatch.setattr("omnigent.update_check._run_upgrade_command", lambda *_a, **_k: 0)
     monkeypatch.setattr(
