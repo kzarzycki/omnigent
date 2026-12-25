@@ -228,12 +228,12 @@ from omnigent.runner.subagent_work import (
     wrapper_label_from_labels,
 )
 from omnigent.runner.transports.ws_tunnel.frames import TEXT_SEGMENT_CAPABILITY
+from omnigent.runner.turn_pickup import TurnPickups
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import (
     HarnessProcessManager,
     NoLiveHarnessError,
     post_event,
-    stream_event,
 )
 from omnigent.runtime.prompt import (
     build_instructions,
@@ -5806,21 +5806,35 @@ def create_runner_app(
                 except RuntimeError:
                     pass
 
+    turn_pickups = TurnPickups(cast(HarnessProcessManager, process_manager))
+
     def _recover_failed_tool_dispatch(
-        dispatch_task: asyncio.Task[object], *, conv_id: str, response_id: str
+        dispatch_task: asyncio.Task[object],
+        *,
+        conv_id: str,
+        response_id: str,
+        moved: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         if dispatch_task.cancelled() or dispatch_task.exception() is None:
             return
+
+        async def recover() -> None:
+            # A turn that goes on in another worker needs no recovery.
+            if moved is None or not await moved():
+                await _resync_turn_state(
+                    conv_id, "tool_dispatch_failed", owner_response_id=response_id
+                )
+
         # Recovery can cancel a turn awaiting this dispatch task. Run it
         # independently so teardown cannot await or cancel itself.
-        task = asyncio.create_task(
-            _resync_turn_state(conv_id, "tool_dispatch_failed", owner_response_id=response_id)
-        )
+        task = asyncio.create_task(recover())
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
     async def _resync_turn_state_on_delivery_failure(
-        conv_id: str, response_id: str | None
+        conv_id: str,
+        response_id: str | None,
+        moved: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """``on_delivery_failure`` adapter binding the desync reason + owner.
 
@@ -5831,7 +5845,10 @@ def create_runner_app(
         :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param response_id: The response id of the turn whose verdict delivery
             failed, or ``None`` if the eval fired before ``response.created``.
+        :param moved: Whether the turn goes on in another worker, so nothing is stuck.
         """
+        if moved is not None and await moved():
+            return
         await _resync_turn_state(
             conv_id, "verdict_delivery_channel_dead", owner_response_id=response_id
         )
@@ -8059,6 +8076,14 @@ def create_runner_app(
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None
             _dispatch_tasks: list[_asyncio.Task[object]] = []
+            # Those of them that answer the worker, which has no use for them once it is gone.
+            _worker_tasks: list[_asyncio.Task[object]] = []
+
+            def _drop_worker_tasks() -> None:
+                for task in _worker_tasks:
+                    task.cancel()
+                _worker_tasks.clear()
+
             _stream_failed_error: _JsonObject | None = None
             # A sign-in refusal kept from the chat while its message waits to be resent.
             _held_refusal: _JsonObject | None = None
@@ -8141,14 +8166,16 @@ def create_runner_app(
                 else None
             )
             try:
-                async with stream_event(
-                    manager,
+                async with turn_pickups.stream(
                     conv_id,
                     harness_name,
                     client,
                     f"/v1/sessions/{conv_id}/events",
                     json=event_body,
                     env=spawn_env,
+                    owned=_owns_live_turn,
+                    interrupted=lambda: conv_id in _interrupted_sessions,
+                    on_lost=_drop_worker_tasks,
                 ) as harness_resp:
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
@@ -8522,7 +8549,7 @@ def create_runner_app(
                                                     invocation_id=get_item_id(event) or None,
                                                     arguments=get_arguments(event),
                                                     response_id=_response_id,
-                                                    harness_client=client,
+                                                    harness_client=harness_resp.client,
                                                     server_client=server_client,
                                                     terminal_registry=terminal_registry,
                                                     resource_registry=resource_registry,
@@ -8554,11 +8581,15 @@ def create_runner_app(
                                                 )
                                             )
                                         )
+                                        _worker_tasks.append(_dispatch_tasks[-1])
                                         _dispatch_tasks[-1].add_done_callback(
                                             functools.partial(
                                                 _recover_failed_tool_dispatch,
                                                 conv_id=conv_id,
                                                 response_id=_response_id,
+                                                moved=functools.partial(
+                                                    harness_resp.moves_from, harness_resp.client
+                                                ),
                                             )
                                         )
 
@@ -8570,7 +8601,7 @@ def create_runner_app(
                                         _asyncio.create_task(
                                             _evaluate_policy_via_omnigent(
                                                 server_client=server_client,
-                                                harness_client=client,
+                                                harness_client=harness_resp.client,
                                                 conversation_id=conv_id,
                                                 evaluation_id=_eval_id,
                                                 phase=_eval_phase,
@@ -8584,10 +8615,15 @@ def create_runner_app(
                                                 on_delivery_failure=functools.partial(
                                                     _resync_turn_state_on_delivery_failure,
                                                     response_id=_response_id,
+                                                    moved=functools.partial(
+                                                        harness_resp.moves_from,
+                                                        harness_resp.client,
+                                                    ),
                                                 ),
                                             )
                                         )
                                     )
+                                    _worker_tasks.append(_dispatch_tasks[-1])
                                     continue
 
                                 if _evt_type == "egress_ask_owner.requested":
@@ -8605,7 +8641,7 @@ def create_runner_app(
                                         _dispatch_tasks.append(
                                             _asyncio.create_task(
                                                 relay_egress_ask_owner(
-                                                    harness_client=client,
+                                                    harness_client=harness_resp.client,
                                                     conversation_id=conv_id,
                                                     request_id=_egress_req_id,
                                                     method=_egress_method,
@@ -8614,6 +8650,7 @@ def create_runner_app(
                                                 )
                                             )
                                         )
+                                        _worker_tasks.append(_dispatch_tasks[-1])
                                     continue
 
                                 if _evt_type == "subagent.started":
