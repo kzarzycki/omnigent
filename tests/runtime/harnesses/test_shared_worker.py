@@ -107,10 +107,26 @@ async def _attach(pool: SharedWorkerPool, conversation: str, **env: str) -> Shar
     return await pool.attach(conversation, "acp", {"HARNESS_ACP_COMMAND": "agent", **env})
 
 
+# What two sessions of one agent may differ in and still share, by the names they travel under.
+_PER_SESSION = (
+    "HARNESS_ACP_CWD",
+    "HARNESS_ACP_MODEL",
+    "HARNESS_ACP_DEFAULT_MODEL",
+    "HARNESS_ACP_PERMISSION_MODE",
+    "HARNESS_ACP_OS_ENV",
+    "HARNESS_ACP_SESSION_NEW_META",
+    "CLAUDE_CLOUD_ENVIRONMENT_ID",
+    "CLAUDE_CLOUD_REMOTE_URL",
+    "CLAUDE_CLOUD_REF",
+    "OMNIGENT_SESSION_ID",
+    "OMNIGENT_SESSION_URL",
+)
+
+
 async def test_conversations_starting_together_start_one_worker(
     pool: SharedWorkerPool, workers: list[FakeWorker]
 ) -> None:
-    own = {name: f"{name} of a" for name in worker_pool.PER_CONVERSATION_ENV_VARS}
+    own = {name: f"{name} of a" for name in _PER_SESSION}
     own["HARNESS_ACP_OS_ENV"] = json.dumps({"cwd": "/a", "fork": False})
     b_env = {"HARNESS_ACP_OS_ENV": json.dumps({"cwd": "/b", "fork": False})}
 
