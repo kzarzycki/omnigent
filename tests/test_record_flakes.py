@@ -57,9 +57,7 @@ class Gate:
         self.git("commit", "-qm", "c", "--allow-empty")
         return self.git("rev-parse", "HEAD")
 
-    def record(
-        self, head: str, tests: list[str], **env: str
-    ) -> subprocess.CompletedProcess[str]:
+    def record(self, head: str, tests: list[str], **env: str) -> subprocess.CompletedProcess[str]:
         lines = [f"rerun-tests: flake candidate: {test}" for test in tests]
         (self.work / "rerun.log").write_text("\n".join([*lines, "rerun-tests: green: ok"]) + "\n")
         (self.work / "failed-tests.json").write_text('{"failed": []}')
@@ -86,7 +84,9 @@ class Gate:
 
     def calls(self) -> list[dict]:
         path = self.work / "calls"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return (
+            [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        )
 
     def writes(self) -> list[dict]:
         return [call for call in self.calls() if "--paginate" not in call["args"]]
@@ -112,9 +112,7 @@ def gate(tmp_path: Path) -> Gate:
 
 
 @pytest.mark.parametrize("files", [None, {"README.md": "two", "docs/x.md": "new"}])
-def test_real_flake_across_two_heads_is_recorded(
-    gate: Gate, files: dict[str, str] | None
-) -> None:
+def test_real_flake_across_two_heads_is_recorded(gate: Gate, files: dict[str, str] | None) -> None:
     head = gate.commit(files)
     assert head != gate.red
 
