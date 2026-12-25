@@ -4368,6 +4368,23 @@ async def test_scripted_pr_link_checks_source_and_target(
     assert captured[0]["op"] == "github_prs_update"
     assert captured[0]["params"]["session_id"] == target["id"]
 
+    def pr_label() -> str | None:
+        row = SqlAlchemyConversationStore(db_uri).get_conversation(target["id"], use_cache=False)
+        return row.labels.get("omni.pr")
+
+    assert pr_label() == "example/repo#1"
+    for number, action, expected in (
+        (2, "attach", "example/repo#1,example/repo#2"),
+        (1, "remove", "example/repo#2"),
+    ):
+        response = await auth_client.post(
+            path,
+            headers=headers,
+            json={"url": f"https://github.com/example/repo/pull/{number}", "action": action},
+        )
+        assert response.status_code == 200, response.text
+        assert pr_label() == expected
+
 
 @pytest.mark.parametrize("enabled,source_header", [(False, True), (True, False)])
 async def test_explicit_host_endpoint_refuses_without_capability_or_source(

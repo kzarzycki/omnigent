@@ -8698,8 +8698,15 @@ async def _ask_user_question_via_rest(
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
     body = {"questions": args.get("questions")}
-    if args.get("ask") is not None:
-        body["ask"] = args["ask"]
+    ask = args.get("ask")
+    blocked_ref = args.get("blocked_ref")
+    if isinstance(blocked_ref, str):
+        blocked_ref = blocked_ref.strip() or None
+    # A malformed `ask` is forwarded as is, so the server refuses it.
+    if blocked_ref is not None and (ask is None or isinstance(ask, dict)):
+        ask = {**(ask or {}), "blocked_ref": blocked_ref}
+    if ask is not None:
+        body["ask"] = ask
     try:
         response = await server_client.post(
             f"{_session_url(conversation_id)}/questions",

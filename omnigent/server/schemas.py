@@ -2717,7 +2717,7 @@ class SessionResponse(BaseModel):
         the Omnigent server's in-memory
         :mod:`omnigent.runtime.pending_elicitations` index.
     :param pending_questions: Unanswered ``sys_ask_user_question`` calls,
-        each ``{"question_id", "questions"}``, so a supervisor sees them
+        each ``{"question_id", "questions", "created_at"}``, so a supervisor sees them
         without parsing history. A subset of ``pending_elicitations``.
     :param pending_inputs: Accepted messages awaiting consumption, each
         ``{"pending_id", "content"}``. Includes durable managed-startup
@@ -6109,6 +6109,9 @@ class ElicitationRequestEvent(_SSEEventBase):
         ``omnigent/runtime/policies/approval.py``).
     :param params: The MCP-shaped params block carrying the
         prompt and (form-mode only) the requested schema.
+    :param created_at: Unix epoch seconds when the prompt was first posted,
+        e.g. ``1767225600``. The server fills it in on publish when the
+        producer leaves it ``None``.
     """
 
     type: Literal["response.elicitation_request"]
@@ -6118,6 +6121,7 @@ class ElicitationRequestEvent(_SSEEventBase):
     # different method literal will fail validation loudly.
     method: Literal["elicitation/create"] = "elicitation/create"
     params: ElicitationRequestParams
+    created_at: int | None = None
 
 
 class UiOpenFileEvent(_SSEEventBase):
@@ -6980,6 +6984,21 @@ class UsageDeltaEvent(_SSEEventBase):
     usage: dict[str, Any]
 
 
+class PromptResendableEvent(_SSEEventBase):
+    """Runner-internal marker: whether the running turn's prompt may be sent again.
+
+    Emitted by a harness worker several conversations share, and consumed by the runner,
+    which sends the prompt to a new worker when this one dies. **Never** relayed to clients.
+
+    :param cancel_lost: The turn was cancelled, but its agent process died and may not have
+        passed that on.
+    """
+
+    type: Literal["prompt.resendable"]
+    allowed: bool
+    cancel_lost: bool = False
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
@@ -6989,6 +7008,7 @@ HarnessStreamEvent = (
     | SubagentCompletedEvent
     | SubagentToolCallEvent
     | UsageDeltaEvent
+    | PromptResendableEvent
 )
 
 

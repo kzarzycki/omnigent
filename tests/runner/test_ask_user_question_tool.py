@@ -165,6 +165,12 @@ def test_the_read_back_tool_asks_to_be_called_for_every_answer() -> None:
     assert "before acting on it" in SysReadAnswerTool.description()
 
 
+def test_the_schema_offers_an_optional_blocked_ref() -> None:
+    parameters = SysAskUserQuestionTool().get_schema()["function"]["parameters"]
+    assert parameters["properties"]["blocked_ref"]["type"] == "string"
+    assert parameters["required"] == ["questions"]
+
+
 def test_description_tells_the_agent_the_text_takes_markdown() -> None:
     description = SysAskUserQuestionTool.description()
     assert "Markdown" in description

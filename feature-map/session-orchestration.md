@@ -336,8 +336,9 @@ explicit agent, workspace or git selection. `sys_session_link_pr` takes
 `url`, optional `session_id` (defaults to this session), and `action` (`attach`
 or `remove`, default `attach`). It uses the target session's host and requires
 the owner grant on the target's root session (the host's account is its owner's)
-and an authorized private or read-only-shared source. The
-host or runner must be online and able to read the PR. An uncertain response
+and an authorized private or read-only-shared source. It also adds the PR to the
+target's `omni.pr` label (`owner/name#7`, comma-joined, keeping what is there), or
+takes it out on `remove`. The host or runner must be online and able to read the PR. An uncertain response
 requires checking the session before retrying.
 
 `sys_session_list(project="Reviews")` filters the global sessions view without

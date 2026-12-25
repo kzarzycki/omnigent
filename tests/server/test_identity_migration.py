@@ -1351,6 +1351,7 @@ _LABELS_WITHOUT_A_USER_ID = {
     "SIDE_CHAT_LABEL_KEY": "a flag",
     "SIDE_CHAT_SOURCE_LABEL_KEY": "a conversation id",
     "ARCHIVED_AT_LABEL_KEY": "a timestamp",
+    "AUTO_ARCHIVED_AT_LABEL_KEY": "a timestamp",
     "SCHEDULED_TASK_ORIGIN_LABEL_KEY": "a task id",
     "SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY": "a digest",
     "SCHEDULED_TASK_RUN_LABEL_KEY": "a run id",

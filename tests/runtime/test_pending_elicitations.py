@@ -355,6 +355,36 @@ def test_snapshot_for_returns_full_event_payloads() -> None:
     assert snapshot[1]["params"]["message"] == "Approve tool B?"
 
 
+def test_record_publish_stamps_when_a_prompt_was_first_posted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Prompts get their own ``created_at``, a producer's own time wins, and
+    re-publishing a pending id keeps its first time until it is resolved.
+    """
+    now = 100
+    monkeypatch.setattr(pending_elicitations, "now_epoch", lambda: now)
+
+    def times() -> dict[str, int]:
+        events = pending_elicitations.snapshot_for("conv_a")
+        return {event["elicitation_id"]: event["created_at"] for event in events}
+
+    live = _elicit_event("elicit_one")
+    pending_elicitations.record_publish("conv_a", live)
+    # The published event itself carries it, so live subscribers see it too.
+    assert live["created_at"] == 100
+    now = 200
+    pending_elicitations.record_publish(
+        "conv_a", {**_elicit_event("elicit_two"), "created_at": None}
+    )
+    pending_elicitations.record_publish("conv_a", {**_elicit_event("elicit_set"), "created_at": 5})
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_one"))
+    assert times() == {"elicit_one": 100, "elicit_two": 200, "elicit_set": 5}
+    pending_elicitations.resolve("conv_a", "elicit_one")
+    pending_elicitations.record_publish("conv_a", _elicit_event("elicit_one"))
+    assert times()["elicit_one"] == 200
+
+
 def test_snapshot_for_returns_empty_for_untracked_session() -> None:
     """
     Sessions with no outstanding prompts return an empty list, not

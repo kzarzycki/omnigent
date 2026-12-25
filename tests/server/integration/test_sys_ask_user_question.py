@@ -121,6 +121,7 @@ async def test_a_message_sent_while_a_question_waits_is_delivered_at_once(
                     "multiSelect": False,
                 }
             ],
+            "created_at": snapshot["pending_elicitations"][0]["created_at"],
         }
     ]
 

@@ -1454,7 +1454,7 @@ class HostFsRequestFrame:
 
     :param request_id: Correlates the result, e.g. ``"req_fs_1"``.
     :param op: Operation name — one of ``"list_or_read"``, ``"changes"``,
-        ``"diff"``, ``"search"``, or PR resources including ``"github_info"``,
+        ``"diff"``, ``"search"``, ``"saved_state"``, or PR resources including ``"github_info"``,
         ``"github_review_threads"`` and ``"github_review_thread_comments"``.
     :param workspace: Absolute path to the session's workspace on the
         host, e.g. ``"/Users/alice/project"``.

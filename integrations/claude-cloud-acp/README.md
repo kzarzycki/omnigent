@@ -78,13 +78,24 @@ processes. The host has to reconnect to the server after the entry changes.
 - **What stays apart:** files, terminals, MCP servers, tools, approvals, cancel, archive and
   the cloud source belong to the session that asked. Ending one session leaves the others'
   turns running; the last one to leave ends the runner.
-- **What is shared:** the processes' fate. When the runner, the bridge or the worker is
-  killed, each running turn fails, and the next message in each session picks its cloud
-  session up again.
+- **What is shared:** the processes' fate. When the runner is killed, each running turn
+  fails, and the next message in each session picks its cloud session up again. A killed
+  worker or bridge is replaced, as described below.
 
 The command must not depend on the session's workspace, because the shared bridge starts in
 the temporary directory. `omnigent debug logs --session` finds the shared runner's log for
 each of its sessions.
+
+When a shared worker or bridge is killed, the runner starts it again and picks up every running
+turn, once: it sends each prompt again, and the bridge, which records each prompt's Omnigent
+message id in its state file, shows that turn from its start instead of posting the message. The
+session shows only what it did not have yet. A tool call that was running is not run again: the
+cloud agent is told that it may have taken effect. An open approval card is replaced by a new one.
+A turn whose process is killed again fails, and the next message picks its cloud session up. Only
+a bridge killed in the instant between the cloud's answer to a post and the record of it can post
+a message twice. Any ACP agent with a shared worker gets the same once it declares
+`omnigentPromptPickup` in its `initialize` capabilities and recognises a repeated
+`_meta["ai.omnigent/inputItemId"]`; without that, the turn fails as before.
 
 An idle bridge exits after `CLAUDE_CLOUD_IDLE_EXIT_S` seconds (default 60, `0` keeps
 it), taking its MCP server child with it, and a bridge whose runner is gone exits

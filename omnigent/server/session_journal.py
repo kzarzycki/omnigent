@@ -624,6 +624,8 @@ def create_session_journal_router(
                 ask_user_question=question_form(questions),
                 journal_step=step,
             ),
+            # The stored status entry's time, so a retry after a restart keeps it.
+            created_at=entry.created_at,
         ).model_dump()
         # Through the session stream, so the pending index puts it in the Inbox.
         session_stream.publish(session.id, event)
