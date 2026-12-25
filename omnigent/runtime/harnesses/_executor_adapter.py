@@ -41,6 +41,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    PromptResendable,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -1434,6 +1435,9 @@ class ExecutorAdapter(HarnessApp):
             # (observed_call_completed) was never cached, so it is not re-emitted — that
             # is what prevents a duplicate card. This mirrors how a dispatched call
             # re-emits completed once its dispatch resolves.
+            # Finished without a dispatch, as in a replayed turn: no later one may take its id.
+            with contextlib.suppress(ValueError):
+                self._pending_mcp_call_ids.remove(call_id)
             observed = self._observed_tool_calls.pop(call_id, None)
             cached_started_at = self._tool_call_started_at.pop(call_id, None)
             started_at = (
@@ -1505,6 +1509,10 @@ class ExecutorAdapter(HarnessApp):
                         usage=event.usage,
                     )
                 )
+        elif isinstance(event, PromptResendable):
+            from omnigent.server.schemas import PromptResendableEvent
+
+            ctx.emit(PromptResendableEvent(type="prompt.resendable", allowed=event.allowed))
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

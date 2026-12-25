@@ -6980,6 +6980,17 @@ class UsageDeltaEvent(_SSEEventBase):
     usage: dict[str, Any]
 
 
+class PromptResendableEvent(_SSEEventBase):
+    """Runner-internal marker: whether the running turn's prompt may be sent again.
+
+    Emitted by a harness worker several conversations share, and consumed by the runner,
+    which sends the prompt to a new worker when this one dies. **Never** relayed to clients.
+    """
+
+    type: Literal["prompt.resendable"]
+    allowed: bool
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
@@ -6989,6 +7000,7 @@ HarnessStreamEvent = (
     | SubagentCompletedEvent
     | SubagentToolCallEvent
     | UsageDeltaEvent
+    | PromptResendableEvent
 )
 
 
