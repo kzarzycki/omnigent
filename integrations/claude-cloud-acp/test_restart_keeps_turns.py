@@ -135,3 +135,29 @@ def test_stop_still_ends_the_cloud_turn(restartable: _Restartable) -> None:
         stack.interrupt(session)
         stack.wait("no interrupt", lambda: restartable.cloud.interrupted)
         assert restartable.cloud.interrupted == [stack.cloud_of[session]]
+
+
+def test_stop_before_the_cloud_session_exists_ends_its_turn(restartable: _Restartable) -> None:
+    """The bridge has not told Omnigent its session yet, so the Stop has nothing to name."""
+    restartable.agent["command"] = f"bash -c 'sleep 0.6; exec {restartable.agent['command']}'"
+    cloud = restartable.cloud
+    answers = cloud.RequestHandlerClass
+
+    class SlowToCreate(answers):
+        def do_POST(self) -> None:
+            if self.path.rstrip("/").endswith("/sessions"):
+                time.sleep(1)  # with the start, longer than the runner waits for a stopped turn
+            super().do_POST()
+
+    cloud.RequestHandlerClass = SlowToCreate
+    with restartable.host("first") as host:
+        stack = restartable.stack(host)
+        session = stack.create()
+        stack.send(session, "work on it")
+        stack.wait("no bridge", lambda: stack.processes("bridge"))
+        assert not cloud.events
+        stack.interrupt(session)
+        # A bridge that starts too late to be sent the prompt leaves no cloud turn at all.
+        time.sleep(_INTERRUPT_WINDOW_S)
+        assert cloud.interrupted == list(cloud.events)
+        print("cloud sessions made:", len(cloud.events))

@@ -214,13 +214,15 @@ read-only, such as `Read` and `Grep`, never ask.
   names the reason.
 - **Server restarts:** the bridge runs under the host's runner, not the server,
   so a server restart leaves a running turn running and its output reaches the
-  session once the runner reconnects. A host restart keeps it only with
-  `host.keep_runners_on_restart: true`.
+  session once the runner reconnects. A host restart does the same with
+  `host.keep_runners_on_restart: true`; without it the cloud session still works
+  on, and its output waits for the next message, as below.
 - **A turn Omnigent gives up on:** when a turn fails or times out on Omnigent's side, or its
   runner or host stops, the cloud session works on: the bridge declares
   `omnigentPromptPickup`, so only Stop cancels, unless the agent's config sets
   `cancel_on_abandon: true`. The session then shows a failed turn while the cloud session
-  works on; the next message mirrors what it did.
+  works on; the next message mirrors what it did. Text already shown before a
+  timeout is shown once more there.
 - **While no bridge is attached:** a tool call to an MCP server on this host,
   or a permission request, waits in the cloud session until a bridge answers
   it. A request that the CLI gave up on, in a turn that still runs, is answered

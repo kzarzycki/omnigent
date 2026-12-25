@@ -528,6 +528,8 @@ class TurnContext:
         self.response_id = response_id
         self._event_queue = event_queue
         self.cancelled = cancelled
+        # Set with ``cancelled`` when a person stopped the turn, not when the harness shuts down.
+        self.stopped = False
         # Layer 3 per-tool-dispatch state: ``call_id`` →
         # Future[ToolResult-output-string]. Populated by
         # ``dispatch_tool``; resolved by the ``tool_result``
@@ -1567,6 +1569,7 @@ class HarnessApp:
                 code=ErrorCode.NOT_FOUND,
             )
         for ctx in self._in_flight.values():
+            ctx.stopped = True
             ctx.cancelled.set()
             ctx._cancel_pending()
         # Drop the cancelled turn as the inject target so the next message
