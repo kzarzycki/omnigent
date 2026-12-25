@@ -5,12 +5,13 @@ periodic sweep archives it once its parent has been archived or closed for
 :data:`STANDALONE_AFTER_S`, or, for a worker or verifier, once every pull request its
 ``omni.pr`` label names has been merged or closed for :data:`PRS_CLOSED_AFTER_S`. The
 archive is the reversible one: the worktree stays, and a helper someone unarchives is
-never archived automatically again.
+never archived automatically again. A cloud verifier whose pull requests ended needs no
+workspace check: what it produced is its verdict on them, not files in its VM.
 
 Every check fails closed. A helper stays when it kept working on its own past the parent's
 window or after its last pull request closed, when a pull request can't be read, isn't
 idle, waits on an answer, is marked to keep, or when its workspace has uncommitted or
-unpushed work or can't be read.
+unpushed work or can't be read (that cloud verifier apart).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from omnigent.db.db_models import normalize_uuid
 from omnigent.entities import Conversation
 from omnigent.git_providers import ParsedPullRequest
 from omnigent.runtime import pending_elicitations
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+from omnigent.server.machine_access import CLOUD_SESSION_HARNESSES
 from omnigent.server.pr_watches import GitHubFetcher
 from omnigent.server.session_ended import resolve_ended_harness
 from omnigent.server.session_orchestration import find_running_child_sessions
@@ -220,6 +221,24 @@ def keep_reason(
     return unfinished
 
 
+def _prs_keep_reason_of_row(
+    store: ConversationStore, helper: Conversation, closed: Mapping[str, int | str], *, now: float
+) -> str | None:
+    """:func:`_pull_requests_keep_reason` for a helper that ``keep_reason`` let go."""
+    last_item_at = _last_item_at(store, helper.id)
+    if last_item_at is None:
+        return "it never ran"
+    last_active_at = max(last_item_at, helper.created_at)
+    return _pull_requests_keep_reason(helper, last_active_at, closed, now=now)
+
+
+def _is_cloud_verifier(helper: Conversation) -> bool:
+    return (
+        helper.labels.get("omni.role") == "verifier"
+        and resolve_ended_harness(helper) in CLOUD_SESSION_HARNESSES
+    )
+
+
 async def workspace_keep_reason(app_state: Any, helper: Conversation) -> str | None:
     """
     Say why the helper's workspace must stay in view; ``None`` only when it is known saved.
@@ -234,7 +253,7 @@ async def workspace_keep_reason(app_state: Any, helper: Conversation) -> str | N
     )
 
     harness = await asyncio.to_thread(resolve_ended_harness, helper)
-    if harness is None or harness == CLOUD_SESSION_HARNESS:
+    if harness is None or harness in CLOUD_SESSION_HARNESSES:
         # A cloud session's files are in its own VM; the host workspace isn't where it worked.
         return "its workspace can't be read from here"
     registry = getattr(app_state, "host_registry", None)
@@ -292,15 +311,29 @@ async def _archive_if_finished(
             return None, "deleted"
         return row, keep_reason(store, row, now=now, closed=closed.known)
 
+    async def prs_keep_reason(row: Conversation) -> str | None:
+        return await asyncio.to_thread(_prs_keep_reason_of_row, store, row, closed.known, now=now)
+
     helper, reason = await asyncio.to_thread(check)
     if helper is not None and reason == _PRS_UNREAD:
         await closed.read(linked_pull_requests(helper.labels) or [])
         helper, reason = await asyncio.to_thread(check)
     if helper is not None and reason is None:
-        reason = await workspace_keep_reason(app_state, helper)
+        verdict_only = False
+        if await asyncio.to_thread(_is_cloud_verifier, helper):
+            # An ended parent let it go without reading its pull requests.
+            unfinished = await prs_keep_reason(helper)
+            if unfinished == _PRS_UNREAD:
+                await closed.read(linked_pull_requests(helper.labels) or [])
+                unfinished = await prs_keep_reason(helper)
+            verdict_only = unfinished is None
+        if not verdict_only:
+            reason = await workspace_keep_reason(app_state, helper)
         if reason is None:
-            # The workspace check can take seconds; work may have started meanwhile.
+            # Those checks can take seconds; work may have started meanwhile.
             helper, reason = await asyncio.to_thread(check)
+            if verdict_only and helper is not None and reason is None:
+                reason = await prs_keep_reason(helper)
     if helper is None or reason is not None:
         _logger.debug("Helper %s stays: %s", session_id, reason, extra={"session_id": session_id})
         return False
