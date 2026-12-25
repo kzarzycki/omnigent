@@ -445,7 +445,7 @@ async def test_an_answer_reads_back_only_in_the_session_that_asked(
         json={"type": "approval", "data": {"elicitation_id": question_id, "action": "decline"}},
     )
 
-    assert (await _read_answer(client, asking, question_id))["status"] == "answered"
+    assert (await _read_answer(client, asking, question_id))["status"] == "cancelled"
     assert await _read_answer(client, other, question_id) == {
         "question_id": question_id,
         "status": "unknown",
@@ -686,6 +686,28 @@ async def test_the_users_own_answer_is_not_marked_as_another_sessions(
         "action": "accept",
         "choices": {"Ship it?": "Yes"},
     }
+
+
+@pytest.mark.parametrize("action", ["cancel", "decline"])
+async def test_a_card_its_user_dismissed_never_reads_back_as_answered(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str, tmp_path: Path, action: str
+) -> None:
+    session = (await create_test_session(client))["id"]
+    question_id = await _ask(client, session, _question("Ship it?", "Yes", "No"))
+    dismissed = await client.post(
+        f"/v1/sessions/{session}/elicitations/{question_id}/resolve", json={"action": action}
+    )
+    assert dismissed.status_code == 202, dismissed.text
+    expected = {
+        "question_id": question_id,
+        "status": "cancelled",
+        "action": action,
+        "choices": {"Ship it?": "(dismissed without an answer)"},
+    }
+    assert await _read_answer(client, session, question_id) == expected
+
+    async with _restarted_server(db_uri, tmp_path) as restarted:
+        assert await _read_answer(restarted, session, question_id) == expected
 
 
 async def test_an_answer_reads_back_after_a_restart(

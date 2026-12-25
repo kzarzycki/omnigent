@@ -507,6 +507,7 @@ def register_elicitations_routes(
 
         Only the card's resolution records an answer, so a message that merely
         starts with ``[answer to <id>]`` never shows up here as ``answered``.
+        A card its user dismissed is not ``answered`` either: only an accept is.
 
         :param request: The inbound request, used for identity extraction.
         :param session_id: Session that asked, e.g. ``"conv_abc123"``.
@@ -515,7 +516,8 @@ def register_elicitations_routes(
         :returns: ``{"question_id", "status"}`` with ``status`` ``"answered"``
             (plus ``action`` and ``choices``, label to choice), ``"resolved_by_session"``
             (the same fields plus ``resolved_by`` and ``note``) when an ancestor session
-            resolved the card instead of the user, ``"waiting"`` while the card is
+            resolved the card instead of the user, ``"cancelled"`` (``action`` and
+            ``choices``) when the user dismissed or declined it, ``"waiting"`` while the card is
             open, or ``"unknown"`` for an id this session's user never answered.
         A request whose orchestration source header names another session is
         a coordinator reading a card in its fleet: it is answered only when the
@@ -577,7 +579,8 @@ def register_elicitations_routes(
             return {
                 **proposal,
                 "question_id": question_id,
-                "status": "answered",
+                # The web card's Cancel sends ``decline``, so only ``accept`` is an answer.
+                "status": "answered" if answer.action == "accept" else "cancelled",
                 "action": answer.action,
                 "choices": answer.choices,
             }
