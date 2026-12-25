@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -338,6 +339,51 @@ def test_calls_a_detach_cuts_short_are_told_apart_from_calls_that_never_ran(
         assert "result" in quick and calls.read_text().split() == ["stuck", "quick"]
     finally:
         successor.mcp["tools"].proc.kill()
+
+
+def _tool_call(name: str) -> dict:
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}
+    asked = {"subtype": "mcp_message", "server_name": "tools", "message": message}
+    return {"request_id": f"call-{name}", "request": asked}
+
+
+def test_a_call_whose_server_was_still_starting_at_the_detach_never_ran(cloud: Cloud) -> None:
+    silent = {"name": "tools", "command": sys.executable, "args": ["-c", "input(); input()"]}
+    a = _session("a")
+    a.mcp = {"tools": bridge.McpProxy(silent)}
+    answering = threading.Thread(target=a.answer, args=(_tool_call("send"),), daemon=True)
+    answering.start()
+    _until(lambda: a.mcp["tools"].proc is not None)
+    bridge.detach_session("a")
+    answering.join(10)
+    assert not answering.is_alive() and cloud.posted == []
+    assert not bridge._answer_file("call-send").exists()  # so the next session runs it
+
+
+@pytest.mark.usefixtures("cloud")
+def test_a_queued_call_is_not_written_to_a_server_that_is_being_ended() -> None:
+    proxy = bridge.McpProxy({"name": "echo", "command": sys.executable, "args": []})
+    proxy.proc = subprocess.Popen(["sleep", "30"], stdin=subprocess.PIPE)  # not dead yet
+    proxy.closed = True
+    try:
+        with pytest.raises(bridge.SessionDetached):
+            proxy.handle(_tool_call("send")["request"]["message"])
+    finally:
+        proxy.proc.kill()
+        proxy.proc.wait()
+
+
+def test_a_bridge_that_leaves_as_a_whole_still_answers_its_open_calls(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bridge, "_shutting_down", threading.Event())
+    spec = {"name": "echo", "command": sys.executable, "args": ["-c", bridge.ECHO_MCP]}
+    a = _session("a")
+    a.mcp = {"tools": bridge.McpProxy(spec)}
+    a.answer(_tool_call("echo"))
+    bridge.end_children()
+    a.answer(_tool_call("send"))
+    assert "shutting down" in cloud.posted[-1][1]["mcp_response"]["error"]["message"]
 
 
 def test_a_prompt_read_just_before_the_detach_does_not_bring_the_session_back(

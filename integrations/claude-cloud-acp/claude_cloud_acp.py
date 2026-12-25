@@ -754,8 +754,10 @@ class McpProxy:
         method, mid = message.get("method"), message.get("id")
         with self.lock:
             try:
+                if self.closed:  # let go while this waited: the server may be dying already
+                    raise ShuttingDown
                 self._start()
-            except ShuttingDown:
+            except (ShuttingDown, CallCutShort):
                 if self.closed:
                     raise SessionDetached(f"{self.name} was let go") from None
                 error = {"code": -32000, "message": "the bridge is shutting down"}
