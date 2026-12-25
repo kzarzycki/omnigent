@@ -91,6 +91,10 @@ GIT_REMOTE_TIMEOUT_S = 10
 PTY_TAIL_BYTES = 16384
 PTY_EXCERPT_CHARS = 400
 ENV_LIMIT_RE = re.compile(r"Reached\s*the\s*limit\s*of\s*(\d+)\s*running\s*environments")
+# ``\\u0027`` is the apostrophe as a JSON error body may escape it.
+DAILY_LIMIT_RE = re.compile(
+    r"(?:today(?:'|’|\\u0027)s|daily)\s*allowance\s*of\s*remote\s*agent\s*environment\s*time"
+)
 STALL_TIMEOUT_S = float(os.environ.get("AGY_CLOUD_STALL_TIMEOUT_S", "1800"))
 APPROVAL_TIMEOUT_S = 1800
 IDLE_EXIT_S = float(os.environ.get("AGY_CLOUD_IDLE_EXIT_S", "60"))
@@ -430,7 +434,7 @@ def _headers(*, force_refresh: bool = False) -> dict[str, str]:
 
 
 class CapacityError(RuntimeError):
-    """The account is at its running-environment limit; retrying right away cannot help."""
+    """The account is out of remote environments; retrying right away cannot help."""
 
 
 def capacity_error(limit: str) -> CapacityError:
@@ -441,15 +445,31 @@ def capacity_error(limit: str) -> CapacityError:
     )
 
 
+def daily_quota_error() -> CapacityError:
+    return CapacityError(
+        "Antigravity daily quota exhausted (429): the account has used today's allowance of "
+        "remote agent environment time. Stopping or deleting sessions will not help; wait for "
+        "the allowance to reset, or use another agent."
+    )
+
+
+def capacity_refusals(text: str) -> Iterator[tuple[str, CapacityError]]:
+    """Yield ``(matched words, error)`` for each capacity refusal in *text*."""
+    for match in ENV_LIMIT_RE.finditer(text):
+        yield match.group(0), capacity_error(match.group(1))
+    for match in DAILY_LIMIT_RE.finditer(text):
+        yield match.group(0), daily_quota_error()
+
+
 def _raise_if_at_capacity(pty_tail: bytes, prompt: str) -> None:
-    """Raise when agy's terminal shows the environment-limit refusal.
+    """Raise when agy's terminal shows a capacity refusal.
 
     agy echoes the prompt, so a refusal the prompt itself quotes does not count.
     """
     quoted = "".join(prompt.split())
-    for match in ENV_LIMIT_RE.finditer(_pty_excerpt(pty_tail, PTY_TAIL_BYTES)):
-        if "".join(match.group(0).split()) not in quoted:
-            raise capacity_error(match.group(1))
+    for words, error in capacity_refusals(_pty_excerpt(pty_tail, PTY_TAIL_BYTES)):
+        if "".join(words.split()) not in quoted:
+            raise error
 
 
 def call_api(
@@ -473,10 +493,10 @@ def call_api(
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and attempt == 0:
                 continue
-            detail = exc.read().decode("utf-8", "replace")[:300]
-            if exc.code == 429 and (limit := ENV_LIMIT_RE.search(detail)):
-                raise capacity_error(limit.group(1)) from exc
-            raise RuntimeError(f"{method_path} failed ({exc.code}): {detail}") from exc
+            body = exc.read().decode("utf-8", "replace")
+            if exc.code == 429 and (refusal := next(capacity_refusals(body), None)):
+                raise refusal[1] from exc
+            raise RuntimeError(f"{method_path} failed ({exc.code}): {body[:300]}") from exc
     raise RuntimeError(f"{method_path} failed after token refresh")
 
 
