@@ -73,6 +73,7 @@ from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_output_scrubber import scrub_acp_payload, scrub_secret_text
 from omnigent.inner.acp_shared_process import AgentProcessHandle, OpenAgentProcess
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
@@ -299,6 +300,9 @@ class AcpAgentConfig:
         ``session/new`` params (e.g. ``{"claudeCloud": {"remote_url": ...,
         "ref": ..., "environment_id": ...}}``). ``None`` or empty omits
         ``_meta`` completely.
+    :param scrub_output: Scrub secret-looking environment values, auth JSON
+        fields, and known token prefixes from streamed session/tool output
+        before emitting events. Enabled automatically for cloud ACP sessions.
     """
 
     command: str
@@ -315,6 +319,7 @@ class AcpAgentConfig:
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
     session_new_meta: Mapping[str, Any] | None = None
+    scrub_output: bool = False
 
 
 class _AcpEffortError(Exception):
@@ -1823,8 +1828,13 @@ class AcpExecutor(Executor):
                         )
                     )
                 else:  # SubAgentEnd
+                    summary = (
+                        scrub_secret_text(sub.summary)
+                        if self._config.scrub_output and sub.summary
+                        else sub.summary
+                    )
                     events.append(
-                        SubAgentCompleted(child_key=sub.child_key, ok=sub.ok, summary=sub.summary)
+                        SubAgentCompleted(child_key=sub.child_key, ok=sub.ok, summary=summary)
                     )
             return events
 
@@ -1832,11 +1842,15 @@ class AcpExecutor(Executor):
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
             if text:
+                if self._config.scrub_output:
+                    text = scrub_secret_text(text)
                 events.append(TextChunk(text=text))
         elif update_type == _UPDATE_AGENT_THOUGHT_CHUNK:
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
             if text:
+                if self._config.scrub_output:
+                    text = scrub_secret_text(text)
                 events.append(ReasoningChunk(delta=text, event_type="reasoning_text"))
         elif update_type == _UPDATE_TOOL_CALL:
             call_id = update.get("toolCallId")
@@ -1897,6 +1911,9 @@ class AcpExecutor(Executor):
                     and math.isfinite(raw_started)
                 ):
                     started_at = float(raw_started)
+                result = update.get("content") or update.get("rawOutput")
+                if self._config.scrub_output and result is not None:
+                    result = scrub_acp_payload(result)
                 events.append(
                     ToolCallComplete(
                         name=name,
@@ -1905,7 +1922,7 @@ class AcpExecutor(Executor):
                             if status == _TOOL_STATUS_COMPLETED
                             else ToolCallStatus.ERROR
                         ),
-                        result=update.get("content") or update.get("rawOutput"),
+                        result=result,
                         metadata={"call_id": call_id},
                         started_at=started_at,
                         completed_at=completed_at,

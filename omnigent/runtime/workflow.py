@@ -2275,6 +2275,12 @@ def _build_acp_spawn_env(
     apply_cloud_environment_env(
         env, spec.executor.config, meta_only=ACP_SHARED_WORKER_ENV_VAR in env
     )
+    from omnigent.server.machine_access import is_cloud_session_harness
+
+    if is_cloud_session_harness(raw_harness) or (
+        agent is not None and is_cloud_session_harness(f"acp:{agent.slug}")
+    ):
+        env["HARNESS_ACP_SCRUB_OUTPUT"] = "1"
     return env
 
 
