@@ -67,10 +67,21 @@ on macOS, or `~/.claude/.credentials.json`.
    The bridge never answers the trust prompt and fails with that instruction
    instead.
 
+Each session has its own bridge and harness worker. With `shared_worker: true` in the
+`config.yaml` entry (off by default), the sessions on one runner share one of each, and one
+more working session costs about 1 MB instead of a whole pair of processes. The sessions
+stay apart: tools, approvals, cancel, archive and the cloud source belong to the one that
+asked, and stopping one leaves the others' turns running. They share their fate only when
+the bridge or the worker is killed: each running turn fails, and the next message in each
+session picks its cloud session up again. The command must not depend on the session's
+workspace, because the shared bridge starts in the temporary directory. A sandboxed or
+resource-limited session keeps processes of its own.
+
 An idle bridge exits after `CLAUDE_CLOUD_IDLE_EXIT_S` seconds (default 60, `0` keeps
 it), taking its MCP server child with it, and a bridge whose runner is gone exits
 at once. The runner's worker for the session (the harness process that drives the bridge)
-ends with it, so an idle session holds no process on the bridge host. The next message starts
+ends with it, so an idle session holds no process on the bridge host (shared ones, once every
+session on them is idle). The next message starts
 a worker and a new bridge, which re-attaches the same cloud session from the replayed
 transcript's `cloud session:` line. A session archived while it holds no worker still reaches
 its cloud session: the runner starts a worker just to deliver `session_ended`, which finds the ACP

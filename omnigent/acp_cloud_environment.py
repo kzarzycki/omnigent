@@ -123,12 +123,16 @@ def with_cloud_source(
     return replace(spec, executor=replace(spec.executor, config=config))
 
 
-def apply_cloud_environment_env(env: dict[str, str], config: Mapping[str, object]) -> None:
+def apply_cloud_environment_env(
+    env: dict[str, str], config: Mapping[str, object], *, meta_only: bool = False
+) -> None:
     """Propagate the session's cloud launch source into *env* and ``session/new`` ``_meta``.
 
     Sets both ``HARNESS_ACP_SESSION_NEW_META`` (so ``AcpExecutor`` sends
     ``_meta.claudeCloud.{remote_url, ref, environment_id}`` in ``session/new``) and
     the corresponding ``CLAUDE_CLOUD_*`` passthrough env vars for older bridges.
+    With *meta_only* it sets only the first: a process serving several sessions must not
+    carry one session's source in its environment.
     """
     claude_cloud_meta: dict[str, str] = {}
     passthrough_added: list[str] = []
@@ -141,16 +145,18 @@ def apply_cloud_environment_env(env: dict[str, str], config: Mapping[str, object
         value = config.get(config_key)
         if not isinstance(value, str) or not value:
             continue
-        env[env_var] = value
-        passthrough_added.append(env_var)
         claude_cloud_meta[meta_key] = value
+        if not meta_only:
+            env[env_var] = value
+            passthrough_added.append(env_var)
 
     if not claude_cloud_meta:
         return
 
-    names = {n.strip() for n in env.get("HARNESS_ACP_ENV_PASSTHROUGH", "").split(",") if n.strip()}
-    names.update(passthrough_added)
-    env["HARNESS_ACP_ENV_PASSTHROUGH"] = ",".join(sorted(names))
+    if passthrough_added:
+        existing = env.get("HARNESS_ACP_ENV_PASSTHROUGH", "").split(",")
+        names = {n.strip() for n in existing if n.strip()} | set(passthrough_added)
+        env["HARNESS_ACP_ENV_PASSTHROUGH"] = ",".join(sorted(names))
 
     existing_raw = env.get(ACP_SESSION_NEW_META_ENV_VAR, "").strip()
     meta: dict[str, object] = {}

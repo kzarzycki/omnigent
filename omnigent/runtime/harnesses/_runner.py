@@ -52,7 +52,7 @@ import sys
 import threading
 import time
 from types import FrameType
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import uvicorn
 from fastapi import FastAPI
@@ -61,6 +61,10 @@ from omnigent._platform import IS_WINDOWS
 from omnigent.inner import _proc
 from omnigent.process_logging import env_truthy
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FORKED_ENV_VAR
+from omnigent.runtime.harnesses._shared_worker_pool import SHARED_WORKER_FLAG
+
+if TYPE_CHECKING:
+    from omnigent.runtime.harnesses._shared_worker_app import SharedWorkerApp
 
 # uvicorn log level for harness subprocesses. ``"warning"`` keeps
 # the per-process noise low (AP and the harness wrap both emit
@@ -364,11 +368,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             "on parent exit."
         ),
     )
+    parser.add_argument(
+        SHARED_WORKER_FLAG,
+        action="store_true",
+        help="Serve every conversation the parent attaches, instead of --conversation-id alone.",
+    )
     return parser.parse_args(argv)
 
 
 def _create_uvicorn_config(
-    app: FastAPI,
+    app: FastAPI | SharedWorkerApp,
     socket_path: str | None,
     bind: str | None,
 ) -> uvicorn.Config:
@@ -466,7 +475,13 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         pass  # tracing init failed; continue without tracing
 
-    app = _load_harness_app(args.harness, args.module, args.conversation_id)
+    app: FastAPI | SharedWorkerApp
+    if args.shared_worker:
+        from omnigent.runtime.harnesses._shared_worker_app import SharedWorkerApp
+
+        app = SharedWorkerApp(args.harness, args.module)
+    else:
+        app = _load_harness_app(args.harness, args.module, args.conversation_id)
     if args.parent_pid is not None:
         # Skip PR_SET_PDEATHSIG for a zygote-forked harness: it binds death to
         # the OS parent (the zygote), not the runner, so it would fire only when

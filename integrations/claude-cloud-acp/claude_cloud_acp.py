@@ -138,19 +138,22 @@ REPLAY_TAIL = (
 )
 
 _write_lock = threading.Lock()
-_last_sent = 0.0
-# Replies to the requests this bridge sends Omnigent, by request id.
+# When each ACP session last had a message: a busy session says nothing about a quiet one.
+_last_sent: dict[str, float] = {}
+# Replies to the requests this bridge sends Omnigent, by request id, and whose they are.
 _replies: dict[str, queue.Queue[dict]] = {}
+_asked_by: dict[str, str] = {}
 # A permission card waits for a person; past this the tool is denied.
 APPROVAL_TIMEOUT_S = 1800
 
 
 def send(msg: dict) -> None:
-    global _last_sent
+    about = msg.get("params") or msg.get("result") or {}
     with _write_lock:
         sys.stdout.write(json.dumps(msg) + "\n")
         sys.stdout.flush()
-        _last_sent = time.monotonic()
+        if acp_id := about.get("sessionId"):
+            _last_sent[acp_id] = time.monotonic()
 
 
 def keepalive(acp_id: str, turn_done: threading.Event) -> None:
@@ -160,7 +163,7 @@ def keepalive(acp_id: str, turn_done: threading.Event) -> None:
     ponytail: time-based, not proof the cloud is progressing; STALL_TIMEOUT_S bounds a stuck turn.
     """
     while not turn_done.is_set():
-        idle = time.monotonic() - _last_sent
+        idle = time.monotonic() - _last_sent.get(acp_id, 0.0)
         if idle >= KEEPALIVE_S:
             thought(acp_id, "")
         else:
@@ -720,6 +723,10 @@ class ShuttingDown(RuntimeError):
     """The bridge is leaving: no MCP server child may start."""
 
 
+class CallCutShort(RuntimeError):
+    """Letting the session go ended the server mid-call: nobody knows if the call took effect."""
+
+
 class McpProxy:
     """A local MCP server, served to the cloud session as an SDK MCP server.
 
@@ -736,6 +743,7 @@ class McpProxy:
         self.spec = spec
         self.proc: subprocess.Popen | None = None
         self.init_result: dict | None = None
+        self.closed = False  # its session was let go: no child may start for it
         # ponytail: one request at a time; concurrent tool calls queue here.
         self.lock = threading.Lock()
 
@@ -746,6 +754,8 @@ class McpProxy:
             try:
                 self._start()
             except ShuttingDown:
+                if self.closed:
+                    raise SessionDetached(f"{self.name} was let go") from None
                 error = {"code": -32000, "message": "the bridge is shutting down"}
                 return {"jsonrpc": "2.0", "id": mid, "error": error}
             if method == "initialize":
@@ -793,7 +803,7 @@ class McpProxy:
         # (the ACP executor's clean_agent_env stamps them), so the local MCP proxy inherits them.
         env = {**os.environ, **{e["name"]: e["value"] for e in self.spec.get("env") or []}}
         with _spawn_lock:
-            if _shutting_down.is_set():
+            if _shutting_down.is_set() or self.closed:
                 raise ShuttingDown
             self.proc = subprocess.Popen(
                 [self.spec["command"], *self.spec.get("args", [])],
@@ -844,6 +854,8 @@ class McpProxy:
             reply = json.loads(line)
             if reply.get("id") == message["id"] and "method" not in reply:
                 return reply
+        if self.closed:
+            raise CallCutShort(self.name)
         return {
             "jsonrpc": "2.0",
             "id": message["id"],
@@ -883,7 +895,11 @@ def once(request_id: str, message: dict, handle) -> dict:
             "and its result is lost. Check before calling again.",
         }
         return {"jsonrpc": "2.0", "id": message.get("id"), "error": error}
-    reply = handle(message)
+    try:
+        reply = handle(message)
+    except SessionDetached:
+        record.unlink(missing_ok=True)  # it never started: the session that takes over runs it
+        raise
     with contextlib.suppress(OSError):  # unsaved, the claim stays and reads as unknown
         whole = record.with_suffix(".tmp")
         whole.write_text(json.dumps(reply))
@@ -958,14 +974,15 @@ def register_mcp(session_id: str, servers: dict[str, McpProxy]) -> tuple[int, bo
 def ask_client(method: str, params: dict, timeout: float) -> dict:
     """Send Omnigent a JSON-RPC request and wait for its result; ``{}`` on error or timeout."""
     request_id = f"bridge-{uuid.uuid4().hex}"
-    _replies[request_id] = queue.Queue(maxsize=1)
+    _replies[request_id] = queue.Queue()
+    _asked_by[request_id] = params.get("sessionId", "")
     send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
     try:
         return _replies[request_id].get(timeout=timeout).get("result") or {}
     except queue.Empty:
         return {}
     finally:
-        del _replies[request_id]
+        del _replies[request_id], _asked_by[request_id]
 
 
 def approve(s: Session, tool: str, tool_input: dict, call_id: str) -> bool:
@@ -984,11 +1001,21 @@ def approve(s: Session, tool: str, tool_input: dict, call_id: str) -> bool:
 
 
 def answer_control(s: Session, payload: dict) -> None:
-    """Answer a control request the cloud CLI sent to this client."""
+    """Answer a control request the cloud CLI sent to this client.
+
+    Once the session is let go the request stays open, for the session that takes over.
+    """
+    if s.detached.is_set():
+        return
     request, request_id = payload.get("request") or {}, payload.get("request_id")
     subtype = request.get("subtype")
     if subtype == "mcp_message" and (proxy := s.mcp.get(request.get("server_name", ""))):
-        reply = once(request_id, request.get("message") or {}, proxy.handle)
+        try:
+            reply = once(request_id, request.get("message") or {}, proxy.handle)
+        except (SessionDetached, CallCutShort):
+            return
+        if s.detached.is_set():
+            return
         deliver(s.cloud_id, request_id, {"mcp_response": reply})
         if (record := _answer_file(request_id)).exists():
             record.with_suffix(".sent").touch()  # delivered: kept one more day
@@ -1000,6 +1027,8 @@ def answer_control(s: Session, payload: dict) -> None:
         allowed = any(tool.startswith(f"mcp__{name}__") for name in s.mcp) or approve(
             s, tool, tool_input, request.get("tool_use_id") or request_id
         )
+        if s.detached.is_set():
+            return  # nobody decided
         if allowed:
             decision = {"behavior": "allow", "updatedInput": tool_input}
         else:
@@ -1024,8 +1053,9 @@ def _text_of(content: object) -> str:
 SUBAGENT_TOOLS = frozenset({"Agent", "Task"})
 # Omnigent's ACP sub-agent dialect (omnigent/inner/acp_bridge_subagents.py).
 SUBAGENT_META = "omnigent/subagent"
-# Sub-agent calls still running, mapped to whether they run in the background: a foreground
-# call's result ends its child session, a background one's task notification does.
+
+
+# For a caller of :func:`to_updates` that follows one stream and has no :class:`Session`.
 _open_subagents: dict[str, bool] = {}
 
 
@@ -1078,8 +1108,15 @@ def mode_not_set(mode: str, reason: str) -> dict:
     }
 
 
-def to_updates(payload: dict) -> tuple[list[dict], bool]:
-    """Map one cloud-session event payload to ACP updates; True ends the turn."""
+def to_updates(
+    payload: dict, open_subagents: dict[str, bool] | None = None
+) -> tuple[list[dict], bool]:
+    """Map one cloud-session event payload to ACP updates; True ends the turn.
+
+    *open_subagents* is the session's :attr:`Session.open_subagents`, kept up to date here.
+    """
+    if open_subagents is None:
+        open_subagents = _open_subagents
     kind = payload.get("type")
     # Sub-agent steps carry the id of the Agent tool call that started them. Their
     # tool calls go to the sub-agent's child session; their text stays inline, labelled.
@@ -1088,8 +1125,8 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
     if kind == "result" and not sub:
         # A helper still open when its turn ends is cut off, or runs on in the background,
         # whose result reaches the parent outside this stream: either way its row ends here.
-        ended = dict(_open_subagents)
-        _open_subagents.clear()
+        ended = dict(open_subagents)
+        open_subagents.clear()
         return [
             _subagent_end(
                 call_id,
@@ -1110,8 +1147,8 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
             return [mode_not_set(mode if mode in PERMISSION_MODES else "", reason)], False
     if kind == "system" and payload.get("subtype") == "task_notification":
         call_id = payload.get("tool_use_id")
-        if call_id in _open_subagents:
-            del _open_subagents[call_id]
+        if call_id in open_subagents:
+            del open_subagents[call_id]
             ok = payload.get("status") == "completed"
             return [_subagent_end(call_id, ok, str(payload.get("summary") or ""))], False
         return [], False
@@ -1184,7 +1221,7 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                 }
                 _merge_meta(upd, {SUBAGENT_META: tag})
             elif name in SUBAGENT_TOOLS and call_id:
-                _open_subagents[call_id] = bool(tool_input.get("run_in_background"))
+                open_subagents[call_id] = bool(tool_input.get("run_in_background"))
                 title = tool_input.get("description") or tool_input.get("subagent_type") or name
                 # The server splits a child's title at its first colon, and "ui:" marks a
                 # user-added row.
@@ -1206,8 +1243,8 @@ def to_updates(payload: dict) -> tuple[list[dict], bool]:
                 "content": [{"type": "content", "content": {"type": "text", "text": text}}],
                 "_meta": {"completed_at": event_ts},
             }
-            if call_id in _open_subagents and not _open_subagents[call_id]:
-                del _open_subagents[call_id]
+            if call_id in open_subagents and not open_subagents[call_id]:
+                del open_subagents[call_id]
                 tag = {
                     "event": "end",
                     "id": call_id,
@@ -1480,6 +1517,10 @@ def _growth(total: float, before: float | None) -> float:
 # ── ACP server ─────────────────────────────────────────────
 
 
+class SessionDetached(RuntimeError):
+    """Omnigent let this session go; its cloud session goes on without this bridge."""
+
+
 class SessionStalled(RuntimeError):
     """No life for too long; *started* is whether the cloud session ever produced output."""
 
@@ -1495,6 +1536,11 @@ class Session:
         # Repo, ref and environment the start named (see `source_from_meta`); {} = from cwd.
         self.source: dict[str, str] = {}
         self.cloud_id: str | None = None
+        # Set once Omnigent let the session go while this bridge serves others.
+        self.detached = threading.Event()
+        # Sub-agent calls still running, mapped to whether they run in the background: a
+        # foreground call's result ends its child session, a background one's notification does.
+        self.open_subagents: dict[str, bool] = {}
         self.archived = False  # Omnigent ended the session and its cloud session was archived
         # Picked through ``session/set_model``; it applies when the cloud session is created.
         self.model: str | None = None
@@ -1552,6 +1598,8 @@ class Session:
 
         def read() -> None:
             for event in stream_events(self.cloud_id, after):
+                if self.detached.is_set():
+                    return
                 if isinstance(event, Exception):
                     self.stream_error = event
                     continue
@@ -1592,6 +1640,7 @@ class Session:
         """
         quiet, last = 0.0, time.monotonic()
         while True:
+            self.check_attached()
             first_turn = self.created_here and not self.progressed
             limit = min(FIRST_TURN_TIMEOUT_S, STALL_TIMEOUT_S) if first_turn else STALL_TIMEOUT_S
             try:
@@ -1629,13 +1678,19 @@ class Session:
                 self.setup_note = str((payload.get("data") or {}).get("content") or "")[-300:]
             yield event
 
-    def cancel(self) -> None:
+    def check_attached(self) -> None:
+        """Raise once the session was let go, so its turn stops here and goes on in the cloud."""
+        if self.detached.is_set():
+            raise SessionDetached(f"{self.acp_id} was detached")
+
+    def cancel(self, first: bool | None = None) -> None:
         """Interrupt the running cloud turn, once. Only ``session/cancel`` leads here.
 
         Sent right away, not on the next poll: Omnigent terminates the bridge
         straight after ``session/cancel``.
         """
-        first = not self.cancelled.is_set()
+        if first is None:
+            first = not self.cancelled.is_set()
         self.cancelled.set()
         with self.lock:
             if self.running and self.cloud_id and not self.interrupted:
@@ -1830,6 +1885,8 @@ def update(acp_id: str, upd: dict) -> None:
 
 
 def run_turn(acp_id: str, text: str) -> str:
+    if acp_id in _let_go:
+        raise SessionDetached(f"{acp_id} was detached")
     s = session_for(acp_id)
     if s.cloud_id and not s.usage.loaded:
         s.usage.load(s.cloud_id)
@@ -1846,6 +1903,8 @@ def run_turn(acp_id: str, text: str) -> str:
         stop = _mirror_turn(acp_id, s, text)
         s.marked = True
         return stop
+    except SessionDetached:
+        raise
     except Exception as exc:
         s.caught_up = False  # the cloud turn may still run; the next turn looks first
         if isinstance(exc, SessionStalled) and not exc.started:
@@ -1890,6 +1949,7 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     Never sent as a later message instead: the cloud shows that as another session's,
     not the user's, and the session may refuse it.
     """
+    s.check_attached()
     extra = {"source": s.source} if s.source else {}
     if s.mcp:
         extra["servers"] = s.mcp
@@ -2032,7 +2092,7 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
         if s.cloud_id and not s.usage.loaded:  # adopted from the replay or the state file
             s.usage.load(s.cloud_id)
         s.usage.note(payload)
-        updates, done = to_updates(payload)
+        updates, done = to_updates(payload, s.open_subagents)
         for upd in updates:
             update(acp_id, upd)
         if not done and (live_usage := s.usage.take_live_update()) is not None:
@@ -2063,6 +2123,7 @@ def _send(s: Session, text: str) -> tuple[int, bool]:
 
     Every time: a cloud session resumed in a new sandbox runs a new CLI without them.
     """
+    s.check_attached()
     if not s.mcp:
         return send_message(s.cloud_id, text)
     sent = register_mcp(s.cloud_id, s.mcp)
@@ -2139,6 +2200,8 @@ def handle_prompt(msg: dict) -> None:
     params = msg.get("params") or {}
     try:
         stop = run_turn(params["sessionId"], prompt_text(params.get("prompt") or []))
+        if params["sessionId"] not in SESSIONS:
+            raise SessionDetached
         result: dict = {"stopReason": stop}
         tracker = session_for(params["sessionId"]).usage
         # A cancelled turn whose final result never came still reports what it spent.
@@ -2156,6 +2219,10 @@ def handle_prompt(msg: dict) -> None:
                     {"sessionUpdate": "usage_update", "size": tracker.context_window},
                 )
         send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+    except SessionDetached:
+        # Nobody has this turn's output, so nothing is recorded: the next session shows it.
+        log(f"{params['sessionId']} was let go mid-turn; its cloud session keeps running")
+        return
     except Exception as exc:  # noqa: BLE001 — every failure goes back to the client
         log(f"turn failed: {exc}")
         message = str(exc) or repr(exc)  # never a bare error: Omnigent shows only this
@@ -2171,9 +2238,9 @@ def handle_prompt(msg: dict) -> None:
         return
     # Only after the response: a bridge that dies before it leaves the turn
     # unseen, so a retry of its message mirrors it again and is not sent twice.
-    session = SESSIONS[params["sessionId"]]
+    session = SESSIONS.get(params["sessionId"])
     with contextlib.suppress(OSError):
-        if session.mirrored:
+        if session is not None and session.mirrored:
             remember(f"seen:{session.cloud_id}", str(session.mirrored))
 
 
@@ -2211,7 +2278,11 @@ def lifetime_over(parent_pid: int, now: float, last_activity: float | None = Non
     """Why this bridge should exit, or ``None``: its runner is gone, or it has been idle."""
     if os.getppid() != parent_pid:
         return "its runner exited"
-    if IDLE_EXIT_S > 0 and not _prompts_accepted and not any(s.running for s in SESSIONS.values()):
+    if (
+        IDLE_EXIT_S > 0
+        and not _prompts_accepted
+        and not any(s.running for s in list(SESSIONS.values()))
+    ):
         if now - (_last_activity if last_activity is None else last_activity) >= IDLE_EXIT_S:
             return f"idle for {IDLE_EXIT_S:g}s"
     return None
@@ -2235,16 +2306,22 @@ def watch_lifetime(parent_pid: int) -> None:
             os._exit(IDLE_EXIT_STATUS if reason.startswith("idle") else 0)
 
 
-def end_children() -> None:
-    """End the MCP server children: SIGTERM, then SIGKILL for one that ignores it."""
+def end_children(only: Session | None = None) -> None:
+    """End the MCP server children: SIGTERM, then SIGKILL for one that ignores it.
+
+    All of them as the bridge leaves, or just those of the *only* session it lets go.
+    """
     with _spawn_lock:
-        _shutting_down.set()
-        procs = [
-            proxy.proc
-            for session in list(SESSIONS.values())
+        if only is None:
+            _shutting_down.set()
+        proxies = [
+            proxy
+            for session in ([only] if only is not None else list(SESSIONS.values()))
             for proxy in list(session.mcp.values())
-            if proxy.proc is not None and proxy.proc.poll() is None
         ]
+        for proxy in proxies if only is not None else ():
+            proxy.closed = True
+        procs = [p.proc for p in proxies if p.proc is not None and p.proc.poll() is None]
     for proc in procs:
         proc.terminate()
     deadline = time.monotonic() + CHILD_GRACE_S
@@ -2256,10 +2333,45 @@ def end_children() -> None:
 
 
 SESSION_ENDED_METHOD = "_omnigent/session_ended"
+# Several Omnigent sessions may share this bridge. One that goes while the others stay is
+# named in this notification, which does for it what ending the bridge would.
+SESSION_DETACHED_METHOD = "_omnigent/session_detached"
+# The ACP sessions let go: a prompt read just before must not bring one back.
+_let_go: set[str] = set()
 
 
-def archive_ended_sessions(extra_cloud_ids: list[str] | None = None) -> list[str]:
-    """Omnigent says its session ended: archive each cloud session this bridge holds, once.
+def detach_session(acp_id: str) -> None:
+    """Let one session go: stop following its cloud session, which keeps running.
+
+    Its open requests stay unanswered for the session that re-attaches, and a cancel still on
+    its way is delivered, as in :func:`leave`.
+    """
+    _let_go.add(acp_id)
+    session = SESSIONS.pop(acp_id, None)
+    if session is None:
+        return
+    session.detached.set()
+    _last_sent.pop(acp_id, None)
+    for request_id, asker in list(_asked_by.items()):
+        if asker == acp_id and (waiting := _replies.get(request_id)):
+            waiting.put({})
+    log(f"detached {acp_id}" + (f", leaving {session.cloud_id}" if session.cloud_id else ""))
+
+    def finish() -> None:  # off the reader, which the other sessions wait on
+        if session.cancelled.is_set():
+            session.cancel()
+        end_children(session)
+
+    threading.Thread(target=finish, daemon=True).start()
+
+
+def archive_ended_sessions(
+    extra_cloud_ids: list[str] | None = None, acp_id: str | None = None
+) -> list[str]:
+    """Omnigent says its session ended: archive its cloud session, once.
+
+    That is the one the ACP session *acp_id* holds, or each one this bridge holds when none
+    is named, and *extra_cloud_ids*.
 
     Returns error descriptions naming each cloud session whose archive failed; a cloud
     session that is already archived counts as done (:func:`archive`).
@@ -2267,8 +2379,9 @@ def archive_ended_sessions(extra_cloud_ids: list[str] | None = None) -> list[str
     failures: list[str] = []
     seen_cloud_ids: set[str] = set()
     targets: list[tuple[Session | None, str]] = []
-    for session in list(SESSIONS.values()):
-        if session.cloud_id is None:
+    for held_as, session in list(SESSIONS.items()):
+        named = acp_id is None or held_as == acp_id or session.cloud_id in (extra_cloud_ids or [])
+        if session.cloud_id is None or not named:
             continue
         seen_cloud_ids.add(session.cloud_id)
         if not session.archived:
@@ -2297,8 +2410,8 @@ def archive_ended_sessions(extra_cloud_ids: list[str] | None = None) -> list[str
 
 
 def answer_session_ended(mid: object, params: dict | None = None) -> None:
-    """Archive what this bridge holds. A bridge started just for this, after an idle exit,
-    finds the cloud session of the Omnigent session named in *params* from what it recorded."""
+    """Archive the cloud session of the session named in *params*. A bridge started just for
+    this, after an idle exit, finds it from what it recorded."""
     acp_id = (params or {}).get("sessionId")
     cloud_id = (params or {}).get("cloudSessionId")
     if isinstance(acp_id, str) and acp_id not in SESSIONS:
@@ -2307,7 +2420,7 @@ def answer_session_ended(mid: object, params: dict | None = None) -> None:
         except RuntimeError:
             log(f"no cloud session recorded for {acp_id}; nothing to archive")
     extra = [cloud_id] if isinstance(cloud_id, str) and cloud_id else None
-    failures = archive_ended_sessions(extra_cloud_ids=extra)
+    failures = archive_ended_sessions(extra, acp_id if isinstance(acp_id, str) else None)
     if mid is not None:
         if failures:
             send(
@@ -2387,6 +2500,7 @@ def read_requests() -> None:
                             "omnigentMcpOverHttp": True,
                             "omnigentIdleExit": {"status": IDLE_EXIT_STATUS},
                             "omnigentSessionEnded": {"method": SESSION_ENDED_METHOD},
+                            "omnigentSessionDetached": {"method": SESSION_DETACHED_METHOD},
                         },
                         "authMethods": [],
                     },
@@ -2421,7 +2535,13 @@ def read_requests() -> None:
         elif method == "session/cancel":
             log(f"cancel {params.get('sessionId')}")
             if session := SESSIONS.get(params.get("sessionId", "")):
-                session.cancel()
+                # Off the reader: its POST may be slow, and other sessions' messages come next.
+                # Marked here, so a bridge told to leave right away still delivers it.
+                first = not session.cancelled.is_set()
+                session.cancelled.set()
+                threading.Thread(target=session.cancel, args=(first,), daemon=True).start()
+        elif method == SESSION_DETACHED_METHOD:
+            detach_session(str(params.get("sessionId")))
         elif mid is not None:
             send(
                 {

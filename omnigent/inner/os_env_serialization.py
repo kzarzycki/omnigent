@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from typing import Any, cast
 
@@ -34,11 +35,14 @@ def decode_sandbox_spec(value: object) -> OSEnvSandboxSpec:
     return _SANDBOX_ADAPTER.validate_python(value)
 
 
-def resolve_harness_os_env(env_var: str) -> OSEnvSpec:
-    """Restore the complete policy; only an absent variable uses the legacy default."""
+def resolve_harness_os_env(env_var: str, source: Mapping[str, str] | None = None) -> OSEnvSpec:
+    """Restore the complete policy; only an absent variable uses the legacy default.
+
+    *source* defaults to ``os.environ``.
+    """
     from omnigent.inner.sandbox import HarnessSandboxValidationError
 
-    raw = os.environ.get(env_var)
+    raw = (os.environ if source is None else source).get(env_var)
     if raw is None:
         return OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none"))
     try:
