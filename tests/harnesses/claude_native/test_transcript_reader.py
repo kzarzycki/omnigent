@@ -394,6 +394,14 @@ def test_a_response_is_replaced_however_many_came_after_it(tmp_path: Path) -> No
     assert tokens["input_tokens"] == 20_000 + 7 + 9
 
 
+def test_a_count_too_large_to_pack_does_not_stop_the_reading(tmp_path: Path) -> None:
+    """One absurd record cannot make every later poll of its transcript fail."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(_jsonl(_usage(2**70, message_id="a"), _usage(5, message_id="a")))
+    _cost, tokens = bridge.compute_transcript_cumulative_usage(path, include_sidechains=False)
+    assert tokens["input_tokens"] == 5
+
+
 def test_a_response_is_kept_in_a_few_hundred_bytes() -> None:
     """Every response stays known, so what each one costs decides what a long session holds."""
     fold = bridge._TranscriptUsageFold(include_sidechains=False)
@@ -491,10 +499,11 @@ def test_items_read_in_parts_match_one_read(tmp_path: Path, max_bytes: int) -> N
     assert items == whole.items
     assert (part.line_cursor, part.byte_offset) == (whole.line_cursor, whole.byte_offset)
 
+    # The four records before the cursor do not use up the limit of two.
     skipped = bridge.read_transcript_items_since_with_position(
-        path, 4, agent_name="a", max_bytes=1
+        path, 4, agent_name="a", max_bytes=2 * len(_jsonl(records[0]))
     )
-    assert (skipped.line_cursor, len(skipped.items), skipped.more_available) == (5, 1, True)
+    assert (skipped.line_cursor, len(skipped.items), skipped.more_available) == (6, 2, True)
 
 
 @pytest.mark.parametrize("line_count", [0, 1, 4, 5, 6, 7, 40])

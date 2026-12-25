@@ -1635,9 +1635,9 @@ async def test_a_childs_backlog_drained_in_batches_matches_one_read(
 ) -> None:
     """One poll drains a child's whole backlog, keeping its turns, and never calls it idle."""
 
-    async def drain(batch_bytes: int) -> tuple[Any, ...]:
+    async def drain(batch_bytes: int, *, server_up: bool = True) -> tuple[int, tuple[Any, ...]]:
         monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", batch_bytes)
-        directory = tmp_path / str(batch_bytes)
+        directory = tmp_path / f"{batch_bytes}-{server_up}"
         bridge_dir = directory / "bridge"
         bridge_dir.mkdir(parents=True)
         transcript = directory / "session.jsonl"
@@ -1651,14 +1651,19 @@ async def test_a_childs_backlog_drained_in_batches_matches_one_read(
             transcript_records=_backlog_records(sidechain=True),
         )
         items: list[dict[str, Any]] = []
-        statuses: list[str] = []
+        statuses: list[object] = []
+        requests = 0
 
         def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal requests
             body = json.loads(request.content)
             if not isinstance(body, list):
-                if body["type"] == "external_session_status":
-                    statuses.append(body["data"]["status"])
+                if body["type"] in ("external_session_status", "subagent.status"):
+                    statuses.append(body["data"])
                 return httpx.Response(202, json={})
+            requests += 1
+            if not server_up:
+                return httpx.Response(503, json={})
             items.extend(event["data"] for event in body)
             return httpx.Response(202, json=[{"item_id": "item"} for _ in body])
 
@@ -1687,10 +1692,12 @@ async def test_a_childs_backlog_drained_in_batches_matches_one_read(
                 status_retry_tracker=retry,
             )
         entry = state.subagents["long"]
-        assert entry.byte_offset == child.stat().st_size
-        return items, statuses, entry.seen_source_ids, entry.mid_turn
+        assert (entry.byte_offset == child.stat().st_size) is server_up
+        return requests, (items, statuses, entry.seen_source_ids, entry.mid_turn)
 
-    whole = await drain(10**9)
+    one_request, whole = await drain(10**9)
+    assert one_request == 1
     assert len(whole[0]) == 10
-    assert whole[1] == ["running"]
-    assert await drain(1) == whole
+    assert whole[1] == [{"status": "running"}]
+    assert await drain(1) == (10, whole)
+    assert (await drain(1, server_up=False))[0] == 1, "a failed batch waits for the next poll"

@@ -4768,12 +4768,7 @@ class _TranscriptUsageFold:
         newest: dict[int, tuple[int, ...]] = {}
         for record in sorted(records, reverse=True):
             newest.setdefault(record[1], record)
-        # Without a model, only the last record counts.
-        response = b"".join(
-            _USAGE_RECORD.pack(*record)
-            for record in newest.values()
-            if record[1] >= 0 or record is records[0]
-        )
+        response = b"".join(_USAGE_RECORD.pack(*record) for record in newest.values())
         self._tally(response, 1)
         if key is not None:
             self._responses[key] = response
