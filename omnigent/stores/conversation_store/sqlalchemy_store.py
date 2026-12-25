@@ -48,6 +48,7 @@ from sqlalchemy.sql.selectable import Subquery
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
 from omnigent.db.bulk_read import fetch_rows
+from omnigent.db.change_tracking import NO_ROW_CHANGE_OPTION
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
@@ -1912,6 +1913,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Raw SQL bypasses the Uuid16 decorator; bind the 16-byte form
                 # so the WHERE matches the binary id column.
                 {"id": uuid_to_bytes(conversation_id)},
+                execution_options={NO_ROW_CHANGE_OPTION: True},
             )
 
     def create_conversation(

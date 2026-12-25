@@ -11,7 +11,7 @@ import secrets
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Mapping, Sequence
 from itertools import batched
 from typing import Any, cast
 
@@ -35,6 +35,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.change_tracking import install_change_tracking
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import (
     generate_agent_id,
@@ -349,7 +350,12 @@ from omnigent.server.session_orchestration import (
     require_owned_session,
 )
 from omnigent.server.session_recaps import STATUS_BY_KEY, STATUS_LINE_KEY
-from omnigent.server.session_updates_hub import SessionUpdatesHub, serialize_ws_frame
+from omnigent.server.session_updates_hub import (
+    IncrementalSource,
+    RowDeps,
+    SessionUpdatesHub,
+    serialize_ws_frame,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -806,6 +812,7 @@ def register_core_routes(
 
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
+    install_change_tracking()
     updates_hub = SessionUpdatesHub()
     list_sessions_cache: AsyncResponseCache[tuple[Any, ...]] = AsyncResponseCache(
         max_entries=128, max_ttl_s=2.0
@@ -4245,6 +4252,7 @@ def register_core_routes(
     async def _fetch_watched_items(
         watched: list[str],
         user_id: str | None,
+        deps: dict[str, RowDeps] | None = None,
     ) -> list[dict[str, Any]]:
         """
         Build current list-item payloads for the watched ids.
@@ -4267,6 +4275,8 @@ def register_core_routes(
             deduplicated and length-capped by the caller.
         :param user_id: The authenticated requesting user, or ``None``
             when permissions are disabled, e.g. ``"alice@example.com"``.
+        :param deps: When given, filled with what each returned row shows
+            beyond its own session, for incremental invalidation.
         :returns: One JSON-ready dict per accessible, existing watched
             session, in no particular order.
         """
@@ -4342,6 +4352,20 @@ def register_core_routes(
             dumped_items: list[dict[str, Any]] = []
             from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX
 
+            if deps is not None:
+                for conv in convs:
+                    family = family_info.get(conv.id)
+                    representative = family.representative_id if family else None
+                    deps[conv.id] = RowDeps(
+                        session_ids=(
+                            *child_ids_by_parent[conv.id],
+                            *((representative,) if representative else ()),
+                        ),
+                        family=conv.family_id is not None,
+                        # Sampled before the row is built below.
+                        volatile=_volatile_state(conv.id, liveness),
+                    )
+
             for conv in convs:
                 pr_entry = pull_requests.get(conv.id, (None, None))
                 runner_online: bool | None = None
@@ -4388,6 +4412,32 @@ def register_core_routes(
             for conv_id in pr_refresh_ids:
                 pull_request_refresher.request(conv_id)
         return dumped_items
+
+    def _volatile_state(conv_id: str, liveness: Mapping[str, SessionLiveness] | None) -> Hashable:
+        """What a watched row shows that can change with no write."""
+        live = liveness.get(conv_id) if liveness is not None else None
+        return (
+            (live.runner_online, live.host_online) if live is not None else None,
+            _session_is_starting(conv_id),
+        )
+
+    def _volatile_state_sync(conv_ids: list[str]) -> dict[str, Hashable]:
+        liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+        return {cid: _volatile_state(cid, liveness) for cid in conv_ids}
+
+    def _incremental_source(user_id: str | None) -> IncrementalSource | None:
+        """Per-row invalidation for the updates hub, or ``None`` to re-read every row."""
+        if _state_generation(include_liveness=True, require_sql_get=True) is None:
+            return None
+
+        async def fetch(ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, RowDeps]]:
+            deps: dict[str, RowDeps] = {}
+            return await _fetch_watched_items(ids, user_id, deps), deps
+
+        async def volatile(ids: list[str]) -> dict[str, Hashable]:
+            return await asyncio.to_thread(_volatile_state_sync, ids)
+
+        return IncrementalSource(fetch=fetch, volatile=volatile)
 
     @router.websocket("/sessions/updates")
     async def session_updates(websocket: WebSocket) -> None:
@@ -4493,6 +4543,7 @@ def register_core_routes(
                 fetcher=lambda ids: _fetch_watched_items(ids, user_id),
                 fresh=True,
                 state_generation=state_gen,
+                incremental=_incremental_source(user_id),
             )
             trace_probe: dict[str, Any] = {}
             telemetry.inject_trace_context(trace_probe)
@@ -4537,6 +4588,7 @@ def register_core_routes(
                     fetcher=lambda ids: _fetch_watched_items(ids, user_id),
                     fresh=False,
                     state_generation=state_gen,
+                    incremental=_incremental_source(user_id),
                 )
                 changed: list[dict[str, Any]] = []
                 removed: list[str] = []
