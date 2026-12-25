@@ -1312,7 +1312,8 @@ other prompt while the turn goes on. Requires LEVEL_EDIT on the session.
 The body may add `ask`: `{"kind": "decision"|"approval"|"owner_step",
 "blocked_ref": "owner/repo#123", "urgency": "normal"|"urgent",
 "done_check": "..."}`, every key optional (`urgency` defaults to `normal`).
-`done_check` is stored and never run by the server.
+`done_check` is stored and never run by the server. The tool's top-level
+`blocked_ref` argument is sent here as `ask.blocked_ref`.
 
 When the asking session is archived, each open card is dismissed (read back as
 `resolved_by_session` with note `session_archived`) if `blocked_ref` is closed

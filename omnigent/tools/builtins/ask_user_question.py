@@ -114,6 +114,14 @@ class SysAskUserQuestionTool(Tool):
                             },
                             "additionalProperties": False,
                         },
+                        "blocked_ref": {
+                            "type": "string",
+                            "description": (
+                                "Optional. The GitHub issue or PR this question blocks, "
+                                "e.g. `owner/repo#123`. Shorthand for `ask.blocked_ref`, "
+                                "and wins over it when both are given."
+                            ),
+                        },
                     },
                     "required": ["questions"],
                     "additionalProperties": False,
