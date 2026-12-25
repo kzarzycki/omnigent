@@ -234,8 +234,6 @@ class SharedWorkerHandle:
 
     async def worker_died(self) -> bool:
         """Whether the worker ended under this conversation: not let go, nor left by itself."""
-        if self._let_go:
-            return False
         try:
             await asyncio.wait_for(self.worker.process.wait(), _DEATH_SEEN_WITHIN_S)
         except TimeoutError:

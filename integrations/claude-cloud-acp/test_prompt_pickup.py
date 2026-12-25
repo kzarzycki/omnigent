@@ -301,6 +301,29 @@ def test_a_prompt_that_showed_an_earlier_turn_first_shows_both_again(
     assert cloud.posts(cloud_id) == ["go", "next"]
 
 
+def test_an_earlier_turn_that_was_cut_off_is_shown_once_with_the_prompt_after_it(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bridge, "CUT_OFF_GRACE_S", 1)
+    Turn(cloud, "a", "go", "item-1").shows("\n\n")
+    (cloud_id,) = cloud.logs
+    _dies("a")
+    cloud.say(cloud_id, "earlier ")
+    cloud.add(cloud_id, {"type": "system", "subtype": "turn_handoff_available"})
+    first = Turn(cloud, "b", f"{_marker(cloud_id)}next", "item-2")
+    _until(lambda: len(cloud.posts(cloud_id)) == 2)
+    cloud.say(cloud_id, "own")
+    first.shows("own")
+    _dies("b")
+
+    again = Turn(cloud, "c", f"{_marker(cloud_id)}next", "item-2")
+    cloud.end(cloud_id)
+
+    again.answer()
+    assert again.text == first.text == f"{_marker(cloud_id)}earlier own"
+    assert cloud.posts(cloud_id) == ["go", "next"]
+
+
 @pytest.mark.parametrize("earlier", [True, False])
 def test_a_post_whose_record_was_never_written_is_found_in_the_cloud(
     cloud: Cloud, earlier: bool
@@ -407,8 +430,7 @@ def _hold_lock(state: str, item: str, held: object, release: object) -> None:
     """A bridge that is still posting *item*, in a process of its own as in life."""
     bridge.STATE_FILE = Path(state)
     bridge._posting_file = None
-    session = bridge.Session("/repo", "old")
-    with bridge.posting(session, item):
+    with bridge.posting(item):
         held.set()
         release.wait()
         record = {"cloud": "cse_old", "announced": True, "after": 0, "usage": {}}

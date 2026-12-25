@@ -153,6 +153,24 @@ async def test_a_death_before_the_prompt_can_always_be_replaced(
     assert events[-1].code == (SHARED_AGENT_LOST_CODE if shared else None)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_prompt_that_meets_a_closed_pipe_breaks_the_turn_only_for_an_own_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    async with _executor(tmp_path, "knows", shared=shared) as executor:
+        await _turn(executor)
+
+        async def closed(_: object) -> None:
+            raise ConnectionResetError("closed")
+
+        monkeypatch.setattr(executor, "_send", closed)
+        if shared:
+            assert (await _turn(executor))[-1].code == SHARED_AGENT_LOST_CODE
+        else:
+            with pytest.raises(ConnectionResetError):
+                await _turn(executor)
+
+
 async def test_the_next_turn_after_a_death_runs_in_a_new_process(tmp_path: Path) -> None:
     async with _executor(tmp_path, "knows") as executor:
         pids = []

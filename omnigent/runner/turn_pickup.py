@@ -248,7 +248,7 @@ class TurnStream:
 
         What was running for that worker then has nobody to go to, which fails nothing.
         """
-        if client is not self.client or any(client is left for left in self._left):
+        if any(client is left for left in self._left):
             return True
         return self._may_pick_up() and await self._pickups.worker_died(self._request, client)
 

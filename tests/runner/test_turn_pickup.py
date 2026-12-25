@@ -96,9 +96,12 @@ def test_calls_are_shown_once_and_a_call_to_make_is_never_dropped() -> None:
         _call("b"),
         _output("b"),
         _call("c", "action_required"),
-        {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant"}},
+        *[
+            {"type": "response.output_item.done", "item": {"type": "message", "n": n}}
+            for n in "12"
+        ],
     ]
-    assert _replayed(first, again) == [_call("a"), _output("a"), *again[-2:]]
+    assert _replayed(first, again) == [_call("a"), _output("a"), *again[-3:]]
 
 
 def test_helpers_are_reported_once() -> None:
@@ -408,6 +411,15 @@ async def test_a_worker_found_dead_when_the_turn_is_sent_is_replaced() -> None:
     assert len(second.turns) == 1 and turn.stream.client is second
 
 
+async def test_a_worker_replaced_on_the_way_is_the_one_the_turn_talks_to() -> None:
+    leaving, second = _Worker(), _Worker(_start("resp_1", _end("resp_1")))
+    leaving.refuses = leaving.dead = True
+    turn = _Turn(manager := _Manager(leaving, second))
+    manager.worker_left = lambda *_: True  # type: ignore[attr-defined]
+    await turn.run()
+    assert len(second.turns) == 1 and turn.stream.client is second
+
+
 @pytest.mark.parametrize("change", ["own worker", "not dead"])
 async def test_a_refused_connection_is_otherwise_an_error(change: str) -> None:
     gone, second = _Worker(), _Worker()
@@ -465,6 +477,21 @@ async def test_a_turn_stopped_before_its_worker_died_ends_cancelled_and_stops_th
     assert turn.text == "one"
     await _stopped(turn)
     assert second.turns == first.turns and second.posts == [{"type": "interrupt"}]
+
+
+async def test_the_agent_is_stopped_once_it_has_the_turn() -> None:
+    has_it = asyncio.Event()
+    first = _Worker([*_start("resp_1", _text("one")), _DEAD])
+    second = _Worker([*_start("resp_2"), has_it, _text("one"), _end("resp_2", "cancelled")])
+    turn = _Turn(_Manager(first, second))
+    turn.interrupted = True
+    await turn.run()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert second.turns and second.posts == []  # it would have reached nobody
+    has_it.set()
+    await _stopped(turn)
+    assert second.posts == [{"type": "interrupt"}]
 
 
 async def test_a_turn_stopped_while_the_new_worker_starts_is_not_shown_again() -> None:
@@ -555,9 +582,12 @@ async def test_the_next_turn_waits_until_the_agent_was_stopped() -> None:
     assert len(second.turns) == 2 and turn.events[-1]["response"]["id"] == "resp_3"
 
 
-async def test_an_agent_that_cannot_be_reached_to_stop_blocks_nothing() -> None:
+async def test_an_agent_that_cannot_be_reached_to_stop_blocks_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     turn = _Turn(_Manager(_Worker([*_start("resp_1", _text("one")), _DEAD])))
     turn.interrupted = True
     await turn.run()
     await _stopped(turn)
     assert turn.events[-1]["type"] == "response.cancelled"
+    assert "could not stop the agent's side" in caplog.text

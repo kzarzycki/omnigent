@@ -1779,7 +1779,7 @@ def remember_prompt(item_id: str, record: dict, also: dict[str, str] | None = No
 
 
 @contextlib.contextmanager
-def posting(s: Session, item_id: str) -> Iterator[None]:
+def posting(item_id: str) -> Iterator[None]:
     """Hold *item_id* from the look at its record to the record of its post.
 
     A bridge whose worker died may still be posting the prompt that the next bridge was
@@ -1799,7 +1799,6 @@ def posting(s: Session, item_id: str) -> Iterator[None]:
     try:
         if item_id:
             fcntl.lockf(_posting_file, fcntl.LOCK_EX, 1, byte)
-        s.check_attached()
         yield
     finally:
         if item_id:
@@ -2060,7 +2059,7 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
 def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     prompt, again, item_id = text, True, s.item_id
     if s.cloud_id is None:
-        with posting(s, item_id):
+        with posting(item_id):
             record = recall_prompt(item_id)
             s.cloud_id, text = split_replay(text, s.cwd, s.conversation)
             if record and record["cloud"] != s.cloud_id:
@@ -2100,7 +2099,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         if record and own is None and "behind" in record:
             # Its post may have got through without its record.
             posted = backlog(s, text, prompt)
-            if posted and posted[1] and posted[0] != record["behind"]:
+            if posted and posted[1]:
                 own = record["after"] = posted[0]
                 remember_prompt(item_id, record)
         shown_from = record.get("behind", own) if record else None
@@ -2152,7 +2151,7 @@ def _post_once(s: Session, text: str, item_id: str, record: dict) -> tuple[int, 
     """:func:`_send` the prompt and record where it landed, unless another bridge did."""
     if not item_id:
         return _send(s, text)
-    with posting(s, item_id):
+    with posting(item_id):
         known = recall_prompt(item_id) or {}
         if known.get("after") is not None:
             return known["after"], False

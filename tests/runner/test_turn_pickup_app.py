@@ -239,12 +239,13 @@ async def test_a_verdict_that_did_not_reach_a_dead_worker_does_not_cancel_the_tu
     broken = asyncio.Event()
 
     async def evaluate(*, on_delivery_failure: Any, **_: object) -> None:
-        await on_delivery_failure(_SESSION)
         broken.set()
+        await on_delivery_failure(_SESSION)
 
     monkeypatch.setattr(runner_app, "_evaluate_policy_via_omnigent", evaluate)
     event = {"type": "policy_evaluation.requested", "evaluation_id": "e", "phase": "p"}
-    first = _Worker([*_start("resp_1", event), broken, _DEAD])
+    breaks = _DEAD if dies else asyncio.Event()  # a living worker waits for its verdict
+    first = _Worker([*_start("resp_1", event), broken, breaks])
     second = _Worker(_start("resp_2", _text("on"), _end("resp_2")))
     manager = _AppManager(first, second)
     manager.dies = dies
