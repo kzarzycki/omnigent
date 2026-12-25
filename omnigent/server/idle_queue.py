@@ -186,9 +186,11 @@ async def is_busy(session_id: str, conv: Conversation) -> bool:
     status = _session_status_cache.get(session_id, conv.live_status)
     if status == "running":
         return True
-    if status == "idle" and session_id in _quiet:
-        if time.time() - _quiet[session_id] < _QUIET_TTL_S and await asyncio.to_thread(
-            _native, conv
+    if session_id in _quiet:
+        if (
+            status == "idle"
+            and time.time() - _quiet[session_id] < _QUIET_TTL_S
+            and await asyncio.to_thread(_native, conv)
         ):
             return True
         _quiet.pop(session_id, None)
@@ -241,7 +243,9 @@ async def _persist(session_id: str) -> None:
     if reservation is not None:
         state["handoff_at"] = reservation[2]
         state["running"] = reservation[1] == math.inf
-    if session_id in _consumed:
+    if session_id in _consumed and (
+        session_id in _may_hold or session_id in _quiet or session_id in _reserved
+    ):
         state["consumed"] = _consumed[session_id]
     try:
         if state:
@@ -562,9 +566,13 @@ async def drop_handed_over(session_id: str, pending_ids: Iterable[str]) -> None:
     store, dropped = _store, set(pending_ids)
     if store is None or not dropped:
         return
+    changed = False
     for item in await _held(store, session_id, status="incomplete"):
         if pending_inputs.make_pending_id(session_id, item.id) in dropped:
-            await _transition(store, session_id, item.id, expected="incomplete", status=None)
+            if await _transition(store, session_id, item.id, expected="incomplete", status=None):
+                changed = True
+    if changed:
+        notify_idle(session_id)
 
 
 async def snapshot(
@@ -938,5 +946,7 @@ async def notify_host_reconnected(host_id: str) -> None:
     if store is None:
         return
     ids = await asyncio.to_thread(_labelled_ids, store)
+    if not ids:
+        return
     convs = await asyncio.to_thread(store.get_conversations, ids, include_detail_blobs=False)
     notify_reconnected(conv for conv in convs.values() if conv.host_id == host_id)

@@ -15,6 +15,7 @@ from fastapi import FastAPI
 
 import omnigent.server.app as app_module
 from omnigent.runner.routing import RoutedRunner, RunnerRouter
+from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import idle_queue
 from omnigent.server.routes import host_tunnel
@@ -27,6 +28,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests.server.routes.test_session_message_queue_on_idle import (
+    _echo,
     _restart,
     _send,
     _settle,
@@ -328,3 +330,136 @@ async def test_a_reconnect_skips_a_session_holding_nothing(
     idle_queue.notify_reconnected([types.SimpleNamespace(id="conv_1", labels={})])  # type: ignore[list-item]
 
     assert spawned == []
+
+
+@pytest.mark.parametrize("reconnected", ["runner", "host"])
+async def test_after_delivery_the_label_is_removed_and_reconnect_reads_no_session(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    hooks: dict[str, _Hook],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    reconnected: str,
+) -> None:
+    worker = await _bound_worker(client, db_uri)
+    await _run_out_of_retries(worker, db_uri, monkeypatch)
+
+    await hooks[reconnected]()
+    await _settle()
+    await _echo(client, worker, "first", "echo-1")
+    await _status(client, worker, "running", "t2")
+    await _status(client, worker, "idle", "t2")
+    await _echo(client, worker, "second", "echo-2")
+    await _status(client, worker, "running", "t3")
+    await _status(client, worker, "idle", "t3")
+    assert runner.delivered == ["first", "second"]
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(worker)
+    assert conv is not None
+    assert idle_queue.QUEUE_LABEL not in conv.labels
+    assert idle_queue.STATE_LABEL not in conv.labels
+    assert idle_queue._labelled_ids(store) == []
+
+    read_batches: list[list[str]] = []
+    assert idle_queue._store is not None
+    real_get_conversations = idle_queue._store.get_conversations
+
+    def spy_get_conversations(ids: list[str], **kwargs: Any) -> Any:
+        read_batches.append(list(ids))
+        return real_get_conversations(ids, **kwargs)
+
+    spawned: list[object] = []
+    monkeypatch.setattr(idle_queue._store, "get_conversations", spy_get_conversations)
+    monkeypatch.setattr(idle_queue, "_spawn", spawned.append)
+
+    await hooks["host"]()
+    await idle_queue.resume_after_restart()
+
+    assert read_batches == []
+
+    await hooks["runner"]()
+
+    assert spawned == []
+
+
+async def test_a_late_persist_after_delivery_does_not_restore_the_queue_label(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    hooks: dict[str, _Hook],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = await _bound_worker(client, db_uri)
+    await _run_out_of_retries(worker, db_uri, monkeypatch)
+
+    await hooks["host"]()
+    await _settle()
+    await _echo(client, worker, "first", "echo-1")
+    await _status(client, worker, "running", "t2")
+    await _status(client, worker, "idle", "t2")
+    await _echo(client, worker, "second", "echo-2")
+    await _status(client, worker, "running", "t3")
+    await _status(client, worker, "idle", "t3")
+    assert worker in idle_queue._consumed
+
+    # Simulates a status-running persist task acquiring the lock after _stop_holding ran.
+    await idle_queue._persist_locked(worker)
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(worker)
+    assert conv is not None
+    assert idle_queue.QUEUE_LABEL not in conv.labels
+    assert idle_queue.STATE_LABEL not in conv.labels
+    assert idle_queue._labelled_ids(store) == []
+
+
+async def test_dropping_handed_over_messages_clears_the_queue_label(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    db_uri: str,
+) -> None:
+    worker = await _bound_worker(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    held_items = await idle_queue._held(store, worker, status="in_progress")
+    assert len(held_items) == 2
+    assert store.transition_pending_input(
+        worker, held_items[0].id, expected="in_progress", status="incomplete"
+    )
+    assert store.transition_pending_input(
+        worker, held_items[1].id, expected="in_progress", status=None
+    )
+
+    await _status(client, worker, "idle", "t1")
+    conv = store.get_conversation(worker)
+    assert conv is not None
+    assert idle_queue.QUEUE_LABEL in conv.labels
+
+    pending_id = pending_inputs.make_pending_id(worker, held_items[0].id)
+    await idle_queue.drop_handed_over(worker, [pending_id])
+    await _settle()
+
+    conv = store.get_conversation(worker)
+    assert conv is not None
+    assert idle_queue.QUEUE_LABEL not in conv.labels
+    assert idle_queue.STATE_LABEL not in conv.labels
+    assert idle_queue._labelled_ids(store) == []
+
+
+async def test_stale_quiet_pane_on_non_idle_session_does_not_keep_the_queue_label(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    worker = await _worker(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(worker, {idle_queue.QUEUE_LABEL: "1"})
+    await _status(client, worker, "failed", "t1")
+    idle_queue._quiet[worker] = 1e18
+
+    await idle_queue.drain(worker)
+
+    conv = store.get_conversation(worker)
+    assert conv is not None
+    assert idle_queue.QUEUE_LABEL not in conv.labels
+    assert idle_queue.STATE_LABEL not in conv.labels
+    assert worker not in idle_queue._quiet
