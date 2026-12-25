@@ -1,13 +1,12 @@
 """A shared harness worker, or the bridge in it, dies under running turns: each is picked up once.
 
-The real server, host, runners, worker and bridge of ``test_idle_runner_e2e``, against its fake
+The real server, host, runners, worker and bridge of ``local_stack``, against its fake
 sessions API. The test plays the cloud agents, so it decides what they say while nothing listens.
 """
 
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import json
 import os
 import signal
@@ -20,7 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
+import local_stack
 import pytest
+from local_stack import memory
 
 from tests._helpers.host import isolated_host
 from tests._helpers.live_server import isolated_local_server
@@ -32,17 +33,11 @@ pytestmark = [
 ]
 
 _HERE = Path(__file__).parent
-_spec = importlib.util.spec_from_file_location("idle_runner", _HERE / "test_idle_runner_e2e.py")
-idle_runner = importlib.util.module_from_spec(_spec)
-sys.modules["idle_runner"] = idle_runner
-_spec.loader.exec_module(idle_runner)
-memory = idle_runner.memory
-
 _MARKER = "cloud session: https://claude.ai/code/"
 _USAGE = {"input_tokens": 100, "output_tokens": 10}
 
 
-class _Cloud(idle_runner._Cloud):
+class _Cloud(local_stack.Cloud):
     """Cloud agents that say and do only what the test tells them to."""
 
     def __init__(self) -> None:
@@ -106,7 +101,7 @@ class _Cloud(idle_runner._Cloud):
 
 
 @dataclass
-class _Stack(idle_runner._Stack):
+class _Stack(local_stack.Stack):
     cloud_of: dict[str, str] = field(default_factory=dict)
 
     def start(self, count: int) -> list[str]:
@@ -242,7 +237,8 @@ def test_ten_turns_outlive_a_killed_process_with_their_output_shown_once(
     for session in sessions:
         stack.wait("not streamed", lambda s=session: "one " in stack.live_text(s))
 
-    stack.kill(victim)
+    assert len(stack.processes("runner")) == 1
+    assert len(stack.kill(victim)) == 1  # so this one takes all ten turns down
     done, *working = sessions
     for session in sessions:
         stack.cloud.say(stack.cloud_of[session], "two ")

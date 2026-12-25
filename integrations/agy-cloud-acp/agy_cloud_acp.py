@@ -9,9 +9,9 @@ while the conversation appears in Omnigent as a standard ``acp:<slug>`` agent:
   GitHub repository when GitHub OAuth is connected on Antigravity Remote Agents, and
   installing the loopback MCP broker via ``ProjectConfig.setupScript``), creates the
   remote conversation via ``agy --remote-agent --project=<id> --model=<m> -i <prompt>``
-  on a short-lived pseudo-terminal under a host create lock, discovers its ``cascadeId``
-  as the new ``GET remote:listConversations`` entry holding this launch's prompt tag,
-  and closes the local CLI view;
+  on a short-lived pseudo-terminal (retried if the prompt box stays empty), discovers its
+  ``cascadeId`` as the new ``GET remote:listConversations`` entry holding this launch's
+  prompt tag, and closes the local CLI view;
 * subsequent turns post directly to ``POST remote:sendUserCascadeMessage`` with per-turn
   ``configOverrides.model`` (enabling mid-session model/effort switching);
 * before sending, a re-attached bridge inspects ``GET remote:getConversation`` to mirror
@@ -76,7 +76,6 @@ STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "
     "agy-cloud-acp/sessions.json"
 )
 ANSWERS_DIR = STATE_FILE.parent / "answers"
-CREATE_LOCK_FILE = STATE_FILE.parent / "create.lock"
 AGY_SETTINGS_FILE = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 
 PROTOCOL_VERSION = 1
@@ -84,9 +83,14 @@ API_CALL_TIMEOUT_S = 30
 STREAM_IDLE_S = 90
 RECONNECT_MAX_S = 30
 CREATE_TIMEOUT_S = 90
+# agy's TUI sometimes opens with an empty prompt box and never submits ``-i``.
+LAUNCH_ATTEMPTS = 3
+PROMPT_IDLE_S = 15  # silence on an empty prompt box before the launch is retried
+EMPTY_PROMPT_RE = re.compile(r"─{8,} ?> ?─{8,}")
 GIT_REMOTE_TIMEOUT_S = 10
 PTY_TAIL_BYTES = 16384
 PTY_EXCERPT_CHARS = 400
+ENV_LIMIT_RE = re.compile(r"Reached\s*the\s*limit\s*of\s*(\d+)\s*running\s*environments")
 STALL_TIMEOUT_S = float(os.environ.get("AGY_CLOUD_STALL_TIMEOUT_S", "1800"))
 APPROVAL_TIMEOUT_S = 1800
 IDLE_EXIT_S = float(os.environ.get("AGY_CLOUD_IDLE_EXIT_S", "60"))
@@ -425,6 +429,29 @@ def _headers(*, force_refresh: bool = False) -> dict[str, str]:
     }
 
 
+class CapacityError(RuntimeError):
+    """The account is at its running-environment limit; retrying right away cannot help."""
+
+
+def capacity_error(limit: str) -> CapacityError:
+    return CapacityError(
+        f"Antigravity capacity reached (429): the account already has {limit} running "
+        "environments. Delete or archive an idle cloud session, or wait for one to stop, "
+        "then send the message again."
+    )
+
+
+def _raise_if_at_capacity(pty_tail: bytes, prompt: str) -> None:
+    """Raise when agy's terminal shows the environment-limit refusal.
+
+    agy echoes the prompt, so a refusal the prompt itself quotes does not count.
+    """
+    quoted = "".join(prompt.split())
+    for match in ENV_LIMIT_RE.finditer(_pty_excerpt(pty_tail, PTY_TAIL_BYTES)):
+        if "".join(match.group(0).split()) not in quoted:
+            raise capacity_error(match.group(1))
+
+
 def call_api(
     method_path: str,
     payload: dict | None = None,
@@ -447,6 +474,8 @@ def call_api(
             if exc.code == 401 and attempt == 0:
                 continue
             detail = exc.read().decode("utf-8", "replace")[:300]
+            if exc.code == 429 and (limit := ENV_LIMIT_RE.search(detail)):
+                raise capacity_error(limit.group(1)) from exc
             raise RuntimeError(f"{method_path} failed ({exc.code}): {detail}") from exc
     raise RuntimeError(f"{method_path} failed after token refresh")
 
@@ -667,26 +696,34 @@ def _trust_workspace(workspace: str) -> None:
     """
     path = AGY_SETTINGS_FILE.resolve()  # write through a symlinked (dotfiles) settings file
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        trusted = data.get("trustedWorkspaces", []) if isinstance(data, dict) else None
-        if not isinstance(trusted, list):
-            log(f"not trusting the launch directory: unexpected content in {path}")
-            return
-        if workspace in trusted:
-            return
-        data["trustedWorkspaces"] = [*trusted, workspace]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
-        fd, tmp = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2)
-            os.chmod(tmp, mode)
-            os.replace(tmp, path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        # Held only for this read-modify-write, so concurrent launches keep each other's entry.
+        with (STATE_FILE.parent / "trust.lock").open("w") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            _add_trusted_workspace(path, workspace)
     except (OSError, ValueError) as exc:
         log(f"not trusting the launch directory: {exc}")
+
+
+def _add_trusted_workspace(path: Path, workspace: str) -> None:
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    trusted = data.get("trustedWorkspaces", []) if isinstance(data, dict) else None
+    if not isinstance(trusted, list):
+        log(f"not trusting the launch directory: unexpected content in {path}")
+        return
+    if workspace in trusted:
+        return
+    data["trustedWorkspaces"] = [*trusted, workspace]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def _prepare_launch_dir() -> str:
@@ -702,14 +739,30 @@ def _prepare_launch_dir() -> str:
     return workspace
 
 
-def _pty_excerpt(raw: bytes) -> str:
-    """Return the end of agy's terminal output, safe to put in an error message."""
+def _pty_text(raw: bytes) -> str:
+    """Return agy's terminal output as one line of printable text."""
     text = raw.decode("utf-8", "replace")
     text = ANSI_ESCAPE_RE.sub(" ", ANSI_SGR_RE.sub("", text))
-    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+def _pty_excerpt(raw: bytes, limit: int = PTY_EXCERPT_CHARS) -> str:
+    """Return the end of agy's terminal output, safe to put in an error message."""
+    text = _pty_text(raw)
     text = URL_QUERY_RE.sub(r"\1?***", text)
     text = SECRET_RE.sub(lambda m: f"{m.group(1) or ''}***", text)
-    return text[-PTY_EXCERPT_CHARS:]
+    return text[-limit:]
+
+
+def _at_empty_prompt(raw: bytes, launch_tag: str) -> bool:
+    """True when the screen ends on an empty prompt box and never showed this prompt.
+
+    A submitted prompt is echoed above the box, tag included, so it is never retried.
+    """
+    text = _pty_text(raw)
+    if launch_tag[1:-1].partition(":")[2] in text.replace(" ", ""):
+        return False
+    return EMPTY_PROMPT_RE.search(text[-PTY_EXCERPT_CHARS * 2 :]) is not None
 
 
 def create_remote_conversation(
@@ -725,99 +778,138 @@ def create_remote_conversation(
     lock does not cover). Only the conversation holding this launch's tag is ours.
     """
     launch_tag = f"[omnigent-launch:{uuid.uuid4().hex}]"
-    CREATE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with CREATE_LOCK_FILE.open("w") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        before = {
-            c.get("trajectoryId")
-            for c in (call_api("remote:listConversations").get("conversations") or [])
-            if isinstance(c, dict)
-        }
-        cmd = [AGY_CLI, "--remote-agent", f"--project={project_id}"]
-        if cli_model := resolve_cli_model(model):
-            cmd.extend(["--model", cli_model])
-        cmd.extend(["-i", f"{prompt}\n\n{launch_tag}"])
-        launch_dir = _prepare_launch_dir()
+    before = {
+        c.get("trajectoryId")
+        for c in (call_api("remote:listConversations").get("conversations") or [])
+        if isinstance(c, dict)
+    }
+    cmd = [AGY_CLI, "--remote-agent", f"--project={project_id}"]
+    if cli_model := resolve_cli_model(model):
+        cmd.extend(["--model", cli_model])
+    cmd.extend(["-i", f"{prompt}\n\n{launch_tag}"])
+    launch_dir = _prepare_launch_dir()
 
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
-        with _spawn_lock:
-            if _shutting_down.is_set():
-                os.close(slave)
-                os.close(master)
-                raise RuntimeError("bridge is shutting down before creating a conversation")
-            proc = subprocess.Popen(
-                cmd,
-                cwd=launch_dir,
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-                env={**os.environ, "TERM": "xterm-256color"},
-            )
-            _active_create_pgids.add(proc.pid)
-        os.close(slave)
-        pty_tail = bytearray()
-
-        def _find_new_tid() -> str | None:
-            convs = call_api("remote:listConversations").get("conversations") or []
-            for conv in convs:
-                tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
-                if tid and tid not in before and _holds_tag(str(tid)):
-                    return str(tid)
-            return None
-
-        def _holds_tag(tid: str) -> bool:
-            try:
-                return launch_tag in json.dumps(get_conversation(tid))
-            except (RuntimeError, OSError, ValueError, http.client.HTTPException):
-                return False  # not readable yet; the next poll asks again
-
+    def _holds_tag(tid: str) -> bool:
         try:
-            deadline = time.monotonic() + CREATE_TIMEOUT_S
-            next_poll = 0.0
-            while time.monotonic() < deadline:
-                if select.select([master], [], [], 0.25)[0]:
-                    with contextlib.suppress(OSError):
-                        chunk = os.read(master, 16384)
-                        if chunk:
-                            pty_tail.extend(chunk)
-                            if len(pty_tail) > PTY_TAIL_BYTES:
-                                del pty_tail[:-PTY_TAIL_BYTES]
-                now = time.monotonic()
-                if now >= next_poll:
-                    next_poll = now + 1.0
-                    if tid := _find_new_tid():
-                        return tid
-                if proc.poll() is not None:
-                    if tid := _find_new_tid():
-                        return tid
-                    detail = _pty_excerpt(bytes(pty_tail))
-                    suffix = f": {detail}" if detail else ""
-                    raise RuntimeError(
-                        f"`agy --remote-agent` exited with code {proc.returncode} "
-                        f"before creating a conversation{suffix}"
-                    )
-            if tid := _find_new_tid():
-                return tid
-            detail = _pty_excerpt(bytes(pty_tail))
-            suffix = f": {detail}" if detail else ""
-            raise RuntimeError(
-                f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation{suffix}"
-            )
-        finally:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=2)
-            with _spawn_lock:
-                _active_create_pgids.discard(proc.pid)
+            return launch_tag in json.dumps(get_conversation(tid))
+        except (RuntimeError, OSError, ValueError, http.client.HTTPException):
+            return False  # not readable yet; the next poll asks again
+
+    def _find_new_tid() -> str | None:
+        convs = call_api("remote:listConversations").get("conversations") or []
+        for conv in convs:
+            tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
+            if tid and tid not in before and _holds_tag(str(tid)):
+                return str(tid)
+        return None
+
+    # One deadline and one tag for all attempts: a conversation that an earlier
+    # attempt did create, only late, is still found and adopted.
+    deadline = time.monotonic() + CREATE_TIMEOUT_S
+    for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+        if tid := _run_launch(
+            cmd,
+            launch_dir,
+            launch_tag,
+            _find_new_tid,
+            deadline,
+            retry_if_idle=attempt < LAUNCH_ATTEMPTS,
+        ):
+            return tid
+        # The stalled process is dead now; look once more before launching another.
+        if tid := _find_new_tid():
+            return tid
+        log(f"agy left its prompt box empty (launch {attempt}/{LAUNCH_ATTEMPTS}); retrying")
+    raise AssertionError("the last launch returns or raises")
+
+
+def _run_launch(
+    cmd: list[str],
+    launch_dir: str,
+    launch_tag: str,
+    find_new_tid: Callable[[], str | None],
+    deadline: float,
+    *,
+    retry_if_idle: bool,
+) -> str | None:
+    """Run one ``agy`` launch on a PTY until its conversation shows up, then kill it.
+
+    Returns ``None`` when *retry_if_idle* and agy sits silent on an empty prompt box.
+    """
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+    with _spawn_lock:
+        if _shutting_down.is_set():
+            os.close(slave)
             os.close(master)
+            raise RuntimeError("bridge is shutting down before creating a conversation")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=launch_dir,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+            env={**os.environ, "TERM": "xterm-256color"},
+        )
+        _active_create_pgids.add(proc.pid)
+    os.close(slave)
+    pty_tail = bytearray()
+
+    try:
+        next_poll = 0.0
+        last_output = time.monotonic()
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.25)[0]:
+                with contextlib.suppress(OSError):
+                    chunk = os.read(master, 16384)
+                    if chunk:
+                        last_output = time.monotonic()
+                        pty_tail.extend(chunk)
+                        if len(pty_tail) > PTY_TAIL_BYTES:
+                            del pty_tail[:-PTY_TAIL_BYTES]
+            now = time.monotonic()
+            if now >= next_poll:
+                next_poll = now + 1.0
+                if tid := find_new_tid():
+                    return tid
+                _raise_if_at_capacity(bytes(pty_tail), cmd[-1])
+            if proc.poll() is not None:
+                if tid := find_new_tid():
+                    return tid
+                _raise_if_at_capacity(bytes(pty_tail), cmd[-1])
+                detail = _pty_excerpt(bytes(pty_tail))
+                suffix = f": {detail}" if detail else ""
+                raise RuntimeError(
+                    f"`agy --remote-agent` exited with code {proc.returncode} "
+                    f"before creating a conversation{suffix}"
+                )
+            if (
+                retry_if_idle
+                and now - last_output >= PROMPT_IDLE_S
+                and _at_empty_prompt(bytes(pty_tail), launch_tag)
+            ):
+                return None
+        if tid := find_new_tid():
+            return tid
+        detail = _pty_excerpt(bytes(pty_tail))
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(
+            f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation{suffix}"
+        )
+    finally:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+        with _spawn_lock:
+            _active_create_pgids.discard(proc.pid)
+        os.close(master)
 
 
 def send_turn(cascade_id: str, text: str, model: str | None = None) -> dict:
@@ -1911,17 +2003,30 @@ def handle_prompt(msg: dict) -> None:
 
 
 def handle_session_ended(params: dict) -> dict:
+    """Delete the remote conversations of an ended session; raise when one may be left running.
+
+    ``cloudSessionId`` is the server's own record of it, for a bridge that recorded none.
+    """
     acp_id = params.get("sessionId")
     targets = [session_for(str(acp_id))] if acp_id else list(SESSIONS.values())
+    pending = {s.cloud_id: s for s in targets if s.cloud_id and not s.deleted}
+    if named := params.get("cloudSessionId"):
+        pending.setdefault(str(named), None)
     deleted: list[str] = []
-    for s in targets:
-        if s.cloud_id and not s.deleted:
-            try:
-                delete_conversation(s.cloud_id)
-                s.deleted = True
-                deleted.append(s.cloud_id)
-            except Exception as exc:  # noqa: BLE001
-                log(f"deleteConversation({s.cloud_id}) failed: {exc}")
+    failures: list[str] = []
+    for cloud_id, session in pending.items():
+        try:
+            delete_conversation(cloud_id)
+        except Exception as exc:  # noqa: BLE001
+            if "failed (404)" not in str(exc):  # already gone is what was asked for
+                log(f"deleteConversation({cloud_id}) failed: {exc}")
+                failures.append(f"deleteConversation({cloud_id}) failed: {exc}")
+                continue
+        if session is not None:
+            session.deleted = True
+        deleted.append(cloud_id)
+    if failures:
+        raise RuntimeError("; ".join(failures))
     return {"deleted": deleted}
 
 
@@ -2006,8 +2111,13 @@ def _read_requests() -> None:
                 with contextlib.suppress(Exception):
                     cancel_cascade(s.cloud_id)
         elif method == SESSION_ENDED_METHOD:
-            res = handle_session_ended(params)
-            send({"jsonrpc": "2.0", "id": msg_id, "result": res})
+            try:
+                res = handle_session_ended(params)
+            except Exception as exc:  # noqa: BLE001
+                error = {"code": -32000, "message": str(exc)}
+                send({"jsonrpc": "2.0", "id": msg_id, "error": error})
+            else:
+                send({"jsonrpc": "2.0", "id": msg_id, "result": res})
         elif msg_id is not None:
             send(
                 {

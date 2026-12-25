@@ -25,6 +25,7 @@ a backfill:
 
 from __future__ import annotations
 
+import functools
 import json
 import threading
 from collections import OrderedDict
@@ -54,6 +55,10 @@ _LEVEL = 19
 # buffers (~128 KiB+ each) on every column decode/encode.
 _ZSTD_LOCAL = threading.local()
 _MAX_BOUNDED_DECOMPRESSORS = 16
+# Values up to this decoded size are remembered by their stored bytes. The limits
+# bound the memory held to about 32 MiB.
+_MAX_REMEMBERED_TEXT_BYTES = 16_384
+_MAX_REMEMBERED_TEXTS = 2048
 
 
 def _get_compressor() -> zstandard.ZstdCompressor:
@@ -88,6 +93,18 @@ def _get_decompressor(max_window_size: int | None = None) -> zstandard.ZstdDecom
     while len(bounded) > _MAX_BOUNDED_DECOMPRESSORS:
         bounded.popitem(last=False)
     return created
+
+
+@functools.lru_cache(maxsize=_MAX_REMEMBERED_TEXTS)
+def _decompress_remembered(payload: bytes) -> str:
+    """Decompress a small value, reusing the text of identical stored bytes.
+
+    Reads of a spawn tree or session list decode the same unchanged values over
+    and over, and each decompression releases the GIL, which on a busy server
+    costs a switch interval to win back. Equal bytes always decode to equal text,
+    so a hit is never stale.
+    """
+    return _get_decompressor().decompress(payload).decode("utf-8")
 
 
 @dataclass(frozen=True)
@@ -194,6 +211,9 @@ def decode(
             return decode(plaintext, max_decoded_bytes=max_decoded_bytes)
         if codec == _CODEC_ZSTD:
             if max_decoded_bytes is None:
+                size = zstandard.frame_content_size(payload)
+                if 0 < size <= _MAX_REMEMBERED_TEXT_BYTES:
+                    return _decompress_remembered(payload)
                 payload = _get_decompressor().decompress(payload)
             else:
                 size = zstandard.frame_content_size(payload)

@@ -817,6 +817,14 @@ class SqlConversationMetadata(OmnigentBase):
         # Supports list_conversations_by_runner_id and get_runner_ids.
         Index("ix_conversation_metadata_runner_id", "workspace_id", "runner_id", "id"),
         Index("ix_conversation_metadata_host_id", "workspace_id", "host_id", "id"),
+        # Finds a host's running sessions without reading its idle ones. With ``id`` it
+        # would cover by-id lookups, and SQLite would scan it instead of the primary key.
+        Index(
+            "ix_conversation_metadata_host_live_status",
+            "workspace_id",
+            "host_id",
+            "live_status",
+        ),
         # "list sessions in project X" + per-project counts (GROUP BY project_id).
         Index("ix_conversation_metadata_project_id", "workspace_id", "project_id", "id"),
         # Lists a session's side chats on any device, in id order.
