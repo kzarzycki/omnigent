@@ -63,8 +63,14 @@ def env(monkeypatch, tmp_path):
     created: list[str] = []
     api_calls: list[str] = []
 
+    def fake_send(message: dict) -> None:
+        sent.append(message)
+        about = message.get("params") or message.get("result") or {}
+        if acp_id := about.get("sessionId"):
+            bridge._last_sent[acp_id] = time.monotonic()
+
     monkeypatch.setattr(bridge, "STATE_FILE", tmp_path / "state" / "sessions.json")
-    monkeypatch.setattr(bridge, "send", sent.append)
+    monkeypatch.setattr(bridge, "send", fake_send)
     monkeypatch.setattr(bridge, "call_api", lambda path, *_a, **_k: api_calls.append(path) or {})
     monkeypatch.setattr(bridge, "_sleep_retry", lambda _s, delay: sleeps.append(delay))
     monkeypatch.setattr(bridge, "FIRST_TURN_TIMEOUT_S", 600.0)
@@ -74,6 +80,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_S", 45.0)
     monkeypatch.setattr(bridge, "CAPACITY_RETRY_BUDGET_S", 90.0)
     bridge.SESSIONS.clear()
+    bridge._last_sent.clear()
     try:
         yield {"sent": sent, "sleeps": sleeps, "created": created, "api_calls": api_calls}
     finally:
@@ -87,6 +94,7 @@ def env(monkeypatch, tmp_path):
         for reader in readers:
             reader.join(timeout=2.0)
         bridge.SESSIONS.clear()
+        bridge._last_sent.clear()
 
 
 def _new_session(acp_id: str = "acp-a") -> bridge.Session:
