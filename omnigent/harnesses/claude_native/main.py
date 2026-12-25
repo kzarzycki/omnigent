@@ -223,7 +223,7 @@ _TERMINAL_SESSION_KEY = "main"
 _UCODE_CLAUDE_AGENT_NAME = "claude"
 _UCODE_CLAUDE_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 _ANTHROPIC_MODEL_ENV = "ANTHROPIC_MODEL"
-_ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
+_ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"  # pragma: allowlist secret
 _ANTHROPIC_BEDROCK_BASE_URL_ENV = "ANTHROPIC_BEDROCK_BASE_URL"
 _AWS_BEARER_TOKEN_BEDROCK_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 _CLAUDE_CODE_USE_BEDROCK_ENV = "CLAUDE_CODE_USE_BEDROCK"
@@ -231,7 +231,9 @@ _CLAUDE_CODE_USE_BEDROCK_ENV = "CLAUDE_CODE_USE_BEDROCK"
 # provider ``auth_command`` is resolved to a concrete token at launch.
 _BEDROCK_AUTH_COMMAND_TIMEOUT_S = 15.0
 _CLAUDE_CODE_NESTED_SESSION_ENV = "CLAUDECODE"
-_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV = "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"
+_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV = (
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"  # pragma: allowlist secret
+)
 _CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS_ENV = "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"
 _CLAUDE_CODE_USE_GATEWAY_ENV = "CLAUDE_CODE_USE_GATEWAY"
 #: Kill-switch for Claude Code's server-side advisor tool, which runs only when the
@@ -622,7 +624,8 @@ def _endpoint_origin(url: str) -> str:
     """
     Reduce an endpoint URL to its scheme and host, for log lines.
 
-    :param url: An endpoint URL, e.g. ``"https://user:pw@gw.example/anthropic?sig=1"``.
+    :param url: An endpoint URL, e.g.
+        ``"https://user:pw@gw.example/anthropic?sig=1"``.  # pragma: allowlist secret
     :returns: The origin only, e.g. ``"https://gw.example"``; the URL itself
         when it has no scheme.
     """

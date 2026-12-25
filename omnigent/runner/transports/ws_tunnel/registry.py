@@ -676,7 +676,7 @@ class TunnelRegistry:
         :param runner_id: Runner id that owns the request, e.g.
             ``"runner_0123456789abcdef"``.
         :param req_id: Tunnel request id, e.g.
-            ``"7a0f7f7cb90f4a5fb5a8071fd0b77568"``.
+            ``"7a0f7f7cb90f4a5fb5a8071fd0b77568"``.  # pragma: allowlist secret
         :param session: Optional session object that owns the
             request. Allows stale-session cleanup after newest-wins
             replacement has removed the session from the registry.
