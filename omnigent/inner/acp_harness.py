@@ -187,6 +187,7 @@ def _build_acp_executor(
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
         cancel_on_abandon=_env_enabled(_ENV_CANCEL_ON_ABANDON, settings, default=True),
+        cancel_on_abandon_set=settings.get(_ENV_CANCEL_ON_ABANDON) is not None,
         session_new_meta=_parse_session_new_meta(settings),
     )
     return AcpExecutor(
