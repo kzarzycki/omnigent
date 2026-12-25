@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -17,9 +18,12 @@ import pytest
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
     TranscriptReadResult,
+    read_transcript_items_from_offset,
     record_hook_event,
 )
 from tests.harnesses.claude_native.forwarder._support import (
+    _backlog_records,
+    _compact_records,
     _get_recorded_item_request,
     _get_recorded_request,
     _start_recording_server,
@@ -669,6 +673,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             settled_response_id: str | None,
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
+            compact_declined: bool = False,
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -677,6 +682,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 settled_response_id,
                 pending_settled_response_id,
                 pending_settled_at,
+                compact_declined,
             )
             _relocate()
             return result
@@ -1474,3 +1480,174 @@ def test_validated_transcript_state_preserves_seen_source_ids_on_stale_reset(
     assert "session=conv_replaced" in caplog.text
     assert str(tmp_path / "bridge") not in caplog.text
     assert str(transcript_path) not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_forwarded_in_batches_matches_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One poll forwards a backlog of many batches with the items, turns and settle of one."""
+
+    async def forward(batch_bytes: int, failing_source_id: str | None = None) -> tuple[Any, ...]:
+        monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", batch_bytes)
+        directory = tmp_path / f"{batch_bytes}-{failing_source_id}"
+        bridge_dir = directory / "bridge"
+        bridge_dir.mkdir(parents=True)
+        transcript = directory / "session.jsonl"
+        transcript.write_text(
+            "".join(json.dumps(record) + "\n" for record in _backlog_records(sidechain=False)),
+            encoding="utf-8",
+        )
+        items: list[dict[str, Any]] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body["type"] != "external_conversation_item":
+                return httpx.Response(202, json={})
+            if body["data"]["source_id"] == failing_source_id:
+                return httpx.Response(503, json={})
+            items.append(body["data"])
+            return httpx.Response(202, json={})
+
+        dedupe = forwarder._ForwardDedupeState()
+        # The last turn has stopped; its output is in this backlog, so it has not settled.
+        read = read_transcript_items_from_offset(
+            transcript, 0, start_line=0, agent_name="claude-native-ui"
+        )
+        dedupe.pending_settled_response_id = read.items[-1].response_id
+        state = forwarder.TranscriptForwardState(
+            transcript_path=transcript,
+            line_cursor=0,
+            byte_offset=0,
+            current_response_id=None,
+            seen_source_ids=(),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), base_url="http://test"
+        ) as client:
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_backlog",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+            )
+        at_end = state.byte_offset == transcript.stat().st_size
+        cursor = (at_end, state.line_cursor, state.current_response_id, state.seen_source_ids)
+        return items, cursor, dedupe.pending_settled_response_id, dedupe.posted_title
+
+    whole = await forward(10**9)
+    assert len(whole[0]) == 10
+    assert whole[1][:2] == (True, 12)
+    assert whole[0][-1]["response_id"] == whole[2], "the settling turn's output is in the backlog"
+    assert whole[2] is not None
+    assert await forward(1) == whole
+
+    items, cursor, _pending, _title = await forward(1, failing_source_id=whole[0][3]["source_id"])
+    assert items == whole[0][:3], "a failed post holds back everything after it"
+    assert cursor[:2] == (False, 4)
+
+
+async def _posted_items(
+    directory: Path, records: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, batch: int
+) -> list[dict[str, Any]]:
+    """Forward *records* in one poll, *batch* bytes at a time, after a turn that has settled."""
+    monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", batch)
+    directory.mkdir()
+    transcript = directory / "session.jsonl"
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    items: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["type"] == "external_conversation_item":
+            items.append(body["data"])
+        return httpx.Response(202, json={})
+
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.settled_response_id = "resp_settled"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        state = await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_batches",
+            bridge_dir=directory,
+            agent_name="claude-native-ui",
+            state=forwarder.TranscriptForwardState(
+                transcript_path=transcript,
+                line_cursor=0,
+                byte_offset=0,
+                current_response_id="resp_settled",
+                seen_source_ids=(),
+            ),
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=dedupe,
+        )
+    assert state.byte_offset == transcript.stat().st_size
+    return items
+
+
+@pytest.mark.asyncio
+async def test_a_declined_compact_posts_once_wherever_its_batch_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The echo is dropped with its refusal in a later batch, or an earlier one."""
+    echo, refusal = _compact_records(declined=True)
+    title = {"type": "custom-title", "customTitle": "between"}
+    for name, records in {"after": [echo, refusal], "far": [echo, title, refusal]}.items():
+        posted = await _posted_items(tmp_path / name, records, monkeypatch, 1)
+        outputs = [item["item_data"].get("output") for item in posted]
+        assert outputs == ["Not enough messages to compact."], name
+    again = {**echo, "uuid": "again"}
+    for batch in (1, 10**9):
+        posted = await _posted_items(
+            tmp_path / f"before-{batch}", [echo, refusal, title, again], monkeypatch, batch
+        )
+        assert len(posted) == 1
+    accepted = await _posted_items(tmp_path / "accepted", [echo, title], monkeypatch, 1)
+    assert len(accepted) == 1, "a /compact that was not declined keeps its echo"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(25))
+async def test_batches_post_what_one_read_posts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int
+) -> None:
+    """No rule that spans records depends on where a batch ends."""
+    echo, refusal = _compact_records(declined=True)
+
+    def command(content: str) -> dict[str, Any]:
+        return {"type": "system", "subtype": "local_command", "content": content}
+
+    def message(role: str, content: object, **fields: Any) -> dict[str, Any]:
+        return {"type": role, "message": {"role": role, "content": content}, **fields}
+
+    kinds: list[dict[str, Any]] = [
+        echo,
+        refusal,
+        {**refusal, "isSidechain": True},
+        command("<command-name>/model</command-name>\n<command-args>x</command-args>"),
+        command("<bash-input>pwd</bash-input>"),
+        command("<bash-stdout>/work</bash-stdout><bash-stderr></bash-stderr>"),
+        message("user", "a question"),
+        message("user", "summary text", isCompactSummary=True),
+        message("assistant", [{"type": "text", "text": "an answer"}]),
+        message("assistant", [{"type": "tool_use", "id": "call", "name": "Read", "input": {}}]),
+        message("user", [{"type": "tool_result", "tool_use_id": "call", "content": "read"}]),
+        {
+            "type": "attachment",
+            "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "more"},
+        },
+        {"type": "custom-title", "customTitle": "title"},
+    ]
+    rng = random.Random(seed)
+    records = [
+        {**rng.choice(kinds), "uuid": f"record-{index}"} for index in range(rng.randrange(2, 16))
+    ]
+    whole = await _posted_items(tmp_path / "whole", records, monkeypatch, 10**9)
+    for batch in (1, 200, 500):
+        posted = await _posted_items(tmp_path / str(batch), records, monkeypatch, batch)
+        assert posted == whole, batch

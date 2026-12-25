@@ -767,17 +767,17 @@ def test_snapshot_read_failure_can_persist_fallback(
 
     bridge, transcript = _write_transcript(tmp_path, monkeypatch, _transcript())
     sdk_messages = get_session_messages(_EXTERNAL_SESSION_ID)
-    monkeypatch.setattr("claude_agent_sdk.get_session_messages", lambda _session_id: sdk_messages)
+    monkeypatch.setattr(forwarder, "_read_session_messages", lambda *_args: sdk_messages)
     if failure == "missing_file":
         transcript.unlink()
     elif failure == "invalid_utf8":
         transcript.write_bytes(b"\xff\n")
     elif failure == "sdk_error":
 
-        def fail_reader(_session_id: str) -> list[object]:
+        def fail_reader(_session_id: str, _transcript_path: Path | None) -> list[object]:
             raise OSError("SDK read failed")
 
-        monkeypatch.setattr("claude_agent_sdk.get_session_messages", fail_reader)
+        monkeypatch.setattr(forwarder, "_read_session_messages", fail_reader)
     else:
         sdk_messages[0].uuid = "different-summary"
     posted: list[dict[str, Any]] = []
@@ -937,10 +937,10 @@ def test_sdk_read_error_is_snapshot_failure_without_post(
 ) -> None:
     bridge, _ = _write_transcript(tmp_path, monkeypatch, _transcript())
 
-    def fail_reader(_session_id: str) -> list[object]:
+    def fail_reader(_session_id: str, _transcript_path: Path | None) -> list[object]:
         raise httpx.ReadError("session reader failed")
 
-    monkeypatch.setattr("claude_agent_sdk.get_session_messages", fail_reader)
+    monkeypatch.setattr(forwarder, "_read_session_messages", fail_reader)
     posted: list[dict[str, Any]] = []
 
     with pytest.raises(_CompactionSnapshotError) as exc_info:
@@ -1489,3 +1489,49 @@ async def test_genuine_compaction_then_stop_same_poll_completes_and_never_fails(
         e["type"] == "external_session_status" and e["data"]["status"] == "idle" for e in posted
     ), posted
     assert forwarder._read_compaction_state(bridge).pending is None
+
+
+@pytest.mark.parametrize("continuation_parent", ["summary", "result", "missing", "meta", "side"])
+def test_session_messages_match_the_sdks_own_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, continuation_parent: str
+) -> None:
+    """Following record headers finds the messages the SDK finds in the whole transcript."""
+    import claude_agent_sdk
+
+    entries = [
+        *_transcript(),
+        {**_claude_record("user", "meta", "summary", "hidden"), "isMeta": True},
+        {**_claude_record("user", "side", "summary", "hidden"), "isSidechain": True},
+        _claude_record("user", "next", continuation_parent, "first writing"),
+        _claude_record("user", "next", continuation_parent, "\U0001f680 rewritten later"),
+        _claude_record("assistant", "reply", "next", [{"type": "text", "text": "done"}]),
+        {"type": "custom-title", "customTitle": "no uuid"},
+    ]
+    _, transcript = _write_transcript(tmp_path, monkeypatch, entries)
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write('{"type": "user", "uuid": "partial')
+    expected = claude_agent_sdk.get_session_messages(_EXTERNAL_SESSION_ID)
+    assert [message.uuid for message in expected][-1] == "reply"
+
+    assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, transcript) == expected
+    # An unknown or another session's transcript, or an SDK without the store reader.
+    other = transcript.with_name("other.jsonl")
+    other.write_text(json.dumps(_transcript()[0]) + "\n", encoding="utf-8")
+    assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, None) == expected
+    assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, other) == expected
+    monkeypatch.delattr(claude_agent_sdk, "get_session_messages_from_store")
+    assert forwarder._read_session_messages(_EXTERNAL_SESSION_ID, transcript) == expected
+
+
+def test_a_transcript_rewritten_while_indexed_is_not_misread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record that moved since it was indexed is refused rather than read as another's."""
+    _, transcript = _write_transcript(tmp_path, monkeypatch, _transcript())
+    index = forwarder._TranscriptRecordIndex(transcript)
+    assert len(index) == len(list(index)) == len(_transcript())
+    assert index.get("absent") is None
+    transcript.write_text(json.dumps(_transcript()[1]) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="changed while it was read"):
+        index["old"]
