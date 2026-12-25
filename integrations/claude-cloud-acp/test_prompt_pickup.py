@@ -394,6 +394,7 @@ def test_a_first_turn_that_failed_to_set_up_fails_again_and_the_next_message_sta
 
     assert "setup script exited 1" in again.answer()["error"]["message"]
     assert len(cloud.created) == 1
+    assert not [key for key in bridge.recall() if key.startswith("first:")]  # adopted by no one
     Turn(cloud, "b", "go", "item-2").shows("\n\n")
     assert len(cloud.created) == 2
 
@@ -485,6 +486,7 @@ def test_a_bridge_that_is_told_to_leave_finishes_the_post_it_is_in(
     leaving = threading.Thread(target=bridge.leave, daemon=True)
     leaving.start()
     _until(lambda: other.detached.is_set())  # the next bridge answers the cloud from here on
+    leaving.join(0.2)
     assert leaving.is_alive() and "prompt:item-1" not in bridge.recall()
     answered.set()
     leaving.join(10)
