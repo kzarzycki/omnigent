@@ -391,3 +391,28 @@ def _subagent_drop_row(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
     ]
     assert len(records) == 1
     return record_to_row(records[0], source="runner")
+
+
+def _backlog_records(*, sidechain: bool) -> list[dict[str, Any]]:
+    """Two turns of several records each, then a record that renders no item."""
+    records: list[dict[str, Any]] = [{"type": "custom-title", "customTitle": "titled"}]
+    for turn in range(2):
+        call = {"type": "tool_use", "id": f"call-{turn}", "name": "Read", "input": {}}
+        output = {"type": "tool_result", "tool_use_id": f"call-{turn}", "content": "read"}
+        for uuid, role, content in (
+            (f"ask-{turn}", "user", "question"),
+            (f"text-{turn}", "assistant", [{"type": "text", "text": "looking"}]),
+            (f"call-{turn}", "assistant", [call]),
+            (f"output-{turn}", "user", [output]),
+            (f"done-{turn}", "assistant", [{"type": "text", "text": "done"}]),
+        ):
+            records.append(
+                {
+                    "type": role,
+                    "uuid": uuid,
+                    "isSidechain": sidechain,
+                    "message": {"role": role, "content": content},
+                }
+            )
+    records.append({"type": "custom-title", "customTitle": "titled again"})
+    return records

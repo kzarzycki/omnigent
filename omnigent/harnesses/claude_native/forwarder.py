@@ -117,6 +117,9 @@ _INVOCATION_SETTINGS_FILE = "claude-settings.json"
 # Keep child-history requests below the server's 10 MiB API ceiling to bound
 # per-request latency and retry cost while still accommodating large events.
 MAX_SUBAGENT_EVENT_BATCH_BYTES = 5 * 1024 * 1024
+# A transcript backlog is read and forwarded this much at a time, so its size
+# does not decide how much memory the runner holds.
+_TRANSCRIPT_BACKLOG_BATCH_BYTES = 1024 * 1024
 # Keep preview batches small so live text does not monopolize the server.
 _MAX_DELTA_BATCH_EVENTS = 32
 _MAX_DELTA_BATCH_BYTES = 256 * 1024
@@ -820,6 +823,19 @@ class _SubagentStatusCapability:
                 self.supported = False
                 return
         resp.raise_for_status()
+
+
+@dataclass
+class _SubagentBacklog:
+    """
+    Carries one child's drain from one byte-capped read to the next.
+
+    :param more_available: Whether the child's transcript has more to read now.
+    :param response_id: Response the next record continues, if any.
+    """
+
+    more_available: bool = False
+    response_id: str | None = None
 
 
 class _SubagentStateCheckpoint:
@@ -2530,8 +2546,17 @@ async def _forward_one_subagent(
     status_retry_tracker: _PostRetryTracker,
     batch_capability: _SessionEventBatchCapability,
     status_capability: _SubagentStatusCapability,
+    backlog: _SubagentBacklog | None = None,
 ) -> None:
-    """Drain one child's transcript in ordered, byte-capped batches."""
+    """
+    Drain one child's transcript in ordered, byte-capped batches.
+
+    Reads at most :data:`_TRANSCRIPT_BACKLOG_BATCH_BYTES`; *backlog* tells the
+    caller to call again with the entry this call checkpointed.
+    """
+    if backlog is None:
+        backlog = _SubagentBacklog()
+    backlog.more_available = False
     retry_prefixes = (
         f"subagent_batch:{entry.child_conversation_id}:",
         f"subagent_item:{entry.child_conversation_id}:",
@@ -2549,8 +2574,9 @@ async def _forward_one_subagent(
         entry.byte_offset,
         start_line=0,
         agent_name=agent_name,
-        current_response_id=None,
+        current_response_id=backlog.response_id,
         include_sidechains=True,
+        max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
     )
     seen_source_ids = list(entry.seen_source_ids)
     seen = set(seen_source_ids)
@@ -2782,6 +2808,8 @@ async def _forward_one_subagent(
         await checkpoint.put(new_entry)
 
     delivery_pending = any(item.item.source_id not in seen for item in pending)
+    backlog.more_available = result.more_available and not delivery_pending
+    backlog.response_id = result.current_response_id
     idle_threshold_s = (
         _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S if new_entry.mid_turn else _SUBAGENT_IDLE_THRESHOLD_S
     )
@@ -2790,6 +2818,7 @@ async def _forward_one_subagent(
         desired_status = "running"
     elif (
         not delivery_pending
+        and not result.more_available
         and new_entry.last_activity_ts is not None
         and now - new_entry.last_activity_ts > idle_threshold_s
     ):
@@ -3336,20 +3365,23 @@ async def _forward_available_subagents(
     async def _drain(entry: SubagentEntry) -> None:
         if not entry.child_conversation_id:
             return
+        backlog = _SubagentBacklog(more_available=True)
         async with semaphore:
-            await _forward_one_subagent(
-                client=client,
-                parent_session_id=parent_session_id,
-                bridge_dir=bridge_dir,
-                subagents_dir=subagents_dir,
-                entry=entry,
-                agent_name=agent_name,
-                checkpoint=checkpoint,
-                item_retry_tracker=item_retry_tracker,
-                status_retry_tracker=status_retry_tracker,
-                batch_capability=batch_capability,
-                status_capability=status_capability,
-            )
+            while backlog.more_available:
+                await _forward_one_subagent(
+                    client=client,
+                    parent_session_id=parent_session_id,
+                    bridge_dir=bridge_dir,
+                    subagents_dir=subagents_dir,
+                    entry=checkpoint.state.subagents[entry.subagent_id],
+                    agent_name=agent_name,
+                    checkpoint=checkpoint,
+                    item_retry_tracker=item_retry_tracker,
+                    status_retry_tracker=status_retry_tracker,
+                    batch_capability=batch_capability,
+                    status_capability=status_capability,
+                    backlog=backlog,
+                )
 
     entries = list(updated.subagents.values())
     results = await asyncio.gather(
@@ -5910,14 +5942,59 @@ async def _forward_available_items(
     ):
         dedupe.pending_settled_response_id = state.pending_settled_response_id
         dedupe.pending_settled_at = state.pending_settled_at
-    result = await asyncio.to_thread(
-        _read_transcript_items_for_state,
-        state,
-        agent_name,
-        dedupe.settled_response_id,
-        dedupe.pending_settled_response_id,
-        dedupe.pending_settled_at,
-    )
+    # The whole backlog is forwarded within this poll: the hook phase that
+    # follows must not end a turn whose items are still unread.
+    may_promote_settle = True
+    while True:
+        result = await asyncio.to_thread(
+            _read_transcript_items_for_state,
+            state,
+            agent_name,
+            dedupe.settled_response_id,
+            dedupe.pending_settled_response_id,
+            dedupe.pending_settled_at,
+        )
+        state = await _forward_transcript_batch(
+            client=client,
+            session_id=session_id,
+            bridge_dir=bridge_dir,
+            state=state,
+            result=result,
+            retry_tracker=retry_tracker,
+            compaction_retry_tracker=compaction_retry_tracker,
+            dedupe=dedupe,
+            skip_user_messages=skip_user_messages,
+            may_promote_settle=may_promote_settle,
+        )
+        if not result.more_available or state.byte_offset != result.byte_offset:
+            return state
+        # An earlier batch may hold the settling turn's output; a later poll decides.
+        may_promote_settle = False
+
+
+async def _forward_transcript_batch(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    bridge_dir: Path,
+    state: TranscriptForwardState,
+    result: TranscriptReadResult,
+    retry_tracker: _PostRetryTracker,
+    compaction_retry_tracker: _PostRetryTracker,
+    dedupe: _ForwardDedupeState,
+    skip_user_messages: bool,
+    may_promote_settle: bool,
+) -> TranscriptForwardState:
+    """
+    Forward the items of one transcript read; see :func:`_forward_available_items`.
+
+    :param state: Cursor the read started from.
+    :param result: What was read after it.
+    :param may_promote_settle: Whether a pending turn settle may activate when
+        this batch reaches the end of the transcript.
+    :returns: The updated cursor state, at ``result.byte_offset`` only when
+        every item was handled.
+    """
     items = result.items
     if not items:
         if result.line_cursor == state.line_cursor and result.byte_offset == (
@@ -5925,7 +6002,7 @@ async def _forward_available_items(
         ):
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
-            promoted = _promote_pending_settle(
+            promoted = may_promote_settle and _promote_pending_settle(
                 dedupe,
                 items,
                 transcript_path=state.transcript_path,
@@ -6201,12 +6278,13 @@ async def _forward_available_items(
         await _write_forward_state_async(bridge_dir, updated)
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
-    _promote_pending_settle(
-        dedupe,
-        items,
-        transcript_path=state.transcript_path,
-        byte_offset=result.byte_offset,
-    )
+    if may_promote_settle:
+        _promote_pending_settle(
+            dedupe,
+            items,
+            transcript_path=state.transcript_path,
+            byte_offset=result.byte_offset,
+        )
     fingerprint = _jsonl_cursor_fingerprint(state.transcript_path, result.byte_offset)
     # A worktree move can race the read or POSTs. Keep the last valid cursor
     # if the advanced one cannot be fingerprinted; seen IDs deduplicate replay.
@@ -6473,6 +6551,7 @@ def _read_transcript_items_for_state(
             settled_response_id=settled_response_id,
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
+            max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6483,6 +6562,7 @@ def _read_transcript_items_for_state(
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
     )
 
 

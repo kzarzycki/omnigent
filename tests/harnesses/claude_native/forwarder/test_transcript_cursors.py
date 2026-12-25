@@ -17,9 +17,11 @@ import pytest
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
     TranscriptReadResult,
+    read_transcript_items_from_offset,
     record_hook_event,
 )
 from tests.harnesses.claude_native.forwarder._support import (
+    _backlog_records,
     _get_recorded_item_request,
     _get_recorded_request,
     _start_recording_server,
@@ -1474,3 +1476,71 @@ def test_validated_transcript_state_preserves_seen_source_ids_on_stale_reset(
     assert "session=conv_replaced" in caplog.text
     assert str(tmp_path / "bridge") not in caplog.text
     assert str(transcript_path) not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_forwarded_in_batches_matches_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One poll forwards a backlog of many batches with the items, turns and settle of one."""
+
+    async def forward(batch_bytes: int, failing_source_id: str | None = None) -> tuple[Any, ...]:
+        monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", batch_bytes)
+        directory = tmp_path / f"{batch_bytes}-{failing_source_id}"
+        bridge_dir = directory / "bridge"
+        bridge_dir.mkdir(parents=True)
+        transcript = directory / "session.jsonl"
+        transcript.write_text(
+            "".join(json.dumps(record) + "\n" for record in _backlog_records(sidechain=False)),
+            encoding="utf-8",
+        )
+        items: list[dict[str, Any]] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body["type"] != "external_conversation_item":
+                return httpx.Response(202, json={})
+            if body["data"]["source_id"] == failing_source_id:
+                return httpx.Response(503, json={})
+            items.append(body["data"])
+            return httpx.Response(202, json={})
+
+        dedupe = forwarder._ForwardDedupeState()
+        # The last turn has stopped; its output is in this backlog, so it has not settled.
+        read = read_transcript_items_from_offset(
+            transcript, 0, start_line=0, agent_name="claude-native-ui"
+        )
+        dedupe.pending_settled_response_id = read.items[-1].response_id
+        state = forwarder.TranscriptForwardState(
+            transcript_path=transcript,
+            line_cursor=0,
+            byte_offset=0,
+            current_response_id=None,
+            seen_source_ids=(),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), base_url="http://test"
+        ) as client:
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_backlog",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(),
+                dedupe=dedupe,
+            )
+        at_end = state.byte_offset == transcript.stat().st_size
+        cursor = (at_end, state.line_cursor, state.current_response_id, state.seen_source_ids)
+        return items, cursor, dedupe.pending_settled_response_id, dedupe.posted_title
+
+    whole = await forward(10**9)
+    assert len(whole[0]) == 10
+    assert whole[1][:2] == (True, 12)
+    assert whole[0][-1]["response_id"] == whole[2], "the settling turn's output is in the backlog"
+    assert whole[2] is not None
+    assert await forward(1) == whole
+
+    items, cursor, _pending, _title = await forward(1, failing_source_id=whole[0][3]["source_id"])
+    assert items == whole[0][:3], "a failed post holds back everything after it"
+    assert cursor[:2] == (False, 4)

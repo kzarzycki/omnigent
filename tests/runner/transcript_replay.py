@@ -118,7 +118,9 @@ class TranscriptReplay:
         self._dedupe = forwarder._ForwardDedupeState()
         self._subagents = forwarder.SubagentForwardState(subagents={})
         self._cost_cache: dict[Path, forwarder._TranscriptUsageCacheEntry] = {}
-        self.posted: list[dict[str, Any]] = []
+        self._items_cursor = self._cursor_at(0)
+        self.posted_usage: list[dict[str, Any]] = []
+        self.posted_items = 0
 
     def append(self, byte_count: int) -> None:
         """Append whole turns until at least *byte_count* bytes were added."""
@@ -130,8 +132,57 @@ class TranscriptReplay:
                     written += handle.write(line)
                 self.turns += 1
 
+    def _cursor_at(self, byte_offset: int) -> forwarder.TranscriptForwardState:
+        return forwarder.TranscriptForwardState(
+            transcript_path=self.transcript,
+            line_cursor=0,
+            byte_offset=byte_offset,
+            current_response_id=None,
+            seen_source_ids=(),
+        )
+
+    def start_items_at_end(self) -> None:
+        """Take what is on disk as forwarded already, as in a session that has been working."""
+        self._items_cursor = self._cursor_at(self.transcript.stat().st_size)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["type"] == "external_conversation_item":
+            self.posted_items += 1
+        elif "cumulative_cost_usd" in body["data"]:
+            self.posted_usage.append(body["data"])
+        return httpx.Response(202, json={})
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(self._handle), base_url="https://fixture.invalid"
+        )
+
+    async def _forward_items(
+        self, client: httpx.AsyncClient, state: forwarder.TranscriptForwardState
+    ) -> forwarder.TranscriptForwardState:
+        return await forwarder._forward_available_items(
+            client=client,
+            session_id="conversation-test",
+            bridge_dir=self.bridge_dir,
+            agent_name="claude-native-ui",
+            state=state,
+            retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            dedupe=self._dedupe,
+        )
+
+    def forward_backlog(self) -> None:
+        """Forward the whole transcript's items, as a forwarder without a saved cursor does."""
+
+        async def run() -> None:
+            async with self._client() as client:
+                await self._forward_items(client, self._cursor_at(0))
+
+        asyncio.run(run())
+
     async def _poll(self, client: httpx.AsyncClient) -> None:
-        """Run the forwarder's spawn correlation and usage steps once, as its loop does."""
+        """Run the forwarder's item, spawn correlation and usage steps once, as its loop does."""
+        self._items_cursor = await self._forward_items(client, self._items_cursor)
         retry = forwarder._PostRetryTracker(base_delay_s=0.0)
         self._subagents = await forwarder._forward_available_subagents(
             client=client,
@@ -157,14 +208,8 @@ class TranscriptReplay:
     def poll(self, polls: int, *, bytes_per_poll: int = 0, interval_s: float = 0.0) -> None:
         """Poll *polls* times, appending *bytes_per_poll* before each."""
 
-        def handle(request: httpx.Request) -> httpx.Response:
-            self.posted.append(json.loads(request.content))
-            return httpx.Response(202, json={})
-
         async def run() -> None:
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(handle), base_url="https://fixture.invalid"
-            ) as client:
+            async with self._client() as client:
                 for _ in range(polls):
                     self.append(bytes_per_poll)
                     await self._poll(client)
@@ -290,10 +335,11 @@ def _operations(replay: TranscriptReplay) -> dict[str, Callable[[], object]]:
         "spawn-ids": lambda: grow_then(forwarder._tool_use_ids_in_transcript),
         "fork-markers": replay.check_fork_markers,
         "compaction": replay.persist_compaction,
+        "backlog": replay.forward_backlog,
     }
 
 
-OPERATIONS = ("poll", "usage", "spawn-ids", "fork-markers", "compaction")
+OPERATIONS = ("poll", "usage", "spawn-ids", "fork-markers", "compaction", "backlog")
 
 
 def prepare(
@@ -311,6 +357,7 @@ def prepare(
         replay.append(size)
         if operation == "compaction":
             replay.append_compaction()
+        replay.start_items_at_end()
         made.append((replay, _operations(replay)[operation]))
     made[0][1]()
     return made[1]
@@ -332,7 +379,9 @@ def measure(
         cpu_s = time.process_time() - started
         peak = _peak_bytes() if peak_reset.exists() else 0
         after_replay = resident_bytes()
+        idle_started = time.monotonic()
         replay.poll(idle_polls, interval_s=idle_interval_s)
+        idle_s = time.monotonic() - idle_started
         after_idle = resident_bytes()
     return {
         "before_mib": round(before / _MIB, 1),
@@ -340,6 +389,7 @@ def measure(
         "after_replay_mib": round(after_replay / _MIB, 1),
         "after_idle_mib": round(after_idle / _MIB, 1),
         "cpu_s_per_poll": round(cpu_s / polls, 4),
+        "idle_s": round(idle_s, 1),
     }
 
 

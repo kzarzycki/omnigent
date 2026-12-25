@@ -1124,6 +1124,8 @@ class TranscriptReadResult:
     :param record_items: Parsed items grouped by their complete source JSONL
         record, with the byte offset immediately after each record. Native
         child-transcript batching uses these boundaries for partial checkpoints.
+    :param more_available: Whether the read stopped at its byte limit with
+        more of the transcript left.
     """
 
     line_cursor: int
@@ -1134,6 +1136,7 @@ class TranscriptReadResult:
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
+    more_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -4212,6 +4215,7 @@ def read_transcript_items_since_with_position(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    max_bytes: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4235,14 +4239,10 @@ def read_transcript_items_since_with_position(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param max_bytes: See :func:`read_transcript_items_from_offset`.
     :returns: Parsed items plus line and byte cursors.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
-        emit_after_line=start_line,
-    )
+    cursor = _JsonlCursor(line=0, byte_offset=0)
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
     active_settled_id = settled_response_id
@@ -4251,7 +4251,9 @@ def read_transcript_items_since_with_position(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: list[TranscriptRecordItems] = []
-    for record in read_result.records:
+    for record in _iter_complete_jsonl_records(
+        transcript_path, cursor, emit_after_line=start_line, max_bytes=max_bytes
+    ):
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
             record_items.append(
@@ -4312,14 +4314,15 @@ def read_transcript_items_since_with_position(
         for record in record_items
     ]
     return TranscriptReadResult(
-        line_cursor=read_result.line_cursor,
-        byte_offset=read_result.byte_offset,
+        line_cursor=cursor.line,
+        byte_offset=cursor.byte_offset,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        more_available=cursor.more_available,
     )
 
 
@@ -4408,6 +4411,7 @@ def read_transcript_items_from_offset(
     pending_settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
+    max_bytes: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4441,13 +4445,12 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
+    :param max_bytes: Stop after the record that brings the read to this many
+        bytes, so a long backlog is taken in parts; ``None`` reads all of it.
+        :attr:`TranscriptReadResult.more_available` says whether to go on.
     :returns: Parsed items plus updated line and byte cursors.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=byte_offset,
-        start_line=start_line,
-    )
+    cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
     active_settled_id = settled_response_id
@@ -4456,7 +4459,7 @@ def read_transcript_items_from_offset(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: list[TranscriptRecordItems] = []
-    for record in read_result.records:
+    for record in _iter_complete_jsonl_records(transcript_path, cursor, max_bytes=max_bytes):
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
             record_items.append(
@@ -4522,14 +4525,15 @@ def read_transcript_items_from_offset(
         for record in record_items
     ]
     return TranscriptReadResult(
-        line_cursor=read_result.line_cursor,
-        byte_offset=read_result.byte_offset,
+        line_cursor=cursor.line,
+        byte_offset=cursor.byte_offset,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        more_available=cursor.more_available,
     )
 
 
@@ -5286,6 +5290,21 @@ def _bounded_hook_text(value: object, max_chars: int) -> str | None:
     return text[:max_chars] if text else None
 
 
+@dataclass
+class _JsonlCursor:
+    """
+    Where :func:`_iter_complete_jsonl_records` stands, advanced as it reads.
+
+    :param line: Count of complete records consumed.
+    :param byte_offset: Byte offset after the last one.
+    :param more_available: Whether it stopped at its byte limit with bytes left to read.
+    """
+
+    line: int
+    byte_offset: int
+    more_available: bool = False
+
+
 def _read_complete_jsonl_records(
     path: Path,
     *,
@@ -5310,57 +5329,67 @@ def _read_complete_jsonl_records(
         not decoded or stored.
     :returns: Complete records plus updated line and byte cursors.
     """
-    if byte_offset < 0:
-        raise ValueError(f"byte_offset must be non-negative, got {byte_offset}")
-    if start_line < 0:
-        raise ValueError(f"start_line must be non-negative, got {start_line}")
-    records: list[_JsonlRecord] = []
-    cursor = start_line
-    position = byte_offset
+    cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
+    records = list(_iter_complete_jsonl_records(path, cursor, emit_after_line=emit_after_line))
+    return _JsonlReadResult(
+        line_cursor=cursor.line,
+        byte_offset=cursor.byte_offset,
+        records=records,
+    )
+
+
+def _iter_complete_jsonl_records(
+    path: Path,
+    cursor: _JsonlCursor,
+    *,
+    emit_after_line: int | None = None,
+    max_bytes: int | None = None,
+) -> Iterator[_JsonlRecord]:
+    """
+    Yield what :func:`_read_complete_jsonl_records` reads, holding one record at a time.
+
+    :param path: JSONL file path.
+    :param cursor: Where to start; moved past each record before it is yielded.
+    :param emit_after_line: See :func:`_read_complete_jsonl_records`.
+    :param max_bytes: Stop once this many bytes of records were yielded, e.g.
+        ``1048576``; the record that crosses the limit is still yielded.
+        ``None`` reads to the end.
+    :returns: Complete records in file order.
+    """
+    if cursor.byte_offset < 0:
+        raise ValueError(f"byte_offset must be non-negative, got {cursor.byte_offset}")
+    if cursor.line < 0:
+        raise ValueError(f"start_line must be non-negative, got {cursor.line}")
+    yielded_bytes = 0
     try:
         with path.open("rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            file_size = handle.tell()
-            if byte_offset > file_size:
-                handle.seek(0)
-                cursor = 0
-                position = 0
-            else:
-                handle.seek(byte_offset)
-            while True:
-                record_start = position
-                raw = handle.readline()
-                if not raw:
-                    break
-                if not raw.endswith(b"\n"):
-                    break
-                position = handle.tell()
-                cursor += 1
-                if emit_after_line is not None and cursor <= emit_after_line:
+            file_size = handle.seek(0, os.SEEK_END)
+            if cursor.byte_offset > file_size:
+                cursor.line = 0
+                cursor.byte_offset = 0
+            handle.seek(cursor.byte_offset)
+            while (raw := handle.readline()).endswith(b"\n"):
+                record_start = cursor.byte_offset
+                cursor.byte_offset += len(raw)
+                cursor.line += 1
+                if emit_after_line is not None and cursor.line <= emit_after_line:
                     continue
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     text = None
-                records.append(
-                    _JsonlRecord(
-                        line_number=cursor,
-                        byte_offset=record_start,
-                        next_byte_offset=position,
-                        text=text,
-                    )
+                yielded_bytes += len(raw)
+                yield _JsonlRecord(
+                    line_number=cursor.line,
+                    byte_offset=record_start,
+                    next_byte_offset=cursor.byte_offset,
+                    text=text,
                 )
+                if max_bytes is not None and yielded_bytes >= max_bytes:
+                    cursor.more_available = cursor.byte_offset < file_size
+                    return
     except FileNotFoundError:
-        return _JsonlReadResult(
-            line_cursor=start_line,
-            byte_offset=byte_offset,
-            records=[],
-        )
-    return _JsonlReadResult(
-        line_cursor=cursor,
-        byte_offset=position,
-        records=records,
-    )
+        return
 
 
 def write_tmux_target(

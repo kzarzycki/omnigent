@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
 from tests.harnesses.claude_native.forwarder._support import (
+    _backlog_records,
     _get_recorded_request,
     _seed_subagent_on_disk,
     _start_recording_server_with_responses,
@@ -1626,3 +1627,70 @@ async def test_timed_out_batch_is_split_not_dropped(
     updated = checkpoint.state.subagents["split"]
     assert updated.byte_offset == 30
     assert updated.seen_source_ids == tuple(item.source_id for item in items)
+
+
+@pytest.mark.asyncio
+async def test_a_childs_backlog_drained_in_batches_matches_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One poll drains a child's whole backlog, keeping its turns, and never calls it idle."""
+
+    async def drain(batch_bytes: int) -> tuple[Any, ...]:
+        monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", batch_bytes)
+        directory = tmp_path / str(batch_bytes)
+        bridge_dir = directory / "bridge"
+        bridge_dir.mkdir(parents=True)
+        transcript = directory / "session.jsonl"
+        transcript.write_text("", encoding="utf-8")
+        child = _seed_subagent_on_disk(
+            transcript_path=transcript,
+            subagent_id="long",
+            agent_type="Explore",
+            description="long history",
+            tool_use_id="toolu_long",
+            transcript_records=_backlog_records(sidechain=True),
+        )
+        items: list[dict[str, Any]] = []
+        statuses: list[str] = []
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if not isinstance(body, list):
+                if body["type"] == "external_session_status":
+                    statuses.append(body["data"]["status"])
+                return httpx.Response(202, json={})
+            items.extend(event["data"] for event in body)
+            return httpx.Response(202, json=[{"item_id": "item"} for _ in body])
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), base_url="http://ap"
+        ) as client:
+            retry = forwarder._PostRetryTracker(base_delay_s=0.0)
+            state = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript,
+                state=forwarder.SubagentForwardState(
+                    subagents={
+                        "long": forwarder.SubagentEntry(
+                            subagent_id="long",
+                            child_conversation_id="conv_child_long",
+                            # Quiet for long enough to look idle, were it not for the backlog.
+                            last_activity_ts=1.0,
+                        )
+                    }
+                ),
+                agent_name="claude-native-ui",
+                start_retry_tracker=retry,
+                item_retry_tracker=retry,
+                status_retry_tracker=retry,
+            )
+        entry = state.subagents["long"]
+        assert entry.byte_offset == child.stat().st_size
+        return items, statuses, entry.seen_source_ids, entry.mid_turn
+
+    whole = await drain(10**9)
+    assert len(whole[0]) == 10
+    assert whole[1] == ["running"]
+    assert await drain(1) == whole

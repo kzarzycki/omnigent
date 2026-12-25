@@ -460,6 +460,43 @@ def test_a_failed_open_is_not_remembered_as_no_usage(
     assert poll()["input_tokens"] == 12
 
 
+@pytest.mark.parametrize("max_bytes", [1, 150, 10_000])
+def test_items_read_in_parts_match_one_read(tmp_path: Path, max_bytes: int) -> None:
+    """Byte-capped reads chained by their cursors give the items and cursors of one read."""
+    path = tmp_path / "transcript.jsonl"
+    records = [
+        {"type": "user", "uuid": f"u{i}", "message": {"role": "user", "content": f"ask {i}"}}
+        for i in range(10)
+    ]
+    path.write_bytes(_jsonl(*records) + b"\xff\n" + b'{"partial')
+    whole = bridge.read_transcript_items_from_offset(path, 0, start_line=0, agent_name="a")
+    assert len(whole.items) == 10
+    assert not whole.more_available
+
+    items: list[bridge.ClaudeTranscriptItem] = []
+    part = bridge.TranscriptReadResult(0, 0, None, [], more_available=True)
+    while part.more_available:
+        start = part.byte_offset
+        part = bridge.read_transcript_items_from_offset(
+            path,
+            start,
+            start_line=part.line_cursor,
+            agent_name="a",
+            current_response_id=part.current_response_id,
+            max_bytes=max_bytes,
+        )
+        items += part.items
+        largest_line = max(len(line) for line in path.read_bytes().splitlines(keepends=True))
+        assert part.byte_offset - start < max_bytes + largest_line
+    assert items == whole.items
+    assert (part.line_cursor, part.byte_offset) == (whole.line_cursor, whole.byte_offset)
+
+    skipped = bridge.read_transcript_items_since_with_position(
+        path, 4, agent_name="a", max_bytes=1
+    )
+    assert (skipped.line_cursor, len(skipped.items), skipped.more_available) == (5, 1, True)
+
+
 @pytest.mark.parametrize("line_count", [0, 1, 4, 5, 6, 7, 40])
 @pytest.mark.parametrize("line_bytes", [1, 30_000])
 @pytest.mark.parametrize("ending", [b"\n", b""])

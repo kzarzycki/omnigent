@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.harnesses.claude_native.forwarder import _DEFAULT_POLL_INTERVAL_S
 from omnigent.inner._proc import malloc_tuning_env
 from tests.runner.transcript_replay import OPERATIONS, offline_pricing, prepare
 
@@ -18,8 +19,7 @@ _MIB = 1024 * 1024
 _TRANSCRIPT_BYTES = 12 * _MIB
 _PEAK_LIMIT_BYTES = 4 * _MIB
 _RETURNED_LIMIT_MIB = 30
-# The forwarder polls every 0.25 s, so this many unchanged polls stand for an idle minute.
-_IDLE_MINUTE_POLLS = 240
+_IDLE_MINUTE_POLLS = round(60 / _DEFAULT_POLL_INTERVAL_S)
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
@@ -27,11 +27,15 @@ def test_memory_peak_of_reading_a_long_transcript_stays_small(
     tmp_path: Path, operation: str
 ) -> None:
     """Neither the first read of a long transcript nor a poll after it grew loads all of it."""
+    # Each item of a backlog is posted and checkpointed, so a shorter one keeps the test quick.
+    once = operation == "backlog"
     with offline_pricing():
-        _replay, operate = prepare(tmp_path, operation, _TRANSCRIPT_BYTES)
+        _replay, operate = prepare(
+            tmp_path, operation, _TRANSCRIPT_BYTES // 2 if once else _TRANSCRIPT_BYTES
+        )
         tracemalloc.start()
         try:
-            for _ in range(5):
+            for _ in range(1 if once else 5):
                 operate()
             _current, peak = tracemalloc.get_traced_memory()
         finally:
@@ -41,12 +45,18 @@ def test_memory_peak_of_reading_a_long_transcript_stays_small(
 
 
 def test_replayed_polls_forward_the_whole_transcripts_usage(tmp_path: Path) -> None:
-    """The measured polls do the real work: every turn's usage reaches the server once."""
+    """The measured polls do the real work: all usage and each new item reach the server."""
     with offline_pricing():
         replay, _operate = prepare(tmp_path, "poll", _MIB)
+        turns_before = replay.turns
         replay.poll(3, bytes_per_poll=100_000)
+        items_per_turn = 4
+        assert replay.posted_items == items_per_turn * (replay.turns - turns_before)
+        replay.posted_items = 0
+        replay.forward_backlog()
+        assert replay.posted_items == items_per_turn * replay.turns
 
-    usage = replay.posted[-1]["data"]
+    usage = replay.posted_usage[-1]
     assert usage["cumulative_output_tokens"] == 20 * replay.turns
     assert usage["cumulative_input_tokens"] == 3 * replay.turns
 
