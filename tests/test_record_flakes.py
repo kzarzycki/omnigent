@@ -1,4 +1,4 @@
-"""The fork gate's flake recorder, ``.claude/skills/cloud-dev/record-flakes.sh``, on a stub ``gh``."""
+"""The fork gate's flake recorder (cloud-dev's ``record-flakes.sh``) on a stub ``gh``."""
 
 from __future__ import annotations
 
