@@ -203,6 +203,12 @@ from omnigent.host.session_slice import (
     activate_session_slice,
     load_session_slice_config,
 )
+from omnigent.host.shared_runner import (
+    link_session_log,
+    log_slug,
+    shared_runner_directory,
+    shared_worker_agent_slugs,
+)
 from omnigent.host.text_file import HostTextFileError, read_text_file
 from omnigent.host.voice import HostVoiceManager, probe_codex_voice_availability
 from omnigent.host_capabilities import (
@@ -266,6 +272,7 @@ from omnigent.runner.identity import (
     RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR,
     RUNNER_PARENT_PID_ENV_VAR,
     RUNNER_SESSION_ENV_NAMES_ENV_VAR,
+    RUNNER_SHARED_ENV_VAR,
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_THINKING_SUMMARIES_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
@@ -2623,7 +2630,24 @@ class HostProcess:
                 flush=True,
             )
 
+        if frame.join_runner_id is not None and await self._join_shared_runner(frame):
+            auth_token_read.cancel()
+            superseded = set(frame.superseded_runner_ids or ()) - {frame.join_runner_id}
+            self._stop_superseded(superseded, frame.session_id)
+            return HostLaunchRunnerResultFrame(
+                request_id=frame.request_id,
+                status="launched",
+                runner_id=frame.join_runner_id,
+                workspace_recreated=workspace_recreated,
+            )
+        # A shared runner outlives any one session, so nothing of the first one's is fixed in it.
+        shared = frame.shared_agent is not None
+        runner_directory = (
+            await asyncio.to_thread(shared_runner_directory) if shared else workspace
+        )
+
         runner_id = token_bound_runner_id(frame.binding_token)
+        config_owner = runner_id if shared else (frame.session_id or runner_id)
         initial_auth_token = await auth_token_read
         session_env = (
             await asyncio.to_thread(
@@ -2636,7 +2660,7 @@ class HostProcess:
             functools.partial(
                 _plan_mcp_secrets,
                 os.environ,
-                workspace,
+                runner_directory,
                 session_env=session_env,
                 inference_config=frame.inference_config,
             )
@@ -2646,7 +2670,7 @@ class HostProcess:
             server_url=self._server_url,
             runner_id=runner_id,
             binding_token=frame.binding_token,
-            workspace=str(workspace),
+            workspace=str(runner_directory),
             parent_pid=os.getpid(),
             initial_auth_token=initial_auth_token,
             mcp_secret_names=mcp_plan.names,
@@ -2666,7 +2690,7 @@ class HostProcess:
             try:
                 mcp_path = await asyncio.to_thread(
                     _write_runner_session_config,
-                    frame.session_id or runner_id,
+                    config_owner,
                     mcp_plan.payload(),
                     "session-mcp",
                 )
@@ -2677,7 +2701,7 @@ class HostProcess:
             try:
                 inference_path = await asyncio.to_thread(
                     _write_runner_session_config,
-                    frame.session_id or runner_id,
+                    config_owner,
                     frame.inference_config,
                 )
             except OSError as exc:
@@ -2691,7 +2715,7 @@ class HostProcess:
             try:
                 telemetry_path = await asyncio.to_thread(
                     _write_runner_session_config,
-                    frame.session_id or runner_id,
+                    config_owner,
                     frame.harness_telemetry,
                     "session-telemetry",
                 )
@@ -2709,7 +2733,9 @@ class HostProcess:
             )
         # The runner serves one primary session (plus any co-located subagents);
         # pass it so runner-level log records can be attributed to that session.
-        if frame.session_id:
+        if shared:
+            env[RUNNER_SHARED_ENV_VAR] = "1"
+        elif frame.session_id:
             env[PRIMARY_SESSION_ID_ENV_VAR] = frame.session_id
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
@@ -2730,6 +2756,10 @@ class HostProcess:
         _session_slug = (
             re.sub(r"[^\w-]", "", frame.session_id)[:32] + "-" if frame.session_id else ""
         )
+        if frame.shared_agent is not None:
+            _session_slug = f"shared-{log_slug(frame.shared_agent)}-"
+        # A shared runner is no session's: any of them may leave it running for the others.
+        runner_session_id = None if shared else frame.session_id or None
 
         # Spawning blocks (log-file open, plus the zygote's one-time import on
         # first launch), so run it off the event loop. Shielded so a
@@ -2744,8 +2774,8 @@ class HostProcess:
                     self._spawn_runner_proc,
                     env,
                     _session_slug,
-                    workspace,
-                    session_id=frame.session_id or None,
+                    runner_directory,
+                    session_id=runner_session_id,
                 )
             )
             try:
@@ -2797,27 +2827,25 @@ class HostProcess:
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
         if frame.superseded_runner_ids is not None:
-            named = set(frame.superseded_runner_ids)
-            superseded = [(rid, handle) for rid, handle in self._runners.items() if rid in named]
+            superseded = set(frame.superseded_runner_ids)
         elif frame.session_id:
-            superseded = [
-                (rid, handle)
+            superseded = {
+                rid
                 for rid, handle in self._runners.items()
                 if handle.session_id == frame.session_id
-            ]
+            }
         else:
-            superseded = []
-        for rid, handle in superseded:
-            self._forget_runner(rid)
-            handle.stop_requested = True
-            self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+            superseded = set()
+        self._stop_superseded(superseded, frame.session_id)
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
-            session_id=frame.session_id or None,
+            session_id=runner_session_id,
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
         )
+        if shared and frame.session_id:
+            await asyncio.to_thread(link_session_log, log_path, frame.session_id)
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
             watcher = asyncio.create_task(
@@ -2860,6 +2888,26 @@ class HostProcess:
             runner_id=runner_id,
             workspace_recreated=workspace_recreated,
         )
+
+    async def _join_shared_runner(self, frame: HostLaunchRunnerFrame) -> bool:
+        """Whether the runner *frame* names is alive and may take its session.
+
+        An adopted runner on another build takes no new session, so it leaves once
+        the sessions it has are done.
+        """
+        runner_id = frame.join_runner_id or ""
+        handle = self._runners.get(runner_id)
+        if (
+            handle is None
+            or runner_id in self._stale_adopted_runner_ids
+            or await asyncio.to_thread(handle.proc.poll) is not None
+            or handle.stop_requested
+        ):
+            return False
+        if frame.session_id:
+            await asyncio.to_thread(link_session_log, handle.log_path, frame.session_id)
+        _logger.info("Session joined shared runner %s", runner_id)
+        return True
 
     def _ensure_zygote_started(self) -> ZygoteManager | None:
         """Start (or reuse) the runner zygote, latching the fallback on failure.
@@ -3176,6 +3224,14 @@ class HostProcess:
             request_id=frame.request_id,
             status="stopped",
         )
+
+    def _stop_superseded(self, runner_ids: set[str], session_id: str | None) -> None:
+        """Stop the runners in *runner_ids* this host still has, without waiting for them."""
+        for runner_id in runner_ids & self._runners.keys():
+            handle = self._runners[runner_id]
+            self._forget_runner(runner_id)
+            handle.stop_requested = True
+            self._spawn_superseded_stop(runner_id, handle, session_id or "")
 
     def _spawn_superseded_stop(
         self, runner_id: str, handle: _RunnerHandle, session_id: str
@@ -6718,6 +6774,7 @@ class HostProcess:
             placement=placement.placement,
             max_load=placement.max_load,
             max_running_sessions=placement.max_running_sessions,
+            shared_worker_agents=await asyncio.to_thread(shared_worker_agent_slugs),
         )
         try:
             encoded_hello = self._encode_frame(hello)

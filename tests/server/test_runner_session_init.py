@@ -28,6 +28,7 @@ from omnigent.runtime import _globals
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routing_backend import RoutingBackends
 from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.shared_runners import SHARED_RUNNER_LABEL_KEY, message_on_its_way
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
@@ -979,6 +980,27 @@ async def test_a_cancel_or_message_before_the_init_posts_drops_the_resume(
         _interrupt_fenced_sessions.discard(interrupted)
 
     assert [c["session_init"]["resume_interrupted_turn"] for c in client.calls] == [False, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_message_on_its_way_to_a_shared_runner_runs_only_by_its_own_delivery(
+    shared: bool,
+) -> None:
+    registry, client = _Registry(), _Client()
+    client.release.set()
+    initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
+    conv = _conversation()
+    labels = {SHARED_RUNNER_LABEL_KEY: f"{conv.runner_id}:digest"} if shared else {}
+    conv = replace(conv, labels=labels)
+
+    with message_on_its_way(conv.id):
+        await initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
+    initializer.invalidate_session(conv.id)
+    await initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
+
+    suppressed = [c["session_init"]["suppress_recovery_turn"] for c in client.calls]
+    assert suppressed == [shared, False]
 
 
 @pytest.mark.asyncio

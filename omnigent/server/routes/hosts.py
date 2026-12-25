@@ -84,6 +84,7 @@ from omnigent.onboarding.harness_install import (
 )
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import shared_runners
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.feature_flags import (
     Feature,
@@ -1576,6 +1577,16 @@ def create_hosts_router(
             offline, 403 if caller doesn't own the host, 400 if
             session already has a runner.
         """
+        async with shared_runners.Placement(host_registry) as placement:
+            return await _launch_placed_runner(request, host_id, body, placement)
+
+    async def _launch_placed_runner(
+        request: Request,
+        host_id: str,
+        body: LaunchRunnerRequest,
+        placement: shared_runners.Placement,
+    ) -> dict[str, Any]:
+        """Launch as :func:`launch_runner` says, on the runner *placement* picks."""
         # require_user: resolve_host_launch skips its ownership checks
         # for user_id=None (the auth-disabled single-user case), so an
         # unauthenticated caller slipping through as None could launch
@@ -1870,6 +1881,13 @@ def create_hosts_router(
                 await _rollback_worktree()
                 raise
 
+            runner_id = await placement.choose(
+                replace(target.conv, workspace=workspace),
+                conn,
+                conversation_store,
+                runner_id,
+                private=body.session_env_handoff_id is not None,
+            )
             bound = host_profile is not None or await asyncio.to_thread(
                 conversation_store.set_runner_id,
                 body.session_id,
@@ -2036,8 +2054,10 @@ def create_hosts_router(
                     if profile_binding is not None and profile_binding.runner_id is not None
                     else ()
                 ),
-                harness_telemetry=harness_telemetry,
+                harness_telemetry=placement.telemetry(harness_telemetry),
                 session_env_handoff_id=body.session_env_handoff_id,
+                shared_agent=placement.shared_agent,
+                join_runner_id=placement.join_runner_id,
             )
         )
         try:
@@ -2098,6 +2118,7 @@ def create_hosts_router(
                 detail=f"host failed to launch runner: {result.get('error')}",
             )
 
+        runner_id = await placement.settle(body.session_id, result) or runner_id
         # The runner is bound to a session carried in the body (not the request
         # path); the middleware promotes a bag session_id to the audit row's
         # session_id column. Host is an attribute.
