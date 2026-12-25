@@ -125,7 +125,8 @@ MARKER_RE = re.compile(re.escape(MARKER) + r"((?:session|cse)_[A-Za-z0-9]{10,})"
 # ACP session -> cloud session, for an Omnigent that re-prompts a respawned
 # bridge with the old ACP session id instead of opening a new one; first
 # prompt -> cloud session, for one that opens a new ACP session after a failed turn;
-# and cloud session -> the last ``result`` mirrored to Omnigent (``seen:<id>``).
+# and cloud session -> the last ``result`` mirrored to Omnigent (``seen:<id>``), 0 from
+# its creation here until a turn is delivered.
 STATE_FILE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / (
     "claude-cloud-acp/sessions.json"
 )
@@ -1695,6 +1696,7 @@ def forget_unstarted(s: Session) -> None:
         # Only a record that still names this cloud session: another one may own the key.
         if key and recall().get(key) == s.cloud_id:
             remember(key, None)
+    remember(f"seen:{s.cloud_id}", None)
 
 
 def prompt_text(blocks: list[dict]) -> str:
@@ -1771,8 +1773,8 @@ def backlog(s: Session, text: str, prompt: str) -> tuple[int, bool, frozenset[st
     sent again would run twice); the control requests already dealt with; and
     where to read the stream from, which is earlier than the message when a
     request from before it still waits for an answer. None when nothing is behind.
-    ponytail: without a ``seen:`` record (another machine's bridge), a finished
-    turn counts as behind only when its message is *text*.
+    ponytail: without a ``seen:`` record (the session was created elsewhere), a
+    finished turn counts as behind only when its message is *text*.
     """
     events, _ = fetch_events(s.cloud_id, None)
     message = result = 0
@@ -1897,7 +1899,9 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     mode = source_value(s.source, "permission_mode")
     s.unsent_mode = "" if mode in PERMISSION_MODES else mode
     s.created_here, s.first_key = True, first_prompt_key(s.cwd, prompt)
-    # Recorded first: nothing after it may lose the link to a session that exists.
+    # Recorded first: nothing after it may lose the link to a session that exists,
+    # nor that Omnigent has none of its turns yet.
+    remember(f"seen:{s.cloud_id}", "0")
     remember(s.first_key, s.cloud_id)
     log(f"created {s.cloud_id}")
     announce(acp_id, s)

@@ -3,9 +3,12 @@
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
 import threading
 import urllib.error
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,13 @@ _spec = importlib.util.spec_from_file_location(
 bridge = importlib.util.module_from_spec(_spec)
 sys.modules["claude_cloud_acp"] = bridge
 _spec.loader.exec_module(bridge)
+
+_memory_spec = importlib.util.spec_from_file_location(
+    "cloud_memory", Path(__file__).with_name("memory.py")
+)
+memory = importlib.util.module_from_spec(_memory_spec)
+sys.modules["cloud_memory"] = memory
+_memory_spec.loader.exec_module(memory)
 
 CLOUD_ID = "session_01ResumeTest"
 REPLAY = (
@@ -100,3 +110,129 @@ def test_empty_exception_still_answers_with_a_message(monkeypatch):
     monkeypatch.setattr(bridge, "run_turn", blank)
     bridge.handle_prompt({"id": 1, "params": {"sessionId": "acp-a", "prompt": []}})
     assert sent[-1]["error"]["message"]
+
+
+class BridgeProcess:
+    """A real bridge on one host, whose state directory outlives it, driven over stdio."""
+
+    def __init__(self, host: Path, cloud: memory.FakeCloud) -> None:
+        host.mkdir(exist_ok=True)
+        env = os.environ | {
+            "CLAUDE_CLOUD_API_BASE": f"http://127.0.0.1:{cloud.server_address[1]}",
+            "CLAUDE_CLOUD_TOKEN": "test",
+            "CLAUDE_CLOUD_REMOTE_URL": "https://github.com/example/repo",
+            "XDG_STATE_HOME": str(host),
+        }
+        self.cwd = str(host)
+        self.process = subprocess.Popen(
+            [sys.executable, str(Path(bridge.__file__))],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=env,
+            cwd=self.cwd,
+            text=True,
+        )
+
+    def request(self, method: str, params: dict) -> None:
+        message = {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def messages(self) -> Iterator[dict]:
+        for line in self.process.stdout:
+            yield json.loads(line)
+
+    def prompt(self, text: str) -> None:
+        self.request("session/new", {"cwd": self.cwd, "mcpServers": []})
+        opened = next(m for m in self.messages() if m.get("id") == "session/new")
+        params = {"sessionId": opened["result"]["sessionId"]}
+        self.request("session/prompt", params | {"prompt": [{"type": "text", "text": text}]})
+
+    def shown(self) -> list[str]:
+        """The texts the running turn shows, up to its response."""
+        texts = []
+        for message in self.messages():
+            if message.get("id") == "session/prompt":
+                assert "result" in message, message
+                return texts
+            content = message.get("params", {}).get("update", {}).get("content")
+            if isinstance(content, dict):
+                texts.append(content.get("text", ""))
+        raise AssertionError("the bridge exited mid-turn")
+
+    def kill(self) -> None:
+        self.process.kill()
+        self.process.communicate()
+
+
+@pytest.fixture
+def fake_cloud() -> Iterator[memory.FakeCloud]:
+    server = memory.FakeCloud()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def finish(cloud: memory.FakeCloud, cloud_id: str, text: str) -> None:
+    content = [{"type": "text", "text": text}]
+    cloud.add(cloud_id, {"type": "assistant", "message": {"content": content}})
+    cloud.add(cloud_id, {"type": "result", "subtype": "success", "is_error": False})
+
+
+def posted_after_the_first(cloud: memory.FakeCloud, cloud_id: str) -> list[str]:
+    users = [e["payload"] for e in cloud.events[cloud_id] if e["payload"].get("type") == "user"]
+    return [user["message"]["content"] for user in users[1:]]
+
+
+def test_first_turn_that_finished_without_its_bridge_is_shown_once(tmp_path, fake_cloud):
+    first = f"{memory.WORK_MARK} on it"
+    replay = f"{bridge.REPLAY_HEAD}{first}\n\n{bridge.REPLAY_TAIL}"
+    killed = BridgeProcess(tmp_path / "host", fake_cloud)
+    killed.prompt(first)
+    for message in killed.messages():  # the cloud works on the turn: it said "ok"
+        content = message.get("params", {}).get("update", {}).get("content")
+        if isinstance(content, dict) and content.get("text") == "ok":
+            break
+    killed.kill()
+    [cloud_id] = fake_cloud.events
+    finish(fake_cloud, cloud_id, "the first turn's answer")
+
+    after = BridgeProcess(tmp_path / "host", fake_cloud)
+    after.prompt(f"{replay}and then")
+    shown = after.shown()
+    after.kill()
+    assert shown.count("the first turn's answer") == 1, shown
+    assert shown[-1] == "ok", shown  # the new message's own answer comes last
+
+    # Delivered now: another bridge on this host shows only its own turn.
+    later = BridgeProcess(tmp_path / "host", fake_cloud)
+    later.prompt(f"{replay}and last")
+    assert "the first turn's answer" not in later.shown()
+    later.kill()
+    assert list(fake_cloud.events) == [cloud_id]
+    assert posted_after_the_first(fake_cloud, cloud_id) == ["and then", "and last"]
+
+
+def test_adopting_a_session_made_on_another_host_replays_nothing(tmp_path, fake_cloud):
+    elsewhere = BridgeProcess(tmp_path / "elsewhere", fake_cloud)
+    elsewhere.prompt(memory.WORK_MARK)
+    next(m for m in elsewhere.messages() if bridge.MARKER in json.dumps(m))
+    elsewhere.kill()
+    [cloud_id] = fake_cloud.events
+    finish(fake_cloud, cloud_id, "answered elsewhere")
+
+    here = BridgeProcess(tmp_path / "here", fake_cloud)
+    here.prompt(f"{bridge.MARKER}{cloud_id}\n\ngo on")
+    assert "answered elsewhere" not in here.shown()
+    here.kill()
+    assert posted_after_the_first(fake_cloud, cloud_id) == ["go on"]
+
+
+def test_a_start_that_is_dropped_leaves_no_record(monkeypatch):
+    monkeypatch.setattr(bridge, "create_cloud_session", lambda *_args, **_kwargs: CLOUD_ID)
+    session = bridge.Session("/repo", "acp-a")
+    bridge._create("acp-a", session, "first")
+    assert bridge.recall()[f"seen:{CLOUD_ID}"] == "0"
+    bridge.forget_unstarted(session)
+    assert not bridge.recall()
