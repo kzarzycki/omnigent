@@ -12,16 +12,19 @@ import httpx
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner import app as app_module
 from omnigent.runner import shared_runner as shared_runner_module
 from omnigent.runner.app import create_runner_app
 from omnigent.runner.native import orchestration
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.shared_runner import (
+    SessionDirectories,
     SessionFilesystemRegistries,
     SharedMcpManager,
     session_mcp_manager,
-    set_workspace_lookup,
+    set_directory_resolver,
 )
+from tests.runner import test_enforce_sandbox_gate as sandbox_gate
 
 
 class _Pool:
@@ -101,7 +104,7 @@ def test_a_session_s_environment_is_rooted_in_its_own_workspace(tmp_path: Path) 
 def no_sessions_from_other_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     """The sessions a runner serves are kept per process, so other tests' would count here."""
     monkeypatch.setattr("omnigent.runner.app._session_agent_ids_ref", {})
-    monkeypatch.setattr("omnigent.runner.shared_runner._workspace_lookup", None)
+    monkeypatch.setattr("omnigent.runner.shared_runner._resolve_directory", None)
 
 
 class _Processes:
@@ -123,19 +126,27 @@ class _Processes:
         return done
 
 
-def _runner(tmp_path: Path, *, shared: bool, rows: dict[str, dict[str, Any]]) -> SimpleNamespace:
+def _runner(
+    tmp_path: Path,
+    *,
+    shared: bool,
+    rows: dict[str, dict[str, Any]],
+    processes: Any = None,
+    spec_resolver: Any = None,
+) -> SimpleNamespace:
     """A runner app over a server that answers each session's row from *rows*."""
 
     def answer(request: httpx.Request) -> httpx.Response:
         row = rows.get(request.url.path.removeprefix("/v1/sessions/"))
         return httpx.Response(200, json=row) if row else httpx.Response(404, json={})
 
-    processes = _Processes()
+    processes = processes or _Processes()
     directory = tmp_path / "runner"
     directory.mkdir()
     server = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://server")
     app = create_runner_app(
         process_manager=processes,
+        spec_resolver=spec_resolver,
         server_client=server,
         runner_workspace=directory,
         per_session_workspace=False,
@@ -267,13 +278,118 @@ async def test_a_sub_agent_s_terminal_opens_in_its_parent_s_workspace(
         await launch("child", _Registry(), lambda *_: None, server_client=runner.server)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_named_sub_agent_stays_in_its_parent_s_workspace_when_its_agent_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """Its first turn names an agent revision, which drops what the runner read about it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "repo.txt").write_text("repo")
+    rows = {
+        "parent": _row("parent", workspace=str(repo)),
+        "child": _row(
+            "child", workspace=None, parent_session_id="parent", sub_agent_name="helper"
+        ),
+    }
+    turn = sandbox_gate._TurnHarnessClient(
+        [
+            'data: {"type":"response.created","response":{"id":"r"}}\n\n',
+            'data: {"type":"response.completed","response":{"id":"r"}}\n\n',
+        ]
+    )
+
+    async def spec(agent_id: str, session_id: str | None = None) -> Any:
+        return sandbox_gate._spec_with_enforce_sandbox(write_paths=["."])
+
+    directories: list[Path] = []
+    build_env = app_module._build_spawn_env_from_spec
+
+    def spying(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("session_id") == "child":
+            directories.append(kwargs["cwd"])
+        return build_env(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "_build_spawn_env_from_spec", spying)
+    runner = _runner(
+        tmp_path,
+        shared=shared,
+        rows=rows,
+        processes=sandbox_gate._TurnProcessManager(turn),
+        spec_resolver=spec,
+    )
+
+    async def launch(**launched: Any) -> None:
+        directories.append(Path(launched["spec"].os_env.cwd))
+        raise RuntimeError("known now")
+
+    runner.app.state.session_resource_registry.launch_auxiliary_terminal = launch
+    for session_id in rows:
+        body = {"session_id": session_id, "agent_id": "agent"}
+        assert (await runner.client.post("/v1/sessions", json=body)).status_code == 201
+    del rows["parent"]  # unreadable from here on
+    for revision in ("one", "two"):
+        response = await runner.client.post(
+            "/v1/sessions/child/events?stream=true",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent",
+                "agent_revision": revision,
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+        )
+        assert response.status_code == 200
+    await runner.client.post("/v1/sessions/child/agent-cache/reset", json={"agent_id": "agent"})
+    await runner.client.post(
+        "/v1/sessions/child/resources/terminals", json={"terminal": "bash", "session_key": "k"}
+    )
+    expected = repo if shared else runner.directory
+    assert len(directories) >= 3 and set(directories) == {expected}
+    assert await _files(runner, "child") == ({"repo.txt"} if shared else set())
+    inherited = await shared_runner_module.inherited_workspace("child")
+    assert inherited == (str(repo) if shared else None)
+
+
+async def test_a_session_s_directory_is_read_once_and_never_guessed() -> None:
+    rows: dict[str, tuple[str | None, str | None]] = {
+        "child": (None, "parent"),
+        "loop": (None, "loop"),
+        "bare": (None, None),
+    }
+    reads: list[str] = []
+
+    async def read(session_id: str) -> tuple[str | None, str | None] | None:
+        reads.append(session_id)
+        return rows.get(session_id)
+
+    directories = SessionDirectories(read)
+    for unknown in ("child", "loop", "bare", "gone"):
+        with pytest.raises(OmnigentError):
+            await directories.resolve(unknown)
+        with pytest.raises(OmnigentError):
+            directories.known(unknown)
+    rows["parent"] = (" /repo ", None)
+    reads.clear()
+    assert await directories.resolve("child") == directories.known("child") == Path("/repo")
+    assert reads == ["parent"]
+
+    directories.stored("parent", "/moved", None)
+    assert directories.known("child") == Path("/moved")
+    directories.forget("parent")
+    assert directories.known("child") == Path("/moved")
+    directories.forget("child")
+    with pytest.raises(OmnigentError):
+        directories.known("child")
+
+
 async def test_a_native_sub_agent_never_starts_in_the_shared_directory(tmp_path: Path) -> None:
     rows = {"orphan": _row("orphan", workspace=None, parent_session_id="gone")}
     _runner(tmp_path, shared=True, rows=rows)
     with pytest.raises(OmnigentError) as caught:
         await shared_runner_module.inherited_workspace("orphan")
     assert caught.value.code == ErrorCode.WORKSPACE_MISSING
-    set_workspace_lookup(None)
+    set_directory_resolver(None)
     assert await shared_runner_module.inherited_workspace("orphan") is None
 
 

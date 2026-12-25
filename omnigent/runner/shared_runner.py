@@ -8,6 +8,7 @@ each call to the state of the session it is for.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,34 +16,121 @@ from typing import TYPE_CHECKING, Any
 from omnigent.errors import ErrorCode, OmnigentError
 
 if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Receive, Scope, Send
+
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
 
-# Reads a session's directory in a shared runner; ``None`` where the runner is one session's.
-_workspace_lookup: Callable[[str], Awaitable[str | None]] | None = None
+
+class SessionDirectories:
+    """Where each session of a shared runner works: its own workspace, else its parent's.
+
+    What a session's row says is read once and kept for as long as the session is here,
+    so an agent change or a failed read can't move a session that already has a directory.
+
+    :param read_row: A session's stored workspace and its parent, or ``None`` if unreadable.
+    """
+
+    def __init__(
+        self, read_row: Callable[[str], Awaitable[tuple[str | None, str | None] | None]]
+    ) -> None:
+        self._read_row = read_row
+        self._rows: dict[str, tuple[Path | None, str | None]] = {}
+
+    async def resolve(self, session_id: str) -> Path:
+        """The session's directory.
+
+        :raises OmnigentError: If it can't be told. The runner's own directory is no
+            answer: it is nobody's, and sessions would meet in it.
+        """
+        read: set[str] = set()
+        while True:
+            directory, unread = self._walk(session_id)
+            if directory is not None:
+                return directory
+            if unread is None or unread in read:
+                raise self._unknown()
+            read.add(unread)
+            row = await self._read_row(unread)
+            if row is not None:
+                self.stored(unread, *row)
+
+    def known(self, session_id: str) -> Path:
+        """:meth:`resolve` for a caller that can't wait; its request resolved it already."""
+        directory, _ = self._walk(session_id)
+        if directory is None:
+            raise self._unknown()
+        return directory
+
+    def stored(self, session_id: str, workspace: str | None, parent: str | None) -> None:
+        """Take what the server says of a session."""
+        path = workspace.strip() if workspace else ""
+        if path or parent:
+            self._rows[session_id] = (
+                Path(path).expanduser().resolve() if path else None,
+                parent,
+            )
+
+    def forget(self, session_id: str) -> None:
+        """Drop a session that left. Sub-agents still here keep its directory."""
+        row = self._rows.pop(session_id, None)
+        if row is not None:
+            for child, (directory, parent) in self._rows.items():
+                if directory is None and parent == session_id:
+                    self._rows[child] = row
+
+    def _walk(self, session_id: str) -> tuple[Path | None, str | None]:
+        """The directory, or the first session on the way up whose row is still unread."""
+        seen: set[str] = set()
+        current: str | None = session_id
+        while current is not None and current not in seen:
+            if current not in self._rows:
+                return None, current
+            seen.add(current)
+            directory, current = self._rows[current]
+            if directory is not None:
+                return directory, None
+        return None, None
+
+    @staticmethod
+    def _unknown() -> OmnigentError:
+        return OmnigentError(
+            "The session's workspace could not be found.", code=ErrorCode.WORKSPACE_MISSING
+        )
 
 
-def set_workspace_lookup(lookup: Callable[[str], Awaitable[str | None]] | None) -> None:
-    """Set by the runner app: how :func:`inherited_workspace` reads a session's directory."""
-    global _workspace_lookup
-    _workspace_lookup = lookup
+class SessionDirectoryMiddleware:
+    """Resolves the directory of the session a request is for, for the code that can't wait."""
+
+    def __init__(self, app: ASGIApp, resolve: Callable[[str], Awaitable[Path]]) -> None:
+        self.app = app
+        self._resolve = resolve
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        parts = scope.get("path", "").split("/")
+        if len(parts) > 4 and parts[1:3] == ["v1", "sessions"]:
+            # What needs the directory reports it missing; a stop or a delete does not.
+            with contextlib.suppress(OmnigentError):
+                await self._resolve(parts[3])
+        await self.app(scope, receive, send)
+
+
+# The shared runner's :meth:`SessionDirectories.resolve`; ``None`` in any other runner.
+_resolve_directory: Callable[[str], Awaitable[Path]] | None = None
+
+
+def set_directory_resolver(resolve: Callable[[str], Awaitable[Path]] | None) -> None:
+    """Set by the runner app, for launchers that only know their session."""
+    global _resolve_directory
+    _resolve_directory = resolve
 
 
 async def inherited_workspace(session_id: str) -> str | None:
-    """The directory of a session that has none stored: its nearest ancestor's.
+    """The directory of a session that has none stored, in a shared runner.
 
     :returns: ``None`` in a runner that isn't shared, whose own workspace is the answer.
-    :raises OmnigentError: If a shared runner can't tell, since its own directory is
-        nobody's and sessions would meet in it.
     """
-    if _workspace_lookup is None:
-        return None
-    workspace = await _workspace_lookup(session_id)
-    if not workspace:
-        raise OmnigentError(
-            "The session's workspace could not be found.", code=ErrorCode.WORKSPACE_MISSING
-        )
-    return workspace
+    return None if _resolve_directory is None else str(await _resolve_directory(session_id))
 
 
 class SharedMcpManager:

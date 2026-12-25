@@ -2632,6 +2632,8 @@ class HostProcess:
 
         if frame.join_runner_id is not None and await self._join_shared_runner(frame):
             auth_token_read.cancel()
+            superseded = set(frame.superseded_runner_ids or ()) - {frame.join_runner_id}
+            self._stop_superseded(superseded, frame.session_id)
             return HostLaunchRunnerResultFrame(
                 request_id=frame.request_id,
                 status="launched",
@@ -2825,20 +2827,16 @@ class HostProcess:
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
         if frame.superseded_runner_ids is not None:
-            named = set(frame.superseded_runner_ids)
-            superseded = [(rid, handle) for rid, handle in self._runners.items() if rid in named]
+            superseded = set(frame.superseded_runner_ids)
         elif frame.session_id:
-            superseded = [
-                (rid, handle)
+            superseded = {
+                rid
                 for rid, handle in self._runners.items()
                 if handle.session_id == frame.session_id
-            ]
+            }
         else:
-            superseded = []
-        for rid, handle in superseded:
-            self._forget_runner(rid)
-            handle.stop_requested = True
-            self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+            superseded = set()
+        self._stop_superseded(superseded, frame.session_id)
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
@@ -3226,6 +3224,14 @@ class HostProcess:
             request_id=frame.request_id,
             status="stopped",
         )
+
+    def _stop_superseded(self, runner_ids: set[str], session_id: str | None) -> None:
+        """Stop the runners in *runner_ids* this host still has, without waiting for them."""
+        for runner_id in runner_ids & self._runners.keys():
+            handle = self._runners[runner_id]
+            self._forget_runner(runner_id)
+            handle.stop_requested = True
+            self._spawn_superseded_stop(runner_id, handle, session_id or "")
 
     def _spawn_superseded_stop(
         self, runner_id: str, handle: _RunnerHandle, session_id: str

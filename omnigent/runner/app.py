@@ -183,9 +183,11 @@ from omnigent.runner.session_init_protocol import (
     parse_runner_session_init_envelope,
 )
 from omnigent.runner.shared_runner import (
+    SessionDirectories,
+    SessionDirectoryMiddleware,
     SessionFilesystemRegistries,
     SharedMcpManager,
-    set_workspace_lookup,
+    set_directory_resolver,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -1662,6 +1664,14 @@ def create_runner_app(
     from omnigent.runner.logging_context import RunnerLogContextMiddleware
 
     app.add_middleware(RunnerLogContextMiddleware)
+    session_directories = (
+        SessionDirectories(lambda session_id: _read_workspace_row(session_id))
+        if shared_runner
+        else None
+    )
+    set_directory_resolver(session_directories.resolve if session_directories else None)
+    if session_directories is not None:
+        app.add_middleware(SessionDirectoryMiddleware, resolve=session_directories.resolve)
     mcp_execution_registry = McpExecutionRegistry()
     app.state.mcp_execution_registry = mcp_execution_registry
 
@@ -2535,11 +2545,10 @@ def create_runner_app(
             runner_workspace=runner_workspace,
             per_session_workspace=per_session_workspace,
         )
-    set_workspace_lookup((lambda sid: _session_workspace_value(sid)) if shared_runner else None)
-    if shared_runner:
-        resource_registry.session_workspace_of = lambda sid: _shared_workspace_of(sid)
+    if session_directories is not None:
+        resource_registry.session_workspace_of = session_directories.known
         if isinstance(mcp_manager, SharedMcpManager):
-            mcp_manager.workspace_of = lambda sid: _shared_workspace_of(sid)
+            mcp_manager.workspace_of = session_directories.known
     app.state.session_resource_registry = resource_registry
     _configure_egress_ask_owner(mcp_reattach_client_factory)
 
@@ -3013,13 +3022,14 @@ def create_runner_app(
 
     _session_fs_registries: dict[str, FilesystemRegistry] = {}
     default_filesystem_registry = filesystem_registry
-    if shared_runner:
+    if session_directories is not None:
 
         def _shared_fs_registry(session_id: str) -> FilesystemRegistry:
             registry = _session_fs_registries.get(session_id)
             if registry is None:
-                workspace = _shared_workspace_of(session_id) or runner_workspace or Path.cwd()
-                registry = create_filesystem_registry(watch_path=workspace)
+                registry = create_filesystem_registry(
+                    watch_path=session_directories.known(session_id)
+                )
                 registry.start()
                 _session_fs_registries[session_id] = registry
             return registry
@@ -3125,6 +3135,8 @@ def create_runner_app(
             return snapshot
 
     async def _session_workspace_value(session_id: str) -> str | None:
+        if session_directories is not None:
+            return str(await session_directories.resolve(session_id))
         if session_id not in _session_workspace_cache:
             generation = _session_cache_generation(session_id)
             snapshot = await _session_snapshot(session_id)
@@ -3134,25 +3146,11 @@ def create_runner_app(
                 return None
             if _session_cache_generation_is_current(session_id, generation):
                 _session_workspace_cache[session_id] = snapshot.workspace
-        workspace = _session_workspace_cache.get(session_id)
-        if workspace is None and shared_runner:
-            parent = _session_snapshot_cache.get(session_id)
-            if parent is not None and parent.parent_session_id:
-                return await _session_workspace_value(parent.parent_session_id)
-        return workspace
+        return _session_workspace_cache.get(session_id)
 
-    def _shared_workspace_of(session_id: str) -> Path | None:
-        """A shared runner's directory for a session: its own, else its nearest ancestor's."""
-        seen: set[str] = set()
-        current: str | None = session_id
-        while current and current not in seen:
-            seen.add(current)
-            workspace = (_session_workspace_cache.get(current) or "").strip()
-            if workspace:
-                return Path(workspace).expanduser().resolve()
-            snapshot = _session_snapshot_cache.get(current)
-            current = snapshot.parent_session_id if snapshot is not None else None
-        return None
+    async def _read_workspace_row(session_id: str) -> tuple[str | None, str | None] | None:
+        snapshot = await _session_snapshot(session_id)
+        return (snapshot.workspace, snapshot.parent_session_id) if snapshot.ok else None
 
     async def _fetch_session_model_override(session_id: str) -> str | None:
         """One-shot uncached read of the persisted ``/model`` override.
@@ -3199,6 +3197,11 @@ def create_runner_app(
         """
         from omnigent.runner.tool_dispatch import UNKNOWN_SESSION_WORKSPACE
 
+        if session_directories is not None:
+            try:
+                return await session_directories.resolve(session_id)
+            except OmnigentError:
+                return UNKNOWN_SESSION_WORKSPACE
         workspace = await _session_workspace_value(session_id)
         if workspace and workspace.strip():
             return Path(workspace.strip()).expanduser().resolve()
@@ -3209,6 +3212,8 @@ def create_runner_app(
         return None
 
     async def _session_runtime_cwd(session_id: str) -> Path | None:
+        if session_directories is not None:
+            return await session_directories.resolve(session_id)
         explicit = await _session_explicit_workspace(session_id)
         if isinstance(explicit, Path):
             return explicit
@@ -3256,6 +3261,8 @@ def create_runner_app(
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
         _session_workspace_cache[session_id] = snapshot.workspace
+        if session_directories is not None:
+            session_directories.stored(session_id, snapshot.workspace, snapshot.parent_session_id)
         if envelope.sub_agent_name:
             _session_sub_agent_names[session_id] = envelope.sub_agent_name
         if snapshot.reasoning_effort:
@@ -3644,6 +3651,9 @@ def create_runner_app(
         # envelope is gone, and on the codex family the class decides whether
         # the session gets the extended model catalog and the spawn-routing
         # endpoint at all.
+        if session_directories is not None:
+            with contextlib.suppress(OmnigentError):  # as for any request of the session
+                await session_directories.resolve(session_id)
         _routing_class = init_context.routing_class
         remember_session_routing_class(session_id, _routing_class)
         from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
@@ -4831,6 +4841,8 @@ def create_runner_app(
         _drop_session_claude_launch_config(session_id)
         _session_start_cache.pop(session_id, None)
         _session_workspace_cache.pop(session_id, None)
+        if session_directories is not None:
+            session_directories.forget(session_id)
         _session_snapshot_cache.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)

@@ -166,6 +166,27 @@ async def test_a_session_joins_a_live_runner_and_gets_its_missing_workspace_back
     assert "Could not name" not in caplog.text
 
 
+async def test_a_join_stops_the_runner_the_session_had_before(
+    host: HostProcess,
+    spawned: list[SimpleNamespace],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stopped: list[str] = []
+    monkeypatch.setattr(host, "_spawn_superseded_stop", lambda rid, *_: stopped.append(rid))
+    for name in ("shared", "before", "other"):
+        host._runners[name] = _RunnerHandle(proc=_Proc(), log_path=tmp_path / f"{name}.log")
+    frame = _frame(
+        tmp_path,
+        session_id=_SESSION,
+        join_runner_id="shared",
+        superseded_runner_ids=("before", "shared", "gone"),
+    )
+    assert (await host._handle_launch(frame)).runner_id == "shared"
+    assert stopped == ["before"]
+    assert set(host._runners) == {"shared", "other"}
+
+
 @pytest.mark.parametrize("state", ["unknown", "exited", "stopping", "older build"])
 async def test_a_runner_that_cannot_take_the_session_is_replaced_by_a_new_one(
     host: HostProcess, spawned: list[SimpleNamespace], tmp_path: Path, state: str
