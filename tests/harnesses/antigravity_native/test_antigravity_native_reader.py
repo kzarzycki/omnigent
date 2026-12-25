@@ -3460,6 +3460,95 @@ async def test_stream_reentry_backoff_between_clean_immediate_returns(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_settled_stream_reopens_at_once_and_mirrors_each_step_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_discovery: None
+) -> None:
+    """A stream that stayed open is re-entered with no wait, losing and repeating nothing.
+
+    Each connection replays the cumulative snapshot, so a step committed between two
+    streams arrives in the second one.
+    """
+    clock = {"now": 0.0}
+    sleeps: list[float] = []
+    sink = _PostSink()
+    first = _build_turn_steps(
+        1, base_step_index=0, user_text="first question", reply_text="first answer"
+    )
+    second = _build_turn_steps(
+        2, base_step_index=10, user_text="second question", reply_text="second answer"
+    )
+    snapshots = [first, first + second]
+    entries = 0
+
+    async def _stream(_port: int, _cascade: str) -> Any:
+        nonlocal entries
+        entries += 1
+        yield _frame(snapshots[entries - 1])
+        clock["now"] += reader._STREAM_REENTRY_BACKOFF_S
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        await asyncio.Event().wait()  # Only the rotation detector may get here.
+
+    monkeypatch.setattr(reader, "_monotonic", lambda: clock["now"])
+    monkeypatch.setattr(reader, "stream_agent_state_updates", _stream)
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _record_sleep)
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    async with asyncio.timeout(5):
+        await reader.supervise_reader(
+            _bridge_dir(tmp_path),
+            _SESSION_ID,
+            client=cast(httpx.AsyncClient, object()),
+            on_pending_interaction=cast(Any, _noop_pending),
+            stop=lambda: entries >= 2,
+        )
+
+    assert reader._STREAM_REENTRY_BACKOFF_S not in sleeps
+    mirrored = json.dumps(sink.posts, default=str)
+    for text in ("first question", "first answer", "second question", "second answer"):
+        assert mirrored.count(f'"text": "{text}"') == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_open", [True, False])
+async def test_a_first_idle_reading_is_confirmed_sooner_only_while_a_turn_is_open(
+    monkeypatch: pytest.MonkeyPatch, turn_open: bool
+) -> None:
+    """Two idle readings still close the turn; only the wait between them shrinks."""
+    idle = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_IDLE"}}}
+    sleeps: list[float] = []
+    closed_after: list[int] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
+        sleeps.append(seconds)
+
+    async def _close() -> None:
+        closed_after.append(len(sleeps))
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda _port: idle)
+    monkeypatch.setattr(reader, "_sleep", _record_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await reader._watch_for_rotation(
+            port=_PORT,
+            bound_cascade_id=_BOUND_CASCADE,
+            interval_s=3.0,
+            skip_cascade_ids=frozenset(),
+            on_rotation=_fail_rotation,
+            on_quiescent=_close,
+            turn_open=lambda: turn_open,
+        )
+    confirm = reader._QUIESCENT_CONFIRM_S if turn_open else 3.0
+    assert sleeps == [3.0, confirm, 3.0]
+    assert closed_after == [2, 3]
+
+
 # ---------------------------------------------------------------------------
 # T-G: _detect_rotated_cascade (pure /clear-rotation detection)
 # ---------------------------------------------------------------------------

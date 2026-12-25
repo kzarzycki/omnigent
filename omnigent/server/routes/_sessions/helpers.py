@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
+    _forget_native_terminal,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -1055,6 +1056,8 @@ def _publish_and_persist_resource_event(
     """
     from omnigent.entities.conversation import ResourceEventData
 
+    if event_type == "session.resource.deleted" and resource_type == "terminal":
+        _forget_native_terminal(session_id)
     sse_payload: dict[str, Any] = {"type": event_type}
     if event_type == "session.resource.created":
         sse_payload["resource"] = resource or {}
