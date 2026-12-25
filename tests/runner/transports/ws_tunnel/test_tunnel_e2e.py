@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 
 from omnigent.runner import create_runner_app
 from omnigent.runner.transports.ws_tunnel.frames import (
+    RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     HelloFrame,
     RequestFrame,
     ResponseBodyFrame,
@@ -28,7 +29,11 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     TunnelRegistry,
 )
 from omnigent.runner.transports.ws_tunnel.serve import dispatch_via_asgi
-from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+from omnigent.runner.transports.ws_tunnel.transport import (
+    RunnerClosedIdleError,
+    WSTunnelTransport,
+    note_idle_exit,
+)
 from tests.runner.helpers import NullServerClient
 
 # ── Fake WebSocket pair ──────────────────────────────────
@@ -490,3 +495,49 @@ def test_response_frames_from_second_event_loop_wake_transport_waiters() -> None
         route_thread.join(timeout=2.0)
         assert not request_thread.is_alive()
         assert not route_thread.is_alive()
+
+
+@pytest.mark.parametrize(
+    ("reason", "never_taken"),
+    [(RUNNER_IDLE_SHUTDOWN_CLOSE_REASON, True), (None, False)],
+    ids=["idle-exit", "dropped"],
+)
+async def test_only_an_idle_exit_marks_unanswered_requests_as_never_taken(
+    reason: str | None, never_taken: bool
+) -> None:
+    runner_id = f"runner-idle-{never_taken}"
+    registry = TunnelRegistry()
+    hello = HelloFrame(runner_version="0.1.0-test", frame_protocol_version=1)
+    session = registry.register(runner_id, _ThreadHandoffWS(queue.Queue()), hello)
+    client = httpx.AsyncClient(
+        transport=WSTunnelTransport(registry, runner_id), base_url="http://runner"
+    )
+
+    async def sent() -> str:
+        return (await asyncio.wait_for(session.outbound_queue.get(), timeout=5)).data
+
+    async with client:
+        answered = asyncio.create_task(client.post("/v1/sessions/a/events", json={}))
+        answered_frame = decode_frame(await sent())
+        assert isinstance(answered_frame, RequestFrame)
+        unanswered = asyncio.create_task(client.post("/v1/sessions/b/events", json={}))
+        await sent()
+        # The first request's head arrives, its body never does.
+        registry.route_response_frame(
+            runner_id, ResponseHeadFrame(id=answered_frame.id, status=202, headers=[])
+        )
+        session.peer_close_reason = reason
+        registry.deregister(runner_id, session, retire=False)
+
+        with pytest.raises(ConnectionError) as refused:
+            await unanswered
+        assert isinstance(refused.value, RunnerClosedIdleError) is never_taken
+        with pytest.raises(ConnectionError) as cut:
+            await answered
+        assert not isinstance(cut.value, RunnerClosedIdleError)
+        # Once the tunnel is gone, the server's disconnect hook is what remembers why.
+        if never_taken:
+            note_idle_exit(runner_id)
+        with pytest.raises(httpx.ConnectError) as offline:
+            await client.post("/v1/sessions/a/events", json={})
+        assert isinstance(offline.value, RunnerClosedIdleError) is never_taken

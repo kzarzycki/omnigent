@@ -2697,6 +2697,7 @@ def create_app(
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
     from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
+    from omnigent.runner.transports.ws_tunnel.transport import note_idle_exit
     from omnigent.server.host_registry import HostRegistry, RunnerExitReports
     from omnigent.server.routes._host_launch import configure_host_sharding
 
@@ -5899,6 +5900,9 @@ def create_app(
         :param connection: The closed tunnel whose generation scopes
             initialization cleanup.
         """
+        # Before any await, so no send sees this runner gone without knowing why.
+        if connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON:
+            note_idle_exit(runner_id)
         cancelled = runner_session_initializer.invalidate_runner(
             runner_id, generation=connection.generation
         )
@@ -5926,6 +5930,7 @@ def create_app(
             ),
         )
         if idle_shutdown:
+            await session_revival.record_idle_exit(runner_id)
             # Relays decide at the same deadline as the grace timer below and
             # would fail a stale mid-turn status first; mark them now.
             _note_runner_idle_shutdown(runner_id)

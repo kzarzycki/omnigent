@@ -583,6 +583,15 @@ class TerminalRegistry:
             for (name, key), instance in slot.items()
         ]
 
+    def socket_paths(self) -> list[Path]:
+        """The tmux socket of every registered terminal, of any kind (no tmux I/O)."""
+        with self._lock:
+            return [
+                instance.socket_path
+                for slot in self._by_conversation.values()
+                for instance in slot.values()
+            ]
+
     def native_panes(self) -> list[tuple[str, str, Path]]:
         """Return live native-harness CLI panes as ``(conversation_id, name, socket_path)``.
 

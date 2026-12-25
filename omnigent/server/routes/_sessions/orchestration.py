@@ -152,6 +152,7 @@ from omnigent.runner.subagent_work import (
     SUBAGENT_DISPATCH_ID_LABEL_KEY,
 )
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.transport import RunnerClosedIdleError
 from omnigent.runtime import (
     activity_metrics,
     attribution_spans,
@@ -11055,11 +11056,29 @@ async def _forward_event_to_runner(
     # response to drain — events flow through GET /stream.
     try:
         with attribution_spans.child_span("tunnel.dispatch") as dispatched:
-            _forward_resp = await runner_client.post(
-                f"/v1/sessions/{session_id}/events",
-                json=runner_body,
-                timeout=_RUNNER_FORWARD_TIMEOUT,
-            )
+            try:
+                _forward_resp = await runner_client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json=runner_body,
+                    timeout=_RUNNER_FORWARD_TIMEOUT,
+                )
+            except RunnerClosedIdleError:
+                # The runner exited before taking it: start one and send it once more.
+                async with session_revival.relaunched_after_idle_exit(
+                    conv, conversation_store
+                ) as woken:
+                    if woken is None:
+                        raise
+                    _logger.info(
+                        "Runner exited idle before taking a message; sending it again",
+                        extra={"session_id": session_id},
+                    )
+                    runner_client, conv = woken
+                    _forward_resp = await runner_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json=runner_body,
+                        timeout=_RUNNER_FORWARD_TIMEOUT,
+                    )
             if getattr(_forward_resp, "status_code", 200) >= 400:
                 dispatched.set(outcome="rejected")
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
