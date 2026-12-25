@@ -23,6 +23,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from tests.harnesses.claude_native.forwarder._support import (
     _backlog_records,
+    _compact_records,
     _get_recorded_request,
     _seed_subagent_on_disk,
     _start_recording_server_with_responses,
@@ -1648,7 +1649,11 @@ async def test_a_childs_backlog_drained_in_batches_matches_one_read(
             agent_type="Explore",
             description="long history",
             tool_use_id="toolu_long",
-            transcript_records=_backlog_records(sidechain=True),
+            transcript_records=[
+                *_backlog_records(sidechain=True),
+                *_compact_records(declined=True, sidechain=True),
+                {**_compact_records(declined=False, sidechain=True)[0], "uuid": "again"},
+            ],
         )
         items: list[dict[str, Any]] = []
         statuses: list[object] = []
@@ -1697,7 +1702,7 @@ async def test_a_childs_backlog_drained_in_batches_matches_one_read(
 
     one_request, whole = await drain(10**9)
     assert one_request == 1
-    assert len(whole[0]) == 10
+    assert len(whole[0]) == 11, "ten turn items and one declined /compact"
     assert whole[1] == [{"status": "running"}]
-    assert await drain(1) == (10, whole)
+    assert await drain(1) == (11, whole)
     assert (await drain(1, server_up=False))[0] == 1, "a failed batch waits for the next poll"

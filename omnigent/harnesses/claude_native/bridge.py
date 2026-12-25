@@ -1113,6 +1113,8 @@ class TranscriptReadResult:
         child-transcript batching uses these boundaries for partial checkpoints.
     :param more_available: Whether the read stopped at its byte limit with
         more of the transcript left.
+    :param compact_declined: Whether a declined ``/compact`` was met, so the
+        next part of the same backlog drops its bare echoes too.
     """
 
     line_cursor: int
@@ -1124,6 +1126,7 @@ class TranscriptReadResult:
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
     more_available: bool = False
+    compact_declined: bool = False
 
 
 @dataclass(frozen=True)
@@ -4089,6 +4092,7 @@ def read_transcript_items_since_with_position(
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
     max_bytes: int | None = None,
+    compact_declined: bool = False,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4113,6 +4117,7 @@ def read_transcript_items_since_with_position(
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
     :param max_bytes: See :func:`read_transcript_items_from_offset`.
+    :param compact_declined: See :func:`read_transcript_items_from_offset`.
     :returns: Parsed items plus line and byte cursors.
     """
     cursor = _JsonlCursor(line=0, byte_offset=0)
@@ -4177,7 +4182,10 @@ def read_transcript_items_since_with_position(
                 items=tuple(parsed),
             )
         )
-    items = _dedupe_compact_noop_echo(items)
+    compact_declined = compact_declined or _compact_declined_in_read(
+        transcript_path, cursor, items
+    )
+    items = _dedupe_compact_noop_echo(items, compact_declined=compact_declined)
     retained_source_ids = {item.source_id for item in items}
     record_items = [
         TranscriptRecordItems(
@@ -4196,6 +4204,7 @@ def read_transcript_items_since_with_position(
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
         more_available=cursor.more_available,
+        compact_declined=compact_declined,
     )
 
 
@@ -4285,6 +4294,7 @@ def read_transcript_items_from_offset(
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
     max_bytes: int | None = None,
+    compact_declined: bool = False,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4321,6 +4331,9 @@ def read_transcript_items_from_offset(
     :param max_bytes: Stop after the record that brings the read to this many
         bytes, so a long backlog is taken in parts; ``None`` reads all of it.
         :attr:`TranscriptReadResult.more_available` says whether to go on.
+    :param compact_declined: The previous part's
+        :attr:`TranscriptReadResult.compact_declined`, so parts drop the same
+        ``/compact`` echoes as one read.
     :returns: Parsed items plus updated line and byte cursors.
     """
     cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
@@ -4388,7 +4401,10 @@ def read_transcript_items_from_offset(
                 items=tuple(parsed),
             )
         )
-    items = _dedupe_compact_noop_echo(items)
+    compact_declined = compact_declined or _compact_declined_in_read(
+        transcript_path, cursor, items, include_sidechains=include_sidechains
+    )
+    items = _dedupe_compact_noop_echo(items, compact_declined=compact_declined)
     retained_source_ids = {item.source_id for item in items}
     record_items = [
         TranscriptRecordItems(
@@ -4407,6 +4423,7 @@ def read_transcript_items_from_offset(
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
         more_available=cursor.more_available,
+        compact_declined=compact_declined,
     )
 
 
@@ -10924,8 +10941,62 @@ _COMPACT_NOOP_STDOUT_MARKERS: tuple[str, ...] = (
 )
 
 
-def _dedupe_compact_noop_echo(
+def _is_bare_compact_echo(item: ClaudeTranscriptItem) -> bool:
+    """Return whether *item* is a ``/compact`` echo that carries no output."""
+    return (
+        not item.is_compact_noop
+        and item.item_type == "slash_command"
+        and item.data.get("name") == "compact"
+        and not item.data.get("output")
+    )
+
+
+def _compact_declined_in_read(
+    transcript_path: Path,
+    cursor: _JsonlCursor,
     items: list[ClaudeTranscriptItem],
+    *,
+    include_sidechains: bool = False,
+) -> bool:
+    """
+    Return whether a declined ``/compact`` is among *items* or what a capped read left.
+
+    The rest is looked at only while an echo waits for its refusal, one record
+    at a time.
+
+    :param transcript_path: Transcript the items came from.
+    :param cursor: Where the read stopped; left as it is.
+    :param items: Items the read parsed.
+    :param include_sidechains: As the read had it.
+    """
+    if any(item.is_compact_noop for item in items):
+        return True
+    if not cursor.more_available or not any(_is_bare_compact_echo(item) for item in items):
+        return False
+    rest = _JsonlCursor(line=cursor.line, byte_offset=cursor.byte_offset)
+    for record in _iter_complete_jsonl_records(transcript_path, rest):
+        if record.text is None or "local-command-stdout" not in record.text:
+            continue
+        try:
+            entry = json.loads(record.text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        _response_id, later_items = _transcript_items_from_entry(
+            entry,
+            line_number=record.line_number,
+            agent_name="",
+            current_response_id=None,
+            include_sidechains=include_sidechains,
+        )
+        if any(item.is_compact_noop for item in later_items):
+            return True
+    return False
+
+
+def _dedupe_compact_noop_echo(
+    items: list[ClaudeTranscriptItem], *, compact_declined: bool
 ) -> list[ClaudeTranscriptItem]:
     """
     Drop the bare ``/compact`` echo when its refusal item is in the same batch.
@@ -10938,21 +11009,14 @@ def _dedupe_compact_noop_echo(
     carries the message — so the web shows a single bubble like the terminal.
 
     :param items: Items parsed from one read batch, in order.
+    :param compact_declined: Whether the backlog the batch belongs to holds an
+        ``is_compact_noop`` item.
     :returns: The items with any redundant bare ``/compact`` echo removed;
-        unchanged when the batch holds no ``is_compact_noop`` item.
+        unchanged when no ``/compact`` was declined.
     """
-    if not any(item.is_compact_noop for item in items):
+    if not compact_declined:
         return items
-    return [
-        item
-        for item in items
-        if not (
-            not item.is_compact_noop
-            and item.item_type == "slash_command"
-            and item.data.get("name") == "compact"
-            and not item.data.get("output")
-        )
-    ]
+    return [item for item in items if not _is_bare_compact_echo(item)]
 
 
 def _compact_noop_stdout(content: str) -> str | None:

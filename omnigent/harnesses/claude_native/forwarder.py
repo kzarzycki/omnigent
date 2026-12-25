@@ -832,10 +832,12 @@ class _SubagentBacklog:
 
     :param more_available: Whether the child's transcript has more to read now.
     :param response_id: Response the next record continues, if any.
+    :param compact_declined: Whether an earlier read met a declined ``/compact``.
     """
 
     more_available: bool = False
     response_id: str | None = None
+    compact_declined: bool = False
 
 
 class _SubagentStateCheckpoint:
@@ -2551,8 +2553,9 @@ async def _forward_one_subagent(
     """
     Drain one child's transcript in ordered, byte-capped batches.
 
-    Reads at most :data:`_TRANSCRIPT_BACKLOG_BATCH_BYTES`; *backlog* tells the
-    caller to call again with the entry this call checkpointed.
+    Reads :data:`_TRANSCRIPT_BACKLOG_BATCH_BYTES` and whatever completes the
+    record that crosses that limit; *backlog* tells the caller to call again
+    with the entry this call checkpointed.
     """
     if backlog is None:
         backlog = _SubagentBacklog()
@@ -2577,6 +2580,7 @@ async def _forward_one_subagent(
         current_response_id=backlog.response_id,
         include_sidechains=True,
         max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
+        compact_declined=backlog.compact_declined,
     )
     seen_source_ids = list(entry.seen_source_ids)
     seen = set(seen_source_ids)
@@ -2810,6 +2814,7 @@ async def _forward_one_subagent(
     delivery_pending = any(item.item.source_id not in seen for item in pending)
     backlog.more_available = result.more_available and not delivery_pending
     backlog.response_id = result.current_response_id
+    backlog.compact_declined = result.compact_declined
     idle_threshold_s = (
         _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S if new_entry.mid_turn else _SUBAGENT_IDLE_THRESHOLD_S
     )
@@ -5945,6 +5950,7 @@ async def _forward_available_items(
     # The whole backlog is forwarded within this poll: the hook phase that
     # follows must not end a turn whose items are still unread.
     may_promote_settle = True
+    compact_declined = False
     while True:
         result = await asyncio.to_thread(
             _read_transcript_items_for_state,
@@ -5953,6 +5959,7 @@ async def _forward_available_items(
             dedupe.settled_response_id,
             dedupe.pending_settled_response_id,
             dedupe.pending_settled_at,
+            compact_declined,
         )
         state = await _forward_transcript_batch(
             client=client,
@@ -5970,6 +5977,7 @@ async def _forward_available_items(
             return state
         # An earlier batch may hold the settling turn's output; a later poll decides.
         may_promote_settle = False
+        compact_declined = result.compact_declined
 
 
 async def _forward_transcript_batch(
@@ -6528,6 +6536,7 @@ def _read_transcript_items_for_state(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    compact_declined: bool = False,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6539,6 +6548,8 @@ def _read_transcript_items_for_state(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; peer inputs can already establish a new turn.
     :param pending_settled_at: Timestamp of the pending Stop edge.
+    :param compact_declined: Whether an earlier part of this backlog met a
+        declined ``/compact``.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6552,6 +6563,7 @@ def _read_transcript_items_for_state(
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
             max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
+            compact_declined=compact_declined,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6563,6 +6575,7 @@ def _read_transcript_items_for_state(
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
         max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
+        compact_declined=compact_declined,
     )
 
 

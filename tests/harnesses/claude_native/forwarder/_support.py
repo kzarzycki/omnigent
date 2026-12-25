@@ -416,3 +416,25 @@ def _backlog_records(*, sidechain: bool) -> list[dict[str, Any]]:
             )
     records.append({"type": "custom-title", "customTitle": "titled again"})
     return records
+
+
+def _compact_records(*, declined: bool, sidechain: bool = False) -> list[dict[str, Any]]:
+    """A ``/compact`` echo, and Claude's refusal of it when *declined*."""
+    contents = [
+        "<command-name>/compact</command-name>\n<command-message>compact</command-message>\n"
+        "<command-args></command-args>"
+    ]
+    if declined:
+        contents.append(
+            "<local-command-stdout>Not enough messages to compact.</local-command-stdout>"
+        )
+    return [
+        {
+            "type": "system",
+            "subtype": "local_command",
+            "uuid": f"compact-{index}",
+            "isSidechain": sidechain,
+            "content": content,
+        }
+        for index, content in enumerate(contents)
+    ]
