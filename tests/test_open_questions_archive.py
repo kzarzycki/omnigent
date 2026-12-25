@@ -11,13 +11,14 @@ from typing import Any
 import httpx
 import pytest
 
-from omnigent.runner.tool_dispatch import _ask_user_question_via_rest
+from omnigent.runner.tool_dispatch import _ask_user_question_via_rest, execute_tool
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import open_questions, open_questions_archive, question_answers
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions import orchestration
+from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import MAX_OPEN_QUESTIONS
@@ -209,6 +210,68 @@ async def test_the_runner_forwards_ask_only_when_given(ask: dict[str, str] | Non
         await _ask_user_question_via_rest(args, "conv_1", server)
 
     assert sent == [args]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"blocked_ref": "acme/app#42"}, {"blocked_ref": "acme/app#42", "urgency": "normal"}),
+        (
+            {
+                "blocked_ref": "acme/app#42",
+                "ask": {"kind": "approval", "blocked_ref": "session", "urgency": "urgent"},
+            },
+            {"kind": "approval", "blocked_ref": "acme/app#42", "urgency": "urgent"},
+        ),
+        (
+            {"ask": {"blocked_ref": "session"}},
+            {"blocked_ref": "session", "urgency": "normal"},
+        ),
+        (
+            {"blocked_ref": " ", "ask": {"kind": "decision"}},
+            {"kind": "decision", "urgency": "normal"},
+        ),
+        ({"blocked_ref": ""}, None),
+        ({}, None),
+    ],
+    ids=["set", "wins-over-ask", "ask-only", "blank-keeps-ask", "empty", "omitted"],
+)
+async def test_the_tools_blocked_ref_is_stored_and_returned(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    args: dict[str, Any],
+    expected: dict[str, str] | None,
+) -> None:
+    session = _session(store)
+    questions = [{"question": "Ship it?", "options": [{"label": "Yes"}, {"label": "No"}]}]
+    output = await execute_tool(
+        tool_name="sys_ask_user_question",
+        arguments=json.dumps({"questions": questions, **args}),
+        server_client=client,
+        conversation_id=session,
+        agent_spec=AgentSpec(spec_version=1),
+    )
+    question_id = json.loads(output)["question_id"]
+
+    stored = store.get_conversation(session).open_questions[question_id]
+    snapshot = await _snapshot(client, session)
+    elicitation = snapshot["pending_elicitations"][0]["params"]["ask_user_question"]
+    assert stored["params"]["ask_user_question"].get("ask") == expected
+    assert elicitation.get("ask") == expected
+    assert snapshot["pending_questions"][0].get("ask") == expected
+
+
+@pytest.mark.parametrize(
+    "extra", [{"blocked_ref": 42}, {"blocked_ref": "acme/app#42", "ask": "x"}]
+)
+async def test_the_tool_reports_a_malformed_blocked_ref_or_ask(
+    client: httpx.AsyncClient, store: SqlAlchemyConversationStore, extra: dict[str, Any]
+) -> None:
+    session = _session(store)
+    questions = [{"question": "Ship it?", "options": [{"label": "Yes"}, {"label": "No"}]}]
+    output = await _ask_user_question_via_rest({"questions": questions, **extra}, session, client)
+    assert "returned 400" in json.loads(output)["error"]
+    assert store.get_conversation(session).open_questions == {}
 
 
 async def test_a_childs_card_moves_to_its_live_parent_and_is_answered_there(
