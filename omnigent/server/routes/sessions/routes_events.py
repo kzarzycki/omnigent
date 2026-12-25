@@ -5020,7 +5020,7 @@ def register_events_routes(
             raise _session_not_found()
         stops_cloud_runner = False
         if not conv.archived:
-            from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+            from omnigent.server.machine_access import is_cloud_session_harness
             from omnigent.server.session_ended import (
                 notify_session_ended,
                 resolve_ended_harness,
@@ -5037,7 +5037,7 @@ def register_events_routes(
                     exc_info=True,
                 )
                 delete_harness = None
-            if delete_harness == CLOUD_SESSION_HARNESS:
+            if is_cloud_session_harness(delete_harness):
                 stops_cloud_runner = True
                 await stop_remote_session_or_raise(
                     conv,

@@ -1,10 +1,10 @@
 """Tell the runner that an archived or deleted session ended, so its agent can end what it holds.
 
-A ``claude-cloud`` session keeps a claude.ai cloud session that outlives its runner. Only the
-bridge on the runner host holds the claude.ai login, so the server sends the runner a
-``session_ended`` event and the bridge archives its cloud session. When the remote session
+A cloud session (``claude-cloud``, ``agy-cloud``) keeps a remote session that outlives its runner.
+Only the bridge on the runner host holds that login, so the server sends the runner a
+``session_ended`` event and the bridge archives or deletes its remote session. When that session
 cannot be stopped (runner offline, bridge or API error), close/archive reports a failure
-naming the remote session instead of silently succeeding.
+naming it instead of silently succeeding.
 A cancel or a runner restart sends nothing: that cloud session must keep running.
 """
 
@@ -23,7 +23,11 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runner.transports.ws_tunnel.transport import RunnerClosedIdleError
 from omnigent.server import session_revival
-from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
+from omnigent.server.machine_access import (
+    CLOUD_SESSION_HARNESS,
+    is_cloud_session_harness,
+    spec_harness_id,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -34,6 +38,9 @@ _SESSION_ENDED_TIMEOUT_S = 65.0
 _CLOUD_SESSION_ID_RE = re.compile(r"^(?:session|cse)_[A-Za-z0-9]{10,}$")
 _CLOUD_SESSION_URL_RE = re.compile(r"https://claude\.ai/code/((?:session|cse)_[A-Za-z0-9]{10,})")
 _CLOUD_SESSION_SCAN_LIMIT = 50
+# The agy bridge's announcement. Its match deletes a conversation, so it counts only where the
+# bridge writes it: at the start of an assistant message, never where a brief quotes one.
+_AGY_SESSION_MARKER_RE = re.compile(r"cloud session: antigravity-remote://(\S+)")
 
 
 @dataclass(frozen=True)
@@ -46,8 +53,13 @@ class SessionEndedResult:
     error: str | None = None
 
 
-def format_remote_session_label(remote_session_id: str | None) -> str:
-    """Human-readable label naming the remote claude.ai cloud session when known."""
+def format_remote_session_label(
+    remote_session_id: str | None, harness: str | None = CLOUD_SESSION_HARNESS
+) -> str:
+    """Human-readable label naming the remote cloud session when known."""
+    if harness != CLOUD_SESSION_HARNESS:
+        name = "Antigravity cloud session"
+        return f"{name} {remote_session_id}" if remote_session_id else name
     if remote_session_id:
         return f"claude.ai cloud session {remote_session_id} (https://claude.ai/code/{remote_session_id})"
     return "claude.ai cloud session"
@@ -81,11 +93,14 @@ def _extract_text_fragments(data: Any) -> list[str]:
 
 
 def _inspect_cloud_transcript(
-    conv: Conversation, conversation_store: Any | None
+    conv: Conversation, conversation_store: Any | None, harness: str
 ) -> tuple[str | None, bool]:
     """Return ``(remote_session_id, has_items)`` for *conv*."""
+    is_claude = harness == CLOUD_SESSION_HARNESS
     ext = getattr(conv, "external_session_id", None)
-    remote_id = ext if isinstance(ext, str) and _CLOUD_SESSION_ID_RE.fullmatch(ext) else None
+    remote_id = (
+        ext if is_claude and isinstance(ext, str) and _CLOUD_SESSION_ID_RE.fullmatch(ext) else None
+    )
     if conversation_store is None or not hasattr(conversation_store, "list_items"):
         return remote_id, remote_id is not None
     try:
@@ -96,9 +111,14 @@ def _inspect_cloud_transcript(
     items = getattr(page, "data", None) or []
     has_items = bool(items)
     for item in items:
-        for text in _extract_text_fragments(getattr(item, "data", None)):
-            for match in _CLOUD_SESSION_URL_RE.finditer(text):
-                remote_id = match.group(1)
+        data = getattr(item, "data", None)
+        for text in _extract_text_fragments(data):
+            if is_claude:
+                for match in _CLOUD_SESSION_URL_RE.finditer(text):
+                    remote_id = match.group(1)
+            elif getattr(data, "role", None) == "assistant":
+                if match := _AGY_SESSION_MARKER_RE.match(text):
+                    remote_id = match.group(1)
     return remote_id, has_items
 
 
@@ -185,7 +205,7 @@ async def _end_remote_session(
 ) -> SessionEndedResult:
     """Post ``session_ended`` to the runner of *conv* and report whether the remote stop succeeded.
 
-    Only an ACP-harness session is told. For ``acp:claude-cloud`` sessions that have a remote
+    Only an ACP-harness session is told. For cloud-harness sessions that have a remote
     cloud session (or have started turns), a missing runner or failed stop returns
     ``required=True`` with an ``error`` naming the remote session so close/archive callers can
     refuse to report success. With ``app_state``, a runner that has exited is started again
@@ -216,15 +236,15 @@ async def _end_remote_session(
     if canonicalize_harness(harness) != "acp":
         return SessionEndedResult(delivered=False, required=False)
 
-    is_claude_cloud = harness == CLOUD_SESSION_HARNESS
+    is_cloud = is_cloud_session_harness(harness)
     remote_session_id: str | None = None
     has_items = False
-    if is_claude_cloud:
+    if is_cloud:
         remote_session_id, has_items = await asyncio.to_thread(
-            _inspect_cloud_transcript, conv, conversation_store
+            _inspect_cloud_transcript, conv, conversation_store, harness
         )
-    requires_remote_stop = is_claude_cloud and (remote_session_id is not None or has_items)
-    remote_label = format_remote_session_label(remote_session_id)
+    requires_remote_stop = is_cloud and (remote_session_id is not None or has_items)
+    remote_label = format_remote_session_label(remote_session_id, harness)
 
     try:
         client = await _get_runner_client(
@@ -335,7 +355,7 @@ async def _end_remote_session(
             exc_info=True,
             extra={"session_id": conv.id},
         )
-        if is_claude_cloud:
+        if is_cloud:
             return SessionEndedResult(
                 delivered=False,
                 required=True,
@@ -355,7 +375,7 @@ async def _end_remote_session(
             exc_info=True,
             extra={"session_id": conv.id},
         )
-        if is_claude_cloud:
+        if is_cloud:
             return SessionEndedResult(
                 delivered=False,
                 required=True,
@@ -378,7 +398,7 @@ async def _end_remote_session(
             detail,
             extra={"session_id": conv.id},
         )
-        if is_claude_cloud:
+        if is_cloud:
             needs_label = bool(remote_session_id and remote_session_id not in detail) or (
                 "claude.ai" not in detail and "session_" not in detail and "cse_" not in detail
             )
@@ -398,7 +418,7 @@ async def _end_remote_session(
 
     return SessionEndedResult(
         delivered=True,
-        required=is_claude_cloud,
+        required=is_cloud,
         remote_session_id=remote_session_id,
         error=None,
     )

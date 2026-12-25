@@ -5792,7 +5792,7 @@ def register_core_routes(
                     conversation_store.get_conversation, session_id
                 )
             if archive_conv is not None and not archive_conv.archived:
-                from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+                from omnigent.server.machine_access import is_cloud_session_harness
                 from omnigent.server.session_ended import (
                     resolve_ended_harness,
                     stop_remote_session_or_raise,
@@ -5808,7 +5808,7 @@ def register_core_routes(
                         exc_info=True,
                     )
                     archive_harness = None
-                if archive_harness == CLOUD_SESSION_HARNESS:
+                if is_cloud_session_harness(archive_harness):
                     remote_session_ended = await stop_remote_session_or_raise(
                         archive_conv,
                         runner_router=runner_router,
