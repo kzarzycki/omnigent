@@ -6110,6 +6110,43 @@ def _capture_upgrade_host_service() -> tuple[HostService, str | None] | None:
     return installed_user_host_service()
 
 
+_REFRESH_HOST_SERVICE_SCRIPT = """\
+import sys
+from omnigent.cli import _build_host_daemon_env
+from omnigent.host.service import HostServiceError, enable_user_host_service
+
+server_url = sys.argv[1] or None
+try:
+    enable_user_host_service(
+        server_url, environment=_build_host_daemon_env(server_url=server_url)
+    )
+except HostServiceError as exc:
+    sys.exit(str(exc))
+"""
+
+
+def _refresh_upgrade_host_service(server_url: str | None) -> None:
+    """Write and start the newly installed version's host service definition.
+
+    This process still holds the pre-upgrade modules, so a fresh interpreter does the work.
+    """
+    from omnigent.host.service import HostServiceError
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-P", "-c", _REFRESH_HOST_SERVICE_SCRIPT, server_url or ""],
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise HostServiceError(f"Could not start the service refresh: {exc}") from exc
+    if result.returncode != 0:
+        raise HostServiceError(
+            result.stderr.strip() or f"The service refresh exited with {result.returncode}."
+        )
+
+
 def _finish_upgrade_host_service(
     snapshot: tuple[HostService, str | None] | None,
     *,
@@ -6119,18 +6156,11 @@ def _finish_upgrade_host_service(
     if snapshot is None:
         return
     service, server_url = snapshot
-    from omnigent.host.service import (
-        HostServiceError,
-        enable_user_host_service,
-        start_user_host_service,
-    )
+    from omnigent.host.service import HostServiceError, start_user_host_service
 
     try:
         if succeeded:
-            enable_user_host_service(
-                server_url,
-                environment=_build_host_daemon_env(server_url=server_url),
-            )
+            _refresh_upgrade_host_service(server_url)
             click.echo("Refreshed and restarted the host user service.")
         else:
             start_user_host_service(service)
