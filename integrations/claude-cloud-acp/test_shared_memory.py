@@ -145,6 +145,27 @@ def test_the_last_session_out_ends_the_runner_and_a_new_one_gets_a_live_one(
     assert stack.cloud.heard(stack.cloud.session_of("do not lose me"), "do not lose me") == 1
 
 
+def test_a_runner_slower_than_a_message_waits_for_it_stays_the_only_one(stack: Stack) -> None:
+    frozen: list[int] = []
+
+    def freeze() -> None:
+        while not frozen:
+            frozen.extend(stack.runner_pids())
+        os.kill(frozen[0], signal.SIGSTOP)
+        time.sleep(14)  # a message waits 10 s for its session's runner
+        os.kill(frozen[0], signal.SIGCONT)
+
+    with ThreadPoolExecutor(5) as pool:
+        slow_start = pool.submit(freeze)
+        sessions = [stack.create() for _ in range(4)]
+        list(pool.map(lambda session: stack.send(session, f"to {session}"), sessions))
+        slow_start.result()
+    for session in sessions:
+        stack.wait("no answer", lambda s=session: stack.replies(s) >= 1)
+        assert stack.cloud.heard(stack.cloud.session_of(f"to {session}"), f"to {session}") == 1
+    assert stack.host.log_path.read_text().count("Forked runner via zygote") == 1
+
+
 def test_sessions_woken_together_after_an_idle_exit_end_on_one_runner(stack: Stack) -> None:
     sessions = [stack.create() for _ in range(4)]
     for number, session in enumerate(sessions):

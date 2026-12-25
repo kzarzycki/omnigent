@@ -104,8 +104,12 @@ class SharedRunners:
         """Whether *runner_id* is connected, or was started here and is still booting."""
         if runner_id in self.ended:
             return False
+        return self.is_online(runner_id) or self.starting(runner_id)
+
+    def starting(self, runner_id: str) -> bool:
+        """Whether *runner_id* was started here lately and has never connected."""
         if self.is_online(runner_id):
-            return True
+            return False
         return session_live_state.last_liveness_stamp(runner_id) is None and any(
             started.runner_id == runner_id and time.monotonic() - started.at < _BOOT_WINDOW_S
             for started in self._current.values()
@@ -176,6 +180,14 @@ def _registry(host_registry: Any) -> SharedRunners | None:
     """The app's :class:`SharedRunners`, or ``None`` where hosts are wired without it."""
     registry = getattr(host_registry, "shared_runners", None)
     return registry if isinstance(registry, SharedRunners) else None
+
+
+def still_starting(host_registry: Any, runner_id: str | None) -> str | None:
+    """*runner_id* if it is a shared runner that has yet to connect, for :class:`Placement`."""
+    registry = _registry(host_registry)
+    if registry is None or runner_id is None or not registry.starting(runner_id):
+        return None
+    return runner_id
 
 
 def _load_spec(conv: Conversation) -> AgentSpec | None:
@@ -281,9 +293,13 @@ class Placement:
 
     Enter it around the launch: the settings' lock is held from :meth:`choose` until the
     host has answered, so sessions launched together end on one runner.
+
+    :param starting: The session's own runner, if it was still starting when this launch was
+        asked for. The session stays on it: the others would keep it beside a new one.
     """
 
-    def __init__(self, host_registry: Any) -> None:
+    def __init__(self, host_registry: Any, *, starting: str | None = None) -> None:
+        self._starting = starting
         self._host_registry = host_registry
         self._registry = _registry(host_registry)
         self._store: ConversationStore | None = None
@@ -325,8 +341,9 @@ class Placement:
         await lock.acquire()
         self._lock = lock
         running = await registry.running(key, host_conn, store)
-        # The session's own runner is the one its caller found gone or leaving.
-        if running is not None and running != conv.runner_id and registry.usable(running):
+        # Unless it is starting, the session's own runner was found gone or leaving.
+        may_join = running != conv.runner_id or running == self._starting
+        if running is not None and may_join and registry.usable(running):
             registry.joining[running] += 1
             registry.joined[running] += 1
             self.join_runner_id = running

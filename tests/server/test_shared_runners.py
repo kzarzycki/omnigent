@@ -20,6 +20,7 @@ from omnigent.server.shared_runners import (
     SharedRunners,
     claim_end,
     kept_by_others,
+    still_starting,
 )
 from omnigent.stores.conversation_store import INTENTIONALLY_STOPPED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -104,9 +105,10 @@ async def _launch(
     connection: Any = None,
     started: str | None = None,
     private: bool = False,
+    starting: str | None = None,
 ) -> str:
     """Place and bind *conv* as a launch does; *started* is the runner the host reports."""
-    async with Placement(hosts) as placement:
+    async with Placement(hosts, starting=starting) as placement:
         chosen = await placement.choose(
             conv, connection or _connection(), store, new_runner, private=private
         )
@@ -328,6 +330,41 @@ async def test_a_runner_that_left_is_not_joined_and_neither_is_the_session_s_own
     hosts.online.add("runner-2")
     bound = store.get_conversation(second.id)
     assert await _launch(store, hosts, bound, "runner-3") == "runner-3"
+
+
+async def test_a_session_stays_on_its_shared_runner_while_that_is_starting(
+    store: SqlAlchemyConversationStore, hosts: _Hosts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its message stopped waiting for a slow runner; the other sessions are still on it."""
+    first, second = _session(store), _session(store)
+    for conv in (first, second):
+        await _launch(store, hosts, conv, "runner-1")
+    first, second = (store.get_conversation(conv.id) for conv in (first, second))
+    starting = still_starting(hosts, "runner-1")
+    assert starting == "runner-1"
+    assert await _launch(store, hosts, first, "runner-2", starting=starting) == "runner-1"
+
+    # It connects while the second session's launch waits for its turn.
+    hosts.online.add("runner-1")
+    monkeypatch.setattr(session_live_state, "last_liveness_stamp", lambda _runner: 1)
+    assert await _launch(store, hosts, second, "runner-3", starting=starting) == "runner-1"
+
+    # Once it has connected, a session that asks for another runner gets one.
+    assert still_starting(hosts, "runner-1") is None
+    assert await _launch(store, hosts, first, "runner-4") == "runner-4"
+
+
+async def test_a_starting_runner_the_host_lost_is_replaced(
+    store: SqlAlchemyConversationStore, hosts: _Hosts
+) -> None:
+    await _launch(store, hosts, _session(store), "runner-1")
+    conv = _session(store)
+    await _launch(store, hosts, conv, "runner-2")
+    bound = store.get_conversation(conv.id)
+    launched = await _launch(
+        store, hosts, bound, "runner-3", starting="runner-1", started="runner-3"
+    )
+    assert launched == store.get_conversation(conv.id).runner_id == "runner-3"
 
 
 async def test_a_runner_that_never_connects_stops_counting_as_booting(

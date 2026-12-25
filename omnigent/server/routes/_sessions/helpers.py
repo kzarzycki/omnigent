@@ -7407,6 +7407,12 @@ async def _launch_runner_on_host_impl(
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
+    # Read before any wait: a slow runner may connect while this launch queues for its turn.
+    starting = (
+        shared_runners.still_starting(host_registry, conv.runner_id)
+        if recovery is None and stop_superseded
+        else None
+    )
     machine_guard = host_registry.machine_launch_guard
     if machine_guard is not None:
         # Every launch path relaunches from the stored row, so refuse here
@@ -7463,7 +7469,7 @@ async def _launch_runner_on_host_impl(
                 return last
             return _HostLaunchAttempt(runner_id=fresh.runner_id)
         for _ in range(_SHARED_RUNNER_JOIN_ATTEMPTS):
-            async with shared_runners.Placement(host_registry) as placement:
+            async with shared_runners.Placement(host_registry, starting=starting) as placement:
                 attempt = await _launch_runner_on_host_locked(
                     fresh,
                     conversation_store,
@@ -7543,6 +7549,8 @@ async def _launch_runner_on_host_locked(
     new_runner_id = await placement.choose(
         conv, host_conn, conversation_store, token_bound_runner_id(binding_token)
     )
+    if new_runner_id == superseded_runner_id:
+        superseded_runner_id = None  # it stays on its shared runner, which is still starting
 
     if recovery is not None:
         launching = replace(recovery, launch_runner_id=new_runner_id)
