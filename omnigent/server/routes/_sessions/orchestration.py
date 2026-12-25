@@ -50,6 +50,7 @@ from omnigent.context_fill import fallback_context_window
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
+    now_epoch,
     rollback_shared_reads,
     shared_read_scope,
 )
@@ -2337,6 +2338,7 @@ def _build_session_response(
             {
                 "question_id": event["elicitation_id"],
                 "questions": params["ask_user_question"]["questions"],
+                "created_at": event.get("created_at"),
                 **(
                     {"ask": params["ask_user_question"]["ask"]}
                     if "ask" in params["ask_user_question"]
@@ -4397,6 +4399,8 @@ async def _post_question_card(
             policy_name=SysAskUserQuestionTool.name(),
             ask_user_question=ask_payload,
         ),
+        # Set here, not on publish: the card is stored first, and a restart restores it.
+        created_at=now_epoch(),
     ).model_dump()
     ancestor_ids = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
     try:
