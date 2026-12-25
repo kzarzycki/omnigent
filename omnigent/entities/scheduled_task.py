@@ -87,9 +87,9 @@ class ScheduledTask:
     :param source_session_id: The session each firing copies. Every run starts a
         new session that begins with that session's history. ``None`` for a
         task whose runs start empty.
-    :param workflow_id: The saved workflow every run starts as a run of, e.g.
-        ``"0123456789abcdef0123456789abcdef"``. ``prompt`` holds the message that
-        runs it. ``None`` for a task saved without one, whose prompt may still
+    :param workflow_id: The saved workflow every run starts as a run of, as its
+        32-character hex ID. ``prompt`` holds the message that runs it.
+        ``None`` for a task saved without one, whose prompt may still
         run a workflow in the form older servers wrote (see
         :func:`~omnigent.server.scheduled.workflow_automations.task_workflow_id`).
     :param workspace: Connected-host directory or managed-sandbox repository URL.
