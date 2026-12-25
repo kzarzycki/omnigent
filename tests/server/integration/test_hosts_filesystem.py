@@ -616,8 +616,6 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
 
     app, registry, _hs, _cs = fs_app
     monkeypatch.setattr(agy_launch, "agy_binary_path", lambda: "/fake/bin/agy")
-    # In a cloud VM the omnigent-agents start below refuses agy without a seeded login.
-    monkeypatch.delenv("CLAUDE_CODE_REMOTE", raising=False)
     real_run = agy_launch.subprocess.run
 
     def fake_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
@@ -710,6 +708,8 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
     omnigent_agent = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = omnigent_agent
     spec.loader.exec_module(omnigent_agent)
+    # Which harnesses may start depends on the machine's loop config and login, not on this test.
+    monkeypatch.setattr(omnigent_agent, "harness_refusal", lambda *_args: "")
 
     created: list[tuple[str, str | None]] = []
     sent: list[str] = []
