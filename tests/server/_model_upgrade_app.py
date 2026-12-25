@@ -27,8 +27,8 @@ from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferen
 
 OWNER = "alice@example.com"
 OTHER = "bob@example.com"
-HOST = "6b9c07bfb42f687d53af44f018adebec"
-AGENT = "880b5afda28ad55ff74cbeb9b5fc67fb"
+HOST = "ab" * 16
+AGENT = "cd" * 16
 CLAUDE_LABELS = {"omnigent.wrapper": "claude-code-native-ui"}
 
 
