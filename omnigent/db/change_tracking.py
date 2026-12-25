@@ -221,10 +221,22 @@ def _filtered_values(
         left, right = clause.left, clause.right
         if getattr(left, "name", None) != column or not isinstance(right, BindParameter):
             continue
+        if getattr(left, "table", None) is None or left.table.name != statement.table.name:
+            continue
         name = bind_names.get(right)
-        if name is None or any(name not in row for row in parameters):
+        if name is None:
             return None
-        return [item for row in parameters for item in _expanded(row[name])]
+        values: list[Any] = []
+        for row in parameters:
+            if name in row:
+                values.extend(_expanded(row[name]))
+                continue
+            # An expanding ``IN`` binds one numbered parameter per value.
+            numbered = [v for k, v in row.items() if re.fullmatch(rf"{re.escape(name)}_\d+", k)]
+            if not numbered:
+                return None
+            values.extend(numbered)
+        return values
     return None
 
 
