@@ -693,7 +693,7 @@ class TunnelRegistry:
 
         :param session: Session that owns the request.
         :param req_id: Tunnel request id, e.g.
-            ``"7a0f7f7cb90f4a5fb5a8071fd0b77568"``.
+            ``"7a0f7f7cb90f4a5fb5a8071fd0b77568"``.  # pragma: allowlist secret
         :returns: ``True`` if the request is still open.
         """
         with self._lock:
