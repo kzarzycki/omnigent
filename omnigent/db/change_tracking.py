@@ -97,7 +97,18 @@ _TEXT_TARGET = re.compile(
     r"^(?:insert\s+(?:or\s+\w+\s+)?into|update|delete\s+from)\s+[\x60\"]?(\w+)", re.IGNORECASE
 )
 _TEXT_NON_WRITES = frozenset(
-    {"begin", "commit", "rollback", "savepoint", "release", "pragma", "set", "show", "select"}
+    {
+        "begin",
+        "commit",
+        "rollback",
+        "savepoint",
+        "release",
+        "pragma",
+        "set",
+        "show",
+        "select",
+        "create",
+    }
 )
 
 _PENDING_KEY = "omnigent_pending_changes"

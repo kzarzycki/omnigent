@@ -376,7 +376,10 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
     runner_seen_is_fresh,
 )
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    SqlAlchemyConversationStore,
+    preloaded_connectivity,
+)
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
@@ -4155,7 +4158,9 @@ def register_core_routes(
 
     pull_request_store = server_prs.open_store(conversation_store)
 
-    def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
+    def _pull_request_summaries_sync(
+        conv_ids: list[str], documents: Mapping[str, str | None] | None = None
+    ) -> dict[str, SessionSummary]:
         """
         Read each session's first linked pull request in one query.
 
@@ -4168,6 +4173,8 @@ def register_core_routes(
         if pull_request_store is None or not conv_ids:
             return {}
         try:
+            if documents:
+                return pull_request_store.summaries(conv_ids, documents=documents)
             return pull_request_store.summaries(conv_ids)
         except Exception:  # The list must load even if PR storage fails.
             rollback_shared_reads()
@@ -4312,8 +4319,13 @@ def register_core_routes(
                     and getattr(conversation_store.get_conversations, "__func__", None)
                     is _SQL_GET_CONVERSATIONS
                 )
+                pr_documents: dict[str, str | None] = {}
                 by_id = (
-                    conversation_store.get_conversations(accessible, include_detail_blobs=False)
+                    conversation_store.get_conversations(
+                        accessible,
+                        include_detail_blobs=False,
+                        pull_request_documents=pr_documents,
+                    )
                     if use_sql_get_fast_path
                     else conversation_store.get_conversations(accessible)
                 )
@@ -4335,8 +4347,12 @@ def register_core_routes(
                     conv_ids
                 )
                 comments_fingerprints = _comments_fingerprints_sync(conv_ids)
-                pull_request_summaries = _pull_request_summaries_sync(conv_ids)
-                liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+                pull_request_summaries = _pull_request_summaries_sync(conv_ids, pr_documents)
+                if liveness_lookup is None:
+                    liveness = None
+                else:
+                    with preloaded_connectivity(convs):
+                        liveness = liveness_lookup(conv_ids)
 
             # Harness resolution may load agent bundles, so it runs after shared_read_scope closes.
             cached_meta = _try_session_agent_metadata_cached(convs, agents_by_id)

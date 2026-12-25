@@ -22,7 +22,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Literal, TypeGuard, cast
 
@@ -549,6 +549,19 @@ class _Watermarks:
                 self._seen.popitem(last=False)
 
 
+def _summarize(raw: str | None) -> SessionSummary:
+    """Summarize one stored pull-request document."""
+    try:
+        document = _decode(raw)
+    except UnreadablePullRequestsError:
+        _logger.warning("Unreadable session pull request document", exc_info=True)
+        document = _Document()
+    return SessionSummary(
+        primary=document.prs[0] if document.prs else None,
+        synced=document.synced_at is not None,
+    )
+
+
 class SessionPullRequestStore:
     """SQLAlchemy-backed store of the pull requests linked to each session."""
 
@@ -750,10 +763,17 @@ class SessionPullRequestStore:
                 result[row.id] = SessionPullRequests(entries=[], synced=False)
         return result
 
-    def summaries(self, conversation_ids: Sequence[str]) -> dict[str, SessionSummary]:
+    def summaries(
+        self,
+        conversation_ids: Sequence[str],
+        *,
+        documents: Mapping[str, str | None] | None = None,
+    ) -> dict[str, SessionSummary]:
         """Return each session's first linked PR and whether it is synced, in one query.
 
         :param conversation_ids: Sessions to summarize; ones without a metadata row are absent.
+        :param documents: Stored documents of rows the caller already read, keyed
+            by session id; those sessions are not read again.
         """
         if not conversation_ids:
             return {}
@@ -763,6 +783,12 @@ class SessionPullRequestStore:
         unique_norms = list(dict.fromkeys(norm_by_cid.values()))
         hits, miss_keys = self._summaries_cache.get_many([(ws_id, norm) for norm in unique_norms])
         by_norm: dict[str, SessionSummary | None] = {key[1]: val for key, val in hits.items()}
+        if documents:
+            known = {normalize_uuid(cid) or cid: raw for cid, raw in documents.items()}
+            by_norm.update(
+                {norm: _summarize(raw) for norm, raw in known.items() if norm in unique_norms}
+            )
+            miss_keys = [key for key in miss_keys if key[1] not in known]
         if miss_keys:
             miss_norms = [key[1] for key in miss_keys]
             gen = self._summaries_cache.generation()
@@ -771,15 +797,7 @@ class SessionPullRequestStore:
                 rows = session.execute(stmt).all()
             fetched: dict[str, SessionSummary | None] = dict.fromkeys(miss_norms)
             for row in rows:
-                try:
-                    document = _decode(row.pull_requests)
-                except UnreadablePullRequestsError:
-                    _logger.warning("Unreadable session pull request document", exc_info=True)
-                    document = _Document()
-                fetched[row.id] = SessionSummary(
-                    primary=document.prs[0] if document.prs else None,
-                    synced=document.synced_at is not None,
-                )
+                fetched[row.id] = _summarize(row.pull_requests)
             self._summaries_cache.put_many(
                 {(ws_id, norm): val for norm, val in fetched.items()},
                 generation=gen,

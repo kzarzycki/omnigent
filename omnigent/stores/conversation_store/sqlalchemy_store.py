@@ -10,9 +10,10 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
@@ -41,7 +42,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import QueryableAttribute, Session, aliased, defer, load_only
+from sqlalchemy.orm import QueryableAttribute, Session, aliased, defer, load_only, undefer
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
 
@@ -251,6 +252,36 @@ _RESERVED_SESSION_STATE_KEYS = (
     _SESSION_ANSWERS_STATE_KEY,
     _SESSION_PROPOSALS_STATE_KEY,
 )
+
+
+# Connectivity of rows the caller already read (see ``preloaded_connectivity``).
+_preloaded_connectivity: ContextVar[dict[str, SessionConnectivity] | None] = ContextVar(
+    "omnigent_preloaded_connectivity", default=None
+)
+
+
+@contextmanager
+def preloaded_connectivity(conversations: Iterable[Conversation]) -> Iterator[None]:
+    """Answer connectivity reads for *conversations* from the rows already read.
+
+    :param conversations: Sessions as just read, with their labels.
+    """
+    token = _preloaded_connectivity.set(
+        {
+            conv.id: SessionConnectivity(
+                runner_id=conv.runner_id,
+                host_id=conv.host_id,
+                needs_workspace=FORK_SOURCE_LABEL_KEY in conv.labels,
+                imported=IMPORT_SOURCE_LABEL_KEY in conv.labels,
+                runner_last_seen=conv.runner_last_seen,
+            )
+            for conv in conversations
+        }
+    )
+    try:
+        yield
+    finally:
+        _preloaded_connectivity.reset(token)
 
 
 _LIVE_CONVERSATION_STORES_LOCK = threading.Lock()
@@ -2449,6 +2480,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         ws = current_workspace_id()
         unique_ids = list(dict.fromkeys(conversation_ids))
+        preloaded = _preloaded_connectivity.get()
+        if preloaded is not None and all(cid in preloaded for cid in unique_ids):
+            return {cid: preloaded[cid] for cid in unique_ids}
         result: dict[str, SessionConnectivity] = {}
         if use_cache:
             hits, miss_keys = self._connectivity_cache.get_many([(ws, cid) for cid in unique_ids])
@@ -2583,7 +2617,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         return activity
 
     def get_conversations(
-        self, conversation_ids: list[str], *, include_detail_blobs: bool = True
+        self,
+        conversation_ids: list[str],
+        *,
+        include_detail_blobs: bool = True,
+        pull_request_documents: dict[str, str | None] | None = None,
     ) -> dict[str, Conversation]:
         """
         Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
@@ -2597,6 +2635,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param include_detail_blobs: When ``False``, defer heavy metadata
             blobs unused by list surfaces (``inference_snapshot``,
             ``terminal_launch_args``) to avoid reading and decompressing them.
+        :param pull_request_documents: When given, filled with the stored
+            pull-request document of each row read from the database, so
+            the caller need not read the metadata rows again for it.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
@@ -2651,9 +2692,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                         defer(SqlConversationMetadata.inference_snapshot),
                         defer(SqlConversationMetadata.terminal_launch_args),
                     )
+                if pull_request_documents is not None:
+                    meta_stmt = meta_stmt.options(undefer(SqlConversationMetadata.pull_requests))
                 with self._session("get_conversations") as meta_sess:
                     meta_rows = list(meta_sess.execute(meta_stmt).scalars().all())
         meta_by_id = {m.id: m for m in meta_rows}
+        if pull_request_documents is not None:
+            pull_request_documents.update({m.id: m.pull_requests for m in meta_rows})
         # Key by the caller's spelling, not the bare hex the column reads back.
         # A Uuid16 column resolves a dashed or legacy ``conv_``-prefixed id on
         # the way in, so the row is found either way — but a caller indexing the
