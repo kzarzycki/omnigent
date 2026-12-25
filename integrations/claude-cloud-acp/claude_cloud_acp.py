@@ -1828,6 +1828,8 @@ def forget_unstarted(s: Session) -> None:
         if key and recall().get(key) == s.cloud_id:
             remember(key, None)
     remember(f"seen:{s.cloud_id}", None)
+    if (record := recall_prompt(s.item_id)) and record["cloud"] == s.cloud_id:
+        remember(PROMPT_KEY + s.item_id, None)
 
 
 def prompt_text(blocks: list[dict]) -> str:

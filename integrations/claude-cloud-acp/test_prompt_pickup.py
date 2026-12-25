@@ -399,6 +399,28 @@ def test_a_first_turn_that_failed_to_set_up_fails_again_and_the_next_message_sta
     assert len(cloud.created) == 2
 
 
+def test_the_same_message_after_a_failed_start_starts_over(cloud: Cloud) -> None:
+    first = Turn(cloud, "a", "go", "item-1")
+    first.shows("\n\n")
+    (failed,) = cloud.logs
+    cloud.end(failed, is_error=True, errors=["setup script exited 1"])
+    assert "setup script exited 1" in first.answer()["error"]["message"]
+
+    Turn(cloud, "a", "go", "item-1").shows("\n\n")
+    assert len(cloud.created) == 2
+
+
+def test_the_same_message_after_a_start_that_stalled_starts_over(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bridge, "FIRST_TURN_TIMEOUT_S", 0.5)
+    stalled = Turn(cloud, "a", "go", "item-1").answer()["error"]["message"]
+    assert "the next message starts a new cloud session" in stalled
+
+    Turn(cloud, "a", "go", "item-1").shows("\n\n")
+    assert len(cloud.created) == 2
+
+
 def test_a_message_that_comes_twice_to_one_bridge_is_answered_without_showing_it_again(
     cloud: Cloud,
 ) -> None:

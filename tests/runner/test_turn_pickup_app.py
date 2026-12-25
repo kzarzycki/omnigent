@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -90,8 +91,11 @@ class _Session:
 
 @pytest.fixture
 async def session_of(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> AsyncIterator[Callable[[_AppManager], Any]]:
+    # Rendering an expected failure's rich traceback can take longer than the tests wait.
+    monkeypatch.setattr(logging.getLogger("omnigent.runner.app"), "handlers", [caplog.handler])
+    monkeypatch.setattr(logging.getLogger("omnigent.runner.app"), "propagate", False)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     agents = [{"name": "Gemini", "command": "gemini"}]
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"acp": {"agents": agents}}))
