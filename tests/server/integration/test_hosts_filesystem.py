@@ -616,6 +616,8 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
 
     app, registry, _hs, _cs = fs_app
     monkeypatch.setattr(agy_launch, "agy_binary_path", lambda: "/fake/bin/agy")
+    # In a cloud VM the omnigent-agents start below refuses agy without a seeded login.
+    monkeypatch.delenv("CLAUDE_CODE_REMOTE", raising=False)
     real_run = agy_launch.subprocess.run
 
     def fake_run(argv: Any, *args: Any, **kwargs: Any) -> Any:
@@ -717,7 +719,10 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
             self.host_id = _HOST_ID
             self.base = "http://test"
             self.headers: dict[str, str] = {}
-            self._harnesses = {"antigravity-native-ui": "antigravity-native"}
+
+        def harness(self, name: str) -> str:
+            assert name == "antigravity-native-ui"
+            return "antigravity-native"
 
         def hosts(self) -> dict[str, str]:
             return {_HOST_ID: _HOST_NAME}
