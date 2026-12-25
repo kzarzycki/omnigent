@@ -11,12 +11,16 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner import shared_runner as shared_runner_module
 from omnigent.runner.app import create_runner_app
+from omnigent.runner.native import orchestration
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.shared_runner import (
     SessionFilesystemRegistries,
     SharedMcpManager,
     session_mcp_manager,
+    set_workspace_lookup,
 )
 
 
@@ -97,6 +101,7 @@ def test_a_session_s_environment_is_rooted_in_its_own_workspace(tmp_path: Path) 
 def no_sessions_from_other_tests(monkeypatch: pytest.MonkeyPatch) -> None:
     """The sessions a runner serves are kept per process, so other tests' would count here."""
     monkeypatch.setattr("omnigent.runner.app._session_agent_ids_ref", {})
+    monkeypatch.setattr("omnigent.runner.shared_runner._workspace_lookup", None)
 
 
 class _Processes:
@@ -137,7 +142,9 @@ def _runner(tmp_path: Path, *, shared: bool, rows: dict[str, dict[str, Any]]) ->
         shared_runner=shared,
     )
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runner")
-    return SimpleNamespace(app=app, client=client, processes=processes, directory=directory)
+    return SimpleNamespace(
+        app=app, client=client, processes=processes, directory=directory, server=server
+    )
 
 
 def _row(session_id: str, **fields: Any) -> dict[str, Any]:
@@ -189,6 +196,85 @@ async def test_a_sub_agent_s_changed_files_are_those_of_its_parent_s_checkout(
     path = "/v1/sessions/child/resources/environments/default/changes"
     response = await runner.client.get(path)
     assert [entry["path"] for entry in response.json()["data"]] == ["new.txt"]
+
+
+_LAUNCH_CONFIGS = {
+    "kiro": orchestration._kiro_native_launch_config,
+    "pi": orchestration._pi_native_launch_config,
+    "codex": orchestration._codex_native_launch_config,
+    "opencode": orchestration._opencode_native_launch_config,
+}
+
+
+@pytest.mark.parametrize("harness", _LAUNCH_CONFIGS)
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_native_sub_agent_starts_in_its_parent_s_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, shared: bool
+) -> None:
+    (tmp_path / "repo").mkdir()
+    rows = {
+        "parent": _row("parent", workspace=str(tmp_path / "repo")),
+        "child": _row("child", workspace=None, parent_session_id="parent"),
+        "grandchild": _row("grandchild", workspace=None, parent_session_id="child"),
+    }
+    runner = _runner(tmp_path, shared=shared, rows=rows)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(runner.directory))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server")
+    launch_config = _LAUNCH_CONFIGS[harness]
+    # Its parent's row was never read here, as after a restart.
+    config = await launch_config(session_id="grandchild", server_client=runner.server)
+    # Alone on its runner, the runner's own workspace is the parent's.
+    assert config.workspace == (tmp_path / "repo" if shared else runner.directory)
+    own = await launch_config(session_id="parent", server_client=runner.server)
+    assert own.workspace == tmp_path / "repo"
+
+
+class _LaunchedInError(Exception):
+    """Ends a launch once its directory is known, before it touches any CLI."""
+
+
+@pytest.mark.parametrize("terminal", ["claude", "antigravity", "repl"])
+async def test_a_sub_agent_s_terminal_opens_in_its_parent_s_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    (tmp_path / "repo").mkdir()
+    rows = {
+        "parent": _row("parent", workspace=str(tmp_path / "repo")),
+        "child": _row("child", workspace=None, parent_session_id="parent"),
+    }
+    runner = _runner(tmp_path, shared=True, rows=rows)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(runner.directory))
+
+    def stopping(name: str) -> None:
+        resolve = getattr(orchestration, name)
+
+        def stop(workspace: str | None) -> Path:
+            raise _LaunchedInError(str(resolve(workspace)))
+
+        monkeypatch.setattr(orchestration, name, stop)
+
+    stopping("_claude_session_workspace")
+    stopping("_codex_session_workspace")
+
+    class _Registry:
+        async def launch_auxiliary_terminal(self, *_: Any, **launch: Any) -> None:
+            raise _LaunchedInError(launch["spec"].os_env.cwd)
+
+        launch_terminal = launch_auxiliary_terminal
+
+    launch = getattr(orchestration, f"_auto_create_{terminal}_terminal")
+    with pytest.raises(_LaunchedInError, match=f"^{tmp_path / 'repo'}$"):
+        await launch("child", _Registry(), lambda *_: None, server_client=runner.server)
+
+
+async def test_a_native_sub_agent_never_starts_in_the_shared_directory(tmp_path: Path) -> None:
+    rows = {"orphan": _row("orphan", workspace=None, parent_session_id="gone")}
+    _runner(tmp_path, shared=True, rows=rows)
+    with pytest.raises(OmnigentError) as caught:
+        await shared_runner_module.inherited_workspace("orphan")
+    assert caught.value.code == ErrorCode.WORKSPACE_MISSING
+    set_workspace_lookup(None)
+    assert await shared_runner_module.inherited_workspace("orphan") is None
 
 
 @pytest.mark.parametrize("shared", [True, False])

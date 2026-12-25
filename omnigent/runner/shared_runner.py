@@ -8,13 +8,41 @@ each call to the state of the session it is for.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from omnigent.errors import ErrorCode, OmnigentError
 
 if TYPE_CHECKING:
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
+
+# Reads a session's directory in a shared runner; ``None`` where the runner is one session's.
+_workspace_lookup: Callable[[str], Awaitable[str | None]] | None = None
+
+
+def set_workspace_lookup(lookup: Callable[[str], Awaitable[str | None]] | None) -> None:
+    """Set by the runner app: how :func:`inherited_workspace` reads a session's directory."""
+    global _workspace_lookup
+    _workspace_lookup = lookup
+
+
+async def inherited_workspace(session_id: str) -> str | None:
+    """The directory of a session that has none stored: its nearest ancestor's.
+
+    :returns: ``None`` in a runner that isn't shared, whose own workspace is the answer.
+    :raises OmnigentError: If a shared runner can't tell, since its own directory is
+        nobody's and sessions would meet in it.
+    """
+    if _workspace_lookup is None:
+        return None
+    workspace = await _workspace_lookup(session_id)
+    if not workspace:
+        raise OmnigentError(
+            "The session's workspace could not be found.", code=ErrorCode.WORKSPACE_MISSING
+        )
+    return workspace
 
 
 class SharedMcpManager:

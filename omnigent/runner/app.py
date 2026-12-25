@@ -182,7 +182,11 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
 )
-from omnigent.runner.shared_runner import SessionFilesystemRegistries, SharedMcpManager
+from omnigent.runner.shared_runner import (
+    SessionFilesystemRegistries,
+    SharedMcpManager,
+    set_workspace_lookup,
+)
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
 from omnigent.runner.subagent_routing import (
@@ -2531,6 +2535,7 @@ def create_runner_app(
             runner_workspace=runner_workspace,
             per_session_workspace=per_session_workspace,
         )
+    set_workspace_lookup((lambda sid: _session_workspace_value(sid)) if shared_runner else None)
     if shared_runner:
         resource_registry.session_workspace_of = lambda sid: _shared_workspace_of(sid)
         if isinstance(mcp_manager, SharedMcpManager):
