@@ -3719,3 +3719,12 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+
+def read_fresh_conversation(store: ConversationStore, session_id: str) -> Conversation | None:
+    """Read a session past this replica's cache, where the store has one."""
+    read: Any = store.get_conversation
+    try:
+        return read(session_id, use_cache=False)
+    except TypeError:
+        return read(session_id)

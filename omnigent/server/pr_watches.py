@@ -31,6 +31,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Protocol
 
 import httpx
@@ -452,6 +453,32 @@ class GitHubFetcher:
         if set(cleaned) == {"pr"}:
             return cleaned["pr"]
         return json.dumps(cleaned, sort_keys=True, separators=(",", ":"))
+
+    async def fetch_closed_at(self, pr: ParsedPullRequest) -> int | None:
+        """
+        When the PR was merged or closed, in epoch seconds; ``None`` while it is open.
+
+        :raises ValueError: ``pr`` is on a host the operator has not configured, or the
+            answer doesn't say.
+        :raises httpx.HTTPError: The read failed.
+        """
+        if pr.host not in allowed_github_hosts():
+            raise ValueError(f"Unconfigured GitHub host: {pr.host}")
+        async with httpx.AsyncClient(
+            timeout=20.0, headers=self._headers(pr.host), transport=self._transport
+        ) as client:
+            response = await client.get(
+                f"{self._api(pr.host)}/repos/{pr.repository}/pulls/{pr.number}"
+            )
+            response.raise_for_status()
+        body = response.json()
+        state = body.get("state") if isinstance(body, dict) else None
+        if state == "open":
+            return None
+        closed_at = body.get("closed_at") if state == "closed" else None
+        if not isinstance(closed_at, str):
+            raise ValueError(f"No close time for {pr.url}")
+        return int(datetime.fromisoformat(closed_at).timestamp())
 
     async def fetch(
         self,

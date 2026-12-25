@@ -1,13 +1,16 @@
-"""Archive finished helper sessions some time after the session that launched them ended.
+"""Archive finished helper sessions some time after the work they were launched for ended.
 
 A helper is a session another one launched (``omnigent.created_by_session_id``). A
 periodic sweep archives it once its parent has been archived or closed for
-:data:`STANDALONE_AFTER_S`. The archive is the reversible one: the worktree stays, and
-a helper someone unarchives is never archived automatically again.
+:data:`STANDALONE_AFTER_S`, or, for a worker or verifier, once every pull request its
+``omni.pr`` label names has been merged or closed for :data:`PRS_CLOSED_AFTER_S`. The
+archive is the reversible one: the worktree stays, and a helper someone unarchives is
+never archived automatically again.
 
-Every check fails closed. A helper stays when it kept working on its own past that
-window, isn't idle, waits on an answer, is marked to keep, or when its workspace has
-uncommitted or unpushed work or can't be read.
+Every check fails closed. A helper stays when it kept working on its own past the parent's
+window or after its last pull request closed, when a pull request can't be read, isn't
+idle, waits on an answer, is marked to keep, or when its workspace has uncommitted or
+unpushed work or can't be read.
 """
 
 from __future__ import annotations
@@ -15,14 +18,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from typing import Any
+
+import httpx
 
 from omnigent.db.db_models import normalize_uuid
 from omnigent.entities import Conversation
+from omnigent.git_providers import ParsedPullRequest
 from omnigent.runtime import pending_elicitations
 from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+from omnigent.server.pr_watches import GitHubFetcher
 from omnigent.server.session_ended import resolve_ended_harness
 from omnigent.server.session_orchestration import find_running_child_sessions
+from omnigent.server.session_pr_label import PR_LABEL_KEY, linked_pull_requests
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
@@ -30,6 +39,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     PINNED_LABEL_KEY,
+    read_fresh_conversation,
 )
 from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY
 from omnigent.util.session_lifecycle import is_session_closed
@@ -38,17 +48,12 @@ _logger = logging.getLogger(__name__)
 
 # A helper still active this long after its parent ended is a session of its own.
 STANDALONE_AFTER_S = 30 * 60
+# How long a helper stays after the last of its pull requests was merged or closed.
+PRS_CLOSED_AFTER_S = 30 * 60
 SWEEP_INTERVAL_S = 10 * 60.0
+_PR_ROLES = frozenset({"worker", "verifier"})
+_PRS_UNREAD = "its pull requests haven't been read"
 _PAGE_SIZE = 200
-
-
-def _fresh_row(store: ConversationStore, session_id: str) -> Conversation | None:
-    """Read the session past this replica's cache, where the store has one."""
-    read: Any = store.get_conversation
-    try:
-        return read(session_id, use_cache=False)
-    except TypeError:
-        return read(session_id)
 
 
 def _last_item_at(store: ConversationStore, session_id: str) -> int | None:
@@ -78,13 +83,101 @@ def _is_pinned(labels: dict[str, str]) -> bool:
     )
 
 
-def keep_reason(store: ConversationStore, helper: Conversation, *, now: float) -> str | None:
+class ClosedPullRequests:
+    """When pull requests closed, each read from GitHub at most once per sweep."""
+
+    def __init__(self) -> None:
+        self._fetcher = GitHubFetcher()
+        self._rate_limited = False
+        # By PR URL: epoch seconds, or why there is no such time.
+        self.known: dict[str, int | str] = {}
+
+    async def read(self, pull_requests: list[ParsedPullRequest]) -> None:
+        """Read the ones not known yet, stopping at the first that is open or unreadable."""
+        for pr in pull_requests:
+            if pr.url not in self.known:
+                self.known[pr.url] = await self._closed_at(pr)
+            if isinstance(self.known[pr.url], str):
+                return
+
+    async def _closed_at(self, pr: ParsedPullRequest) -> int | str:
+        if self._rate_limited:
+            return f"{pr.url} couldn't be read (rate limited)"
+        try:
+            closed_at = await self._fetcher.fetch_closed_at(pr)
+        except (httpx.HTTPError, ValueError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                response = exc.response
+                self._rate_limited = (
+                    response.status_code == 429
+                    or response.headers.get("X-RateLimit-Remaining") == "0"
+                    or "Retry-After" in response.headers
+                )
+            return f"{pr.url} couldn't be read ({exc})"
+        return f"{pr.url} is open" if closed_at is None else closed_at
+
+
+def _parent_keep_reason(
+    store: ConversationStore, creator: str, last_active_at: int, *, now: float
+) -> str | None:
+    """Say why the end of its parent doesn't finish a helper; ``None`` when it does."""
+    parent = read_fresh_conversation(store, normalize_uuid(creator) or creator)
+    ended_at = _ended_at(store, parent) if parent is not None else None
+    if ended_at is None:
+        return "its parent hasn't ended, or when is unknown"
+    if now < ended_at + STANDALONE_AFTER_S:
+        return "its parent ended recently"
+    if last_active_at > ended_at + STANDALONE_AFTER_S:
+        return "it went on without its parent"
+    return None
+
+
+def _pull_requests_keep_reason(
+    helper: Conversation, last_active_at: int, closed: Mapping[str, int | str], *, now: float
+) -> str | None:
+    """
+    Say why its pull requests don't finish ``helper``; ``None`` when they do.
+
+    :returns: :data:`_PRS_UNREAD` when only reading more of them can tell.
+    """
+    if helper.labels.get("omni.role") not in _PR_ROLES or not helper.labels.get(PR_LABEL_KEY):
+        return "it is no worker or verifier on a pull request"
+    pull_requests = linked_pull_requests(helper.labels)
+    if not pull_requests:
+        return "its pull requests aren't all known"
+    # It can't have been quiet for the whole window, whatever the pull requests' state.
+    if now < last_active_at + PRS_CLOSED_AFTER_S:
+        return "it was active recently"
+    times: list[int] = []
+    for pr in pull_requests:
+        closed_at = closed.get(pr.url)
+        if closed_at is None:
+            return _PRS_UNREAD
+        if isinstance(closed_at, str):
+            return closed_at
+        times.append(closed_at)
+    if now < max(times) + PRS_CLOSED_AFTER_S:
+        return "its last pull request closed recently"
+    if last_active_at > max(times):
+        return "it was active after its last pull request closed"
+    return None
+
+
+def keep_reason(
+    store: ConversationStore,
+    helper: Conversation,
+    *,
+    now: float,
+    closed: Mapping[str, int | str],
+) -> str | None:
     """
     Say why ``helper`` must stay, from what the server knows; ``None`` when it may go.
 
     :param store: Store holding the helper and its parent.
     :param helper: The helper's fresh row.
     :param now: Current epoch seconds.
+    :param closed: By PR URL, when it closed, or why that isn't known.
+    :returns: :data:`_PRS_UNREAD` when its pull requests must be read to tell.
     """
     from omnigent.server.routes._sessions.common import _session_status_cache
     from omnigent.server.turn_wedged import _count_pending_and_oldest
@@ -111,22 +204,20 @@ def keep_reason(store: ConversationStore, helper: Conversation, *, now: float) -
     if helper.background_work_running or helper.blocked_on:
         return "still working"
 
-    parent = _fresh_row(store, normalize_uuid(creator) or creator)
-    ended_at = _ended_at(store, parent) if parent is not None else None
-    if ended_at is None:
-        return "its parent hasn't ended, or when is unknown"
-    if now < ended_at + STANDALONE_AFTER_S:
-        return "its parent ended recently"
     last_item_at = _last_item_at(store, helper.id)
     if last_item_at is None:
         return "it never ran"
-    if max(last_item_at, helper.created_at) > ended_at + STANDALONE_AFTER_S:
-        return "it went on without its parent"
+    last_active_at = max(last_item_at, helper.created_at)
+    unfinished = _parent_keep_reason(store, creator, last_active_at, now=now)
+    if unfinished is not None:
+        unfinished = _pull_requests_keep_reason(helper, last_active_at, closed, now=now)
+        if unfinished not in (None, _PRS_UNREAD):
+            return unfinished
     if _count_pending_and_oldest(helper.id, store)[0]:
         return "it has messages waiting"
     if find_running_child_sessions(helper.id, store):
         return "its own helpers are running"
-    return None
+    return unfinished
 
 
 async def workspace_keep_reason(app_state: Any, helper: Conversation) -> str | None:
@@ -185,16 +276,26 @@ def _candidate_ids(store: ConversationStore) -> list[str]:
 
 
 async def _archive_if_finished(
-    app_state: Any, store: ConversationStore, session_id: str, *, now: float
+    app_state: Any,
+    store: ConversationStore,
+    session_id: str,
+    closed: ClosedPullRequests,
+    *,
+    now: float,
 ) -> bool:
     from omnigent.server.routes._sessions.helpers import _prune_session_read_state
     from omnigent.server.routes._sessions.orchestration import _spawn_archive_stop
 
     def check() -> tuple[Conversation | None, str | None]:
-        row = _fresh_row(store, session_id)
-        return row, keep_reason(store, row, now=now) if row is not None else "deleted"
+        row = read_fresh_conversation(store, session_id)
+        if row is None:
+            return None, "deleted"
+        return row, keep_reason(store, row, now=now, closed=closed.known)
 
     helper, reason = await asyncio.to_thread(check)
+    if helper is not None and reason == _PRS_UNREAD:
+        await closed.read(linked_pull_requests(helper.labels) or [])
+        helper, reason = await asyncio.to_thread(check)
     if helper is not None and reason is None:
         reason = await workspace_keep_reason(app_state, helper)
         if reason is None:
@@ -236,9 +337,10 @@ async def sweep_once(
     """
     moment = time.time() if now is None else now
     archived: list[str] = []
+    closed = ClosedPullRequests()
     for session_id in await asyncio.to_thread(_candidate_ids, store):
         try:
-            if await _archive_if_finished(app_state, store, session_id, now=moment):
+            if await _archive_if_finished(app_state, store, session_id, closed, now=moment):
                 archived.append(session_id)
         except Exception:
             _logger.warning(

@@ -1,4 +1,4 @@
-"""Finished helpers are archived after their parent ends; anything in doubt keeps them.
+"""Finished helpers are archived after their parent or their PRs end; any doubt keeps them.
 
 The workspace check runs for real: the fake connection hands each frame to the host's own
 handler, which runs Git on a temporary repository.
@@ -7,12 +7,15 @@ handler, which runs Git on a temporary repository.
 from __future__ import annotations
 
 import asyncio
+import functools
 import subprocess
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.entities import MessageData, NewConversationItem
@@ -20,7 +23,7 @@ from omnigent.host.connect import HostProcess
 from omnigent.host.frames import HostFsRequestFrame, HostFsResultFrame, decode_host_frame
 from omnigent.host.identity import HostIdentity
 from omnigent.runtime import pending_elicitations
-from omnigent.server import helper_auto_archive
+from omnigent.server import helper_auto_archive, pr_watches
 from omnigent.server.host_registry import canonical_host_id
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.common import _session_status_cache
@@ -383,14 +386,272 @@ async def test_one_failing_check_does_not_stop_the_sweep(fleet, monkeypatch) -> 
     second = max(other, fleet.helper_id)
     real = helper_auto_archive.keep_reason
 
-    def failing(store, helper, *, now):
+    def failing(store, helper, **kwargs):
         if helper.id == first:
             raise RuntimeError("boom")
-        return real(store, helper, now=now)
+        return real(store, helper, **kwargs)
 
     monkeypatch.setattr(helper_auto_archive, "keep_reason", failing)
     assert await fleet.sweep() == [second]
     assert fleet.row(first).archived is False
+
+
+class _PullRequests:
+    """GitHub's answers by ``owner/name#n``, and the reads made."""
+
+    def __init__(self, base: int) -> None:
+        self.base = base
+        self.answers: dict[str, httpx.Response | dict[str, Any]] = {}
+        self.read: list[str] = []
+
+    def closed(self, ref: str, minutes: float = 0, *, merged: bool = True) -> None:
+        """Close ``ref`` this many minutes after the helper's last item."""
+        at = datetime.fromtimestamp(self.base + minutes * _MINUTE, UTC)
+        stamp = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.answers[ref] = {
+            "state": "closed",
+            "merged": merged,
+            "closed_at": stamp,
+            "merged_at": stamp if merged else None,
+        }
+
+    def open(self, ref: str) -> None:
+        self.answers[ref] = {"state": "open", "merged": False, "closed_at": None}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.github.com"
+        _, _, owner, name, _, number = request.url.path.split("/")
+        ref = f"{owner}/{name}#{number}"
+        self.read.append(ref)
+        answer = self.answers.get(ref, httpx.Response(404))
+        return httpx.Response(200, json=answer) if isinstance(answer, dict) else answer
+
+
+class _PrFleet:
+    """A worker on a PR whose parent is still at work."""
+
+    def __init__(self, fleet: _Fleet, pull_requests: _PullRequests) -> None:
+        self.fleet = fleet
+        self.prs = pull_requests
+        fleet.store.update_conversation(fleet.parent_id, archived=False)
+        self.label("o/r#1")
+
+    def label(self, value: str, *, role: str = "worker", **labels: str) -> None:
+        self.fleet.store.set_labels(
+            self.fleet.helper_id, {"omni.role": role, "omni.pr": value, **labels}
+        )
+
+    async def sweep(self, minutes: float) -> bool:
+        """Sweep this many minutes after the helper's last item; whether it was archived."""
+        found = await helper_auto_archive.sweep_once(
+            self.fleet.app_state, self.fleet.store, now=self.prs.base + minutes * _MINUTE
+        )
+        assert self.fleet.row(self.fleet.helper_id).archived is bool(found)
+        return bool(found)
+
+
+@pytest.fixture
+def pr_fleet(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch) -> _PrFleet:
+    last_item_at = helper_auto_archive._last_item_at(fleet.store, fleet.helper_id)
+    assert last_item_at is not None
+    pull_requests = _PullRequests(last_item_at)
+    monkeypatch.setattr(
+        helper_auto_archive,
+        "GitHubFetcher",
+        functools.partial(pr_watches.GitHubFetcher, transport=httpx.MockTransport(pull_requests)),
+    )
+    return _PrFleet(fleet, pull_requests)
+
+
+@pytest.mark.parametrize("role", ["worker", "verifier"])
+@pytest.mark.parametrize("merged", [True, False])
+async def test_a_helper_goes_30_minutes_after_its_pr_ended(pr_fleet, stops, role, merged) -> None:
+    pr_fleet.label("o/r#1", role=role)
+    pr_fleet.prs.closed("o/r#1", 10, merged=merged)
+    assert await pr_fleet.sweep(39) is False
+    assert await pr_fleet.sweep(40) is True
+    assert AUTO_ARCHIVED_AT_LABEL_KEY in pr_fleet.fleet.row(pr_fleet.fleet.helper_id).labels
+    assert stops[0][1]["delete_worktree"] is False
+
+
+async def test_an_open_pr_keeps_it(pr_fleet) -> None:
+    pr_fleet.prs.open("o/r#1")
+    assert await pr_fleet.sweep(600) is False
+
+
+@pytest.mark.parametrize("role", ["lead", ""])
+async def test_another_role_stays_and_its_pr_is_not_read(pr_fleet, role) -> None:
+    pr_fleet.label("o/r#1", role=role)
+    pr_fleet.prs.closed("o/r#1")
+    assert await pr_fleet.sweep(600) is False
+    assert pr_fleet.prs.read == []
+
+
+async def test_a_worker_nobody_launched_stays(pr_fleet) -> None:
+    pr_fleet.prs.closed("o/r#1")
+    alone = pr_fleet.fleet.new_helper(
+        pr_fleet.fleet.parent_id, labels={"omni.role": "worker", "omni.pr": "o/r#1"}
+    )
+    assert await pr_fleet.sweep(600) is True
+    assert pr_fleet.fleet.row(alone).archived is False
+
+
+@pytest.mark.parametrize("order", ["o/r#1,o/r#2", "o/r#2,o/r#1"])
+async def test_one_open_pr_of_several_keeps_it(pr_fleet, order) -> None:
+    pr_fleet.label(order)
+    pr_fleet.prs.closed("o/r#1")
+    pr_fleet.prs.open("o/r#2")
+    assert await pr_fleet.sweep(600) is False
+
+
+@pytest.mark.parametrize("separator", [",", ", ", " "])
+@pytest.mark.parametrize("late", ["o/r#1", "o/other#2"])
+async def test_the_window_counts_from_the_last_pr_to_end(pr_fleet, separator, late) -> None:
+    pr_fleet.label(separator.join(["o/r#1", "o/other#2"]))
+    pr_fleet.prs.closed("o/r#1", 5)
+    pr_fleet.prs.closed("o/other#2", 5, merged=False)
+    pr_fleet.prs.closed(late, 100)
+    assert await pr_fleet.sweep(129) is False
+    assert await pr_fleet.sweep(130) is True
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(404),
+        httpx.Response(403, headers={"X-RateLimit-Remaining": "0"}),
+        httpx.Response(429),
+        httpx.Response(500),
+        httpx.Response(301, headers={"Location": "https://api.github.com/repositories/1/pulls/2"}),
+        httpx.Response(200, text="not json"),
+        httpx.Response(200, json=[]),
+        {},
+        {"state": "closed", "closed_at": None},
+        {"state": "closed", "closed_at": "yesterday"},
+        {"state": "unheard of", "closed_at": "2020-01-01T00:00:00Z"},
+    ],
+)
+async def test_a_pr_that_cannot_be_read_keeps_it(pr_fleet, answer) -> None:
+    pr_fleet.label("o/r#1,o/r#2")
+    pr_fleet.prs.closed("o/r#1")
+    pr_fleet.prs.answers["o/r#2"] = answer
+    assert await pr_fleet.sweep(600) is False
+    assert pr_fleet.prs.read == ["o/r#1", "o/r#2"]
+
+
+async def test_a_dropped_github_connection_keeps_it(pr_fleet, monkeypatch) -> None:
+    def dropped(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(_PullRequests, "__call__", lambda _self, request: dropped(request))
+    assert await pr_fleet.sweep(600) is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "o/r#1,later",
+        "o/r#1,7",
+        "o/r#1,...",
+        "o/r#1,https://ghe.example.com/o/r/pull/2",
+        "o/r#1,https://gitlab.com/o/r/-/merge_requests/2",
+        # As long as a label can be, so it may have been cut inside the last number.
+        ("o/r#1," * 60)[: 256 - 5] + "o/r#1",
+    ],
+)
+async def test_a_reference_that_names_no_known_pr_keeps_it(pr_fleet, value) -> None:
+    pr_fleet.label(value)
+    pr_fleet.prs.closed("o/r#1")
+    assert await pr_fleet.sweep(600) is False
+
+
+@pytest.mark.parametrize("value", ["1", "#1"])
+@pytest.mark.parametrize("repo_label", ["omni.repo", "omnigent.git.repo"])
+async def test_a_bare_number_is_in_the_sessions_repository(pr_fleet, value, repo_label) -> None:
+    pr_fleet.label(value, **{repo_label: "o/r"})
+    pr_fleet.prs.closed("o/r#1")
+    assert await pr_fleet.sweep(30) is True
+
+
+async def test_activity_after_the_pr_ended_keeps_it(pr_fleet) -> None:
+    pr_fleet.prs.closed("o/r#1", -1)
+    assert await pr_fleet.sweep(600) is False
+
+
+async def test_uncommitted_changes_keep_a_helper_whose_pr_ended(pr_fleet) -> None:
+    pr_fleet.prs.closed("o/r#1")
+    (pr_fleet.fleet.workspace / "new.txt").write_text("new\n")
+    assert await pr_fleet.sweep(600) is False
+
+
+async def test_a_cloud_helper_stays_after_its_pr_ended(pr_fleet, monkeypatch) -> None:
+    monkeypatch.setattr(
+        helper_auto_archive, "resolve_ended_harness", lambda *_a, **_k: "acp:claude-cloud"
+    )
+    pr_fleet.prs.closed("o/r#1")
+    assert await pr_fleet.sweep(600) is False
+
+
+@pytest.mark.parametrize("guard", ["running", "question", "keep", "child", "recent"])
+async def test_a_helper_kept_by_a_local_check_costs_no_github_read(pr_fleet, guard) -> None:
+    fleet = pr_fleet.fleet
+    pr_fleet.prs.closed("o/r#1")
+    if guard == "running":
+        fleet.store.set_session_live_status(fleet.helper_id, "running")
+    elif guard == "question":
+        fleet.store.add_open_question(fleet.helper_id, "ask_1", {"params": {}})
+    elif guard == "keep":
+        fleet.store.set_labels(fleet.helper_id, {"omnigent.keep": ""})
+    elif guard == "child":
+        child = fleet.new_helper(fleet.helper_id)
+        fleet.store.set_session_live_status(child, "running")
+    assert await pr_fleet.sweep(29 if guard == "recent" else 600) is False
+    assert pr_fleet.prs.read == []
+
+
+async def test_a_pr_added_during_the_workspace_check_keeps_it(pr_fleet) -> None:
+    pr_fleet.prs.closed("o/r#1")
+    pr_fleet.fleet.host.before_reply = lambda: pr_fleet.label("o/r#1,o/r#2")
+    assert await pr_fleet.sweep(600) is False
+
+
+async def test_helpers_on_one_pr_share_one_read(pr_fleet) -> None:
+    pr_fleet.prs.open("o/r#1")
+    labels = {**pr_fleet.fleet.row(pr_fleet.fleet.helper_id).labels}
+    pr_fleet.fleet.new_helper(pr_fleet.fleet.parent_id, labels=labels)
+    assert await pr_fleet.sweep(600) is False
+    assert pr_fleet.prs.read == ["o/r#1"]
+
+
+async def test_lists_that_overlap_read_the_shared_pr_once(pr_fleet) -> None:
+    pr_fleet.prs.closed("o/r#1")
+    pr_fleet.prs.open("o/r#2")
+    pr_fleet.prs.open("o/r#3")
+    pr_fleet.label("o/r#1,o/r#2")
+    labels = {**pr_fleet.fleet.row(pr_fleet.fleet.helper_id).labels, "omni.pr": "o/r#1,o/r#3"}
+    pr_fleet.fleet.new_helper(pr_fleet.fleet.parent_id, labels=labels)
+    assert await pr_fleet.sweep(600) is False
+    assert sorted(pr_fleet.prs.read) == ["o/r#1", "o/r#2", "o/r#3"]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [(429, {}), (403, {"X-RateLimit-Remaining": "0"}), (403, {"Retry-After": "60"})],
+)
+async def test_a_rate_limit_ends_the_reads_of_a_sweep(pr_fleet, status, headers) -> None:
+    labels = {**pr_fleet.fleet.row(pr_fleet.fleet.helper_id).labels}
+    pr_fleet.fleet.new_helper(pr_fleet.fleet.parent_id, labels={**labels, "omni.pr": "o/r#2"})
+    for ref in ("o/r#1", "o/r#2"):
+        pr_fleet.prs.answers[ref] = httpx.Response(status, headers=headers)
+    assert await pr_fleet.sweep(600) is False
+    assert len(pr_fleet.prs.read) == 1
+
+
+async def test_an_ended_parent_still_finishes_a_helper_on_an_open_pr(pr_fleet) -> None:
+    pr_fleet.prs.open("o/r#1")
+    pr_fleet.fleet.store.update_conversation(pr_fleet.fleet.parent_id, archived=True)
+    assert await pr_fleet.sweep(60) is True
+    assert pr_fleet.prs.read == []
 
 
 async def test_the_loop_survives_a_failed_sweep(monkeypatch) -> None:
