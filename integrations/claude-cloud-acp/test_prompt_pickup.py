@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import multiprocessing
+import subprocess
 import sys
 import threading
 import time
@@ -427,25 +427,27 @@ def test_only_the_latest_prompt_of_a_cloud_session_stays_recorded(cloud: Cloud) 
     assert recorded == {"prompt:item-other", "prompt:item-3"}
 
 
-def _hold_lock(state: str, item: str, held: object, release: object) -> None:
-    """A bridge that is still posting *item*, in a process of its own as in life."""
-    bridge.STATE_FILE = Path(state)
-    bridge._posting_file = None
-    with bridge.posting(item):
-        held.set()
-        release.wait()
-        record = {"cloud": "cse_old", "announced": True, "after": 0, "usage": {}}
-        bridge.remember_prompt(item, record)
+# A bridge that is still posting a prompt, in a process of its own as in life.
+_POSTING_BRIDGE = """
+import importlib.util, sys
+from pathlib import Path
+script, state, item = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("old_bridge", script)
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+bridge.STATE_FILE = Path(state)
+with bridge.posting(item):
+    print("held", flush=True)
+    sys.stdin.readline()
+    record = {"cloud": "cse_old", "announced": True, "after": 0, "usage": {}}
+    bridge.remember_prompt(item, record)
+"""
 
 
 def test_the_next_bridge_waits_for_a_post_under_way_and_adopts_it(cloud: Cloud) -> None:
-    spawn = multiprocessing.get_context("fork")
-    held, release = spawn.Event(), spawn.Event()
-    old = spawn.Process(
-        target=_hold_lock, args=(str(bridge.STATE_FILE), "item-1", held, release), daemon=True
-    )
-    old.start()
-    assert held.wait(10)
+    command = [sys.executable, "-c", _POSTING_BRIDGE, bridge.__file__, bridge.STATE_FILE, "item-1"]
+    old = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert old.stdout.readline() == "held\n"
     cloud.message("cse_old", "go")
     cloud.end("cse_old")
 
@@ -453,11 +455,10 @@ def test_the_next_bridge_waits_for_a_post_under_way_and_adopts_it(cloud: Cloud) 
     unrelated = Turn(cloud, "c", "go", "item-2")  # waits for nobody
     unrelated.shows("\n\n")
     assert turn.thread.is_alive() and turn.text == ""
-    release.set()
+    old.communicate("go on\n", timeout=10)
 
     assert turn.answer()["result"]["stopReason"] == "end_turn"
     assert turn.text == _marker("cse_old") and len(cloud.created) == 1
-    old.join(10)
 
 
 def test_a_bridge_that_is_told_to_leave_finishes_the_post_it_is_in(

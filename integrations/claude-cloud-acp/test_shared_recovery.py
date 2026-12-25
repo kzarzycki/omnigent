@@ -6,6 +6,7 @@ sessions API. The test plays the cloud agents, so it decides what they say while
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -23,6 +24,7 @@ import pytest
 
 from tests._helpers.host import isolated_host
 from tests._helpers.live_server import isolated_local_server
+from tests._helpers.polling import poll_until
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "linux", reason="reads /proc"),
@@ -380,8 +382,14 @@ def test_a_turn_cancelled_around_the_death_ends_cancelled_here_and_in_the_cloud(
     (session,) = stack.start(1)
     cloud_id = stack.cloud_of[session]
     if cancel == "before":
-        stack.interrupt(session)
-        stack.kill(victim)
+        doomed = stack.processes(victim)
+        with ThreadPoolExecutor(1) as pool:  # it returns only once the turn is over
+            interrupting = pool.submit(stack.interrupt, session)
+            poll_until(lambda: stack.cloud.interrupted, interval_s=0.01)
+            for pid in doomed:
+                with contextlib.suppress(ProcessLookupError):  # the turn may have ended first
+                    os.kill(pid, signal.SIGKILL)
+            interrupting.result()
     elif cancel == "during":
         stack.kill(victim)
         stack.interrupt(session)
