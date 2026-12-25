@@ -148,8 +148,8 @@ _CODE_VALUE_RE = re.compile(
 _ANGLE_PLACEHOLDER_RE = re.compile(r"""^["']?<[A-Za-z0-9_ .:-]{1,80}>""")
 # What ``NAME: value`` holds in source code or prose rather than in a dump.
 _COLON_CODE_RE = re.compile(
-    r"^(?:_?[A-Za-z]{1,80}(?:[_.]\w{1,80}){1,12}[,})\]]*|[A-Za-z_]{1,80}[,})\]]+"
-    r"|[A-Za-z_]\w{0,80}(?:[._]\w{1,80}){1,8}\(.*|(?:[A-Z][a-z]{1,30}){2,8}\(.*"
+    r"^(?:_?[A-Za-z]{1,80}[_.][\w.]{1,900}[,})\]]*|[A-Za-z_]{1,80}[,})\]]+"
+    r"|[A-Za-z_]\w{0,80}[._][\w.]{1,600}\(.*|(?:[A-Z][a-z]{1,30}){2,8}\(.*"
     r"""|[a-z]{1,10}\(.*\),|[a-z]{1,30}(?:-[a-z]{1,30}){1,8}|\[["'].*)$"""
 )
 # Words, not a generated value: ``required``, ``x-api-key``, ``ArrowDown``, ``proactive.v1``.

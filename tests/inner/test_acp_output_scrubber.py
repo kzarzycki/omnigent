@@ -19,6 +19,7 @@ from omnigent.inner.acp_output_scrubber import (
     scrub_secret_text,
 )
 from omnigent.inner.executor import (
+    ExecutorError,
     ReasoningChunk,
     SubAgentCompleted,
     TextChunk,
@@ -876,3 +877,41 @@ def test_a_cut_off_key_before_bracketed_text_and_an_end_marker_is_masked() -> No
     scrubbed = scrub_secret_text(f"{_PEM_BEGIN}\n{body}\nnote: [cut]\n{_PEM_END}\n")
     assert body not in scrubbed
     assert ": [cut]" in scrubbed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "API_KEY: " + "a_" * 40 + "!",
+        "SECRET_KEY: test_" + "user_name_" * 14 + "!",
+        "SIGNING_KEY: x" + "_" * 40 + "-",
+    ],
+    ids=["underscores", "snake-case", "blank"],
+)
+def test_an_underscore_run_after_a_colon_does_not_backtrack(text: str) -> None:
+    started = time.monotonic()
+    scrub_secret_text(text)
+    assert time.monotonic() - started < 0.1
+
+
+def test_a_quoted_environment_name_masks_a_plain_word_password() -> None:
+    text = json.dumps({"DB_PASSWORD": "correcthorse" + "battery"})
+    assert scrub_secret_text(text) == json.dumps({"DB_PASSWORD": REDACTED})
+
+
+async def test_run_turn_releases_held_text_when_the_shared_agent_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
+
+    async def _dying_turn(*args: Any) -> Any:
+        for event in ex._handle_session_update(_chunk("agent_message_chunk", "last line")):
+            yield event
+        raise ConnectionError("agent gone")
+
+    monkeypatch.setattr(ex, "_open_shared_process", object())
+    monkeypatch.setattr(ex, "_run_turn", _dying_turn)
+    events = [e async for e in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+
+    assert [e.text for e in events if isinstance(e, TextChunk)] == ["last line"]
+    assert isinstance(events[-1], ExecutorError)
