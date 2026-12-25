@@ -2209,6 +2209,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "agy",
         "antigravity",
         "attach",
+        "automations",
         "claude",
         "codex",
         "config",
@@ -7815,6 +7816,72 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
         return
 
     _render_usage(report, limit)
+
+
+@cli.command("automations")
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. "
+        "Defaults to the configured server, or a local server already running."
+    ),
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit the list as JSON instead of the table.",
+)
+def automations(server: str | None, as_json: bool) -> None:
+    """List every automation you own and how it treats its findings.
+
+    \b
+    event  a finding stays open until you, or a later run, close it (the default)
+    state  a run that succeeds with nothing to report also closes the open findings
+
+    \b
+    Examples:
+      omnigent automations
+      omnigent automations --json
+    """
+    import httpx
+
+    from omnigent.chat import _remote_headers
+
+    base_url = _resolve_attach_server(server, _load_effective_config().get("server"))
+    if base_url is None:
+        base_url = ensure_local_omnigent_server().url
+    base_url = base_url.rstrip("/")
+    with httpx.Client(
+        base_url=base_url,
+        headers=_remote_headers(server_url=base_url, host_id=None),
+        timeout=60.0,
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        resp = client.get("/v1/scheduled-tasks")
+        resp.raise_for_status()
+        tasks = [
+            {
+                "id": task["id"],
+                "name": task["name"],
+                "state": task["state"],
+                # A server from before the setting treats every finding this way.
+                "finding_mode": task.get("finding_mode", "event"),
+            }
+            for task in resp.json()["scheduled_tasks"]
+        ]
+
+    if as_json:
+        click.echo(json.dumps(tasks, indent=2))
+        return
+    if not tasks:
+        click.echo("No automations.")
+        return
+    click.echo(f"{'FINDINGS':<10}{'STATE':<11}{'ID':<34}NAME")
+    for task in tasks:
+        click.echo(f"{task['finding_mode']:<10}{task['state']:<11}{task['id']:<34}{task['name']}")
 
 
 @cli.group("session", invoke_without_command=True)

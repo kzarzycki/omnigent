@@ -164,6 +164,7 @@ class ScheduledTaskStore(ABC):
         reasoning_effort: str | None = None,
         permission_mode: str | None = None,
         archive_when_done: bool = False,
+        finding_mode: str = "event",
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
         session_mode: str = "new",
@@ -198,8 +199,10 @@ class ScheduledTaskStore(ABC):
         :param reasoning_effort: Optional reasoning-effort hint.
         :param permission_mode: Optional native-harness permission mode
             (Claude Code), e.g. ``"acceptEdits"``.
-        :param archive_when_done: Archive a run that ends ``succeeded`` unless
-            it carries the ``omnigent.keep`` label.
+        :param archive_when_done: Archive a run that ends ``succeeded``, once any
+            findings it kept are stored.
+        :param finding_mode: ``"event"`` or ``"state"``; ``"state"`` closes the task's
+            open findings when a run succeeds without reporting any.
         :param mcp_services: MCP service names every fired session starts with.
         :param max_cost_usd: Optional per-firing cost budget in USD.
         :param session_mode: ``"new"`` (default) starts a new session per
@@ -354,6 +357,7 @@ class ScheduledTaskStore(ABC):
         reasoning_effort: str | None = _UNSET,
         permission_mode: str | None = _UNSET,
         archive_when_done: bool | None = None,
+        finding_mode: str | None = None,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
         session_mode: str | None = None,

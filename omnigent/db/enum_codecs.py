@@ -131,6 +131,11 @@ SCHEDULED_TASK_SESSION_MODE: dict[str, int] = {
     "continue": 2,
 }
 
+SCHEDULED_TASK_FINDING_MODE: dict[str, int] = {
+    "event": 1,
+    "state": 2,
+}
+
 SCHEDULED_TASK_RUN_STATUS: dict[str, int] = {
     "scheduled": 1,
     "running": 2,
@@ -385,6 +390,16 @@ def encode_scheduled_task_session_mode(name: str) -> int:
 def decode_scheduled_task_session_mode(code: int) -> str:
     """Decode a ``scheduled_tasks.session_mode`` int code to its name."""
     return _decode(SCHEDULED_TASK_SESSION_MODE, code, field="scheduled_tasks.session_mode")
+
+
+def encode_scheduled_task_finding_mode(name: str) -> int:
+    """Encode a ``scheduled_tasks.finding_mode`` name to its int code."""
+    return _encode(SCHEDULED_TASK_FINDING_MODE, name, field="scheduled_tasks.finding_mode")
+
+
+def decode_scheduled_task_finding_mode(code: int) -> str:
+    """Decode a ``scheduled_tasks.finding_mode`` int code to its name."""
+    return _decode(SCHEDULED_TASK_FINDING_MODE, code, field="scheduled_tasks.finding_mode")
 
 
 def encode_scheduled_task_run_status(name: str) -> int:

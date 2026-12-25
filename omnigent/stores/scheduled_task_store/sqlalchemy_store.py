@@ -42,11 +42,13 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import (
     SCHEDULED_TASK_STATE,
     decode_scheduled_task_execution_target,
+    decode_scheduled_task_finding_mode,
     decode_scheduled_task_kind,
     decode_scheduled_task_run_status,
     decode_scheduled_task_session_mode,
     decode_scheduled_task_state,
     encode_scheduled_task_execution_target,
+    encode_scheduled_task_finding_mode,
     encode_scheduled_task_kind,
     encode_scheduled_task_run_status,
     encode_scheduled_task_session_mode,
@@ -217,6 +219,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         reasoning_effort=row.reasoning_effort,
         permission_mode=row.permission_mode,
         archive_when_done=row.archive_when_done,
+        finding_mode=decode_scheduled_task_finding_mode(row.finding_mode),
         mcp_services=decode_mcp_services(row.mcp_services),
         max_cost_usd=row.max_cost_usd,
         session_mode=decode_scheduled_task_session_mode(row.session_mode),
@@ -333,6 +336,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         reasoning_effort: str | None = None,
         permission_mode: str | None = None,
         archive_when_done: bool = False,
+        finding_mode: str = "event",
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
         session_mode: str = "new",
@@ -389,6 +393,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 reasoning_effort=reasoning_effort,
                 permission_mode=permission_mode,
                 archive_when_done=archive_when_done,
+                finding_mode=encode_scheduled_task_finding_mode(finding_mode),
                 mcp_services=encode_mcp_services(mcp_services),
                 max_cost_usd=max_cost_usd,
                 session_mode=encode_scheduled_task_session_mode(session_mode),
@@ -567,6 +572,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         reasoning_effort: str | None = _UNSET,
         permission_mode: str | None = _UNSET,
         archive_when_done: bool | None = None,
+        finding_mode: str | None = None,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
         session_mode: str | None = None,
@@ -679,6 +685,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if archive_when_done is not None and row.archive_when_done != archive_when_done:
                 row.archive_when_done = archive_when_done
                 changed = True
+            if finding_mode is not None:
+                encoded_finding_mode = encode_scheduled_task_finding_mode(finding_mode)
+                if row.finding_mode != encoded_finding_mode:
+                    row.finding_mode = encoded_finding_mode
+                    changed = True
             if mcp_services is not None:
                 encoded_services = encode_mcp_services(mcp_services)
                 if row.mcp_services != encoded_services:

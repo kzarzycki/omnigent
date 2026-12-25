@@ -42,6 +42,7 @@ _FIELD_ORDER = (
     "model_override",
     "reasoning_effort",
     "archive_when_done",
+    "finding_mode",
     "workflow_id",
 )
 _TEXT_FIELDS = ("workflow_details", "prompt")
@@ -53,6 +54,7 @@ _NULL_KEEPS = frozenset(
         "rrule",
         "timezone",
         "archive_when_done",
+        "finding_mode",
         "mcp_services",
         "session_mode",
         "execution_target",

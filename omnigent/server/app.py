@@ -52,6 +52,7 @@ from omnigent.debug_logging import (
     set_current_session_id,
     set_current_user_id,
 )
+from omnigent.entities import ScheduledTaskRun
 from omnigent.entities.conversation import SubscriptionNotice
 from omnigent.errors import (
     ErrorCategory,
@@ -233,6 +234,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
+from omnigent.server.scheduled.findings import FindingRecorder
 from omnigent.server.seeded_agents import (
     SEEDED_AGENTS_ENV,
     seeded_agent_allowed,
@@ -428,6 +430,8 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_source_sessions: bool = True
     # Scheduled tasks accept ``mcp_services``; older servers reject it.
     scheduled_task_mcp_services: bool = True
+    # Scheduled tasks accept ``finding_mode``; older servers reject it.
+    scheduled_task_finding_mode: bool = True
     # Scheduled tasks accept ``workflow_id`` and ``workflow_details`` and write the prompt
     # that runs the saved workflow; older servers reject them.
     scheduled_task_workflow_id: bool = True
@@ -2990,20 +2994,27 @@ def create_app(
                 build_run_now,
             )
 
+            server_loop = asyncio.get_running_loop()
+            notify_run_finished: RunFailureNotifier | None = None
             failure_inbox = inbox_item_store or default_inbox_store(conversation_store)
             if failure_inbox is not None:
                 post_message = getattr(app_inst.state, "post_server_message", None)
-                scheduled_task_store.run_finished_listener = RunFailureNotifier(
+                notify_run_finished = RunFailureNotifier(
                     failure_inbox,
                     scheduled_task_store,
                     conversation_store,
                     single_user=auth_provider is None,
                     send_message=(
-                        threadsafe_sender(post_message, asyncio.get_running_loop())
-                        if post_message
-                        else None
+                        threadsafe_sender(post_message, server_loop) if post_message else None
                     ),
                 )
+
+            def on_run_finished(run: ScheduledTaskRun) -> None:
+                if notify_run_finished is not None:
+                    notify_run_finished(run)
+                session_live_state.settle_failed_run(run, server_loop=server_loop)
+
+            scheduled_task_store.run_finished_listener = on_run_finished
 
             fire_deps = FireDeps(
                 scheduled_task_store=scheduled_task_store,
@@ -3838,7 +3849,19 @@ def create_app(
     # run-completion hook (persist_scheduled_run_completion) fired from
     # _publish_status when a fired conversation's turn reaches terminal.
     session_live_state.configure(
-        conversation_store, scheduled_task_store, host_session_recoverer=host_session_recoverer
+        conversation_store,
+        scheduled_task_store,
+        host_session_recoverer=host_session_recoverer,
+        findings=(
+            FindingRecorder(
+                inbox_item_store,
+                conversation_store,
+                single_user=auth_provider is None,
+                enabled=inbox_items_enabled_for,
+            )
+            if inbox_item_store is not None
+            else None
+        ),
     )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.
