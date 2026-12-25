@@ -48,6 +48,7 @@ def cloud(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Cloud]:
     monkeypatch.setattr(bridge, "respond", lambda s, _r, body: fake.posted.append((s, body)))
     monkeypatch.setattr(bridge, "_send", lambda *_: (0, False))
     bridge.SESSIONS.clear()
+    bridge._let_go.clear()
     yield fake
     bridge.SESSIONS.clear()
 
@@ -280,10 +281,81 @@ def test_a_detach_ends_only_that_sessions_tool_servers() -> None:
         bridge.detach_session("a")
         _until(lambda: servers["a"].proc.poll() is not None)
         assert servers["b"].proc.poll() is None
-        late = servers["a"].handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        assert "error" in late and servers["a"].proc.poll() is not None
+        with pytest.raises(bridge.SessionDetached):
+            servers["a"].handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert servers["a"].proc.poll() is not None
     finally:
         servers["b"].proc.kill()
+
+
+# An MCP server that notes each call in a file and answers only calls to "quick".
+_STUCK_MCP = """
+import json, pathlib, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    name = (message.get("params") or {}).get("name")
+    if name:
+        with pathlib.Path(sys.argv[1]).open("a") as calls:
+            calls.write(name + "\\n")
+    if "id" in message and name != "stuck":
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {}}), flush=True)
+"""
+
+
+def test_calls_a_detach_cuts_short_are_told_apart_from_calls_that_never_ran(
+    cloud: Cloud, tmp_path: Path
+) -> None:
+    calls = tmp_path / "calls"
+    spec = {"name": "tools", "command": sys.executable, "args": ["-c", _STUCK_MCP, str(calls)]}
+
+    def request(name: str) -> dict:
+        message = {"jsonrpc": "2.0", "id": name, "method": "tools/call", "params": {"name": name}}
+        asked = {"subtype": "mcp_message", "server_name": "tools", "message": message}
+        return {"request_id": f"call-{name}", "request": asked}
+
+    a = _session("a")
+    a.mcp = {"tools": bridge.McpProxy(spec)}
+    answering = []
+    for name in ("stuck", "quick"):  # the second waits for the first
+        thread = threading.Thread(target=a.answer, args=(request(name),), daemon=True)
+        thread.start()
+        answering.append(thread)
+        _until(bridge._answer_file(f"call-{name}").exists)
+        _until(lambda: calls.exists() and calls.read_text())
+    bridge.detach_session("a")
+    for thread in answering:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert cloud.posted == [] and calls.read_text().split() == ["stuck"]
+
+    successor = _session("a2")
+    successor.mcp = {"tools": bridge.McpProxy(spec)}
+    try:
+        successor.answer(request("stuck"))
+        successor.answer(request("quick"))
+        stuck, quick = (body["mcp_response"] for _, body in cloud.posted)
+        assert "may have taken effect" in stuck["error"]["message"]
+        assert "result" in quick and calls.read_text().split() == ["stuck", "quick"]
+    finally:
+        successor.mcp["tools"].proc.kill()
+
+
+def test_a_prompt_read_just_before_the_detach_does_not_bring_the_session_back(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posted: list[str] = []
+    monkeypatch.setattr(bridge, "_send", lambda _s, text: posted.append(text) or (0, False))
+    monkeypatch.setattr(bridge, "fetch_events", lambda *_: ([], None))
+    _session("a")
+    bridge.remember("a", "cse_a")
+    bridge.detach_session("a")
+    prompt = [{"type": "text", "text": "go"}]
+    bridge.handle_prompt({"id": 1, "params": {"sessionId": "a", "prompt": prompt}})
+    assert posted == [] and cloud.sent == [] and "a" not in bridge.SESSIONS
+
+    # Its Omnigent session may still end, which archives the cloud session it held.
+    bridge.answer_session_ended(2, {"sessionId": "a"})
+    assert cloud.archived == ["cse_a"]
 
 
 def test_a_slow_interrupt_does_not_hold_up_other_sessions(

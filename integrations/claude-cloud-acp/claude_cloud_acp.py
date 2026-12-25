@@ -723,6 +723,10 @@ class ShuttingDown(RuntimeError):
     """The bridge is leaving: no MCP server child may start."""
 
 
+class CallCutShort(RuntimeError):
+    """Letting the session go ended the server mid-call: nobody knows if the call took effect."""
+
+
 class McpProxy:
     """A local MCP server, served to the cloud session as an SDK MCP server.
 
@@ -750,6 +754,8 @@ class McpProxy:
             try:
                 self._start()
             except ShuttingDown:
+                if self.closed:
+                    raise SessionDetached(f"{self.name} was let go") from None
                 error = {"code": -32000, "message": "the bridge is shutting down"}
                 return {"jsonrpc": "2.0", "id": mid, "error": error}
             if method == "initialize":
@@ -848,6 +854,8 @@ class McpProxy:
             reply = json.loads(line)
             if reply.get("id") == message["id"] and "method" not in reply:
                 return reply
+        if self.closed:
+            raise CallCutShort(self.name)
         return {
             "jsonrpc": "2.0",
             "id": message["id"],
@@ -887,7 +895,11 @@ def once(request_id: str, message: dict, handle) -> dict:
             "and its result is lost. Check before calling again.",
         }
         return {"jsonrpc": "2.0", "id": message.get("id"), "error": error}
-    reply = handle(message)
+    try:
+        reply = handle(message)
+    except SessionDetached:
+        record.unlink(missing_ok=True)  # it never started: the session that takes over runs it
+        raise
     with contextlib.suppress(OSError):  # unsaved, the claim stays and reads as unknown
         whole = record.with_suffix(".tmp")
         whole.write_text(json.dumps(reply))
@@ -998,7 +1010,10 @@ def answer_control(s: Session, payload: dict) -> None:
     request, request_id = payload.get("request") or {}, payload.get("request_id")
     subtype = request.get("subtype")
     if subtype == "mcp_message" and (proxy := s.mcp.get(request.get("server_name", ""))):
-        reply = once(request_id, request.get("message") or {}, proxy.handle)
+        try:
+            reply = once(request_id, request.get("message") or {}, proxy.handle)
+        except (SessionDetached, CallCutShort):
+            return
         if s.detached.is_set():
             return
         deliver(s.cloud_id, request_id, {"mcp_response": reply})
@@ -1870,6 +1885,8 @@ def update(acp_id: str, upd: dict) -> None:
 
 
 def run_turn(acp_id: str, text: str) -> str:
+    if acp_id in _let_go:
+        raise SessionDetached(f"{acp_id} was detached")
     s = session_for(acp_id)
     if s.cloud_id and not s.usage.loaded:
         s.usage.load(s.cloud_id)
@@ -2302,7 +2319,7 @@ def end_children(only: Session | None = None) -> None:
             for session in ([only] if only is not None else list(SESSIONS.values()))
             for proxy in list(session.mcp.values())
         ]
-        for proxy in proxies:
+        for proxy in proxies if only is not None else ():
             proxy.closed = True
         procs = [p.proc for p in proxies if p.proc is not None and p.proc.poll() is None]
     for proc in procs:
@@ -2319,6 +2336,8 @@ SESSION_ENDED_METHOD = "_omnigent/session_ended"
 # Several Omnigent sessions may share this bridge. One that goes while the others stay is
 # named in this notification, which does for it what ending the bridge would.
 SESSION_DETACHED_METHOD = "_omnigent/session_detached"
+# The ACP sessions let go: a prompt read just before must not bring one back.
+_let_go: set[str] = set()
 
 
 def detach_session(acp_id: str) -> None:
@@ -2327,6 +2346,7 @@ def detach_session(acp_id: str) -> None:
     Its open requests stay unanswered for the session that re-attaches, and a cancel still on
     its way is delivered, as in :func:`leave`.
     """
+    _let_go.add(acp_id)
     session = SESSIONS.pop(acp_id, None)
     if session is None:
         return
