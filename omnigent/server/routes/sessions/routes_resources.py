@@ -147,6 +147,7 @@ from omnigent.server.schemas import (
     SessionResourcePaginatedList,
     TerminalShellState,
 )
+from omnigent.server.session_pr_label import update_pr_label
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -4625,9 +4626,18 @@ def register_resources_routes(
         if not isinstance(body, dict) or not isinstance(body.get("url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
         action = body.get("action", "attach")
-        return await _update_host_pull_requests(
+        info = await _update_host_pull_requests(
             session_id, conv, body["url"], action, store_unlink=action == "remove"
         )
+        if ORCHESTRATION_SOURCE_HEADER in request.headers:
+            await asyncio.to_thread(
+                update_pr_label,
+                conversation_store,
+                session_id,
+                body["url"],
+                linked=action == "attach",
+            )
+        return info
 
     @router.post(
         "/sessions/{session_id}/resources/github/preferences",

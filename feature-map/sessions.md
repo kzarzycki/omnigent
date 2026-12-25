@@ -171,9 +171,12 @@ the header menu), and each place is a separate entry point.
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
 - `helper-auto-archive`: a session another one launched (a helper) is archived by
-  itself 30 minutes after its parent is archived or closed; the sweep runs every
+  itself 30 minutes after its parent is archived or closed. A helper labelled
+  `omni.role` `worker` or `verifier` is also archived 30 minutes after the last of the
+  pull requests in its `omni.pr` label is merged or closed, unless one is still open or
+  can't be read with the server's GitHub token, or the helper was active after that. The sweep runs every
   10 minutes, the worktree stays, and one you unarchive is never archived by itself again. It stays in the list
-  when it was active past those 30 minutes, isn't idle, has an open question or
+  when it was active past its parent's 30 minutes, isn't idle, has an open question or
   approval, carries `omnigent.keep` or a pin, has uncommitted or unpushed work, or
   its workspace can't be checked (host offline, not a Git repository, a cloud
   session's own VM).
