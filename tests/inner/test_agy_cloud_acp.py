@@ -13,7 +13,11 @@ import stat
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -1453,3 +1457,95 @@ def test_trust_workspace_keeps_every_concurrent_entry(
         "/a",
         "/b",
     ]
+
+
+@pytest.mark.parametrize("recorded", [None, "cid-recorded"])
+def test_session_ended_deletes_the_conversation_the_server_names(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, recorded: str | None
+) -> None:
+    """A bridge that recorded nothing, or something else, still deletes what the server saw."""
+    deleted: list[str] = []
+    monkeypatch.setattr(bridge, "delete_conversation", deleted.append)
+    if recorded:
+        bridge.remember("acp-1", recorded)
+
+    result = bridge.handle_session_ended({"sessionId": "acp-1", "cloudSessionId": "cid-named"})
+
+    expected = [cid for cid in (recorded, "cid-named") if cid]
+    assert deleted == expected and result == {"deleted": expected}
+
+
+@pytest.mark.parametrize(("status", "answer"), [(500, "error"), (404, "result")])
+def test_session_ended_answers_an_error_when_the_conversation_may_still_run(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, status: int, answer: str
+) -> None:
+    """A failed delete must fail the archive; a conversation already gone must not."""
+    out = io.StringIO()
+
+    def _delete(cascade_id: str) -> None:
+        raise RuntimeError(f"remote:deleteConversation failed ({status}): nope")
+
+    bridge.remember("acp-1", "cid-1")
+    monkeypatch.setattr(bridge, "delete_conversation", _delete)
+    request = {
+        "id": 7,
+        "method": bridge.SESSION_ENDED_METHOD,
+        "params": {"sessionId": "acp-1"},
+    }
+    monkeypatch.setattr(bridge.sys, "stdin", io.StringIO(json.dumps(request) + "\n"))
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    bridge._read_requests()
+
+    [reply] = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert reply["id"] == 7 and answer in reply
+
+
+_LIMIT = (
+    "Reached the limit of 15 running environments; wait for one to stop or delete a conversation"
+)
+
+
+def test_create_remote_conversation_fails_at_once_at_the_environment_limit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The refusal ends the launch long before the create timeout."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 30)
+    monkeypatch.setenv("FAKE_AGY_HANG", f"\x1b[31mHTTP 429:\x1b[0m {_LIMIT}")
+    started = time.monotonic()
+
+    with pytest.raises(bridge.CapacityError, match=r"\(429\).* 15 running environments"):
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+
+    assert time.monotonic() - started < 15
+
+
+def test_a_prompt_quoting_the_environment_limit_is_not_a_refusal(bridge: ModuleType) -> None:
+    """agy echoes the prompt, so a task about this very error must still launch."""
+    screen = f"> fix the bug: {_LIMIT}".encode()
+    bridge._raise_if_at_capacity(screen, f"fix the bug:\n{_LIMIT}")
+    with pytest.raises(bridge.CapacityError):
+        bridge._raise_if_at_capacity(screen, "say hi")
+
+
+@pytest.mark.parametrize(
+    ("body", "error"), [(_LIMIT, "CapacityError"), ("slow down", "RuntimeError")]
+)
+def test_call_api_names_the_environment_limit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, body: str, error: str
+) -> None:
+    """Only the environment limit is a capacity error; other 429s keep their detail."""
+
+    def _refuse(req: urllib.request.Request, **_kw: object) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url, 429, "busy", Message(), io.BytesIO(body.encode())
+        )
+
+    monkeypatch.setattr(bridge, "_headers", lambda **_kw: {})
+    monkeypatch.setattr(bridge.urllib.request, "urlopen", _refuse)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        bridge.call_api("remote:sendUserCascadeMessage", {})
+
+    assert type(excinfo.value).__name__ == error

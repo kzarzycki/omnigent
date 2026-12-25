@@ -9893,7 +9893,7 @@ def create_runner_app(
                 # Fail loud only when a remote session may be left running; any
                 # other harness refusing session_ended is logged by the forward.
                 if remote_id is None:
-                    end_error = f"Could not stop claude.ai cloud session: {end_error}"
+                    end_error = f"Could not stop the remote cloud session: {end_error}"
                 return JSONResponse(status_code=502, content={"detail": end_error})
             return Response(status_code=204)
 

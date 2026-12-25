@@ -90,6 +90,7 @@ EMPTY_PROMPT_RE = re.compile(r"─{8,} ?> ?─{8,}")
 GIT_REMOTE_TIMEOUT_S = 10
 PTY_TAIL_BYTES = 16384
 PTY_EXCERPT_CHARS = 400
+ENV_LIMIT_RE = re.compile(r"Reached\s*the\s*limit\s*of\s*(\d+)\s*running\s*environments")
 STALL_TIMEOUT_S = float(os.environ.get("AGY_CLOUD_STALL_TIMEOUT_S", "1800"))
 APPROVAL_TIMEOUT_S = 1800
 IDLE_EXIT_S = float(os.environ.get("AGY_CLOUD_IDLE_EXIT_S", "60"))
@@ -428,6 +429,29 @@ def _headers(*, force_refresh: bool = False) -> dict[str, str]:
     }
 
 
+class CapacityError(RuntimeError):
+    """The account is at its running-environment limit; retrying right away cannot help."""
+
+
+def capacity_error(limit: str) -> CapacityError:
+    return CapacityError(
+        f"Antigravity capacity reached (429): the account already has {limit} running "
+        "environments. Delete or archive an idle cloud session, or wait for one to stop, "
+        "then send the message again."
+    )
+
+
+def _raise_if_at_capacity(pty_tail: bytes, prompt: str) -> None:
+    """Raise when agy's terminal shows the environment-limit refusal.
+
+    agy echoes the prompt, so a refusal the prompt itself quotes does not count.
+    """
+    quoted = "".join(prompt.split())
+    for match in ENV_LIMIT_RE.finditer(_pty_excerpt(pty_tail, PTY_TAIL_BYTES)):
+        if "".join(match.group(0).split()) not in quoted:
+            raise capacity_error(match.group(1))
+
+
 def call_api(
     method_path: str,
     payload: dict | None = None,
@@ -450,6 +474,8 @@ def call_api(
             if exc.code == 401 and attempt == 0:
                 continue
             detail = exc.read().decode("utf-8", "replace")[:300]
+            if exc.code == 429 and (limit := ENV_LIMIT_RE.search(detail)):
+                raise capacity_error(limit.group(1)) from exc
             raise RuntimeError(f"{method_path} failed ({exc.code}): {detail}") from exc
     raise RuntimeError(f"{method_path} failed after token refresh")
 
@@ -720,12 +746,12 @@ def _pty_text(raw: bytes) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
-def _pty_excerpt(raw: bytes) -> str:
+def _pty_excerpt(raw: bytes, limit: int = PTY_EXCERPT_CHARS) -> str:
     """Return the end of agy's terminal output, safe to put in an error message."""
     text = _pty_text(raw)
     text = URL_QUERY_RE.sub(r"\1?***", text)
     text = SECRET_RE.sub(lambda m: f"{m.group(1) or ''}***", text)
-    return text[-PTY_EXCERPT_CHARS:]
+    return text[-limit:]
 
 
 def _at_empty_prompt(raw: bytes, launch_tag: str) -> bool:
@@ -847,9 +873,11 @@ def _run_launch(
                 next_poll = now + 1.0
                 if tid := find_new_tid():
                     return tid
+                _raise_if_at_capacity(bytes(pty_tail), cmd[-1])
             if proc.poll() is not None:
                 if tid := find_new_tid():
                     return tid
+                _raise_if_at_capacity(bytes(pty_tail), cmd[-1])
                 detail = _pty_excerpt(bytes(pty_tail))
                 suffix = f": {detail}" if detail else ""
                 raise RuntimeError(
@@ -1975,17 +2003,30 @@ def handle_prompt(msg: dict) -> None:
 
 
 def handle_session_ended(params: dict) -> dict:
+    """Delete the remote conversations of an ended session; raise when one may be left running.
+
+    ``cloudSessionId`` is the server's own record of it, for a bridge that recorded none.
+    """
     acp_id = params.get("sessionId")
     targets = [session_for(str(acp_id))] if acp_id else list(SESSIONS.values())
+    pending = {s.cloud_id: s for s in targets if s.cloud_id and not s.deleted}
+    if named := params.get("cloudSessionId"):
+        pending.setdefault(str(named), None)
     deleted: list[str] = []
-    for s in targets:
-        if s.cloud_id and not s.deleted:
-            try:
-                delete_conversation(s.cloud_id)
-                s.deleted = True
-                deleted.append(s.cloud_id)
-            except Exception as exc:  # noqa: BLE001
-                log(f"deleteConversation({s.cloud_id}) failed: {exc}")
+    failures: list[str] = []
+    for cloud_id, session in pending.items():
+        try:
+            delete_conversation(cloud_id)
+        except Exception as exc:  # noqa: BLE001
+            if "failed (404)" not in str(exc):  # already gone is what was asked for
+                log(f"deleteConversation({cloud_id}) failed: {exc}")
+                failures.append(f"deleteConversation({cloud_id}) failed: {exc}")
+                continue
+        if session is not None:
+            session.deleted = True
+        deleted.append(cloud_id)
+    if failures:
+        raise RuntimeError("; ".join(failures))
     return {"deleted": deleted}
 
 
@@ -2070,8 +2111,13 @@ def _read_requests() -> None:
                 with contextlib.suppress(Exception):
                     cancel_cascade(s.cloud_id)
         elif method == SESSION_ENDED_METHOD:
-            res = handle_session_ended(params)
-            send({"jsonrpc": "2.0", "id": msg_id, "result": res})
+            try:
+                res = handle_session_ended(params)
+            except Exception as exc:  # noqa: BLE001
+                error = {"code": -32000, "message": str(exc)}
+                send({"jsonrpc": "2.0", "id": msg_id, "error": error})
+            else:
+                send({"jsonrpc": "2.0", "id": msg_id, "result": res})
         elif msg_id is not None:
             send(
                 {
