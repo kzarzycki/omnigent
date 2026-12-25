@@ -8649,10 +8649,13 @@ async def _ask_user_question_via_rest(
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    body = {"questions": args.get("questions")}
+    if args.get("ask") is not None:
+        body["ask"] = args["ask"]
     try:
         response = await server_client.post(
             f"{_session_url(conversation_id)}/questions",
-            json={"questions": args.get("questions")},
+            json=body,
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001

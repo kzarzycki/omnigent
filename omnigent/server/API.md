@@ -508,8 +508,8 @@ Fields:
 
   pending_questions (array, default `[]`)
     This session's unanswered `sys_ask_user_question` calls, each
-    `{question_id, questions}`, so a supervisor can see them without
-    parsing history. A subset of `pending_elicitations`.
+    `{question_id, questions}` (plus `ask` when the card carries it), so a
+    supervisor can see them without parsing history. A subset of `pending_elicitations`.
 
   pending_inputs (array, default `[]`)
     Un-consumed web-composer user messages on native-terminal
@@ -1308,6 +1308,20 @@ questions as a form `response.elicitation_request` (policy name
 `sys_ask_user_question`, the payload under `ask_user_question`) and returns
 without waiting, so the card, badge and notifications behave like any
 other prompt while the turn goes on. Requires LEVEL_EDIT on the session.
+
+The body may add `ask`: `{"kind": "decision"|"approval"|"owner_step",
+"blocked_ref": "owner/repo#123", "urgency": "normal"|"urgent",
+"done_check": "..."}`, every key optional (`urgency` defaults to `normal`).
+`done_check` is stored and never run by the server.
+
+When the asking session is archived, each open card is dismissed (read back as
+`resolved_by_session` with note `session_archived`) if `blocked_ref` is closed
+or merged or is `session`; else moved to a live ancestor session or the repo's
+coordinator (`omni.role=pm` with the repo in `omni.repos`, else `cos`); else
+recorded as a `loop:hold` label and comment on `blocked_ref` (for a PR, its
+linked issues too) and dismissed, or dismissed outright when it has no
+`blocked_ref`. The GitHub writes use the server's token and happen only for
+sessions of an admin or the local user; a card that can't be recorded stays.
 Pending questions live in the server's in-memory elicitation index, so a
 server restart drops them.
 

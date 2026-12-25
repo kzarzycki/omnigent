@@ -499,6 +499,11 @@ def persist_scheduled_run_completion(
                 )
             else:
                 asyncio.run_coroutine_threadsafe(notify_session_ended(conv), server_loop)
+                from omnigent.server.open_questions_archive import settle_archived_session
+
+                asyncio.run_coroutine_threadsafe(
+                    settle_archived_session(conversation_id, _store), server_loop
+                )
 
     submit("scheduled_run_completion", _transition)
 

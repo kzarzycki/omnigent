@@ -253,6 +253,7 @@ from omnigent.server.model_block_list import (
     current_model_block_list,
     refuse_blocked_start_defaults,
 )
+from omnigent.server.open_questions_archive import settle_archived_session
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -1326,6 +1327,15 @@ async def _archive_stop(
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+    try:
+        await settle_archived_session(session_id, conversation_store)
+    except Exception:  # noqa: BLE001 — the cards stay on the session
+        _logger.warning(
+            "Archive couldn't settle open questions of %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 async def _await_archived_turn_end(session_id: str, conversation_store: ConversationStore) -> bool:
@@ -2320,6 +2330,11 @@ def _build_session_response(
             {
                 "question_id": event["elicitation_id"],
                 "questions": params["ask_user_question"]["questions"],
+                **(
+                    {"ask": params["ask_user_question"]["ask"]}
+                    if "ask" in params["ask_user_question"]
+                    else {}
+                ),
             }
             for event in pending_elicitation_events
             if (params := event.get("params") or {}).get("policy_name")
@@ -4468,6 +4483,13 @@ async def _answer_question(
         if decided is not None:
             choices = decided.choices
         text = _question_answer_text(question_id, choices, resolved_by, note)
+        if asker := card["params"].get("reparented_from"):
+            # The holder never saw the question; say what was asked and by whom.
+            asked = " ".join(str(card["params"].get("message", "")).split())
+            text = (
+                f"{ANSWER_LINE_PREFIX}{question_id}] Asked by archived session {asker}: "
+                f"{asked}\n{text}"
+            )
         if decided is not None:
             text += f"\n{ANSWER_LINE_PREFIX}{question_id}] {json.dumps(decided.result)}"
         # Recorded first: the session may call sys_read_answer as soon as the message lands.
