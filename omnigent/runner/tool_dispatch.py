@@ -8304,11 +8304,12 @@ def _compact_pending_elicitation(event: object, session_id: str) -> _JsonObject 
 
 async def _fill_pending_elicitations(result: str, server_client: httpx.AsyncClient) -> str:
     """
-    Give each returned session row its open prompts, read from its snapshot.
+    Give each returned session row its open prompts, read in one call.
 
     Only rows whose ``pending_elicitation_count`` is positive are read, so a
     sweep of a quiet fleet costs no extra calls. A failed read leaves the
     row's list empty and keeps its count, which still says something waits.
+    A server without the batch route is read one session snapshot at a time.
 
     :param result: Serialized ``sys_session_list`` result.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -8318,31 +8319,62 @@ async def _fill_pending_elicitations(result: str, server_client: httpx.AsyncClie
     rows = payload.get("sessions")
     if not isinstance(rows, list) or not rows:
         return result
+    waiting = [
+        session_id
+        for row in rows
+        if isinstance(session_id := row.get("session_id"), str)
+        and isinstance(count := row.get("pending_elicitation_count"), int)
+        and count > 0
+    ]
+    events_by_session = await _read_pending_elicitations(waiting, server_client)
+    for row in rows:
+        session_id = row.get("session_id")
+        events = events_by_session.get(session_id) if isinstance(session_id, str) else None
+        row["pending_elicitations"] = [
+            item
+            for event in (events if isinstance(events, list) else [])
+            if (item := _compact_pending_elicitation(event, session_id)) is not None
+        ][:_PENDING_ELICITATIONS_PER_ROW]
+    return json.dumps(payload)
+
+
+async def _read_pending_elicitations(
+    session_ids: list[str], server_client: httpx.AsyncClient
+) -> _JsonObject:
+    """
+    Read the open prompts of *session_ids*, in one call where the server can.
+
+    :param session_ids: Sessions with an open prompt; at most one list page.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: Prompt events by session id; a session whose read failed is absent.
+    """
+    if not session_ids:
+        return {}
+    try:
+        resp = await server_client.post(
+            "/v1/sessions/pending-elicitations", json={"session_ids": session_ids}, timeout=30.0
+        )
+        if resp.status_code not in (404, 405):
+            body = resp.json() if resp.status_code == 200 else {}
+            events = body.get("pending_elicitations") if isinstance(body, dict) else None
+            return events if isinstance(events, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+    # An older server has no batch route.
     concurrency = asyncio.Semaphore(_PENDING_SNAPSHOT_CONCURRENCY)
 
-    async def _prompts(row: _JsonObject) -> list[_JsonObject]:
-        session_id = row.get("session_id")
-        count = row.get("pending_elicitation_count")
-        if not isinstance(session_id, str) or not isinstance(count, int) or count <= 0:
-            return []
+    async def _snapshot_events(session_id: str) -> object:
         async with concurrency:
             try:
                 resp = await _get_session_metadata(server_client, session_id, timeout=30.0)
                 snap = resp.json() if resp.status_code == 200 else {}
             except Exception:  # noqa: BLE001
-                return []
-        events = snap.get("pending_elicitations") if isinstance(snap, dict) else None
-        compact = [
-            item
-            for event in (events if isinstance(events, list) else [])
-            if (item := _compact_pending_elicitation(event, session_id)) is not None
-        ]
-        return compact[:_PENDING_ELICITATIONS_PER_ROW]
+                return None
+        return snap.get("pending_elicitations") if isinstance(snap, dict) else None
 
-    prompts = await asyncio.gather(*(_prompts(row) for row in rows))
-    for row, row_prompts in zip(rows, prompts, strict=True):
-        row["pending_elicitations"] = row_prompts
-    return json.dumps(payload)
+    results = await asyncio.gather(*(_snapshot_events(sid) for sid in session_ids))
+    return dict(zip(session_ids, results, strict=True))
 
 
 async def _collect_created_sessions(

@@ -556,6 +556,12 @@ class AsyncResponseCache[K]:
     cancelling one waiting request does not abort siblings. Cached entries are
     served only when the caller's ``generation`` token matches and TTL has not
     elapsed.
+
+    A caller whose generation is newer than the running load cannot use its
+    result, so it shares one queued load that starts when the running one ends,
+    or after ``max_queue_wait_s`` when that one is stuck. Without the queue,
+    every write during a load would let each waiting reader start its own copy
+    of the same work.
     """
 
     def __init__(
@@ -563,15 +569,19 @@ class AsyncResponseCache[K]:
         *,
         max_entries: int = 128,
         max_ttl_s: float = 1.5,
+        max_queue_wait_s: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._max_entries = max_entries
         self._max_ttl_s = max(max_ttl_s, 0.0)
+        self._max_queue_wait_s = max_queue_wait_s
         self._clock = clock
         self._entries: collections.OrderedDict[K, tuple[float, Any, bytes]] = (
             collections.OrderedDict()
         )
         self._inflight: dict[K, tuple[Any, asyncio.Task[tuple[bytes, bool]]]] = {}
+        # At most one load per key, not started yet: it waits for the running one.
+        self._queued: dict[K, tuple[Any, asyncio.Task[tuple[bytes, bool]]]] = {}
 
     def _effective_ttl_s(self) -> float:
         ttl = hot_read_cache_ttl_s()
@@ -592,6 +602,9 @@ class AsyncResponseCache[K]:
         ``None`` or *cacheable* is ``False``, the result is not stored in the
         TTL cache, though concurrent in-flight callers for the same
         ``(key, generation)`` still coalesce.
+
+        A result always comes from a load that started after the caller asked,
+        or that started at the caller's own generation.
         """
         ttl_s = self._effective_ttl_s()
         now = self._clock()
@@ -609,23 +622,40 @@ class AsyncResponseCache[K]:
             payload, _ = await asyncio.shield(inflight[1])
             return payload
 
-        async def _run() -> tuple[bytes, bool]:
+        queued = self._queued.get(key)
+        if queued is not None:
+            # It has not started, so it will read everything up to now: the
+            # result can be cached under this caller's newer generation.
+            self._queued[key] = (generation, queued[1])
+            payload, _ = await asyncio.shield(queued[1])
+            return payload
+
+        async def _run(previous: asyncio.Task[tuple[bytes, bool]] | None) -> tuple[bytes, bool]:
+            load_generation = generation
+            if previous is not None:
+                await asyncio.wait({previous}, timeout=self._max_queue_wait_s)
+                load_generation, _ = self._queued.pop(key)
+                self._inflight[key] = (load_generation, task)
             try:
                 payload, cacheable = await loader()
             finally:
                 current = self._inflight.get(key)
                 if current is not None and current[1] is task:
                     del self._inflight[key]
-            if cacheable and generation is not None and ttl_s > 0.0:
-                self._entries[key] = (self._clock() + ttl_s, generation, payload)
+            if cacheable and load_generation is not None and ttl_s > 0.0:
+                self._entries[key] = (self._clock() + ttl_s, load_generation, payload)
                 self._entries.move_to_end(key)
                 if self._max_entries > 0:
                     while len(self._entries) > self._max_entries:
                         self._entries.popitem(last=False)
             return payload, cacheable
 
-        task = asyncio.create_task(_run())
-        self._inflight[key] = (generation, task)
+        if inflight is not None:
+            task = asyncio.create_task(_run(inflight[1]))
+            self._queued[key] = (generation, task)
+        else:
+            task = asyncio.create_task(_run(None))
+            self._inflight[key] = (generation, task)
         payload, _ = await asyncio.shield(task)
         return payload
 

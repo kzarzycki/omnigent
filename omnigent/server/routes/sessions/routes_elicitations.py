@@ -11,7 +11,9 @@ from fastapi import (
     Body,
     Request,
 )
+from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -31,14 +33,19 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    LEVEL_READ,
     AuthProvider,
 )
 from omnigent.server.open_questions_archive import parse_ask_metadata
+from omnigent.server.permissions import filter_accessible_sessions
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_user as _require_user,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
@@ -50,6 +57,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _apply_pending_policy_ask_writes,
+    _pending_elicitation_snapshots,
     _structured_ask_user_question,
 )
 from omnigent.server.routes._sessions.orchestration import (
@@ -80,6 +88,9 @@ from omnigent.util.uuid import normalize_uuid
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
 
+# Sessions one batch read of open prompts may name: a full session-list page.
+MAX_PENDING_ELICITATION_SESSIONS = 1000
+
 # Longest note an ancestor session may leave with a resolved question.
 MAX_RESOLVE_NOTE_CHARS = 500
 
@@ -88,6 +99,14 @@ class _ElicitationResolveRequest(ElicitationResult):
     """Route payload for URL-based or orchestrated cross-session elicitation resolution."""
 
     session_id: str | None = None
+
+
+class _PendingElicitationsRequest(BaseModel):
+    """Sessions whose open prompts are wanted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_ids: list[str] = Field(max_length=MAX_PENDING_ELICITATION_SESSIONS)
 
 
 def _normalize_answer_keys(
@@ -490,6 +509,43 @@ def register_elicitations_routes(
             note=note or None,
         )
         return {"queued": False}
+
+    @router.post(
+        "/sessions/pending-elicitations",
+        # Runner-side tool endpoint — hidden from the public API reference.
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def list_pending_elicitations(
+        request: Request, body: _PendingElicitationsRequest
+    ) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        """
+        Return the open prompts of many sessions, as each one's snapshot lists them.
+
+        ``sys_session_list`` reads a whole page here instead of one snapshot per
+        session. A POST, since a page of ids does not fit in a URL; it changes nothing.
+
+        :param request: The inbound request, used for identity extraction.
+        :param body: The sessions to read.
+        :returns: ``{"pending_elicitations": {session_id: [event, ...]}}``. A session
+            that does not exist or the caller may not read is left out.
+        """
+        user_id = _require_user(request, auth_provider)
+
+        def _read() -> dict[str, list[dict[str, Any]]]:
+            with shared_read_scope():
+                readable = list(dict.fromkeys(body.session_ids))
+                if permission_store is not None:
+                    allowed = filter_accessible_sessions(
+                        user_id, readable, LEVEL_READ, permission_store, conversation_store
+                    )
+                    readable = [session_id for session_id in readable if session_id in allowed]
+                conversations = conversation_store.get_conversations(readable)
+                return _pending_elicitation_snapshots(
+                    conversation_store, list(conversations.values())
+                )
+
+        return {"pending_elicitations": await asyncio.to_thread(_read)}
 
     @router.get(
         "/sessions/{session_id}/questions/{question_id}",

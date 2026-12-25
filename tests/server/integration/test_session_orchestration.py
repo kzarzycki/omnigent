@@ -3677,7 +3677,8 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
         sibling_id,
         from_side.json()["id"],
     }
-    assert grant_sizes.count(2) >= 3
+    # Each of the four rows' grants is read once, although families need them too.
+    assert grant_sizes == [2, 2]
     assert admin_checks == ["alice"]
     permissions.grant("reader", source["id"], LEVEL_EDIT)
     response = await auth_client.post(

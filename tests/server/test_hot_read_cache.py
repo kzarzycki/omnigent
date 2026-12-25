@@ -263,6 +263,98 @@ async def test_async_response_cache_coalescing_generation_and_cancellation() -> 
     )
 
 
+@pytest.mark.asyncio
+async def test_async_response_cache_runs_one_load_per_key_while_generation_moves() -> None:
+    """Writes during a load queue one shared fresh load, not one load per waiting reader."""
+    cache: AsyncResponseCache[str] = AsyncResponseCache(max_entries=8, max_ttl_s=60.0)
+    generation = 0
+    running = 0
+    most_running = 0
+    loads: list[int] = []
+    gates = [asyncio.Event(), asyncio.Event()]
+
+    async def loader() -> tuple[bytes, bool]:
+        nonlocal running, most_running
+        seen = generation
+        gate = gates[len(loads)]
+        loads.append(seen)
+        running += 1
+        most_running = max(most_running, running)
+        await gate.wait()
+        running -= 1
+        return str(seen).encode(), True
+
+    async def read() -> bytes:
+        return await cache.get_or_load("k", generation=(generation,), loader=loader)
+
+    first = asyncio.create_task(read())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert loads == [0]
+
+    waiting: list[tuple[int, asyncio.Task[bytes]]] = []
+    for generation in range(1, 29):
+        waiting.append((generation, asyncio.create_task(read())))
+        await asyncio.sleep(0)
+    # A cancelled reader must not take the shared load down with it.
+    waiting[0][1].cancel()
+    assert loads == [0]
+
+    gates[0].set()
+    assert await first == b"0"
+    gates[1].set()
+    for asked_at, task in waiting[1:]:
+        # Every reader gets state at least as new as when it asked.
+        assert int(await task) >= asked_at
+    assert loads == [0, 28]
+    assert most_running == 1
+    # The shared result is cached under the newest generation that joined it.
+    assert await read() == b"28"
+    assert loads == [0, 28]
+
+
+@pytest.mark.asyncio
+async def test_async_response_cache_queued_load_survives_a_failed_one() -> None:
+    cache: AsyncResponseCache[str] = AsyncResponseCache(max_entries=8, max_ttl_s=60.0)
+    release = asyncio.Event()
+
+    async def failing() -> tuple[bytes, bool]:
+        await release.wait()
+        raise RuntimeError("boom")
+
+    async def working() -> tuple[bytes, bool]:
+        return b"ok", True
+
+    first = asyncio.create_task(cache.get_or_load("k", generation=(1,), loader=failing))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(cache.get_or_load("k", generation=(2,), loader=working))
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(RuntimeError, match="boom"):
+        await first
+    assert await second == b"ok"
+
+
+@pytest.mark.asyncio
+async def test_async_response_cache_queued_load_does_not_wait_forever_for_a_stuck_one() -> None:
+    cache: AsyncResponseCache[str] = AsyncResponseCache(max_ttl_s=60.0, max_queue_wait_s=0.0)
+    release = asyncio.Event()
+
+    async def stuck() -> tuple[bytes, bool]:
+        await release.wait()
+        return b"old", True
+
+    async def working() -> tuple[bytes, bool]:
+        return b"new", True
+
+    first = asyncio.create_task(cache.get_or_load("k", generation=(1,), loader=stuck))
+    await asyncio.sleep(0)
+    assert await cache.get_or_load("k", generation=(2,), loader=working) == b"new"
+    assert not first.done()
+    release.set()
+    assert await first == b"old"
+
+
 def test_spawn_tree_usage_cache_generation_guard_and_non_extending_ttl() -> None:
     now = 10.0
     cache = SpawnTreeUsageCache(ttl_s=2.0, clock=lambda: now)
