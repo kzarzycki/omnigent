@@ -1529,13 +1529,62 @@ def test_a_prompt_quoting_the_environment_limit_is_not_a_refusal(bridge: ModuleT
         bridge._raise_if_at_capacity(screen, "say hi")
 
 
-@pytest.mark.parametrize(
-    ("body", "error"), [(_LIMIT, "CapacityError"), ("slow down", "RuntimeError")]
+_DAILY = (
+    "You've used today's allowance of remote agent environment time, "
+    "so a new environment can't start right now."
 )
-def test_call_api_names_the_environment_limit(
-    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, body: str, error: str
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        _DAILY,
+        _DAILY.replace("'", "’"),
+        # A TUI redraw can position words without emitting the spaces between them.
+        _DAILY.replace(" ", "\x1b[1C"),
+        _DAILY.replace(" ", ""),
+        "Your daily allowance of remote agent environment time is used up.",
+    ],
+    ids=["plain", "curly-apostrophe", "cursor-moves", "no-spaces", "daily-wording"],
+)
+def test_create_remote_conversation_fails_at_once_at_the_daily_allowance(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, screen: str
 ) -> None:
-    """Only the environment limit is a capacity error; other 429s keep their detail."""
+    """A spent daily allowance ends the launch and is not reported as the running cap."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 30)
+    monkeypatch.setenv("FAKE_AGY_HANG", f"\x1b[31mHTTP 429:\x1b[0m {screen}")
+    started = time.monotonic()
+
+    with pytest.raises(bridge.CapacityError, match=r"daily quota exhausted \(429\)"):
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+
+    assert time.monotonic() - started < 15
+
+
+def test_a_prompt_quoting_the_daily_allowance_is_not_a_refusal(bridge: ModuleType) -> None:
+    screen = f"> fix the bug: {_DAILY}".encode()
+    bridge._raise_if_at_capacity(screen, f"fix the bug:\n{_DAILY}")
+    with pytest.raises(bridge.CapacityError):
+        bridge._raise_if_at_capacity(screen, "say hi")
+
+
+@pytest.mark.parametrize(
+    ("body", "error", "message"),
+    [
+        (_LIMIT, "CapacityError", "15 running environments"),
+        (json.dumps({"error": {"code": 429, "message": _DAILY}}), "CapacityError", "daily quota"),
+        (_DAILY.replace("'", "\\u0027"), "CapacityError", "daily quota"),
+        # Past the 300 characters that an error message keeps.
+        (" " * 400 + _DAILY, "CapacityError", "daily quota"),
+        ("slow down", "RuntimeError", "slow down"),
+    ],
+    ids=["running-cap", "daily-json", "daily-escaped", "daily-long-body", "other"],
+)
+def test_call_api_names_the_capacity_limit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, body: str, error: str, message: str
+) -> None:
+    """Only the capacity limits are capacity errors; other 429s keep their detail."""
 
     def _refuse(req: urllib.request.Request, **_kw: object) -> None:
         raise urllib.error.HTTPError(
@@ -1549,3 +1598,4 @@ def test_call_api_names_the_environment_limit(
         bridge.call_api("remote:sendUserCascadeMessage", {})
 
     assert type(excinfo.value).__name__ == error
+    assert message in str(excinfo.value)
