@@ -124,7 +124,7 @@ def _csv_names(env_name: str, settings: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _resolve_os_env(settings: Mapping[str, str]) -> OSEnvSpec:
+def _resolve_os_env(settings: Mapping[str, str] | None = None) -> OSEnvSpec:
     """Decode the supplied policy without downgrading malformed configuration."""
     return resolve_harness_os_env(_ENV_OS_ENV, settings)
 

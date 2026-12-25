@@ -480,6 +480,11 @@ async def test_a_killed_process_fails_every_turn_and_the_next_messages_recover(
         if victim == "bridge":
             assert "ACP subprocess closed stdout" in turn.error, turn.events
     assert len(stack.cloud.created) == 3
+    # A broken stream can be seen a moment before the exit itself, for any worker.
+    await poll_until_async(lambda: pid not in stack.workers() + stack.bridges())
+    entries = stack.manager._entries.values()
+    if victim == "worker":
+        await poll_until_async(lambda: all(e.process.returncode is not None for e in entries))
     for turn in turns:
         stack.cloud.finish(stack.cloud.session_of(turn.conversation), "finished meanwhile")
     after = [stack.turn(turn.conversation, "SAY") for turn in turns]
