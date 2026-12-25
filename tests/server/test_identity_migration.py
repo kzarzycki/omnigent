@@ -82,6 +82,13 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.gadgets.grant_store import GadgetGrantStore
 
+# Made-up row ids, reused across tables.
+_ID_A = "747618b4b2dd94383e50ddf180ceddc3"  # pragma: allowlist secret
+_ID_B = "12a6858438cb1aa1b9e00dc79bb04dd9"  # pragma: allowlist secret
+_ID_C = "5a719585ea684939a0dc82fd321b8348"  # pragma: allowlist secret
+_ID_D = "07d47e6d61e34c79a4fab73c1a1b8790"  # pragma: allowlist secret
+_ID_E = "8af356d908005a65f872c246158c6293"  # pragma: allowlist secret
+
 
 def _conversation(db_uri: str) -> str:
     """Create a conversation and return its id (FK target for grants)."""
@@ -296,8 +303,8 @@ def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
     with Session(engine) as s:
         s.add(
             SqlComment(
-                id="747618b4b2dd94383e50ddf180ceddc3",
-                conversation_id="8af356d908005a65f872c246158c6293",
+                id=_ID_A,
+                conversation_id=_ID_E,
                 path="a.py",
                 start_index=0,
                 end_index=1,
@@ -311,7 +318,7 @@ def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
         )
         s.add(
             SqlPolicy(
-                id="12a6858438cb1aa1b9e00dc79bb04dd9",
+                id=_ID_B,
                 name="p",
                 session_id=None,
                 scope=encode_policy_scope("default"),
@@ -349,14 +356,11 @@ def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
         assert (
             s.get(
                 SqlComment,
-                (0, "8af356d908005a65f872c246158c6293", "747618b4b2dd94383e50ddf180ceddc3"),
+                (0, _ID_E, _ID_A),
             ).created_by
             == "alice@example.com"
         )
-        assert (
-            s.get(SqlPolicy, (0, "12a6858438cb1aa1b9e00dc79bb04dd9")).created_by
-            == "alice@example.com"
-        )
+        assert s.get(SqlPolicy, (0, _ID_B)).created_by == "alice@example.com"
         assert s.get(SqlAccountToken, (0, "tok_1")).created_by == "alice@example.com"
         host_owners = s.execute(select(SqlHost.user_id)).scalars().all()
         assert host_owners == ["alice@example.com"]
@@ -376,7 +380,7 @@ def test_remap_refuses_host_name_collision_with_tombstone(db_uri: str) -> None:
         SqlHost(
             user_id="alice",
             name="old-tombstone",
-            host_id="07d47e6d61e34c79a4fab73c1a1b8790",
+            host_id=_ID_D,
             status=encode_host_status("offline"),
             created_at=1,
             updated_at=1,
@@ -387,7 +391,7 @@ def test_remap_refuses_host_name_collision_with_tombstone(db_uri: str) -> None:
         SqlHost(
             user_id="alice@example.com",
             name="old-tombstone",
-            host_id="5a719585ea684939a0dc82fd321b8348",
+            host_id=_ID_C,
             status=encode_host_status("online"),
             created_at=1,
             updated_at=1,
@@ -566,7 +570,7 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
     for user_id in ("alice", "alice@example.com"):
         account_store.create_user_with_password(user_id, hash_password("password123"))
     engine = get_or_create_engine(db_uri)
-    conversation_id = "8af356d908005a65f872c246158c6293"
+    conversation_id = _ID_E
     with Session(engine) as session:
         session.add_all(
             [
@@ -587,15 +591,11 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
                     created_at=1,
                     updated_at=1,
                 ),
-                SqlWorkflowShare(
-                    workflow_id="747618b4b2dd94383e50ddf180ceddc3", user_id="alice", level=1
-                ),
+                SqlWorkflowShare(workflow_id=_ID_A, user_id="alice", level=1),
                 # No unique key on the column: plain moves.
-                SqlProject(
-                    id="12a6858438cb1aa1b9e00dc79bb04dd9", name="p", user_id="alice", created_at=1
-                ),
+                SqlProject(id=_ID_B, name="p", user_id="alice", created_at=1),
                 SqlAgent(
-                    id="5a719585ea684939a0dc82fd321b8348",
+                    id=_ID_C,
                     created_at=1,
                     name="a",
                     bundle_location="b",
@@ -603,7 +603,7 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
                     created_by="alice",
                 ),
                 SqlConversationItem(
-                    id="07d47e6d61e34c79a4fab73c1a1b8790",
+                    id=_ID_D,
                     conversation_id=conversation_id,
                     response_id="resp",
                     created_at=1,
@@ -632,10 +632,7 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
         assert theme is not None and theme.value == "new"  # existing row wins
         assert session.get(SqlPreference, (0, "alice@example.com", "lang")) is not None
         assert session.get(SqlUserDailyCost, (0, "alice@example.com", "2026-01-02")) is not None
-        assert (
-            session.get(SqlProject, (0, "12a6858438cb1aa1b9e00dc79bb04dd9")).user_id
-            == "alice@example.com"
-        )
+        assert session.get(SqlProject, (0, _ID_B)).user_id == "alice@example.com"
 
 
 def _hosts(*rows: tuple[str, str, str]) -> list[SqlHost]:
@@ -659,12 +656,12 @@ def test_unique_constraint_and_index_collisions_keep_the_existing_row(db_uri: st
     for user_id in ("alice", "alice@example.com"):
         account_store.create_user_with_password(user_id, hash_password("password123"))
     engine = get_or_create_engine(db_uri)
-    workflow_ids = ("747618b4b2dd94383e50ddf180ceddc3", "12a6858438cb1aa1b9e00dc79bb04dd9")
+    workflow_ids = (_ID_A, _ID_B)
     with Session(engine) as session:
         session.add_all(
             _hosts(
                 ("alice", "laptop", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"),
-                ("alice@example.com", "laptop", "5a719585ea684939a0dc82fd321b8348"),
+                ("alice@example.com", "laptop", _ID_C),
             )
         )
         session.add_all(
@@ -688,7 +685,7 @@ def test_unique_constraint_and_index_collisions_keep_the_existing_row(db_uri: st
     with Session(engine) as session:
         hosts = session.execute(select(SqlHost.user_id, SqlHost.host_id)).all()
         workflows = session.execute(select(SqlWorkflow.user_id, SqlWorkflow.id)).all()
-    assert hosts == [("alice@example.com", "5a719585ea684939a0dc82fd321b8348")]
+    assert hosts == [("alice@example.com", _ID_C)]
     assert workflows == [("alice@example.com", workflow_ids[1])]
 
 
@@ -700,7 +697,7 @@ def test_remap_stays_inside_the_workspace(db_uri: str) -> None:
     with Session(engine) as session:
         session.add(
             SqlProject(
-                id="12a6858438cb1aa1b9e00dc79bb04dd9",
+                id=_ID_B,
                 name="mine",
                 user_id="alice",
                 created_at=1,
@@ -710,7 +707,7 @@ def test_remap_stays_inside_the_workspace(db_uri: str) -> None:
         session.add_all(
             SqlConversationLabel(
                 workspace_id=1,
-                conversation_id="12a6858438cb1aa1b9e00dc79bb04dd9",
+                conversation_id=_ID_B,
                 key=key,
                 value=value,
                 updated_at=1,
@@ -753,11 +750,7 @@ def test_remap_is_one_transaction(db_uri: str) -> None:
     engine = get_or_create_engine(db_uri)
     with Session(engine) as session:
         session.add(SqlPreference(user_id="alice", key="theme", value="x"))
-        session.add(
-            SqlProject(
-                id="12a6858438cb1aa1b9e00dc79bb04dd9", name="p", user_id="alice", created_at=1
-            )
-        )
+        session.add(SqlProject(id=_ID_B, name="p", user_id="alice", created_at=1))
         session.commit()
     with engine.begin() as connection:
         connection.execute(
@@ -789,12 +782,12 @@ def test_migrated_rows_keep_working_after_the_switch(db_uri: str, merge: bool) -
     grants = DeviceGrantStore(db_uri)
     with account_authority_scope("alice", alice.account_generation):
         task = tasks.create(
-            scheduled_task_id="12a6858438cb1aa1b9e00dc79bb04dd9",
+            scheduled_task_id=_ID_B,
             name="daily",
             prompt="hi",
             rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
             timezone="UTC",
-            agent_id="5a719585ea684939a0dc82fd321b8348",
+            agent_id=_ID_C,
             user_id="alice",
         )
         host = hosts.upsert_on_connect(
