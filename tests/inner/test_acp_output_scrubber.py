@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from omnigent.inner.acp_harness import _build_acp_executor
 from omnigent.inner.acp_output_scrubber import (
     MIN_GENERIC_SECRET_LEN,
     REDACTED,
+    StreamScrubber,
     scrub_acp_payload,
     scrub_secret_text,
 )
@@ -21,14 +23,16 @@ from omnigent.inner.executor import (
     SubAgentCompleted,
     TextChunk,
     ToolCallComplete,
+    ToolCallRequest,
 )
+from omnigent.onboarding.acp_auth import AcpAgentEntry
 from omnigent.runtime.workflow import _build_acp_spawn_env
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
 
 def _val(tag: str, count: int = 12) -> str:
     """Build a synthetic low-entropy test value at runtime."""
-    return f"{tag}_{'x' * count}"
+    return f"{tag}_0{'x' * count}"
 
 
 def _kv(name: str, value: str) -> str:
@@ -171,8 +175,8 @@ def test_scrubs_known_token_prefixes_without_key_name(token: str) -> None:
 
 
 def test_scrubs_bearer_and_authorization_headers_without_touching_prose() -> None:
-    bearer_val = "tok_" + ("1" * 12)
-    basic_val = "b" * 16
+    bearer_val = "tok_a" + ("1" * 12)
+    basic_val = "b1" * 8
     oauth_val = "ya29." + ("a" * 20)
     text = "\n".join(
         [
@@ -331,22 +335,22 @@ def test_acp_executor_scrubs_all_output_events_when_enabled() -> None:
     msg_events = ex._handle_session_update(
         {
             "sessionUpdate": "agent_message_chunk",
-            "content": {"type": "text", "text": _kv("MY_TOKEN", _val("msg"))},
+            "content": {"type": "text", "text": _kv("MY_TOKEN", _val("msg")) + "\n"},
         }
     )
     assert len(msg_events) == 1
     assert isinstance(msg_events[0], TextChunk)
-    assert msg_events[0].text == f"MY_TOKEN={REDACTED}"
+    assert msg_events[0].text == f"MY_TOKEN={REDACTED}\n"
 
     thought_events = ex._handle_session_update(
         {
             "sessionUpdate": "agent_thought_chunk",
-            "content": {"type": "text", "text": _kv("DB_PASSWORD", _val("pwd"))},
+            "content": {"type": "text", "text": _kv("DB_PASSWORD", _val("pwd")) + "\n"},
         }
     )
     assert len(thought_events) == 1
     assert isinstance(thought_events[0], ReasoningChunk)
-    assert thought_events[0].delta == f"DB_PASSWORD={REDACTED}"
+    assert thought_events[0].delta == f"DB_PASSWORD={REDACTED}\n"
 
     ex._handle_session_update(
         {
@@ -461,3 +465,202 @@ def test_build_acp_spawn_env_enables_scrubbing_for_cloud_harnesses_only(
     )
     env = _build_acp_spawn_env(spec)
     assert env.get("HARNESS_ACP_SCRUB_OUTPUT") == expected
+
+
+# ---------------------------------------------------------------------------
+# Regressions: hang, split deltas, ordinary code, dump shapes, unscrubbed fields
+# ---------------------------------------------------------------------------
+
+# Made-up opaque values, assembled at runtime so secret scanners ignore them.
+_OPAQUE = "Zq7" + "Lm2Xv9Rt4Kp8"
+_PREFIXED = "gh" + "p_" + "a1B2" * 9
+_PEM_BEGIN = "-----BEGIN " + "PRIVATE KEY-----"
+_PEM_END = "-----END " + "PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize("newline", ["\\n", "\n", "\\r\\n"])
+def test_cut_off_private_key_is_masked_without_backtracking(newline: str) -> None:
+    body = ("A" * 64 + newline) * 200
+    text = f'{{"private_key": "{_PEM_BEGIN}{newline}{body}'
+    started = time.monotonic()
+    scrubbed = scrub_secret_text(text)
+    assert time.monotonic() - started < 2
+    assert "A" * 16 not in scrubbed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        (_PEM_BEGIN + "\n") * 2000,
+        "my.secrets." * 8000,
+        "key" * 30000,
+        "token" * 20000,
+        "-eyJ" * 20000,
+        "authorization " * 5000,
+        "a://b:" * 10000,
+        "cookie: " + "a" * 100_000,
+        "-sk-" * 10000,
+    ],
+    ids=[
+        "pem-begins",
+        "dotted",
+        "keys",
+        "tokens",
+        "jwt-starts",
+        "auth-words",
+        "urls",
+        "cookie-run",
+        "token-starts",
+    ],
+)
+def test_large_odd_payloads_finish_quickly(text: str) -> None:
+    started = time.monotonic()
+    scrub_secret_text(text)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "token = get_token(session)",
+        "self.access_token = access_token",
+        "items.sort(key=operator.itemgetter(1))",
+        "next_token = response.next_token",
+        "    api_key=config.api_key,",
+        "def f(api_key: Optional[str] = None):",
+        '{"key": "compaction.threshold"}',
+        '{"key": "ArrowDown", "code": "ArrowDown"}',
+        "secret: secrets/prod.yaml",
+        "Password: required",
+        '{"password": "required"}',
+        "KEY=/key.pem",
+        "cache_key=user:profile:42",
+        "if line == '" + _PEM_BEGIN + "':",
+        "Cookie: theme=dark; Path=/",
+        "https://example.com:8080/a@b",
+        "parser.add_argument('--token', help='API token')",
+        'void client.invalidateQueries({ queryKey: ["projects"] });',
+        'const STORAGE_KEY = "omnigent.readState.v1";',
+        '"Authorization": f"Bearer {relay_token}",',
+        'curl -H "Authorization: Bearer $API_KEY" url',
+        'TOKEN="$(tool auth token --output json)"',
+        "export API_TOKEN=<your-token>",
+        "function keyFor(sessionKey: string): string {",
+        "<Panel resetKey={props.conversationId} />",
+        'env=dict(os.environ, GH_TOKEN=os.environ["MERGE_TOKEN"]),',
+        'target: { value: "GITHUB_TOKEN=a1b2c3d4e5f6" },'.replace("a1b2c3d4e5f6", "..."),
+        "postgresql://<user>:<password>@host/db",
+        '["-----BEGIN ' + 'PRIVATE KEY-----", *lines, "-----END ' + 'PRIVATE KEY-----"]',
+    ],
+)
+def test_ordinary_code_json_and_prose_are_unchanged(text: str) -> None:
+    assert scrub_secret_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        repr({"DB_PASSWORD": _OPAQUE, "CODEX_ACCESS_TOKEN": _OPAQUE}),
+        repr({"access_token": _OPAQUE}),
+        json.dumps({"env": json.dumps({"access_token": _OPAQUE})}),
+        f"| DB_PASSWORD | {_OPAQUE} |",
+        f"tool --token {_OPAQUE}",
+        f"Cookie: sid={_OPAQUE}; t={_OPAQUE}",
+        f"postgres://u:p@ss{_OPAQUE}@host/db",
+        f"APP_SECRET=/{_OPAQUE}/{_OPAQUE}",
+        f"Header uses Bearer {_OPAQUE}",
+        f"password: {_OPAQUE}",
+        f'CODEX_AUTH_JSON={{"access_token": "{_OPAQUE}"}}',
+    ],
+)
+def test_dump_shapes_are_masked(text: str) -> None:
+    scrubbed = scrub_secret_text(text)
+    assert _OPAQUE not in scrubbed
+    assert REDACTED in scrubbed
+    assert scrub_secret_text(scrubbed) == scrubbed
+
+
+def test_short_values_and_non_secret_suffixes_are_preserved() -> None:
+    text = "\n".join(
+        [
+            "MY_TOKEN=a1b2c3d",
+            f"CREDENTIAL_ID={_OPAQUE}",
+            f"CREDENTIALS_EXPIRES_AT={_OPAQUE}",
+            f"GPG_PUBLIC_KEY={_OPAQUE}",
+        ]
+    )
+    assert scrub_secret_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "full",
+    [
+        f"GITHUB_TOKEN={_PREFIXED}\n",
+        f"before\n{_PEM_BEGIN}\n{'A' * 64}\n{'A' * 64}\n{_PEM_END}\nafter\n",
+    ],
+)
+def test_stream_scrubber_masks_a_secret_split_at_any_point(full: str) -> None:
+    for cut in range(len(full) + 1):
+        stream = StreamScrubber()
+        out = stream.feed(full[:cut]) + stream.feed(full[cut:]) + stream.flush()
+        assert out == scrub_secret_text(full), cut
+
+
+def test_stream_scrubber_bounds_what_it_holds() -> None:
+    stream = StreamScrubber()
+    assert stream.feed("x" * 70_000) == "x" * 70_000
+
+
+@pytest.mark.parametrize("kind", ["agent_message_chunk", "agent_thought_chunk"])
+def test_executor_masks_split_deltas_and_releases_held_text_before_a_tool(kind: str) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
+    full = f"GITHUB_TOKEN={_PREFIXED}"
+
+    for part in (full[:17], full[17:]):
+        update = {"sessionUpdate": kind, "content": {"type": "text", "text": part}}
+        assert ex._handle_session_update(update) == []
+    released, call = ex._handle_session_update(
+        {"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Bash", "rawInput": {}}
+    )
+
+    assert isinstance(released, TextChunk if kind == "agent_message_chunk" else ReasoningChunk)
+    text = released.text if isinstance(released, TextChunk) else released.delta
+    assert text == f"GITHUB_TOKEN={REDACTED}"
+    assert isinstance(call, ToolCallRequest)
+
+
+def test_executor_scrubs_tool_and_subagent_inputs() -> None:
+    ex = AcpExecutor(
+        AcpAgentConfig(command="fake-acp", scrub_output=True),
+        extension=generic_acp_extension(),
+    )
+    (call,) = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c",
+            "title": f"export GITHUB_TOKEN={_PREFIXED}",
+            "rawInput": {"command": f"export GITHUB_TOKEN={_PREFIXED}", "api_key": _OPAQUE},
+        }
+    )
+    assert isinstance(call, ToolCallRequest)
+    assert _PREFIXED not in call.name + str(call.args)
+    assert call.args["api_key"] == REDACTED
+    assert scrub_acp_payload({"access_token": _OPAQUE}) == {"access_token": REDACTED}
+
+
+def test_build_acp_spawn_env_scrubs_bare_acp_resolving_to_a_cloud_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = AcpAgentEntry(slug="claude-cloud", name="Claude Cloud", command="fake-acp")
+    monkeypatch.setattr("omnigent.onboarding.acp_auth.acp_agents", lambda *a, **k: [entry])
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        executor=ExecutorSpec(type="acp", config={"harness": "acp"}),
+    )
+    assert _build_acp_spawn_env(spec).get("HARNESS_ACP_SCRUB_OUTPUT") == "1"
+
+
+def test_a_quote_after_a_masked_value_survives() -> None:
+    assert scrub_secret_text(f'run("GH_TOKEN={_OPAQUE}")') == f'run("GH_TOKEN={REDACTED}")'
+    assert scrub_secret_text('API_KEY="mock-key",') == f'API_KEY="{REDACTED}",'

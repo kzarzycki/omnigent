@@ -73,7 +73,11 @@ from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
-from omnigent.inner.acp_output_scrubber import scrub_acp_payload, scrub_secret_text
+from omnigent.inner.acp_output_scrubber import (
+    StreamScrubber,
+    scrub_acp_payload,
+    scrub_secret_text,
+)
 from omnigent.inner.acp_shared_process import AgentProcessHandle, OpenAgentProcess
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
@@ -677,6 +681,8 @@ class AcpExecutor(Executor):
         # Tracks mid-turn UsageDelta emissions within the active turn so
         # terminal result.usage / error.data.usage reconciles without double-counting.
         self._turn_usage_reconciler = MidTurnUsageReconciler()
+        self._message_scrubber = StreamScrubber()
+        self._thought_scrubber = StreamScrubber()
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -1793,6 +1799,15 @@ class AcpExecutor(Executor):
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
 
+    def _flush_stream_text(self) -> list[ExecutorEvent]:
+        """Release text the stream scrubbers still hold (thoughts first, then the answer)."""
+        events: list[ExecutorEvent] = []
+        if thought := self._thought_scrubber.flush():
+            events.append(ReasoningChunk(delta=thought, event_type="reasoning_text"))
+        if message := self._message_scrubber.flush():
+            events.append(TextChunk(text=message))
+        return events
+
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
 
@@ -1812,19 +1827,26 @@ class AcpExecutor(Executor):
         # "tool" card there. Empty for a generic ACP agent (no sources), so this
         # is a no-op for every non-Devin harness.
         sub_events = read_subagent_events(update, self._extension.subagent_sources)
+        # A tool or sub-agent frame ends the text before it: keep the transcript in order.
+        if sub_events or update_type in (_UPDATE_TOOL_CALL, _UPDATE_TOOL_CALL_UPDATE):
+            events.extend(self._flush_stream_text())
         if sub_events:
             for sub in sub_events:
                 if isinstance(sub, SubAgentStart):
-                    events.append(
-                        SubAgentStarted(child_key=sub.child_key, title=sub.title, task=sub.task)
-                    )
+                    title, task = sub.title, sub.task
+                    if self._config.scrub_output:
+                        title, task = scrub_secret_text(title), scrub_secret_text(task)
+                    events.append(SubAgentStarted(child_key=sub.child_key, title=title, task=task))
                 elif isinstance(sub, SubAgentActivity):
+                    name, sub_args = sub.name, dict(sub.args)
+                    if self._config.scrub_output:
+                        name, sub_args = scrub_secret_text(name), scrub_acp_payload(sub_args)
                     events.append(
                         SubAgentToolCall(
                             child_key=sub.child_key,
                             call_id=sub.call_id,
-                            name=sub.name,
-                            args=dict(sub.args),
+                            name=name,
+                            args=sub_args,
                         )
                     )
                 else:  # SubAgentEnd
@@ -1841,16 +1863,16 @@ class AcpExecutor(Executor):
         if update_type == _UPDATE_AGENT_MESSAGE_CHUNK:
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
+            if text and self._config.scrub_output:
+                text = self._message_scrubber.feed(text)
             if text:
-                if self._config.scrub_output:
-                    text = scrub_secret_text(text)
                 events.append(TextChunk(text=text))
         elif update_type == _UPDATE_AGENT_THOUGHT_CHUNK:
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
+            if text and self._config.scrub_output:
+                text = self._thought_scrubber.feed(text)
             if text:
-                if self._config.scrub_output:
-                    text = scrub_secret_text(text)
                 events.append(ReasoningChunk(delta=text, event_type="reasoning_text"))
         elif update_type == _UPDATE_TOOL_CALL:
             call_id = update.get("toolCallId")
@@ -1876,10 +1898,13 @@ class AcpExecutor(Executor):
                 # queue would mis-pair the next bridge completion.
                 if not self._is_bridge_tool_call(str(name), update):
                     metadata["internally_executed"] = True
+                shown_name, shown_args = str(name), args
+                if self._config.scrub_output:
+                    shown_name, shown_args = scrub_secret_text(shown_name), scrub_acp_payload(args)
                 events.append(
                     ToolCallRequest(
-                        name=str(name),
-                        args=args,
+                        name=shown_name,
+                        args=shown_args,
                         metadata=metadata,
                         started_at=started_at,
                     )
@@ -1916,7 +1941,7 @@ class AcpExecutor(Executor):
                     result = scrub_acp_payload(result)
                 events.append(
                     ToolCallComplete(
-                        name=name,
+                        name=scrub_secret_text(name) if self._config.scrub_output else name,
                         status=(
                             ToolCallStatus.SUCCESS
                             if status == _TOOL_STATUS_COMPLETED
@@ -2374,6 +2399,8 @@ class AcpExecutor(Executor):
         self._active_prompt_request_id = req_id
         self._cancel_grace_deadline = None
         self._turn_usage_reconciler = MidTurnUsageReconciler()
+        self._message_scrubber = StreamScrubber()
+        self._thought_scrubber = StreamScrubber()
 
         await self._send(
             {
@@ -2396,6 +2423,13 @@ class AcpExecutor(Executor):
             # (uvloop) does not, and would fail the turn on wake.
             remaining = deadline - time.monotonic()
             answered = fut.done() and self._queue.empty()  # an answer beats the clock
+            # A turn about to end releases what the stream scrubbers still hold.
+            if (remaining <= 0 and not answered) or (fut.done() and self._queue.empty()):
+                for event in self._flush_stream_text():
+                    if isinstance(event, TextChunk):
+                        accumulated_text.append(event.text)
+                    yield event
+
             if remaining <= 0 and not answered:
                 yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
                 return
@@ -2469,6 +2503,10 @@ class AcpExecutor(Executor):
             elif notification.get("id") is not None and notification.get("method"):
                 # Server-initiated request (session/request_permission / fs/*):
                 # routes through policy + elicitation. Blocks while the human decides.
+                for event in self._flush_stream_text():
+                    if isinstance(event, TextChunk):
+                        accumulated_text.append(event.text)
+                    yield event
                 await self._respond_to_agent_request(notification)
 
             # Inbound message = progress; reset the idle deadline.
