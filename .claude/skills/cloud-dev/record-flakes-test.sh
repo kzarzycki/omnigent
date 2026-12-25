@@ -5,6 +5,11 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
+# the checkout: the candidates' files, and two heads with one tree (a Mergify draft commit)
+repo="$tmp/repo"; mkdir -p "$repo/tests"; touch "$repo/tests/a.py" "$repo/tests/b.py" "$repo/tests/c.py"
+g() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid "$@"; }
+g init -q && g add -A && g commit -qm red && sha1=$(g rev-parse HEAD) &&
+  g commit -qm draft --allow-empty && sha2=$(g rev-parse HEAD) || { echo "!! record-flakes: no scratch repo"; exit 1; }
 # gh: lists one open issue (#42, `Flaky: tests/a.py::t`); comments and creates print a URL, or fail on GH_FAILS
 cat > "$tmp/bin/gh" <<'EOF'
 #!/bin/bash
@@ -32,14 +37,14 @@ setup() {
   echo '{"failed": []}' > "$tmp/record/failed-tests.json"
 }
 flakes() {
-  env PATH="$tmp/bin:$PATH" GH_CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" GH_REPO=o/r \
-    EARLIER_RUN=https://github.example/run/1 EARLIER_SHA=sha1 PR=5 HEAD_SHA=sha2 THIS_RUN=https://github.example/run/2 "$@" \
-    bash "$here/record-flakes.sh" "$tmp/rerun.log" "$tmp/record" > "$tmp/out" 2>&1
+  (cd "$repo" && env PATH="$tmp/bin:$PATH" GH_CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" GH_REPO=o/r \
+    EARLIER_RUN=https://github.example/run/1 EARLIER_SHA="$sha1" PR=5 HEAD_SHA="$sha2" THIS_RUN=https://github.example/run/2 "$@" \
+    bash "$here/record-flakes.sh" "$tmp/rerun.log" "$tmp/record") > "$tmp/out" 2>&1
 }
 setup
 flakes; rc=$?
 [ "$rc" = 0 ] || fail "filing exited $rc: $(cat "$tmp/out")"
-grep -q '^api repos/o/r/issues/42/comments -f body=Failed in https://github.example/run/1 (head sha1) and passed on the rerun in https://github.example/run/2 (head sha2), for #5\.' "$tmp/calls" ||
+grep -q '^api repos/o/r/issues/42/comments -f body=Failed in https://github.example/run/1 (head '"$sha1"') and passed on the rerun in https://github.example/run/2 (head '"$sha2"'), for #5\.' "$tmp/calls" ||
   fail "no comment on the open issue: $(cat "$tmp/calls")"
 [ "$(grep -c 'issues/42/comments' "$tmp/calls")" = 1 ] || fail "a repeated candidate was filed twice"
 grep -q '^api repos/o/r/issues/7/comments ' "$tmp/calls" || fail "a described title wasn't matched"
