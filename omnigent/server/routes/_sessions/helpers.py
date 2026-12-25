@@ -130,6 +130,7 @@ from omnigent.server import (
     session_pull_requests,
     session_recaps,
     session_revival,
+    shared_runners,
     shutdown_state,
 )
 from omnigent.server._elicitation_registry import (
@@ -7198,6 +7199,9 @@ _RELAUNCH_MEMO_MAX = 512
 _detached_supersede_stops: set[asyncio.Task[None]] = set()
 
 
+# A shared runner can exit idle just as a session joins it; the next try starts another.
+_SHARED_RUNNER_JOIN_ATTEMPTS = 3
+
 # Ancestor rows read per ownership check; deeper chains leave the runner up.
 _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT = 16
 
@@ -7220,6 +7224,8 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
     :returns: ``True`` when stopping the runner on this session's behalf is safe.
     """
     if not conv.host_id or not conv.runner_id:
+        return False
+    if await shared_runners.kept_by_others(conv, conversation_store):
         return False
     visited = {conv.id}
     ancestor_id = conv.parent_conversation_id
@@ -7456,16 +7462,23 @@ async def _launch_runner_on_host_impl(
             if last is not None and last.runner_id == fresh.runner_id:
                 return last
             return _HostLaunchAttempt(runner_id=fresh.runner_id)
-        attempt = await _launch_runner_on_host_locked(
-            fresh,
-            conversation_store,
-            host_registry,
-            host_conn,
-            replace_move_claim=replace_move_claim,
-            stop_superseded=stop_superseded,
-            recovery=recovery,
-            recovery_allowed=recovery_allowed,
-        )
+        for _ in range(_SHARED_RUNNER_JOIN_ATTEMPTS):
+            async with shared_runners.Placement(host_registry) as placement:
+                attempt = await _launch_runner_on_host_locked(
+                    fresh,
+                    conversation_store,
+                    host_registry,
+                    host_conn,
+                    replace_move_claim=replace_move_claim,
+                    stop_superseded=stop_superseded,
+                    recovery=recovery,
+                    recovery_allowed=recovery_allowed,
+                    placement=placement,
+                )
+            if recovery is not None or not placement.left(attempt.runner_id):
+                break
+            # The shared runner exited idle while this session joined it.
+            fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id) or fresh
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
         _relaunch_last_attempt.pop(conv.id, None)
@@ -7499,6 +7512,7 @@ async def _launch_runner_on_host_locked(
     stop_superseded: bool = True,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    placement: shared_runners.Placement | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7511,6 +7525,7 @@ async def _launch_runner_on_host_locked(
     if is_move_claim(conv.runner_id) and not replace_move_claim:
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
+    placement = placement or shared_runners.Placement(None)
     await host_registry.admit_launch(host_conn, conv.id)
     if recovery is not None and (
         recovery_allowed is None
@@ -7525,7 +7540,9 @@ async def _launch_runner_on_host_locked(
     superseded_runner_id = conv.runner_id
     reap_superseded = await _owns_host_runner(conv, conversation_store)
     binding_token = secrets.token_urlsafe(32)
-    new_runner_id = token_bound_runner_id(binding_token)
+    new_runner_id = await placement.choose(
+        conv, host_conn, conversation_store, token_bound_runner_id(binding_token)
+    )
 
     if recovery is not None:
         launching = replace(recovery, launch_runner_id=new_runner_id)
@@ -7568,7 +7585,7 @@ async def _launch_runner_on_host_locked(
                 error="Recovery was superseded before runner launch",
             )
         recovery = rebound_recovery
-    if bound_conv.runner_last_seen is not None:
+    if bound_conv.runner_last_seen is not None and placement.join_runner_id is None:
         # The new token has not reached the host, so this stamp can only
         # belong to the previous runner. Clear it before launching.
         await asyncio.to_thread(conversation_store.clear_runner_liveness, new_runner_id)
@@ -7582,6 +7599,15 @@ async def _launch_runner_on_host_locked(
             stage="runner_launch",
         ),
     )
+    # Other sessions of a shared runner may still be on the one this session leaves.
+    if (
+        stop_superseded
+        and superseded_runner_id
+        and not await shared_runners.claim_end(
+            conv, superseded_runner_id, host_registry, conversation_store
+        )
+    ):
+        stop_superseded = False
     with runner_log_scope(conv.id, new_runner_id):
         if (
             stop_superseded
@@ -7647,8 +7673,10 @@ async def _launch_runner_on_host_locked(
                 superseded_runner_ids=(
                     (superseded_runner_id,) if superseded_runner_id and stop_superseded else ()
                 ),
-                harness_telemetry=harness_telemetry,
+                harness_telemetry=placement.telemetry(harness_telemetry),
                 recovery=recovery is not None,
+                shared_agent=placement.shared_agent,
+                join_runner_id=placement.join_runner_id,
             )
         )
         if recovery is not None and (
@@ -7751,6 +7779,15 @@ async def _launch_runner_on_host_locked(
                 error_code=result.get("error_code"),
                 error=result.get("error"),
             )
+        if (started_runner_id := await placement.settle(conv.id, result)) is not None:
+            new_runner_id = started_runner_id
+            if recovery is not None:
+                await asyncio.to_thread(
+                    conversation_store.replace_session_recovery,
+                    conv.id,
+                    recovery,
+                    replace(recovery, launch_runner_id=new_runner_id, runner_id=new_runner_id),
+                )
         if result.get("workspace_recreated"):
             _logger.warning(
                 "Host recreated the missing workspace for session %s",
