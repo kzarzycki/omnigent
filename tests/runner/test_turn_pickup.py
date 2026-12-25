@@ -187,9 +187,10 @@ class _Worker:
         self.turns.append({**json, "content": list(json["content"])})
         yield _Response(self.scripts.pop(0) if self.scripts else [], self.status)
 
-    async def post(self, _url: str, *, json: dict, timeout: float) -> None:
+    async def post(self, _url: str, *, json: dict, timeout: float) -> httpx.Response:
         assert timeout
         self.posts.append(json)
+        return httpx.Response(204)
 
 
 class _Response:

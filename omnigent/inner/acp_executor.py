@@ -128,7 +128,7 @@ _SESSION_ENDED_CAPABILITY = "omnigentSessionEnded"
 # An agent that declares this calls Omnigent's tool relay over HTTP itself.
 _MCP_OVER_HTTP_CAPABILITY = "omnigentMcpOverHttp"
 # An agent that declares this shows the turn of a prompt whose ``inputItemId`` it already got
-# instead of running it again, also when an earlier process of its got it.
+# instead of running it again, also when an earlier process got it.
 _PROMPT_PICKUP_CAPABILITY = "omnigentPromptPickup"
 # Above the bridge's 30 s archive call, which it makes before answering.
 _SESSION_ENDED_TIMEOUT_SECONDS = 40.0

@@ -1750,13 +1750,7 @@ def recall() -> dict[str, str]:
         return {}
 
 
-# A prompt Omnigent sent, by the id of the message it delivers:
-#   cloud      its cloud session
-#   announced  whether its turn started with the marker line
-#   behind     the message whose turn was shown before this prompt was posted, if any
-#   after      the prompt's own sequence number, once posted
-#   usage      the usage baseline it started from
-# Omnigent sends a prompt again when the bridge died under its turn.
+# State-file key of a prompt, before the id of the Omnigent message it delivers.
 PROMPT_KEY = "prompt:"
 _posting = 0  # posts under way whose record is not written yet
 # Never closed: closing any handle on a file drops this process's locks on it.
@@ -1764,16 +1758,24 @@ _posting_file: io.TextIOWrapper | None = None
 
 
 def recall_prompt(item_id: str) -> dict | None:
+    """What :func:`remember_prompt` recorded. Omnigent sends a prompt again when the bridge
+    died under its turn, and this is how the next bridge knows it."""
     saved = recall().get(PROMPT_KEY + item_id) if item_id else None
     return json.loads(saved) if saved else None
 
 
-def remember_prompt(item_id: str, record: dict, **also: str) -> None:
-    """Record a prompt, and with it whatever else its post settles."""
+def remember_prompt(item_id: str, record: dict, also: dict[str, str] | None = None) -> None:
+    """Record a prompt, and in the same write whatever *also* its post settles.
+
+    ``cloud`` is its cloud session; ``announced`` whether its turn started with the marker
+    line; ``behind`` the message whose turn was shown before this one was posted, if any;
+    ``after`` its own sequence number, once posted; ``usage`` the baseline it started from.
+    """
+    records: dict[str, str | None] = {**(also or {})}
     if item_id:
-        also[PROMPT_KEY + item_id] = json.dumps(record)
-    if also:
-        remember_all(dict(also), obsolete=record["cloud"] if item_id else "")
+        records[PROMPT_KEY + item_id] = json.dumps(record)
+    if records:
+        remember_all(records, obsolete=record["cloud"] if item_id else "")
 
 
 @contextlib.contextmanager
@@ -2049,7 +2051,7 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     remember_prompt(
         s.item_id,
         {"cloud": s.cloud_id, "announced": True, "after": 0, "usage": s.usage.seen},
-        **{f"seen:{s.cloud_id}": "0", s.first_key: s.cloud_id},
+        {f"seen:{s.cloud_id}": "0", s.first_key: s.cloud_id},
     )
     log(f"created {s.cloud_id}")
     announce(acp_id, s)
