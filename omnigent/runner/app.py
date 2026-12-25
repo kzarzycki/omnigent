@@ -2301,8 +2301,41 @@ def create_runner_app(
             for _, _, socket_path in terminals.native_panes()
         )
 
+    def _released_by_agents() -> bool:
+        """Whether every served session's worker left idle and nothing unread is held here."""
+        # A queued message, or one still being taken in, is about to start a turn.
+        if any(_session_message_buffers.values()) or any(
+            next_seq != _ingest_now_serving.get(session_id, 0)
+            for session_id, next_seq in _ingest_next_seq.items()
+        ):
+            return False
+        served = _served_session_ids()
+        primary = runner_primary_session_id()
+        if primary:
+            served.add(primary)
+        if process_manager is None or not served:
+            return False
+        # A sub-agent riding another's runner has no host to be woken on by itself.
+        return all(
+            process_manager.worker_released(session_id)
+            and (session_id == primary or not _is_sub_agent_session(session_id))
+            and (session_id not in _session_inboxes or _session_inboxes[session_id].empty())
+            for session_id in served
+        )
+
+    def _terminal_has_attached_client() -> bool:
+        """Whether a tmux client is on any terminal; blocking, run off the event loop."""
+        from omnigent.native.native_cost_popup import tmux_client_attached
+
+        terminals = resource_registry.terminal_registry
+        if terminals is None:
+            return False
+        return any(tmux_client_attached(str(path), "main") for path in terminals.socket_paths())
+
     app.state.served_session_ids = _served_session_ids
     app.state.native_pane_has_attached_client = _native_pane_has_attached_client
+    app.state.released_by_agents = _released_by_agents
+    app.state.terminal_has_attached_client = _terminal_has_attached_client
 
     def _drain_session_streams() -> None:
         for queue in list(_session_event_queues.values()):

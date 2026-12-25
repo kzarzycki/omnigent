@@ -407,7 +407,8 @@ class RunnerSessionInitializer:
                             key, uuid4().hex
                         )
                     return {
-                        "suppress_recovery_turn": suppress_recovery_turn,
+                        "suppress_recovery_turn": suppress_recovery_turn
+                        or session_revival.is_resending(conversation.id),
                         "resume_interrupted_turn": resume,
                         "recovery_id": init_recovery_id,
                         "recovery_prompt": recovery_prompt,

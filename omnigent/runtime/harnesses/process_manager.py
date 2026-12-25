@@ -1131,6 +1131,15 @@ class HarnessProcessManager:
             or entry.ending_file_exists()
         )
 
+    def worker_released(self, conversation_id: str) -> bool:
+        """Whether this conversation's worker ended itself and has fully exited."""
+        entry = self._entries.get(conversation_id)
+        return (
+            entry is not None
+            and entry.process.returncode is not None
+            and entry.ending_file_exists()
+        )
+
     def has_session(self, conversation_id: str) -> bool:
         """
         Check whether a harness subprocess is registered for
