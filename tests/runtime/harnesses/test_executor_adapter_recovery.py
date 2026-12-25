@@ -925,6 +925,44 @@ async def test_safe_interrupt_leaves_work_that_outlives_the_executor() -> None:
     assert executor.close_calls == 1
 
 
+class _StartingDetachedWorkExecutor(_DetachedWorkExecutor):
+    """The same while it still starts: its turn has shown nothing yet."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.starting = asyncio.Event()
+
+    async def run_turn(self, *args: Any, **kwargs: Any) -> AsyncIterator[ExecutorEvent]:
+        self.starting.set()
+        await asyncio.Event().wait()
+        yield TextChunk(text="never")
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_only_a_stopped_turn_ends_work_that_outlives_the_executor(stopped: bool) -> None:
+    """A Stop before the work began could not reach it then, so dropping the turn sends it.
+
+    A harness that shuts down cancels its turns too, and must leave the work alone.
+    """
+    executor = _StartingDetachedWorkExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    ctx = _ctx("resp_starting")
+    turn = asyncio.create_task(adapter.run_turn(_request(), ctx))
+    await executor.starting.wait()
+    adapter._in_flight[ctx.response_id] = ctx
+    if stopped:
+        await adapter._handle_interrupt_event()
+        executor.interrupt_calls.clear()  # it had nothing to interrupt yet
+    else:
+        adapter._on_shutdown_signal()
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    await adapter.on_shutdown()
+    assert len(executor.interrupt_calls) == (1 if stopped else 0)
+    assert executor.close_calls == 1
+
+
 class _RefusedInterruptExecutor(_FakeExecutor):
     """Executor whose ``interrupt_session`` finds the harness socket gone.
 

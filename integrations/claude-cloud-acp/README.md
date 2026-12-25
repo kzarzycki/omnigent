@@ -119,9 +119,8 @@ machines. Repeat the setup above on each one:
 
 - **A login of its own.** Run `claude auth login` on that host. Never copy a
   credentials file: two hosts sharing one refresh token can log each other out.
-- **The same `Claude Cloud` entry** under `acp.agents`, with `inject_system_prompt: false`
-  and `cancel_on_abandon: false`. Without the second, a turn Omnigent gives up on
-  interrupts the cloud session. Omnigent refuses to create a session for
+- **The same `Claude Cloud` entry** under `acp.agents`, with `inject_system_prompt: false`.
+  Omnigent refuses to create a session for
   `acp:claude-cloud` on a host that does not report this entry, naming the agent.
 - **A pinned, trusted launch dir.** Put `remote.defaultEnvironmentId` in the launch dir's
   `.claude/settings.local.json`, and run `claude` there once to trust the folder.
@@ -226,13 +225,15 @@ read-only, such as `Read` and `Grep`, never ask.
   names the reason.
 - **Server restarts:** the bridge runs under the host's runner, not the server,
   so a server restart leaves a running turn running and its output reaches the
-  session once the runner reconnects. A host restart keeps it only with
-  `host.keep_runners_on_restart: true`.
-- **A turn Omnigent gives up on:** Omnigent sends `session/cancel` when a turn
-  fails or times out on its side, which would interrupt the cloud session.
-  `cancel_on_abandon: false` in the agent's config turns that off, so only
-  Stop cancels. The session then shows a failed turn while the cloud session
-  works on; the next message mirrors what it did.
+  session once the runner reconnects. A host restart does the same with
+  `host.keep_runners_on_restart: true`; without it the cloud session still works
+  on, and its output waits for the next message, as below.
+- **A turn Omnigent gives up on:** when a turn fails or times out on Omnigent's side, or its
+  runner or host stops, the cloud session works on: the bridge declares
+  `omnigentPromptPickup`, so only Stop cancels, unless the agent's config sets
+  `cancel_on_abandon: true`. The session then shows a failed turn while the cloud session
+  works on; the next message mirrors what it did. Text already shown before a
+  timeout is shown once more there.
 - **While no bridge is attached:** a tool call to an MCP server on this host,
   or a permission request, waits in the cloud session until a bridge answers
   it. A request that the CLI gave up on, in a turn that still runs, is answered
