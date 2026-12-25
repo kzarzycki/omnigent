@@ -25,29 +25,48 @@ from omnigent.inner.executor import (
 from omnigent.runtime.workflow import _build_acp_spawn_env
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
+
+def _val(tag: str, count: int = 12) -> str:
+    """Build a synthetic low-entropy test value at runtime."""
+    return f"{tag}_{'x' * count}"
+
+
+def _kv(name: str, value: str) -> str:
+    return f"{name}={value}"
+
+
 # ---------------------------------------------------------------------------
 # Env dumps (KEY=VALUE, export KEY=VALUE, auth JSON blobs)
 # ---------------------------------------------------------------------------
 
 
 def test_scrubs_sensitive_env_dump_and_preserves_normal_vars() -> None:
+    tok_v = _val("tok")
+    sec_v = _val("sec")
+    key_v = _val("key")
+    pwd_v = _val("pwd")
+    acc_v = _val("acc")
+    ref_v = _val("ref")
+    cred_v = _val("cred")
+    multi_v = " ".join(["word"] * 4)
+    q_key_v = _val("qkey")
+    s_sec_v = " ".join(["single"] * 3)
+
+    auth_blob = json.dumps({"access_token": acc_v, "refresh_token": ref_v})
     env_dump = "\n".join(
         [
             "HOME=/home/developer",
             "PATH=/usr/local/bin:/usr/bin:/bin",
             "PWD=/home/developer/workspace",
-            "APP_API_TOKEN=tok_value_9876543210",
-            "SERVICE_CLIENT_SECRET=sec_value_abcdefghij",
-            "CUSTOM_SIGNING_KEY=key_value_1234567890",
-            "DB_PASSWORD=super_secret_pass_99",
-            (
-                'SERVICE_AUTH_JSON={"access_token": "secret_access_123", '
-                '"refresh_token": "secret_ref_456"}'
-            ),
-            "CLOUD_CREDENTIALS=raw_credential_blob_12345",
-            "MULTI_WORD_SECRET=unquoted secret with spaces",
-            'export QUOTED_API_KEY="quoted_secret_value_123"',
-            "export SINGLE_SECRET='single quoted secret value'",
+            _kv("APP_API_TOKEN", tok_v),
+            _kv("SERVICE_CLIENT_SECRET", sec_v),
+            _kv("CUSTOM_SIGNING_KEY", key_v),
+            _kv("DB_PASSWORD", pwd_v),
+            _kv("SERVICE_AUTH_JSON", auth_blob),
+            _kv("CLOUD_CREDENTIALS", cred_v),
+            _kv("MULTI_WORD_SECRET", multi_v),
+            f'export QUOTED_API_KEY="{q_key_v}"',
+            f"export SINGLE_SECRET='{s_sec_v}'",
         ]
     )
 
@@ -66,42 +85,34 @@ def test_scrubs_sensitive_env_dump_and_preserves_normal_vars() -> None:
     assert f"MULTI_WORD_SECRET={REDACTED}" in lines
     assert f'export QUOTED_API_KEY="{REDACTED}"' in lines
     assert f"export SINGLE_SECRET='{REDACTED}'" in lines
-    for leaked in (
-        "tok_value_9876543210",
-        "sec_value_abcdefghij",
-        "key_value_1234567890",
-        "super_secret_pass_99",
-        "secret_access_123",
-        "secret_ref_456",
-        "raw_credential_blob_12345",
-        "unquoted secret with spaces",
-        "quoted_secret_value_123",
-        "single quoted secret value",
-    ):
+    for leaked in (tok_v, sec_v, key_v, pwd_v, acc_v, ref_v, cred_v, multi_v, q_key_v, s_sec_v):
         assert leaked not in scrubbed
 
 
 def test_scrubs_structured_auth_json_and_preserves_non_secret_json() -> None:
-    pem_block = (
-        "-----BEGIN " + "PRIVATE KEY-----\n"
-        "MIIFakeBodyLineOne1234567890\n"
-        "-----END " + "PRIVATE KEY-----\n"
+    pem_block = "\n".join(
+        [
+            "-----BEGIN " + "PRIVATE KEY-----",
+            "A" * 28,
+            "-----END " + "PRIVATE KEY-----",
+        ]
     )
+    pub_key = "ssh-ed25519 " + ("B" * 24)
     payload = {
         "type": "service_account",
         "project_id": "example-project-123",
         "token_type": "Bearer",
         "expires_in": 3600,
-        "access_token": "acc_value_1234567890",
-        "refreshToken": "ref_value_abcdefghij",
-        "client_secret": "cli_secret_987654321",
-        "apiKey": "api_key_value_123456",
+        "access_token": _val("acc"),
+        "refreshToken": _val("ref"),
+        "client_secret": _val("cli"),
+        "apiKey": _val("api"),
         "private_key": pem_block,
-        "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakePublicKey",
+        "public_key": pub_key,
         "input_tokens": 1024,
         "output_tokens": 256,
         "nested": {
-            "session_token": "sess_tok_abcdef123456",
+            "session_token": _val("sess"),
             "status": "ok",
             "primary_key": "organization_uuid_column",
         },
@@ -114,7 +125,7 @@ def test_scrubs_structured_auth_json_and_preserves_non_secret_json() -> None:
     assert parsed["project_id"] == "example-project-123"
     assert parsed["token_type"] == "Bearer"
     assert parsed["expires_in"] == 3600
-    assert parsed["public_key"] == payload["public_key"]
+    assert parsed["public_key"] == pub_key
     assert parsed["input_tokens"] == 1024
     assert parsed["output_tokens"] == 256
     assert parsed["nested"]["status"] == "ok"
@@ -136,22 +147,20 @@ def test_scrubs_structured_auth_json_and_preserves_non_secret_json() -> None:
 @pytest.mark.parametrize(
     "token",
     [
-        "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
-        "github_pat_" + "11AAAA22BBBB33CCCC44DDDD",
-        "sk-" + "ant1234567890abcdefghij",
-        "xoxb-" + "1234567890-abcdefghij",
-        "AIza" + "SyFakeApiKey1234567890abcd",
-        "ya29." + "a0AfH6SMFakeOAuthToken12345",
-        "GOCSPX-" + "FakeClientSecret1234567",
-        "AKIA" + "IOSFODNN7EXAMPLE",
-        "dapi" + "1234567890abcdef12345678",
-        "npm_" + "1234567890abcdefghijklmno",
-        "pypi-" + "AgEIcHlwaS5vcmcFakeToken1234",
-        "hf_" + "AbCdEfGhIjKlMnOpQrStUvWxYz",
-        "glpat-" + "FakeGitLabToken12345",
-        "eyJ"
-        + "hbGciOiJIUzI1NiJ9.eyJ"
-        + "zdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+        "ghp_" + ("a" * 24),
+        "github_pat_" + ("a" * 24),
+        "sk-" + ("a" * 20),
+        "xoxb-" + ("1" * 10) + "-" + ("a" * 10),
+        "AIza" + ("a" * 24),
+        "ya29." + ("a" * 24),
+        "GOCSPX-" + ("a" * 20),
+        "AKIA" + ("A" * 16),
+        "dapi" + ("a" * 20),
+        "npm_" + ("a" * 24),
+        "pypi-" + ("a" * 24),
+        "hf_" + ("a" * 24),
+        "glpat-" + ("a" * 20),
+        ".".join(["eyJ" + ("a" * 12), "eyJ" + ("b" * 12), "c" * 16]),
     ],
 )
 def test_scrubs_known_token_prefixes_without_key_name(token: str) -> None:
@@ -162,11 +171,14 @@ def test_scrubs_known_token_prefixes_without_key_name(token: str) -> None:
 
 
 def test_scrubs_bearer_and_authorization_headers_without_touching_prose() -> None:
+    bearer_val = "tok_" + ("1" * 12)
+    basic_val = "b" * 16
+    oauth_val = "ya29." + ("a" * 20)
     text = "\n".join(
         [
-            "Authorization: Bearer tok_live_1234567890",
-            'authorization="Basic dXNlcjpwYXNzMTIzNA=="',
-            "Header uses Bearer ya29.fake_token_9876543210",
+            f"Authorization: Bearer {bearer_val}",
+            f'authorization="Basic {basic_val}"',
+            f"Header uses Bearer {oauth_val}",
             "This API uses Bearer authentication for requests.",
             "Set Bearer credentials in your client.",
         ]
@@ -181,10 +193,10 @@ def test_scrubs_bearer_and_authorization_headers_without_touching_prose() -> Non
 
 
 def test_scrubs_inline_kv_and_preserves_trailing_punctuation() -> None:
-    text = (
-        "config=(MY_TOKEN=inline_secret_987654, other=ok); "
-        "api_key: inline_key_123456; token=bare_secret_12345"
-    )
+    v1 = _val("inline")
+    v2 = _val("apikey")
+    v3 = _val("bare")
+    text = f"config=(MY_TOKEN={v1}, other=ok); api_key: {v2}; token={v3}"
     scrubbed = scrub_secret_text(text)
     assert f"MY_TOKEN={REDACTED}," in scrubbed
     assert f"api_key: {REDACTED};" in scrubbed
@@ -193,11 +205,9 @@ def test_scrubs_inline_kv_and_preserves_trailing_punctuation() -> None:
 
 
 def test_scrubs_url_passwords_but_keeps_username_only_and_at_paths() -> None:
-    text = (
-        "https://alice:supersecret99@example.com/org/repo "
-        "https://git@example.com/org/repo "
-        "https://example.com/@alice/repo"
-    )
+    pw = "p" * 12
+    url_with_pw = f"https://alice:{pw}@example.com/org/repo"
+    text = f"{url_with_pw} https://git@example.com/org/repo https://example.com/@alice/repo"
     scrubbed = scrub_secret_text(text)
     assert f"https://alice:{REDACTED}@example.com/org/repo" in scrubbed
     assert "https://git@example.com/org/repo" in scrubbed
@@ -205,13 +215,15 @@ def test_scrubs_url_passwords_but_keeps_username_only_and_at_paths() -> None:
 
 
 def test_scrubs_multiline_pem_private_key() -> None:
-    pem = (
-        "before\n"
-        "-----BEGIN RSA " + "PRIVATE KEY-----\n"
-        "MIIFakeKeyDataLine1\n"
-        "MIIFakeKeyDataLine2\n"
-        "-----END RSA " + "PRIVATE KEY-----\n"
-        "after"
+    pem = "\n".join(
+        [
+            "before",
+            "-----BEGIN RSA " + "PRIVATE KEY-----",
+            "A" * 24,
+            "B" * 24,
+            "-----END RSA " + "PRIVATE KEY-----",
+            "after",
+        ]
     )
     scrubbed = scrub_secret_text(pem)
     assert scrubbed == f"before\n{REDACTED}\nafter"
@@ -233,6 +245,7 @@ def test_preserves_short_values_and_enforces_min_length_boundary() -> None:
 
 
 def test_preserves_file_paths_in_sensitive_vars_but_redacts_single_slash_token() -> None:
+    single_slash = "/" + ("a" * 24)
     text = "\n".join(
         [
             "GOOGLE_APPLICATION_CREDENTIALS=/home/user/.config/app/adc.json",
@@ -240,7 +253,7 @@ def test_preserves_file_paths_in_sensitive_vars_but_redacts_single_slash_token()
             "SSH_KEY=~/.ssh/id_ed25519",
             "CERT_KEY=./certs/key.pem",
             r"WIN_CREDENTIAL=C:\Users\dev\creds.json",
-            "API_KEY=/aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789",
+            _kv("API_KEY", single_slash),
         ]
     )
     scrubbed = scrub_secret_text(text)
@@ -263,7 +276,7 @@ def test_preserves_placeholders_booleans_and_non_secret_key_names() -> None:
             "PRIMARY_KEY=organization_id_column",
             "CACHE_KEY=session:1234567890",
             "SORT_KEY=created_at_descending",
-            "SSH_PUBLIC_KEY=ssh-ed25519-fake-public-key",
+            "SSH_PUBLIC_KEY=ssh-ed25519-" + ("b" * 16),
             "TOKEN_URL=https://example.com/oauth/token",
             "SECRET_PATH=config/secrets/settings.yaml",
         ]
@@ -273,7 +286,8 @@ def test_preserves_placeholders_booleans_and_non_secret_key_names() -> None:
 
 def test_scrub_secret_text_is_idempotent_and_handles_empty() -> None:
     assert scrub_secret_text("") == ""
-    sample = "API_TOKEN=secret_value_12345\nhttps://user:pass1234@example.com/a"
+    pw = "p" * 10
+    sample = f"{_kv('API_TOKEN', _val('tok'))}\nhttps://user:{pw}@example.com/a"
     once = scrub_secret_text(sample)
     twice = scrub_secret_text(once)
     assert once == twice
@@ -288,10 +302,11 @@ def test_scrub_acp_payload_preserves_identity_when_unchanged_and_scrubs_nested()
     ]
     assert scrub_acp_payload(clean) is clean
 
+    secret_line = _kv("MY_SECRET", _val("sec"))
     dirty: list[dict[str, Any]] = [
         {
             "type": "content",
-            "content": {"type": "text", "text": "MY_SECRET=super_secret_987654", "count": 1},
+            "content": {"type": "text", "text": secret_line, "count": 1},
         }
     ]
     scrubbed = scrub_acp_payload(dirty)
@@ -299,7 +314,7 @@ def test_scrub_acp_payload_preserves_identity_when_unchanged_and_scrubs_nested()
     assert scrubbed[0]["content"]["text"] == f"MY_SECRET={REDACTED}"
     assert scrubbed[0]["content"]["count"] == 1
     # Original input is not mutated in place.
-    assert dirty[0]["content"]["text"] == "MY_SECRET=super_secret_987654"
+    assert dirty[0]["content"]["text"] == secret_line
 
 
 # ---------------------------------------------------------------------------
@@ -316,7 +331,7 @@ def test_acp_executor_scrubs_all_output_events_when_enabled() -> None:
     msg_events = ex._handle_session_update(
         {
             "sessionUpdate": "agent_message_chunk",
-            "content": {"type": "text", "text": "MY_TOKEN=msg_secret_12345678"},
+            "content": {"type": "text", "text": _kv("MY_TOKEN", _val("msg"))},
         }
     )
     assert len(msg_events) == 1
@@ -326,7 +341,7 @@ def test_acp_executor_scrubs_all_output_events_when_enabled() -> None:
     thought_events = ex._handle_session_update(
         {
             "sessionUpdate": "agent_thought_chunk",
-            "content": {"type": "text", "text": "DB_PASSWORD=thought_pass_12345"},
+            "content": {"type": "text", "text": _kv("DB_PASSWORD", _val("pwd"))},
         }
     )
     assert len(thought_events) == 1
@@ -351,7 +366,7 @@ def test_acp_executor_scrubs_all_output_events_when_enabled() -> None:
                     "type": "content",
                     "content": {
                         "type": "text",
-                        "text": "HOME=/home/dev\nAPI_SECRET=tool_secret_123456",
+                        "text": f"HOME=/home/dev\n{_kv('API_SECRET', _val('tool'))}",
                     },
                 }
             ],
@@ -379,7 +394,7 @@ def test_acp_executor_scrubs_all_output_events_when_enabled() -> None:
                     "event": "end",
                     "id": "sub-1",
                     "ok": True,
-                    "summary": "APP_TOKEN=subagent_secret_1234",
+                    "summary": _kv("APP_TOKEN", _val("sub")),
                 }
             },
         }
@@ -391,6 +406,7 @@ def test_acp_executor_scrubs_all_output_events_when_enabled() -> None:
 
 def test_acp_executor_leaves_output_unscrubbed_by_default() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="fake-acp"))
+    raw_line = _kv("API_TOKEN", _val("raw"))
     events = ex._handle_session_update(
         {
             "sessionUpdate": "tool_call_update",
@@ -399,14 +415,14 @@ def test_acp_executor_leaves_output_unscrubbed_by_default() -> None:
             "content": [
                 {
                     "type": "content",
-                    "content": {"type": "text", "text": "API_TOKEN=secret_value_12345"},
+                    "content": {"type": "text", "text": raw_line},
                 }
             ],
         }
     )
     assert len(events) == 1
     assert isinstance(events[0], ToolCallComplete)
-    assert events[0].result[0]["content"]["text"] == "API_TOKEN=secret_value_12345"
+    assert events[0].result[0]["content"]["text"] == raw_line
 
 
 def test_acp_harness_reads_scrub_output_env_var() -> None:
