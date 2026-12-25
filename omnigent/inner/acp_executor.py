@@ -864,6 +864,8 @@ class AcpExecutor(Executor):
                     for fut in self._pending.values():
                         if not fut.done():
                             fut.set_exception(EOFError("ACP subprocess closed stdout"))
+                    if self._open_shared_process is not None:
+                        await self._queue.put({})  # wakes the turn now, not on its next poll
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:

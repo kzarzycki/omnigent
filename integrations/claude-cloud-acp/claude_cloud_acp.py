@@ -2076,7 +2076,11 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
             s.first_key = first_prompt_key(s.cwd, first, s.conversation)
     else:
         record = recall_prompt(item_id)
-    if s.caught_up and not record:
+    if s.caught_up:
+        if record:
+            # Omnigent has this turn: a session's first message can reach its runner twice.
+            log(f"{s.cloud_id}: asked again for a message whose turn is over")
+            return "end_turn"
         s.taken.clear()  # the last turn reached Omnigent
     if record:
         # What this turn spent is counted from where it started, whoever counted it before.
@@ -2098,11 +2102,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
                 own = record["after"] = posted[0]
                 remember_prompt(item_id, record)
         shown_from = record.get("behind", own) if record else None
-        behind = (
-            None
-            if s.caught_up and shown_from is None
-            else backlog(s, text, prompt, shown_from=shown_from)
-        )
+        behind = None if s.caught_up else backlog(s, text, prompt, shown_from)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, "could not reach the cloud session")) from exc
     if not record:

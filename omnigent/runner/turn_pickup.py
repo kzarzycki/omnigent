@@ -107,7 +107,7 @@ class ReceivedTurn:
         response = event.get("response") or {}
         if self.response_id is None:
             self.response_id, self.model = response.get("id"), response.get("model")
-        else:
+        elif response.get("id") != self.response_id:
             self._replay_id = response.get("id")
         if event["type"] in self._envelope:
             return []
@@ -225,7 +225,7 @@ class TurnStream:
         self._resendable = False
         self._picked_up = False
         self._ended = False
-        # The new worker's agent has not shown yet that it has the turn, so nothing could stop it.
+        # No agent is known to have the turn, so a stop would reach nobody.
         self._unconfirmed = False
         self._agent_lost = False
         self._left: list[httpx.AsyncClient] = []
@@ -324,6 +324,7 @@ class TurnStream:
             kind = event.get("type")
             if kind == _RESENDABLE:
                 self._resendable = event.get("allowed") is True
+                self._unconfirmed = self._unconfirmed or event.get("cancel_lost") is True
                 continue
             if kind == "response.failed" and _error_code(event) == SHARED_AGENT_LOST_CODE:
                 if self._may_pick_up():
@@ -445,19 +446,36 @@ class TurnPickups:
             client = await self.manager.get_client(
                 conversation_id, request.harness, env=request.env
             )
-        async with stream_event(
+        async with contextlib.AsyncExitStack() as contexts:
+            try:
+                response = await contexts.enter_async_context(self._send(request, client))
+            except httpx.ConnectError:
+                # Nothing was sent: the worker died before this turn, a moment ago.
+                if not self._is_shared(conversation_id) or not await self.worker_died(
+                    request, client
+                ):
+                    raise
+                client = await self.manager.get_client(
+                    conversation_id, request.harness, env=request.env
+                )
+                response = await contexts.enter_async_context(self._send(request, client))
+            if self._is_shared(conversation_id):
+                # A worker that left before it took the turn was replaced on the way.
+                client = self.manager.registered_client(conversation_id) or client
+            yield response, client
+
+    def _send(
+        self, request: _TurnRequest, client: httpx.AsyncClient
+    ) -> contextlib.AbstractAsyncContextManager[httpx.Response]:
+        return stream_event(
             self.manager,
-            conversation_id,
+            request.conversation_id,
             request.harness,
             client,
             request.url,
             json=request.body,
             env=request.env,
-        ) as response:
-            if self._is_shared(conversation_id):
-                # A worker that left before it took the turn was replaced on the way.
-                client = self.manager.registered_client(conversation_id) or client
-            yield response, client
+        )
 
     def stop_later(self, request: _TurnRequest) -> None:
         """Stop the agent's side of a turn that was cancelled while no worker held it.

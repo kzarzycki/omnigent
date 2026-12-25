@@ -30,6 +30,7 @@ from omnigent.harnesses.codex_native.shell_input import native_shell_authorizati
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.egress.ask_owner import AskDecision, EgressAskOwner
 from omnigent.inner.executor import (
+    SHARED_AGENT_LOST_CODE,
     CompactionComplete,
     CompactionStarted,
     Executor,
@@ -483,6 +484,17 @@ class ExecutorAdapter(HarnessApp):
                             record_cancellation(agent_span)
                             tctx.end_agent_span(agent_span, response=None)
                             agent_span = None
+                        if (
+                            isinstance(event, ExecutorError)
+                            and event.code == SHARED_AGENT_LOST_CODE
+                        ):
+                            from omnigent.server.schemas import PromptResendableEvent
+
+                            ctx.emit(
+                                PromptResendableEvent(
+                                    type="prompt.resendable", allowed=True, cancel_lost=True
+                                )
+                            )
                         # Mark clean_exit AFTER the interrupt completes: if it raises,
                         # the finally's _safe_interrupt fallback still fires.
                         await executor.interrupt_session(self._session_key)
