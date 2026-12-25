@@ -6,7 +6,6 @@ is then ticked with a fake clock, recording which ids it fetched.
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import time
 from collections import Counter

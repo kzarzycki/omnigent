@@ -339,9 +339,7 @@ def test_ws_session_updates_defers_detail_blobs(
                 assert snapshot is not None
                 assert any(item["id"] == sid for item in snapshot["items"])
 
-    meta_ws_sql = [
-        s for s in ws_sql if "omnigent_conversation_metadata" in s and "pull_requests" not in s
-    ]
+    meta_ws_sql = [s for s in ws_sql if "omnigent_conversation_metadata" in s]
     assert meta_ws_sql
     assert all("inference_snapshot" not in s for s in meta_ws_sql)
     assert all("terminal_launch_args" not in s for s in meta_ws_sql)
