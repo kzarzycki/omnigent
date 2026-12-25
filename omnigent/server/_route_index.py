@@ -8,6 +8,7 @@ and mounted sub-apps).
 
 from __future__ import annotations
 
+import operator
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -41,7 +42,7 @@ class CompiledRouteIndex:
     """Lazily compiled, route-list-versioned index over Starlette/FastAPI routes."""
 
     def __init__(self) -> None:
-        self._signature: tuple[int, ...] = ()
+        self._indexed_routes: tuple[BaseRoute, ...] = ()
         self._static: dict[tuple[str, str], _IndexedRoute] = {}
         self._dynamic: dict[tuple[str, int, str], list[_IndexedRoute]] = {}
         self._fallback: list[_IndexedRoute] = []
@@ -86,11 +87,12 @@ class CompiledRouteIndex:
         self._dynamic = dynamic
         self._fallback = fallback
         self._min_fallback_order = fallback[0].order if fallback else len(routes)
-        self._signature = tuple(id(route) for route in routes)
+        self._indexed_routes = tuple(routes)
 
     def _ensure_built(self, routes: Sequence[BaseRoute]) -> None:
-        sig = tuple(id(route) for route in routes)
-        if sig != self._signature:
+        # Runs on every request, so compare identities without a Python-level loop.
+        indexed = self._indexed_routes
+        if len(indexed) != len(routes) or not all(map(operator.is_, indexed, routes)):
             self._rebuild(routes)
 
     def resolve(
