@@ -67,13 +67,24 @@ on macOS, or `~/.claude/.credentials.json`.
    The bridge never answers the trust prompt and fails with that instruction
    instead.
 
-Each session has its own bridge and harness worker. With `shared_worker: true` in the
-`config.yaml` entry (off by default), the sessions on one runner share one of each, and one
-more working session costs about 1 MB instead of a whole pair of processes. The sessions
-stay apart: tools, approvals, cancel, archive and the cloud source belong to the one that
-asked, and stopping one leaves the others' turns running. The command must not depend on the
-session's workspace, because the shared bridge starts in the temporary directory. A sandboxed or
-resource-limited session keeps processes of its own.
+Each session has its own runner, bridge and harness worker. With `shared_worker: true` in
+the `config.yaml` entry (off by default), the host's top-level sessions of that agent share
+one of each, and one more working session costs about 2 MB instead of a whole set of
+processes. The host has to reconnect to the server after the entry changes.
+
+- **Who shares:** sessions with the same owner, provider configuration and launch settings.
+  A sandboxed or resource-limited session, and one a CLI passed its own environment to,
+  keeps processes of its own.
+- **What stays apart:** files, terminals, MCP servers, tools, approvals, cancel, archive and
+  the cloud source belong to the session that asked. Ending one session leaves the others'
+  turns running; the last one to leave ends the runner.
+- **What is shared:** the processes' fate. When the runner is killed, each running turn
+  fails, and the next message in each session picks its cloud session up again. A killed
+  worker or bridge is replaced, as described below.
+
+The command must not depend on the session's workspace, because the shared bridge starts in
+the temporary directory. `omnigent debug logs --session` finds the shared runner's log for
+each of its sessions.
 
 When a shared worker or bridge is killed, the runner starts it again and picks up every running
 turn, once: it sends each prompt again, and the bridge, which records each prompt's Omnigent

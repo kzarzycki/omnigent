@@ -70,6 +70,7 @@ from omnigent.util.readiness import ReadinessSignal
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.server.shared_runners import SharedRunners
     from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
@@ -758,6 +759,8 @@ class HostRegistry:
         # Answers whether a session's owner asks for thinking summaries; set by
         # the app when it has a settings store. ``None`` leaves launches as they were.
         self.thinking_summaries_resolver: Callable[[Conversation], bool] | None = None
+        # Runners several top-level sessions use; ``None`` gives each session its own.
+        self.shared_runners: SharedRunners | None = None
         # Central auto-compaction token cap pushed to launched runners; ``None`` leaves
         # every harness on its built-in default.
         self.autocompact_tokens: int | None = None

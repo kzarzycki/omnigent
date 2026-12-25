@@ -16,7 +16,7 @@ from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
-from omnigent.server import session_revival
+from omnigent.server import session_revival, shared_runners
 from omnigent.server.harness_telemetry import (
     harness_telemetry_decision,
     record_host_harness_telemetry,
@@ -408,7 +408,8 @@ class RunnerSessionInitializer:
                         )
                     return {
                         "suppress_recovery_turn": suppress_recovery_turn
-                        or session_revival.is_resending(conversation.id),
+                        or session_revival.is_resending(conversation.id)
+                        or shared_runners.runs_a_message(conversation),
                         "resume_interrupted_turn": resume,
                         "recovery_id": init_recovery_id,
                         "recovery_prompt": recovery_prompt,

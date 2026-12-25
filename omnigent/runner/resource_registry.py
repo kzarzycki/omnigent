@@ -631,6 +631,8 @@ class SessionResourceRegistry:
             terminal_registry.environment_resolver = self._resolve_terminal_environment
         self._runner_workspace = runner_workspace
         self._per_session_workspace = per_session_workspace
+        # Set in a runner several top-level sessions share, whose own directory is no session's.
+        self.session_workspace_of: Callable[[str], Path | None] | None = None
         self._primary_envs: dict[str, OSEnvironment] = {}
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
@@ -1456,13 +1458,19 @@ class SessionResourceRegistry:
             self._primary_env_specs[session_id] = deepcopy(requested_spec)
             return os_env
 
+    def _workspace_for(self, session_id: str) -> Path | None:
+        """The directory *session_id* works in: the runner's, unless it is shared."""
+        own = self.session_workspace_of(session_id) if self.session_workspace_of else None
+        return own or self._runner_workspace
+
     def _effective_primary_spec(self, session_id: str, spec: OSEnvSpec) -> OSEnvSpec:
         """Use the same workspace identity for tools and inherited terminals."""
-        if self._runner_workspace is not None:
+        workspace = self._workspace_for(session_id)
+        if workspace is not None:
             cwd = (
-                _contained_session_dir(self._runner_workspace, session_id)
+                _contained_session_dir(workspace, session_id)
                 if self._per_session_workspace
-                else str(self._runner_workspace)
+                else str(workspace)
             )
         elif spec.cwd is None or spec.cwd in ("", ".", "./"):
             cwd = _session_workspace(session_id)
@@ -1505,14 +1513,15 @@ class SessionResourceRegistry:
         # cwd matches the filesystem-registry watch path.  Fall back
         # to the per-session temp dir for remote/cloud runners that
         # have no workspace affinity.
-        if self._runner_workspace is not None:
+        workspace = self._workspace_for(session_id)
+        if workspace is not None:
             if self._per_session_workspace:
                 # Isolate sessions under the shared workspace.
-                default_cwd = _contained_session_dir(self._runner_workspace, session_id)
+                default_cwd = _contained_session_dir(workspace, session_id)
                 os.makedirs(default_cwd, mode=0o700, exist_ok=True)
                 os.chmod(default_cwd, 0o700)  # ensure mode even if pre-existing
             else:
-                default_cwd = str(self._runner_workspace)
+                default_cwd = str(workspace)
         else:
             default_cwd = _session_workspace(session_id)
             # Restrict workspace visibility on shared hosts.
@@ -1596,11 +1605,12 @@ class SessionResourceRegistry:
         # Runner workspace wins when set. Per-session subdirectory
         # isolation is preserved so concurrent sessions
         # don't share a cwd.
-        if self._runner_workspace is not None:
+        workspace = self._workspace_for(session_id)
+        if workspace is not None:
             if self._per_session_workspace:
-                default_cwd = _contained_session_dir(self._runner_workspace, session_id)
+                default_cwd = _contained_session_dir(workspace, session_id)
             else:
-                default_cwd = str(self._runner_workspace)
+                default_cwd = str(workspace)
             return str(Path(default_cwd).resolve())
 
         # No runner workspace → fall back to the spec's cwd if it's
