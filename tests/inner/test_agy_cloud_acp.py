@@ -8,6 +8,8 @@ import json
 import os
 import signal
 import stat
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,6 +35,7 @@ def bridge(tmp_path: Path) -> ModuleType:
     spec.loader.exec_module(module)
     module.STATE_FILE = tmp_path / "sessions.json"
     module.ANSWERS_DIR = tmp_path / "answers"
+    module.AGY_SETTINGS_FILE = tmp_path / "agy-settings.json"
     return module
 
 
@@ -845,7 +848,7 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
     monkeypatch.setattr(bridge.select, "select", lambda *_a, **_kw: ([], [], []))
     monkeypatch.setattr(bridge.os, "killpg", lambda *_a, **_kw: None)
 
-    tid = bridge.create_remote_conversation("hi", str(tmp_path), project_id="proj-1")
+    tid = bridge.create_remote_conversation("hi", project_id="proj-1")
     assert tid == "tid-created-fast"
     assert 999999 not in bridge._active_create_pgids
 
@@ -1132,7 +1135,7 @@ def test_concurrent_launches_on_one_workspace_get_their_own_conversations(
 
     def _launch(name: str) -> str:
         locks.name = name
-        return bridge.create_remote_conversation("hi", str(tmp_path), project_id="proj-1")
+        return bridge.create_remote_conversation("hi", project_id="proj-1")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(_launch, ["a", "b"])) == ["tid-a", "tid-b"]
@@ -1164,3 +1167,170 @@ def test_inspect_backlog_matches_a_retried_launch_prompt(
         lambda _cid: {"update": {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": [step]}}}},
     )
     assert bridge.inspect_backlog("cid-tagged", "retry me")[2] is True
+
+
+# Behaves like agy's folder-trust gate: an untrusted cwd blocks on the prompt forever.
+_FAKE_AGY = """\
+import json, os, pathlib, sys, time
+
+settings = pathlib.Path(os.environ["FAKE_AGY_SETTINGS"])
+trusted = json.loads(settings.read_text()).get("trustedWorkspaces", [])
+if os.getcwd() not in trusted or os.environ.get("FAKE_AGY_HANG"):
+    print(os.environ.get("FAKE_AGY_HANG") or "Do you trust the contents of this project?")
+    sys.stdout.flush()
+else:
+    pathlib.Path(os.environ["FAKE_AGY_CREATED"]).write_text(sys.argv[-1])
+time.sleep(30)
+"""
+
+
+def _fake_agy(bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    script = tmp_path / "agy"
+    script.write_text(f"#!{sys.executable}\n{_FAKE_AGY}")
+    script.chmod(0o755)
+    created = tmp_path / "created"
+    monkeypatch.setenv("FAKE_AGY_SETTINGS", str(bridge.AGY_SETTINGS_FILE))
+    monkeypatch.setenv("FAKE_AGY_CREATED", str(created))
+    monkeypatch.delenv("FAKE_AGY_HANG", raising=False)
+    monkeypatch.setattr(bridge, "AGY_CLI", str(script))
+    monkeypatch.setattr(bridge, "resolve_cli_model", lambda _m: None)
+    monkeypatch.setattr(bridge, "CREATE_LOCK_FILE", tmp_path / "create.lock")
+
+    def _fake_api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            return {"conversations": [{"trajectoryId": "tid-1"}] if created.exists() else []}
+        return {"prompt": created.read_text()}
+
+    monkeypatch.setattr(bridge, "call_api", _fake_api)
+    return script
+
+
+def test_create_remote_conversation_launches_in_a_trusted_empty_directory(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A launch from a never-trusted checkout gets past agy's folder-trust prompt."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 10)
+    bridge.AGY_SETTINGS_FILE.write_text(
+        json.dumps({"model": "keep-me", "trustedWorkspaces": ["/already/trusted"]})
+    )
+    bridge.AGY_SETTINGS_FILE.chmod(0o640)
+
+    assert bridge.create_remote_conversation("hi", project_id="proj-1") == "tid-1"
+
+    launch_dir = (bridge.STATE_FILE.parent / "launch-cwd").resolve()
+    assert list(launch_dir.iterdir()) == []
+    assert json.loads(bridge.AGY_SETTINGS_FILE.read_text()) == {
+        "model": "keep-me",
+        "trustedWorkspaces": ["/already/trusted", str(launch_dir)],
+    }
+    assert stat.S_IMODE(bridge.AGY_SETTINGS_FILE.stat().st_mode) == 0o640
+
+
+def test_prepare_launch_dir_trusts_once_through_a_symlinked_or_missing_settings_file(
+    bridge: ModuleType, tmp_path: Path
+) -> None:
+    """A missing file is created, a symlink stays a symlink, and repeats add nothing."""
+    target = tmp_path / "dotfiles" / "settings.json"
+    bridge.AGY_SETTINGS_FILE.symlink_to(target)
+    workspace = bridge._prepare_launch_dir()
+    assert bridge._prepare_launch_dir() == workspace
+    assert bridge.AGY_SETTINGS_FILE.is_symlink()
+    assert json.loads(target.read_text()) == {"trustedWorkspaces": [workspace]}
+    assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1]", '{"trustedWorkspaces": "/a/string"}'])
+def test_prepare_launch_dir_leaves_unreadable_settings_untouched(
+    bridge: ModuleType, content: str
+) -> None:
+    """Settings the bridge does not understand are never rewritten."""
+    bridge.AGY_SETTINGS_FILE.write_text(content)
+    bridge._prepare_launch_dir()
+    assert bridge.AGY_SETTINGS_FILE.read_text() == content
+
+
+def test_create_remote_conversation_timeout_reports_the_terminal_output(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The timeout names what the TUI showed, without escape codes or credentials."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 2)
+    monkeypatch.setenv(
+        "FAKE_AGY_HANG",
+        "\x1b]0;title\x07\x1b[1mSign\x1b[0m\x1b[5Cin required\n"
+        "open https://example.com/auth?code=sekrit-query\n"
+        "access_token=sekrit-pair ya29.sekrit-google Authorization: Bearer sekrit-bearer "
+        '{"refresh_token": "sekrit-json"}',
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+    message = str(excinfo.value)
+    assert message.startswith(
+        "timed out after 2s waiting for remote conversation: Sign in required"
+    )
+    assert "https://example.com/auth?***" in message
+    assert "sekrit" not in message
+    assert "title" not in message
+    assert message.isprintable()
+
+
+def test_pty_excerpt_keeps_only_the_end(bridge: ModuleType) -> None:
+    """A long screen is cut from the front, after masking."""
+    excerpt = bridge._pty_excerpt(b"x" * 1000 + b" the end")
+    assert len(excerpt) == bridge.PTY_EXCERPT_CHARS
+    assert excerpt.endswith("the end")
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_detect_checkout_github_sends_only_branches_origin_has(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Local-only and deleted-on-origin branches are not offered as ``defaultBranch``."""
+    monkeypatch.setenv("AGY_CLOUD_REPO", "org/proj")
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "pushed", str(work)], check=True)
+    _git(work, "commit", "-q", "--allow-empty", "-m", "init")
+    _git(work, "remote", "add", "origin", str(origin))
+    _git(work, "push", "-q", "origin", "pushed", "pushed:gone", "pushed:nested/local-only")
+
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", "pushed")
+    _git(work, "checkout", "-q", "-b", "local-only")
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", None)
+    # The stale tracking ref must not outvote a reachable origin.
+    _git(work, "checkout", "-q", "-b", "gone")
+    _git(origin, "branch", "-D", "gone")
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", None)
+
+    # Unreachable origin: the tracking refs answer.
+    _git(work, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", "gone")
+    _git(work, "checkout", "-q", "local-only")
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", None)
+
+
+def test_branch_on_origin_falls_back_when_origin_hangs(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled remote is bounded and answered by the tracking ref."""
+    seen: list[dict] = []
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "ls-remote" in cmd:
+            seen.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bridge.subprocess, "run", _run)
+    assert bridge._branch_on_origin("/repo", "feature") is True
+    assert seen[0]["timeout"] == bridge.GIT_REMOTE_TIMEOUT_S
+    assert seen[0]["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert seen[0]["stdin"] == subprocess.DEVNULL
