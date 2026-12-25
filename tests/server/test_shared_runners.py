@@ -84,6 +84,13 @@ def spec(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return holder
 
 
+@pytest.fixture(autouse=True)
+def never_connected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start with no runner stamped alive: the stamps are the whole process's, not a test's."""
+    monkeypatch.setattr(session_live_state, "last_liveness_stamp", lambda _runner: None)
+    monkeypatch.setattr(session_live_state, "touch_runner_liveness", lambda *_, **__: None)
+
+
 def _session(store: SqlAlchemyConversationStore, workspace: str = "/work") -> Conversation:
     return store.create_conversation(host_id=_HOST, workspace=workspace)
 
