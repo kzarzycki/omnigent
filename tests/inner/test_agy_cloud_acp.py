@@ -1258,7 +1258,7 @@ def test_create_remote_conversation_timeout_reports_the_terminal_output(
     monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 2)
     monkeypatch.setenv(
         "FAKE_AGY_HANG",
-        "\x1b]0;title\x07\x1b[1mSign\x1b[0m\x1b[5Cin required\n"
+        "\x1b]0;title\x07\x1b[1mSi\x1b[0mgn\x1b[5Cin required\n"
         "open https://example.com/auth?code=sekrit-query\n"
         "access_token=sekrit-pair ya29.sekrit-google Authorization: Bearer sekrit-bearer "
         '{"refresh_token": "sekrit-json"}',
@@ -1321,6 +1321,7 @@ def test_branch_on_origin_falls_back_when_origin_hangs(
     bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A stalled remote is bounded and answered by the tracking ref."""
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
     seen: list[dict] = []
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
