@@ -136,6 +136,8 @@ import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   CIRCUIT_BREAKER_KIND_LABEL,
   CIRCUIT_BREAKER_TOPIC,
+  MODEL_UPGRADE_KIND_LABEL,
+  MODEL_UPGRADE_TOPIC,
   DISMISS_REASONS,
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
@@ -784,6 +786,7 @@ export function InboxPage() {
       // The server posts burn-rate alerts itself; they get their own kind and tile.
       const breakerCard = suggestionCircuitBreakerCard(item.media);
       const isBreakerAlert = item.topic === CIRCUIT_BREAKER_TOPIC || breakerCard !== null;
+      const isModelUpgrade = item.topic === MODEL_UPGRADE_TOPIC;
       return (
         <InboxCard
           key={entry.key}
@@ -802,9 +805,11 @@ export function InboxPage() {
           kindLabel={
             isBreakerAlert
               ? CIRCUIT_BREAKER_KIND_LABEL
-              : fromAdvisor
-                ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
-                : suggestionKindLabel(item.kind)
+              : isModelUpgrade
+                ? MODEL_UPGRADE_KIND_LABEL
+                : fromAdvisor
+                  ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
+                  : suggestionKindLabel(item.kind)
           }
           title={item.title}
           preview={suggestionPreview(item.bodyMd)}
@@ -819,14 +824,19 @@ export function InboxPage() {
             <FilePathAwareMessageResponse>{item.bodyMd}</FilePathAwareMessageResponse>
           </FileViewerContext.Provider>
           <SuggestionMedia
+            itemId={item.id}
             media={item.media}
             // The server marks the alert done too; repeating that is harmless.
             onCircuitBreakerResolved={() => resolve({ resolution: "already_done" })}
+            onModelUpgradeAnswered={(decision, outcome) => {
+              showToast(outcome);
+              resolve({ resolution: decision === "upgrade" ? "already_done" : "not_now" });
+            }}
           />
           <SuggestionLinks item={item} />
           {/* Omni Advisor runs in hidden sessions; any other agent's session is the source.
               A breaker card already links the session it is about. */}
-          {!fromAdvisor && !isBreakerAlert && (
+          {!fromAdvisor && !isBreakerAlert && !isModelUpgrade && (
             <SuggestionOrigin
               sessionId={item.sourceSessionId}
               row={rowsById.get(item.sourceSessionId)}

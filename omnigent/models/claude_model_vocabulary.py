@@ -143,19 +143,68 @@ def _supports_long_context(canonical: str) -> bool:
     """
     segments = _SEGMENT_RE.split(canonical)
     for family, minimum in _MIN_LONG_CONTEXT_VERSION.items():
-        if family not in segments:
-            continue
-        # Collect the leading run of version digits, treating a 4+-digit run
-        # (a date like ``-20250514``) or a non-numeric vendor suffix (``-v1:0``)
-        # as the boundary — neither is a Claude version component.
-        version: list[int] = []
-        for segment in segments:
-            if segment.isdigit() and len(segment) < 4:
-                version.append(int(segment))
-            elif version:
-                break
-        return tuple(version) >= minimum
+        if family in segments:
+            return _version_segments(segments) >= minimum
     return False
+
+
+def _version_segments(segments: Iterable[str]) -> tuple[int, ...]:
+    """Collect the leading run of version digits in a split Claude id.
+
+    A 4+-digit run (a date like ``-20250514``) or a non-numeric vendor suffix
+    (``-v1:0``) is the boundary — neither is a Claude version component.
+    """
+    version: list[int] = []
+    for segment in segments:
+        if segment.isdigit() and len(segment) < 4:
+            version.append(int(segment))
+        elif version:
+            break
+    return tuple(version)
+
+
+def claude_family_version(model: str) -> tuple[str, tuple[int, ...]] | None:
+    """Read the family and version a concrete Claude id names.
+
+    :param model: Any model id, e.g. ``"databricks-claude-opus-4-8[1m]"``.
+    :returns: The family alias and comparable version, e.g. ``("opus", (4, 8))``
+        (``4-0`` and ``4`` compare equal), or ``None`` for a bare alias or an id
+        of no Claude family.
+    """
+    canonical = canonical_claude_id(normalized_model_id(model))
+    if canonical is None:
+        return None
+    segments = _SEGMENT_RE.split(canonical)
+    family = next((alias for alias in CLAUDE_MODEL_ALIASES if alias in segments), None)
+    version = _version_segments(segments)
+    while len(version) > 1 and version[-1] == 0:
+        version = version[:-1]
+    return (family, version) if family and version else None
+
+
+def family_alias_for_model(model: str, options: Iterable[Mapping[str, Any]]) -> str | None:
+    """The family alias a session's picker resolves to exactly *model*, if any.
+
+    Saving the alias keeps the session on its family as versions move on, where
+    the concrete id would hold it on today's version.
+
+    :param model: A concrete model id, e.g. a routing pick.
+    :param options: The session's picker rows, e.g.
+        ``[{"id": "opus", "model": "databricks-claude-opus-5"}]``.
+    :returns: The row's alias, e.g. ``"opus"`` or ``"opus[1m]"``, or ``None`` when no
+        alias row runs that model (an older version, or another family).
+    """
+    wanted = prefix_folded_model_id(model)
+    for option in options:
+        alias, resolved = option.get("id"), option.get("model")
+        if (
+            isinstance(alias, str)
+            and isinstance(resolved, str)
+            and alias.partition("[")[0] in CLAUDE_MODEL_ALIASES
+            and prefix_folded_model_id(resolved) == wanted
+        ):
+            return alias
+    return None
 
 
 def model_id_with_1m_marker(model_id: str) -> str:

@@ -94,6 +94,7 @@ from omnigent.server import (
     gadgets,
     idle_queue,
     managed_host_keepalive,
+    model_upgrade,
     open_questions,
     open_questions_archive,
     orphaned_background_work,
@@ -157,6 +158,7 @@ from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
 from omnigent.server.mcp_pool import ServerMcpPool
+from omnigent.server.model_upgrade import ModelUpgrades
 from omnigent.server.openapi_request_bodies import (
     SESSION_CREATE_BODY_MODELS,
     register_component_models,
@@ -190,6 +192,7 @@ from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.memory import create_memory_router
+from omnigent.server.routes.model_upgrades import create_model_upgrades_router
 from omnigent.server.routes.passkeys import create_passkeys_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
@@ -2851,6 +2854,13 @@ def create_app(
         turn_wedged.configure()
         # Delivers messages a restart left held for sessions that are already idle.
         idle_queue.start_resume()
+        model_upgrades: ModelUpgrades | None = app_inst.state.model_upgrades
+        model_upgrade_task: asyncio.Task[None] | None = None
+        if model_upgrades is not None:
+            model_upgrade.configure(model_upgrades)
+            model_upgrade_task = asyncio.create_task(
+                model_upgrades.run_loop(), name="model-upgrade-loop"
+            )
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
         pr_watch_task = asyncio.create_task(pr_watches.run_loop(), name="pr-watch-loop")
@@ -3145,6 +3155,10 @@ def create_app(
             # Cancel background DB pollers before any shutdown await so short-lived
             # lifespans never launch unawaited worker-thread queries past teardown.
             idle_queue.cancel_tasks()
+            if model_upgrades is not None and model_upgrade_task is not None:
+                model_upgrade.configure(None)
+                model_upgrade_task.cancel()
+                model_upgrades.cancel_tasks()
             turn_wedged_watchdog_task.cancel()
             subscription_retry_task.cancel()
             pr_watch_task.cancel()
@@ -3203,6 +3217,10 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await owner_notify_task
             await idle_queue.shutdown()
+            if model_upgrades is not None and model_upgrade_task is not None:
+                with suppress(asyncio.CancelledError):
+                    await model_upgrade_task
+                await model_upgrades.drain()
             if harness_refresh_task is not None:
                 harness_refresh_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -3420,6 +3438,21 @@ def create_app(
         return all(proactive_agent_settings_store.read(user_id))
 
     app.state.inbox_items_available = inbox_items_available
+    app.state.model_upgrades = (
+        ModelUpgrades(
+            inbox=inbox_item_store,
+            conversation_store=conversation_store,
+            host_store=host_store,
+            host_registry=host_registry,
+            runner_router=runner_router,
+            preference_store=preference_store,
+            preference_policy=preference_policy,
+            single_user=auth_provider is None,
+            enabled=inbox_items_available,
+        )
+        if inbox_item_store is not None and host_store is not None
+        else None
+    )
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
@@ -5245,6 +5278,12 @@ def create_app(
             prefix="/v1",
             tags=["inbox_items"],
         )
+        if app.state.model_upgrades is not None:
+            app.include_router(
+                create_model_upgrades_router(app.state.model_upgrades, auth_provider),
+                prefix="/v1",
+                tags=["inbox_items"],
+            )
         if proactive_agent_settings_store is not None:
             app.include_router(
                 create_proactive_agent_settings_router(
