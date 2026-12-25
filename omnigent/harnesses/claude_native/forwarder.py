@@ -3588,8 +3588,7 @@ def _transcript_usage_size_cached(
         elsewhere), ``True`` for a sub-agent's own transcript.
     :param cache: Per-session cache mapping transcript path to its last
         computed :class:`_TranscriptUsageCacheEntry`. Mutated in place.
-    :returns: The transcript's cached totals, or ``None`` when the file is
-        missing.
+    :returns: The transcript's totals, or ``None`` when the file is missing.
     """
     try:
         version = transcript_version(transcript_path.stat())
@@ -3608,7 +3607,9 @@ def _transcript_usage_size_cached(
     entry = _TranscriptUsageCacheEntry(
         version=version, include_sidechains=include_sidechains, cost_usd=cost, tokens=tokens
     )
-    cache[transcript_path] = entry
+    # No usage can also mean the file could not be opened just now, so look again next poll.
+    if tokens:
+        cache[transcript_path] = entry
     return entry
 
 

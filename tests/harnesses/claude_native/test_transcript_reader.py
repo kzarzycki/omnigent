@@ -8,6 +8,7 @@ import random
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -407,6 +408,25 @@ def test_what_is_carried_stays_bounded(tmp_path: Path, monkeypatch: pytest.Monke
     for path in paths:
         bridge.compute_transcript_cumulative_usage(path, include_sidechains=False)
     assert [key[0] for key in small._progress] == paths[3:]
+
+
+def test_a_failed_open_is_not_remembered_as_no_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transcript that vanishes between stat and open is read again on the next poll."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(_jsonl(_usage(12)))
+    memo: dict[Path, forwarder._TranscriptUsageCacheEntry] = {}
+
+    def poll() -> dict[str, int]:
+        entry = forwarder._transcript_usage_size_cached(path, include_sidechains=False, cache=memo)
+        assert entry is not None
+        return entry.tokens
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Path, "open", Mock(side_effect=FileNotFoundError))
+        assert poll() == {}
+    assert poll()["input_tokens"] == 12
 
 
 @pytest.mark.parametrize("line_count", [0, 1, 4, 5, 6, 7, 40])
