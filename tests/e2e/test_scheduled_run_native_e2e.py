@@ -134,7 +134,7 @@ def test_scheduled_run_is_filed_archived_and_kept_without_a_prompt(
     harness: str,
     permission_mode: str | None,
 ) -> None:
-    """A quiet run is filed and archived; a kept run labels itself, unprompted."""
+    """A quiet run is archived; a kept run is too, once its Inbox card links to it."""
     workspace = tmp_path / "scheduled_ws"
     workspace.mkdir()
     trusted = (
@@ -200,4 +200,9 @@ def test_scheduled_run_is_filed_archived_and_kept_without_a_prompt(
         assert session["id"] == run["conversation_id"]
         assert session["labels"].get(KEEP_LABEL_KEY) == reason, session["labels"]
         assert session["project_id"] == project_id
-        assert session["archived"] is False, "a kept run must stay visible"
+        assert session["archived"] is True, "a kept run is archived once its finding is stored"
+        items = http_client.get("/v1/inbox/items", timeout=30.0).json()["data"]
+        [card] = [
+            item for item in items if item["finding"] and item["finding"]["task_id"] == task_id
+        ]
+        assert card["links"][0]["ref"] == session["id"] and kept in card["body_md"]

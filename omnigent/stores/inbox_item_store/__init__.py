@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 from omnigent.entities import InboxItem
@@ -153,6 +154,51 @@ class InboxItemStore(ABC):
         :param item_id: Hex UUID of the item.
         :param user_id: The owner the item must belong to.
         :returns: Whether this call reopened it; ``False`` if it was open or missing.
+        """
+
+    @abstractmethod
+    def report_finding(
+        self,
+        item: NewInboxItem,
+        *,
+        task_id: str,
+        finding_key: str,
+        mode: str,
+        run_id: str,
+        now: int,
+        render_body: Callable[[dict[str, Any]], str],
+    ) -> InboxItem:
+        """Record that a scheduled run reported a finding, in one transaction.
+
+        While the item holding ``item.dedupe_key`` is open it is updated in place: its
+        title, body, links and source session become this run's, and its count goes up by
+        one unless this same run already reported it. When there is none, or the owner or
+        a run closed it, a new item with a count of one takes the key.
+
+        :param item: The item to insert, or to copy the new content from; its
+            ``body_md`` is replaced by what *render_body* returns.
+        :param task_id: The scheduled task that found it.
+        :param finding_key: The finding's key within that task.
+        :param mode: The task's ``finding_mode``, ``"event"`` or ``"state"``.
+        :param run_id: The run that reported it.
+        :param now: Current epoch seconds.
+        :param render_body: Writes the body from the finding as stored
+            (see :attr:`~omnigent.entities.InboxItem.finding`).
+        :returns: The item as stored.
+        :raises InboxItemTooLargeError: If a text field is too large to store.
+        """
+
+    @abstractmethod
+    def close_findings(
+        self, user_id: str, key_prefix: str, *, now: int, mode: str | None = None
+    ) -> int:
+        """Mark the owner's open findings whose dedupe key starts with *key_prefix* done.
+
+        :param user_id: The owner.
+        :param key_prefix: A finding's whole key, or the part all of a task's findings share.
+        :param now: Current epoch seconds.
+        :param mode: Only findings last reported in this ``finding_mode``; ``None`` for any.
+        :returns: How many were closed.
         """
 
     @abstractmethod

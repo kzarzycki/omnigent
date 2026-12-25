@@ -55,4 +55,9 @@ async def test_the_keep_tool_patches_the_calling_sessions_label() -> None:
 
     assert json.loads(output) == {"kept": True, "reason": "a buyer replied"}
     assert [(r.method, r.url.path) for r in requests] == [("PATCH", "/v1/sessions/conv_1")]
-    assert json.loads(requests[0].content) == {"labels": {"omnigent.keep": "a buyer replied"}}
+    assert json.loads(requests[0].content) == {
+        "labels": {
+            "omnigent.keep": "a buyer replied",
+            "omnigent.finding.": "keep:a buyer replied",
+        }
+    }

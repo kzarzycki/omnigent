@@ -42,6 +42,9 @@ class InboxItem:
     :param expires_at: Unix epoch seconds after which a new post with the
         same key creates a fresh item, or ``None`` for never.
     :param resolution_action: Index into ``actions`` of the action taken, or ``None``.
+    :param finding: For a scheduled task's finding, its ``task_id``, ``key``, ``mode``,
+        ``count`` of runs that reported it, ``first_seen_at``, ``last_seen_at`` and the
+        latest ``run_id``; ``None`` for any other item.
     """
 
     id: str
@@ -64,3 +67,4 @@ class InboxItem:
     resolved_at: int | None = None
     expires_at: int | None = None
     resolution_action: int | None = None
+    finding: dict[str, Any] | None = None

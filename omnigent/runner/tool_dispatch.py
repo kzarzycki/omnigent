@@ -131,7 +131,7 @@ from omnigent.tools.builtins.session_control import (
     SysSessionResolveElicitationTool,
     SysSessionStopTool,
 )
-from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY, SysSessionKeepTool
+from omnigent.tools.builtins.session_keep import SysSessionKeepTool, keep_labels
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
@@ -5877,6 +5877,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "session_mode",
     "session_id",
     "archive_when_done",
+    "finding_mode",
     "max_cost_usd",
     "workspace",
     "host_id",
@@ -5896,6 +5897,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "reasoning_effort",
     "permission_mode",
     "archive_when_done",
+    "finding_mode",
     "mcp_services",
     "max_cost_usd",
     "session_mode",
@@ -5924,6 +5926,11 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         ("mcp_services",),
         "scheduled_task_mcp_services",
         "does not support mcp_services; omit it to start runs without MCP services",
+    ),
+    (
+        ("finding_mode",),
+        "scheduled_task_finding_mode",
+        "does not support finding_mode; omit it",
     ),
     (
         ("workflow_id", "workflow_details"),
@@ -8655,10 +8662,18 @@ async def _keep_current_session_via_rest(
     if not isinstance(reason, str) or not reason.strip():
         return json.dumps({"error": f"{tool_name} requires a string 'reason'"})
     reason = " ".join(reason.split())
+    key = args.get("key")
+    if key is not None and not isinstance(key, str):
+        return json.dumps({"error": f"{tool_name}: 'key' must be a string"})
+    close = args.get("close") is True
+    try:
+        labels = keep_labels(reason, key, close=close)
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool_name}: {exc}"})
     try:
         response = await server_client.patch(
             f"/v1/sessions/{conversation_id}",
-            json={"labels": {KEEP_LABEL_KEY: reason}},
+            json={"labels": labels},
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
@@ -8667,7 +8682,8 @@ async def _keep_current_session_via_rest(
         return json.dumps(
             {"error": f"{tool_name} returned {response.status_code}: {response.text[:500]}"}
         )
-    return json.dumps({"kept": True, "reason": reason})
+    named = {} if key is None else {"key": key}
+    return json.dumps({"closing" if close else "kept": True, "reason": reason, **named})
 
 
 async def _ask_user_question_via_rest(

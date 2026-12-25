@@ -15,6 +15,7 @@ from typing import Any
 
 from omnigent.host.frames import HostModelOptionsFrame, encode_host_frame
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.model_upgrade import observe_catalog
 
 
 async def request_host_model_options(
@@ -43,6 +44,9 @@ async def request_host_model_options(
     frame = encode_host_frame(HostModelOptionsFrame(request_id=request_id, harness=harness))
     try:
         host_registry.send_text(host_conn, frame)
-        return await asyncio.wait_for(future, timeout=timeout_s)
+        result = await asyncio.wait_for(future, timeout=timeout_s)
     finally:
         host_conn.pending_model_options.pop(request_id, None)
+    # Every catalog read is a chance to notice a newer model version.
+    observe_catalog(host_conn.host_id, harness, result)
+    return result

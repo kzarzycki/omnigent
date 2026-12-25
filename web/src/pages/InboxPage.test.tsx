@@ -38,6 +38,7 @@ import * as conversationsHook from "@/hooks/useConversations";
 import * as automationInboxHook from "@/hooks/useAutomationInbox";
 import * as proactiveInboxHook from "@/hooks/useProactiveInbox";
 import { resumeTrip, stopTrip, type CircuitBreakerCardData } from "@/lib/circuitBreakerApi";
+import { answerModelUpgrade } from "@/lib/modelUpgradeApi";
 import type { Suggestion } from "@/lib/proactiveInbox";
 import * as proactiveInboxApi from "@/lib/proactiveInbox";
 import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessionHandoff";
@@ -115,6 +116,10 @@ vi.mock("./inboxPaletteCommands", async (importOriginal) => {
 });
 vi.mock("@/hooks/useProactiveInbox", () => ({ useProactiveInbox: vi.fn() }));
 vi.mock("@/lib/circuitBreakerApi", () => ({ resumeTrip: vi.fn(), stopTrip: vi.fn() }));
+vi.mock("@/lib/modelUpgradeApi", async (importActual) => ({
+  ...(await importActual<Record<string, unknown>>()),
+  answerModelUpgrade: vi.fn(),
+}));
 // The settings query: `settings` undefined with `available` means still loading
 // or failed, which the page must not read as "no suggestions".
 const advisor = vi.hoisted(() => ({
@@ -2566,6 +2571,51 @@ describe("agent suggestions", () => {
 
     selectTab("Awaiting response");
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+});
+
+describe("model upgrade offers", () => {
+  it("answers from the card and closes the item", async () => {
+    vi.mocked(answerModelUpgrade).mockResolvedValue({
+      decision: "keep",
+      defaults_updated: false,
+      sessions_updated: 0,
+    });
+    const update = vi.fn().mockResolvedValue(true);
+    vi.mocked(proactiveInboxHook.useProactiveInbox).mockReturnValue(
+      proactiveInboxStub({
+        items: [
+          {
+            id: "sug_model",
+            kind: "info",
+            title: "Opus 5.1 is available",
+            bodyMd: "2 open sessions run an older Opus",
+            links: [],
+            actions: [],
+            media: [
+              { type: "model_upgrade", model_upgrade: { family: "opus", label: "Opus 5.1" } },
+            ],
+            topic: "model-upgrade",
+            sourceSessionId: "sess_root",
+            agentId: "",
+            status: "unread",
+            resolution: "none",
+            createdAt: 1_700_000_000,
+          },
+        ],
+        unreadCount: 1,
+        update,
+      }),
+    );
+    renderPage();
+
+    fireEvent.click(screen.getByRole("button", { name: "Model upgrade: Opus 5.1 is available" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep current version" }));
+
+    await waitFor(() => expect(answerModelUpgrade).toHaveBeenCalledWith("sug_model", "keep"));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith("sug_model", { resolution: "not_now" }),
+    );
   });
 });
 

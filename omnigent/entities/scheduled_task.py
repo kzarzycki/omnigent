@@ -65,7 +65,11 @@ class ScheduledTask:
         The fire path translates it into that harness's launch options.
         ``None`` means use the agent's configured default.
     :param archive_when_done: Archive a run's session when its turn ends
-        ``succeeded`` and it has no ``omnigent.keep`` label.
+        ``succeeded``. One that called ``sys_session_keep`` is archived only once
+        its findings are stored on their Inbox cards.
+    :param finding_mode: ``"event"`` (default) keeps a finding open until the owner
+        or a later run closes it; ``"state"`` also closes it when a later run
+        succeeds without reporting anything.
     :param mcp_services: MCP services every fired session starts with, as the
         deployment's service names, e.g. ``("github", "linear")``. The server's
         session MCP selection turns them into session labels at fire time.
@@ -83,9 +87,9 @@ class ScheduledTask:
     :param source_session_id: The session each firing copies. Every run starts a
         new session that begins with that session's history. ``None`` for a
         task whose runs start empty.
-    :param workflow_id: The saved workflow every run starts as a run of, e.g.
-        ``"0123456789abcdef0123456789abcdef"``. ``prompt`` holds the message that
-        runs it. ``None`` for a task saved without one, whose prompt may still
+    :param workflow_id: The saved workflow every run starts as a run of, as its
+        32-character hex ID. ``prompt`` holds the message that runs it.
+        ``None`` for a task saved without one, whose prompt may still
         run a workflow in the form older servers wrote (see
         :func:`~omnigent.server.scheduled.workflow_automations.task_workflow_id`).
     :param workspace: Connected-host directory or managed-sandbox repository URL.
@@ -124,6 +128,7 @@ class ScheduledTask:
     reasoning_effort: str | None = None
     permission_mode: str | None = None
     archive_when_done: bool = False
+    finding_mode: str = "event"
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
     session_mode: str = "new"

@@ -2047,6 +2047,7 @@ def register_hooks_routes(
         from omnigent.server.routes._sessions.helpers import _resolve_harness
         from omnigent.server.routes._sessions.orchestration import (
             _native_turn_catalog,
+            _persisted_routed_model,
             _publish_routed_model,
             _stamp_routing_decision_label,
             _unavailable_routing_card,
@@ -2121,6 +2122,7 @@ def register_hooks_routes(
             )
 
         async def _pin(model: str) -> bool:
+            model = _persisted_routed_model(session_id, model)
             try:
                 await asyncio.to_thread(
                     conversation_store.update_conversation,

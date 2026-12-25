@@ -23,6 +23,7 @@ _SNAPSHOT_FIELDS = (
     "reasoning_effort",
     "permission_mode",
     "archive_when_done",
+    "finding_mode",
     "max_cost_usd",
     "session_mode",
     "session_id",

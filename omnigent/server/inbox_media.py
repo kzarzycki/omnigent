@@ -98,6 +98,53 @@ class CircuitBreakerBlock(BaseModel):
         return {"type": self.type, "circuit_breaker": self.circuit_breaker.model_dump()}
 
 
+class ModelUpgradeSession(BaseModel):
+    """An open session on an older version of the offered model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    title: str | None = None
+    model: str | None = None
+
+
+class ModelUpgradeCard(BaseModel):
+    """What a model-upgrade offer shows; see :mod:`omnigent.server.model_upgrade`.
+
+    :param family: The family alias, e.g. ``"opus"``.
+    :param version: The offered version's numbers, e.g. ``[5, 1]``.
+    :param label: The offered version for people, e.g. ``"Opus 5.1"``.
+    :param default_model: The outdated new-session default, or ``None`` when it is not affected.
+    :param sessions: The first affected sessions.
+    :param session_count: How many sessions are affected in all.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    family: str
+    version: list[int]
+    label: str
+    default_model: str | None = None
+    sessions: list[ModelUpgradeSession] = []
+    session_count: int = 0
+
+
+class ModelUpgradeBlock(BaseModel):
+    """A newer-model offer, drawn with the Upgrade and Keep current version controls.
+
+    Only the server writes this block: an agent's own post accepts :data:`InboxMediaBlock`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["model_upgrade"]
+    model_upgrade: ModelUpgradeCard
+
+    def stored(self) -> dict[str, Any]:
+        """The block as stored and returned, using the wire field names."""
+        return {"type": self.type, "model_upgrade": self.model_upgrade.model_dump()}
+
+
 # The block types the server accepts. Add a type as a union member with a
 # ``type`` literal and annotate the union with ``Field(discriminator="type")``.
 InboxMediaBlock = ChartBlock

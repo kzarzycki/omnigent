@@ -82,12 +82,12 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.gadgets.grant_store import GadgetGrantStore
 
-# Made-up row ids, reused across tables.
+# Row IDs the tests share; what each one names varies by table.
 _ID_A = "747618b4b2dd94383e50ddf180ceddc3"  # pragma: allowlist secret
 _ID_B = "12a6858438cb1aa1b9e00dc79bb04dd9"  # pragma: allowlist secret
-_ID_C = "5a719585ea684939a0dc82fd321b8348"  # pragma: allowlist secret
-_ID_D = "07d47e6d61e34c79a4fab73c1a1b8790"  # pragma: allowlist secret
-_ID_E = "8af356d908005a65f872c246158c6293"  # pragma: allowlist secret
+_ID_C = "8af356d908005a65f872c246158c6293"  # pragma: allowlist secret
+_ID_D = "5a719585ea684939a0dc82fd321b8348"  # pragma: allowlist secret
+_ID_E = "07d47e6d61e34c79a4fab73c1a1b8790"  # pragma: allowlist secret
 
 
 def _conversation(db_uri: str) -> str:
@@ -304,7 +304,7 @@ def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
         s.add(
             SqlComment(
                 id=_ID_A,
-                conversation_id=_ID_E,
+                conversation_id=_ID_C,
                 path="a.py",
                 start_index=0,
                 end_index=1,
@@ -356,7 +356,7 @@ def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
         assert (
             s.get(
                 SqlComment,
-                (0, _ID_E, _ID_A),
+                (0, _ID_C, _ID_A),
             ).created_by
             == "alice@example.com"
         )
@@ -380,7 +380,7 @@ def test_remap_refuses_host_name_collision_with_tombstone(db_uri: str) -> None:
         SqlHost(
             user_id="alice",
             name="old-tombstone",
-            host_id=_ID_D,
+            host_id=_ID_E,
             status=encode_host_status("offline"),
             created_at=1,
             updated_at=1,
@@ -391,7 +391,7 @@ def test_remap_refuses_host_name_collision_with_tombstone(db_uri: str) -> None:
         SqlHost(
             user_id="alice@example.com",
             name="old-tombstone",
-            host_id=_ID_C,
+            host_id=_ID_D,
             status=encode_host_status("online"),
             created_at=1,
             updated_at=1,
@@ -570,7 +570,7 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
     for user_id in ("alice", "alice@example.com"):
         account_store.create_user_with_password(user_id, hash_password("password123"))
     engine = get_or_create_engine(db_uri)
-    conversation_id = _ID_E
+    conversation_id = _ID_C
     with Session(engine) as session:
         session.add_all(
             [
@@ -595,7 +595,7 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
                 # No unique key on the column: plain moves.
                 SqlProject(id=_ID_B, name="p", user_id="alice", created_at=1),
                 SqlAgent(
-                    id=_ID_C,
+                    id=_ID_D,
                     created_at=1,
                     name="a",
                     bundle_location="b",
@@ -603,7 +603,7 @@ def test_remap_rewrites_every_derived_column_and_merges_collisions(db_uri: str) 
                     created_by="alice",
                 ),
                 SqlConversationItem(
-                    id=_ID_D,
+                    id=_ID_E,
                     conversation_id=conversation_id,
                     response_id="resp",
                     created_at=1,
@@ -661,7 +661,7 @@ def test_unique_constraint_and_index_collisions_keep_the_existing_row(db_uri: st
         session.add_all(
             _hosts(
                 ("alice", "laptop", "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"),
-                ("alice@example.com", "laptop", _ID_C),
+                ("alice@example.com", "laptop", _ID_D),
             )
         )
         session.add_all(
@@ -685,7 +685,7 @@ def test_unique_constraint_and_index_collisions_keep_the_existing_row(db_uri: st
     with Session(engine) as session:
         hosts = session.execute(select(SqlHost.user_id, SqlHost.host_id)).all()
         workflows = session.execute(select(SqlWorkflow.user_id, SqlWorkflow.id)).all()
-    assert hosts == [("alice@example.com", _ID_C)]
+    assert hosts == [("alice@example.com", _ID_D)]
     assert workflows == [("alice@example.com", workflow_ids[1])]
 
 
@@ -787,7 +787,7 @@ def test_migrated_rows_keep_working_after_the_switch(db_uri: str, merge: bool) -
             prompt="hi",
             rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
             timezone="UTC",
-            agent_id=_ID_C,
+            agent_id=_ID_D,
             user_id="alice",
         )
         host = hosts.upsert_on_connect(
@@ -1358,6 +1358,8 @@ _LABELS_WITHOUT_A_USER_ID = {
     "SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY": "a run id",
     "SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX": "a run id",
     "SCHEDULED_TASK_ACTIVITY_LABEL_KEY": "a run id",
+    "KEEP_LABEL_KEY": "a reason",
+    "FINDING_LABEL_PREFIX": "a reason",
     "SCHEDULED_TASK_SOURCE_LABEL_KEY": "a task id",
     "SCHEDULED_TASK_LAUNCH_LABEL_KEY": "a task id",
     "CREATED_BY_SESSION_LABEL_KEY": "a session id",

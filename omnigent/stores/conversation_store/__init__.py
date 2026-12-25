@@ -238,6 +238,12 @@ SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
+# Why a session is worth reading. An ``archive_when_done`` run that has it is archived
+# only once its findings are stored.
+KEEP_LABEL_KEY = "omnigent.keep"
+# A finding the session reported or closed that is not stored on its Inbox card yet: the
+# finding's key follows, or nothing for an unnamed one. Deleted once stored.
+FINDING_LABEL_PREFIX = "omnigent.finding."
 
 # Server-owned: marks the copy an automation starts each run from (its source
 # session). The value is the task id; runs never inherit it.
@@ -324,6 +330,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+    # What the source session found is not the fork's finding.
+    KEEP_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     AUTO_ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.

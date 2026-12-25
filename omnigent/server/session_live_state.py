@@ -55,14 +55,17 @@ from omnigent.harness_aliases import is_native_harness
 from omnigent.runtime import pending_elicitations
 from omnigent.server.session_ended import notify_session_ended
 from omnigent.stores.conversation_store import (
+    KEEP_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     RunnerLivenessDebouncer,
 )
-from omnigent.tools.builtins.session_keep import KEEP_LABEL_KEY
 
 if TYPE_CHECKING:
+    from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.scheduled.findings import FindingRecorder
     from omnigent.stores import ConversationStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -81,6 +84,8 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 # alongside ``_store`` by :func:`configure`; ``None`` disables the hook (the
 # runner process and unit tests that never configure it are unaffected).
 _scheduled_task_store: ScheduledTaskStore | None = None
+# Stores what scheduled runs report; ``None`` leaves it on their sessions, which stay visible.
+_findings: FindingRecorder | None = None
 # Single worker => writes apply in submission order (see module docstring).
 _executor: ThreadPoolExecutor | None = None
 # Last status seen per session, for dedupe — the value whose write was
@@ -126,6 +131,7 @@ def configure(
     scheduled_task_store: ScheduledTaskStore | None = None,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    findings: FindingRecorder | None = None,
 ) -> None:
     """
     Wire (or clear) the stores live-state writes go to.
@@ -137,8 +143,11 @@ def configure(
         (:func:`persist_scheduled_run_completion`); ``None`` disables it.
     :param host_session_recoverer: Configured recovery integration; ``None`` keeps
         recovery lifecycle writes disabled.
+    :param findings: Stores what scheduled runs report; without it a run that
+        reported something is never archived.
     """
-    global _store, _scheduled_task_store, _host_session_recoverer
+    global _store, _scheduled_task_store, _host_session_recoverer, _findings
+    _findings = findings
     _store = store
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
@@ -433,8 +442,10 @@ def persist_scheduled_run_completion(
     (startup sweep / lazy-on-read) is the durability guarantee for the rare
     dropped-write or restart-in-flight case.
 
-    A ``succeeded`` run of an ``archive_when_done`` task is archived unless
-    its session carries the ``omnigent.keep`` label.
+    What the run reported with ``sys_session_keep`` is stored on its owner's Inbox
+    cards here. A ``succeeded`` run of an ``archive_when_done`` task is then archived,
+    but one that reported something only once every report is stored. A ``failed``
+    run is settled by :func:`settle_failed_run`.
 
     :param conversation_id: The fired conversation whose turn just ended.
     :param run_status: Terminal run status to set — ``"succeeded"`` (turn
@@ -459,8 +470,9 @@ def persist_scheduled_run_completion(
     def _transition() -> None:
         run = store.get_running_run_by_conversation(conversation_id)
         if run is None:
-            # Not a scheduled fire, or its run is already terminal — nothing to
-            # do. This is the common case (interactive sessions).
+            # Not a scheduled fire (the common case), or its run is already terminal,
+            # as a run in a continued session is once its prompt is sent.
+            _store_continued_findings(conversation_id)
             return
         if (
             run_status == "succeeded"
@@ -485,27 +497,100 @@ def persist_scheduled_run_completion(
         if finished is None or run_status != "succeeded" or _store is None:
             return
         task = store.get(run.scheduled_task_id)
-        if task is None or not task.archive_when_done:
+        if task is None:
             return
         conv = _store.get_conversation(conversation_id)
-        if conv is not None and not conv.archived and KEEP_LABEL_KEY not in conv.labels:
-            # The runner is left to the idle reaper; this only hides the run.
-            _store.update_conversation(conversation_id, archived=True)
-            # The runner's bridge ends the cloud session; a slow call must not hold up
-            # this shared executor, so it runs on the server's loop.
-            if server_loop is None:
-                _logger.warning(
-                    "Session %s archived with no server loop to tell its runner", conversation_id
-                )
-            else:
-                asyncio.run_coroutine_threadsafe(notify_session_ended(conv), server_loop)
-                from omnigent.server.open_questions_archive import settle_archived_session
-
-                asyncio.run_coroutine_threadsafe(
-                    settle_archived_session(conversation_id, _store), server_loop
-                )
+        if conv is None:
+            return
+        if _findings is not None:
+            settled = _findings.settle(task, run.id, conv, run_succeeded=True)
+            kept, stored = settled.kept, settled.stored
+        else:
+            kept, stored = KEEP_LABEL_KEY in conv.labels, False
+        if not task.archive_when_done or conv.archived:
+            return
+        # A kept run is archived only once its cards say so. One that also asked a
+        # question stays, since archiving can record an open question on GitHub.
+        if kept and (not stored or conv.open_questions):
+            return
+        _archive_run_session(_store, conv, server_loop)
 
     submit("scheduled_run_completion", _transition)
+
+
+def _archive_run_session(
+    store: ConversationStore, conv: Conversation, server_loop: asyncio.AbstractEventLoop | None
+) -> None:
+    """Hide a finished run's session. Reversible: its worktree and history stay."""
+    # The runner is left to the idle reaper; this only hides the run.
+    store.update_conversation(conv.id, archived=True)
+    # The runner's bridge ends the cloud session; a slow call must not hold up
+    # this shared executor, so it runs on the server's loop.
+    if server_loop is None:
+        _logger.warning("Session %s archived with no server loop to tell its runner", conv.id)
+        return
+    asyncio.run_coroutine_threadsafe(notify_session_ended(conv), server_loop)
+    from omnigent.server.open_questions_archive import settle_archived_session
+
+    asyncio.run_coroutine_threadsafe(settle_archived_session(conv.id, store), server_loop)
+
+
+def _store_continued_findings(conversation_id: str) -> None:
+    """Store what a session reported after its scheduled run was recorded as finished."""
+    if _findings is None or _store is None or _scheduled_task_store is None:
+        return
+    from omnigent.server.scheduled.findings import has_unstored_findings
+
+    conv = _store.get_conversation(conversation_id)
+    if conv is None or not has_unstored_findings(conv.labels):
+        return
+    run_id = conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
+    run = _scheduled_task_store.get_run(run_id) if run_id else None
+    task = _scheduled_task_store.get(run.scheduled_task_id) if run is not None else None
+    if run is not None and task is not None:
+        _findings.settle(task, run.id, conv, run_succeeded=False)
+
+
+def settle_failed_run(
+    run: ScheduledTaskRun, *, server_loop: asyncio.AbstractEventLoop | None = None
+) -> None:
+    """Store what a failed run reported, and archive its session if its agent never started.
+
+    Called for every run the store leaves ``failed``, whichever path failed it: a
+    failed launch, a failed turn, or the stale-run backstop. The task keeps showing
+    its last run as failed; only the empty session is hidden. Blocking (database).
+
+    :param run: The finished run.
+    :param server_loop: Runs the call that ends a cloud session.
+    """
+    store, tasks = _store, _scheduled_task_store
+    if store is None or tasks is None or run.status != "failed" or run.conversation_id is None:
+        return
+    conv = store.get_conversation(run.conversation_id)
+    task = tasks.get(run.scheduled_task_id)
+    if conv is None or task is None:
+        return
+    if _findings is not None:
+        _findings.settle(task, run.id, conv, run_succeeded=False)
+    if _never_started(task, run, conv):
+        _archive_run_session(store, conv, server_loop)
+
+
+def _never_started(task: ScheduledTask, run: ScheduledTaskRun, conv: Conversation) -> bool:
+    """Whether *conv* is an empty session only *run* used, with nothing left to read in it."""
+    labels = conv.labels
+    return (
+        not conv.archived
+        # This run created the session. Without the label it may be one the owner picked,
+        # or a run from before activity was recorded.
+        and labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) == run.id
+        and SCHEDULED_TASK_ACTIVITY_LABEL_KEY not in labels
+        # Later runs continue it, and they refuse an archived session.
+        and task.session_mode != "continue"
+        and KEEP_LABEL_KEY not in labels
+        and not conv.open_questions
+        and not conv.pending_elicitation_count
+    )
 
 
 def _agent_worked_on_run(conversation_id: str, run_id: str) -> bool:

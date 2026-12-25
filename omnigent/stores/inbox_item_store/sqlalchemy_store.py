@@ -82,6 +82,31 @@ def _to_entity(row: SqlInboxItem) -> InboxItem:
         resolved_at=row.resolved_at,
         expires_at=row.expires_at,
         resolution_action=action,
+        finding=content.get("finding"),
+    )
+
+
+def _new_row(item: NewInboxItem) -> SqlInboxItem:
+    """An unread row for *item*, with a fresh id."""
+    return SqlInboxItem(
+        id=uuid.uuid4().hex,
+        user_id=item.user_id,
+        source_session_id=item.source_session_id,
+        agent_id=item.agent_id,
+        dedupe_key=item.dedupe_key,
+        status=encode_inbox_item_status("unread"),
+        content={
+            "kind": item.kind,
+            "title": item.title,
+            "body_md": item.body_md,
+            "links": item.links,
+            "actions": item.actions,
+            "topic": item.topic,
+            "primary_link": item.primary_link,
+            "media": item.media,
+        },
+        created_at=now_epoch(),
+        expires_at=item.expires_at,
     )
 
 
@@ -184,8 +209,6 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         return existing
 
     def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItem:
-        item_id = uuid.uuid4().hex
-        created_at = now_epoch()
         server_posted = item.dedupe_key.startswith(SERVER_ITEM_KEY_PREFIX)
         # Counting stops at the cap, so a session's row count never grows the query.
         # Items the server posted on the session's behalf are not the agent's.
@@ -214,26 +237,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 if retired is not None and retired.dedupe_key == item.dedupe_key:
                     retired.dedupe_key = f"{item.dedupe_key}#{retired.id}"
                     session.flush()
-            row = SqlInboxItem(
-                id=item_id,
-                user_id=item.user_id,
-                source_session_id=item.source_session_id,
-                agent_id=item.agent_id,
-                dedupe_key=item.dedupe_key,
-                status=encode_inbox_item_status("unread"),
-                content={
-                    "kind": item.kind,
-                    "title": item.title,
-                    "body_md": item.body_md,
-                    "links": item.links,
-                    "actions": item.actions,
-                    "topic": item.topic,
-                    "primary_link": item.primary_link,
-                    "media": item.media,
-                },
-                created_at=created_at,
-                expires_at=item.expires_at,
-            )
+            row = _new_row(item)
             session.add(row)
             session.flush()
             return _to_entity(row)
@@ -398,6 +402,92 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             return True
 
         return run_write_transaction(self._session_immediate, "reopen_inbox_item", write)
+
+    def report_finding(
+        self,
+        item: NewInboxItem,
+        *,
+        task_id: str,
+        finding_key: str,
+        mode: str,
+        run_id: str,
+        now: int,
+        render_body: Callable[[dict[str, Any]], str],
+    ) -> InboxItem:
+        """See base class."""
+        held = select(SqlInboxItem).where(
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == item.user_id,
+            SqlInboxItem.dedupe_key == item.dedupe_key,
+        )
+
+        def write(session: Session) -> InboxItem:
+            require_active_account(session, item.user_id)
+            row = session.execute(held.with_for_update()).scalars().first()
+            seen: dict[str, Any] = {"count": 0, "first_seen_at": now}
+            if row is not None and row.status in _OPEN_STATUS_CODES:
+                seen = row.content.get("finding") or seen
+            elif row is not None:
+                # Closed: it stays as history and gives up its key.
+                row.dedupe_key = f"{item.dedupe_key}#{row.id}"
+                session.flush()
+                row = None
+            finding = {
+                "task_id": task_id,
+                "key": finding_key,
+                "mode": mode,
+                "count": seen["count"] + (seen.get("run_id") != run_id),
+                "first_seen_at": seen["first_seen_at"],
+                "last_seen_at": now,
+                "run_id": run_id,
+            }
+            new = _new_row(item)
+            content = {**new.content, "body_md": render_body(finding), "finding": finding}
+            if row is None:
+                row = new
+                session.add(row)
+            else:
+                row.source_session_id = item.source_session_id
+                row.agent_id = item.agent_id
+            row.content = content
+            session.flush()
+            return _to_entity(row)
+
+        def run() -> InboxItem:
+            return run_write_transaction(self._session_immediate, "report_inbox_finding", write)
+
+        try:
+            return _sized(run)
+        except IntegrityError:
+            # Another replica inserted the first one; this report updates it.
+            return _sized(run)
+
+    def close_findings(
+        self, user_id: str, key_prefix: str, *, now: int, mode: str | None = None
+    ) -> int:
+        """See base class."""
+        open_findings = select(SqlInboxItem).where(
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == user_id,
+            SqlInboxItem.dedupe_key.startswith(key_prefix, autoescape=True),
+            SqlInboxItem.status.in_(_OPEN_STATUS_CODES),
+        )
+
+        def write(session: Session) -> int:
+            require_active_account(session, user_id)
+            closed = 0
+            for row in session.execute(open_findings.with_for_update()).scalars():
+                finding = row.content.get("finding") or {}
+                if mode is not None and finding.get("mode") != mode:
+                    continue
+                _, action, text = _answer(row.resolution)
+                row.status = encode_inbox_item_status("done")
+                row.resolution = _resolution_envelope("already_done", action, text)
+                row.resolved_at = now
+                closed += 1
+            return closed
+
+        return run_write_transaction(self._session_immediate, "close_inbox_findings", write)
 
     def update(
         self,

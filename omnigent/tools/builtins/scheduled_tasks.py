@@ -158,8 +158,20 @@ class SysScheduledTaskCreateTool(Tool):
                         "archive_when_done": {
                             "type": "boolean",
                             "description": (
-                                "Archive a run that succeeds unless it called "
-                                "sys_session_keep. Say in the prompt what is worth keeping."
+                                "Archive a run that succeeds. What it reports with "
+                                "sys_session_keep stays in the user's Inbox, linked to the "
+                                "run. Say in the prompt what is worth keeping."
+                            ),
+                        },
+                        "finding_mode": {
+                            "type": "string",
+                            "enum": ["event", "state"],
+                            "description": (
+                                "'event' (default) keeps each finding a run reports with "
+                                "sys_session_keep open until the user or a later run closes "
+                                "it. 'state', for a task that checks whether something is "
+                                "still wrong, also closes them when a run succeeds without "
+                                "reporting any; it needs session_mode 'new'."
                             ),
                         },
                         "mcp_services": {
@@ -376,7 +388,18 @@ class SysScheduledTaskUpdateTool(Tool):
                         },
                         "archive_when_done": {
                             "type": "boolean",
-                            "description": "Archive a run that succeeds unless it kept itself.",
+                            "description": "Archive a run that succeeds.",
+                        },
+                        "finding_mode": {
+                            "type": "string",
+                            "enum": ["event", "state"],
+                            "description": (
+                                "'event' (default) keeps each finding a run reports with "
+                                "sys_session_keep open until the user or a later run closes "
+                                "it. 'state', for a task that checks whether something is "
+                                "still wrong, also closes them when a run succeeds without "
+                                "reporting any; it needs session_mode 'new'."
+                            ),
                         },
                         "mcp_services": {
                             "type": "array",
