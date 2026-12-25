@@ -36,7 +36,11 @@ from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.inner import _proc
 from omnigent.process_logging import env_truthy
 from omnigent.runner.busy_check import RunnerBusyCheck
-from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE, RUNNER_SLICE_KEY_ENV_VAR
+from omnigent.runner.identity import (
+    RUNNER_AUTH_REJECTED_EXIT_CODE,
+    RUNNER_DELEGATED_AUTH_ENV_VAR,
+    RUNNER_SLICE_KEY_ENV_VAR,
+)
 from omnigent.runner.server_restart_retry import GATEWAY_STATUSES, ServerRestartRetryClient
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.transports.ws_tunnel.serve import (
@@ -66,6 +70,7 @@ _RUNNER_VERSION = VERSION
 _RUNNER_CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
 _DEFAULT_RUNNER_IDLE_TIMEOUT_S = 60 * 60
 _DEFAULT_RUNNER_IDLE_HOLD_MAX_S = 4 * 60 * 60
+_DEFAULT_RUNNER_RELEASED_IDLE_TIMEOUT_S = 60
 _RUNNER_IDLE_MONITOR_MAX_POLL_INTERVAL_S = 60.0
 _AUTH_DISCOVERY_RETRY_INTERVAL_S = 5.0
 # The runner offloads short native-CLI/IPC ops via asyncio.to_thread. Python's
@@ -282,6 +287,28 @@ def _load_runner_idle_hold_max_s_from_config() -> float:
     return _load_runner_seconds_setting("idle_hold_max_s", float(_DEFAULT_RUNNER_IDLE_HOLD_MAX_S))
 
 
+def _load_runner_released_idle_timeout_s_from_config() -> float:
+    """Load how long a runner stays once every session's agent has left idle.
+
+    Reads ``runner.released_idle_timeout_s``; defaults to 60 seconds and ``0``
+    turns the short window off. An invalid value raises (see
+    :func:`_load_runner_seconds_setting`).
+    """
+    return _load_runner_seconds_setting(
+        "released_idle_timeout_s", float(_DEFAULT_RUNNER_RELEASED_IDLE_TIMEOUT_S)
+    )
+
+
+def _released_idle_timeout_s() -> float:
+    """The short window for this runner: ``0`` unless a host daemon launched it.
+
+    Only a host can start a runner again, so no other runner leaves early.
+    """
+    if os.environ.get(RUNNER_DELEGATED_AUTH_ENV_VAR, "").strip() != "1":
+        return 0.0
+    return _load_runner_released_idle_timeout_s_from_config()
+
+
 def _runner_keeps_idle_session(session_ids: Iterable[str]) -> bool:
     """Whether the host's stale-runner exclude list names one of *session_ids*.
 
@@ -441,6 +468,12 @@ def _app_keeps_idle_runner(app: FastAPI) -> bool:
     return _runner_keeps_idle_session(session_ids)
 
 
+def _app_keeps_released_runner(app: FastAPI) -> bool:
+    """:func:`_app_keeps_idle_runner`, counting a client on any terminal (blocking)."""
+    attached = getattr(app.state, "terminal_has_attached_client", None)
+    return bool(callable(attached) and attached()) or _app_keeps_idle_runner(app)
+
+
 def _start_idle_monitor(
     *,
     app: FastAPI,
@@ -452,6 +485,7 @@ def _start_idle_monitor(
     request_shutdown: Callable[[], None],
     name: str,
     poll_interval_s: float | None = None,
+    released_idle_timeout_s: float = 0.0,
 ) -> asyncio.Task[None]:
     """Start the idle monitor wired to the runner app's holds and owner probes.
 
@@ -464,12 +498,17 @@ def _start_idle_monitor(
     :param request_shutdown: Graceful shutdown request.
     :param name: Task name.
     :param poll_interval_s: Test override for the monitor cadence.
+    :param released_idle_timeout_s: ``runner.released_idle_timeout_s``.
     :returns: The running monitor task.
     """
     from omnigent.runner.app import SOFT_ACTIVE_WORK_HOLDS
 
     def _hold() -> str | None:
         return _app_active_work_hold(app, event_dispatcher)
+
+    def _released() -> bool:
+        released = getattr(app.state, "released_by_agents", None)
+        return callable(released) and bool(released())
 
     return asyncio.create_task(
         _run_inactivity_monitor(
@@ -483,6 +522,9 @@ def _start_idle_monitor(
             idle_hold_max_s=idle_hold_max_s,
             get_work_progress=get_work_progress,
             keeps_runner=lambda: _app_keeps_idle_runner(app),
+            released_idle_timeout_s=released_idle_timeout_s,
+            is_released=_released,
+            keeps_released_runner=lambda: _app_keeps_released_runner(app),
         ),
         name=name,
     )
@@ -500,6 +542,9 @@ async def _run_inactivity_monitor(
     idle_hold_max_s: float = 0.0,
     get_work_progress: Callable[[], float | None] | None = None,
     keeps_runner: Callable[[], bool] | None = None,
+    released_idle_timeout_s: float = 0.0,
+    is_released: Callable[[], bool] | None = None,
+    keeps_released_runner: Callable[[], bool] | None = None,
 ) -> None:
     """Request runner shutdown after the configured idle window expires.
 
@@ -531,6 +576,11 @@ async def _run_inactivity_monitor(
         (event loop clock) or ``None`` if none yet; the monitor's start stands in.
     :param keeps_runner: Blocking callback, ``True`` when an attached client or the
         host's exclude list keeps the runner. Run off the event loop.
+    :param released_idle_timeout_s: Shorter window that applies while every served
+        session was released by its agent. ``0`` turns it off.
+    :param is_released: Callback returning whether that is the case.
+    :param keeps_released_runner: Blocking callback, ``True`` when an attached client
+        or the exclude list keeps a released runner. Run off the event loop.
     :returns: None.
     """
     if idle_timeout_s <= 0:
@@ -543,6 +593,10 @@ async def _run_inactivity_monitor(
             max(1.0, idle_timeout_s / 30.0),
         )
     logged_hold: str | None = None
+    released_window_s = released_idle_timeout_s if is_released is not None else 0.0
+    if released_window_s > 0:
+        poll_interval_s = min(poll_interval_s, released_window_s / 4.0)
+    released_at: float | None = None
 
     def _progress_free_s() -> float:
         progress_at = get_work_progress() if get_work_progress is not None else None
@@ -553,7 +607,36 @@ async def _run_inactivity_monitor(
             return get_hold()
         return "active_work" if has_active_work() else None
 
+    def _released_for_s() -> float | None:
+        """Seconds released, unheld and without a request, or ``None`` if not released."""
+        nonlocal released_at
+        assert is_released is not None
+        if not is_released() or _current_hold() is not None:
+            released_at = None
+            return None
+        released_at = loop.time() if released_at is None else released_at
+        return loop.time() - max(released_at, get_last_activity())
+
     while True:
+        if released_window_s > 0:
+            released_for_s = _released_for_s()
+            if (
+                released_for_s is not None
+                and released_for_s >= released_window_s
+                and not (
+                    keeps_released_runner is not None
+                    and await asyncio.to_thread(keeps_released_runner)
+                )
+                # The probe ran off the loop: a request or a turn may have arrived.
+                and (_released_for_s() or 0.0) >= released_window_s
+            ):
+                _logger.info(
+                    "every session's agent left idle %.1fs ago; shutting down the runner",
+                    released_for_s,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+                request_shutdown()
+                return
         elapsed_s = loop.time() - get_last_activity()
         if elapsed_s >= idle_timeout_s:
             hold = _current_hold()
@@ -2599,6 +2682,7 @@ async def _run_tunnel_from_env() -> None:
     app.state.runner_event_dispatcher = event_dispatcher
     idle_timeout_s = _load_runner_idle_timeout_s_from_config()
     idle_hold_max_s = _load_runner_idle_hold_max_s_from_config()
+    released_idle_timeout_s = _released_idle_timeout_s()
     # starlette 1.x removed Router.startup/shutdown; drive the lifespan manually.
     _lifespan_cm = app.router.lifespan_context(app)
     await _lifespan_cm.__aenter__()
@@ -2798,6 +2882,7 @@ async def _run_tunnel_from_env() -> None:
             event_dispatcher=event_dispatcher,
             idle_timeout_s=idle_timeout_s,
             idle_hold_max_s=idle_hold_max_s,
+            released_idle_timeout_s=released_idle_timeout_s,
             get_last_activity=_last_activity,
             get_work_progress=_last_work_progress,
             request_shutdown=_request_idle_shutdown,
