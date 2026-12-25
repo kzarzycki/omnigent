@@ -2300,7 +2300,9 @@ def create_app(
     # stdio_cwd=runner_workspace ensures relative command paths like
     # ".venv/bin/python" resolve against the user's project root.
 
+    from omnigent.runner.identity import RUNNER_SHARED_ENV_VAR
     from omnigent.runner.mcp_manager import RunnerMcpManager
+    from omnigent.runner.shared_runner import SharedMcpManager
 
     # Reuse the caller's factory when given (shares one resolved SDK auth +
     # token cache); otherwise build our own.
@@ -2346,10 +2348,16 @@ def create_app(
     # The runner already knows the host of its own session.
     remember_session_host(runner_primary_session_id(), os.environ.get(RUNNER_SLICE_KEY_ENV_VAR))
 
-    mcp_manager = RunnerMcpManager(
-        stdio_cwd=runner_workspace,
-        server_client=server_client,
-    )
+    shared_runner = os.environ.get(RUNNER_SHARED_ENV_VAR) == "1"
+    mcp_manager: RunnerMcpManager | SharedMcpManager
+    if shared_runner:
+        mcp_manager = SharedMcpManager(
+            lambda cwd: RunnerMcpManager(
+                stdio_cwd=cwd or runner_workspace, server_client=server_client
+            )
+        )
+    else:
+        mcp_manager = RunnerMcpManager(stdio_cwd=runner_workspace, server_client=server_client)
 
     # Each resolution extracts into a fresh directory under this root; session
     # teardown removes a session's directories, and shutdown clears the rest.
@@ -2446,6 +2454,7 @@ def create_app(
         native_pane_idle_timeout_s=resolve_native_pane_idle_timeout_s(
             _load_runner_idle_timeout_s_from_config()
         ),
+        shared_runner=shared_runner,
     )
     stopping = asyncio.Event()
     if isinstance(server_client, ServerRestartRetryClient):
@@ -2458,7 +2467,7 @@ def create_app(
         """Start harness process manager; register MCP prewarm metadata if requested."""
         await pm.start(sweep_orphans=not host_owns_global_cleanup)
         prewarm_path = os.environ.get(_RUNNER_PREWARM_SPEC_PATH_ENV_VAR)
-        if prewarm_path and mcp_manager is not None:
+        if prewarm_path and isinstance(mcp_manager, RunnerMcpManager):
             try:
                 from omnigent.spec import load as _load_spec
 

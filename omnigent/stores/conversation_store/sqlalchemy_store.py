@@ -47,6 +47,7 @@ from sqlalchemy.sql.selectable import Subquery
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
+from omnigent.db.bulk_read import fetch_rows
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
@@ -1095,9 +1096,8 @@ def _fetch_labels_bulk(
     )
     if keys is not None:
         statement = statement.where(SqlConversationLabel.key.in_(keys))
-    rows = session.execute(statement).all()
     out: dict[str, dict[str, str]] = {}
-    for conv_id, key, value in rows:
+    for conv_id, key, value in fetch_rows(session, statement):
         if not key.startswith(RECOVERY_LABEL_PREFIX):
             out.setdefault(conv_id, {})[key] = value
     return out
@@ -2759,7 +2759,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             miss_norms = [key[1] for key in miss_keys]
             gen = self._child_ids_cache.generation()
             with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
-                rows = ap_sess.execute(
+                rows = fetch_rows(
+                    ap_sess,
                     select(SqlConversation.parent_conversation_id, SqlConversation.id)
                     .where(SqlConversation.workspace_id == ws)
                     .where(SqlConversation.parent_conversation_id.in_(miss_norms))
@@ -2767,8 +2768,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversation.parent_conversation_id,
                         desc(SqlConversation.created_at),
                         desc(self._tiebreaker_col),
-                    )
-                ).all()
+                    ),
+                )
             fetched: dict[str, list[str]] = {norm: [] for norm in miss_norms}
             for parent_id, child_id in rows:
                 if parent_id is not None and parent_id in fetched:
@@ -4789,39 +4790,48 @@ class SqlAlchemyConversationStore(ConversationStore):
             encode_session_live_status("running"),
             encode_session_live_status("waiting"),
         )
-        status_filter: ColumnElement[bool] = SqlConversationMetadata.live_status.in_(running_codes)
-        if valid_extra_ids:
-            status_filter = or_(status_filter, SqlConversationMetadata.id.in_(valid_extra_ids))
+        candidates = select(
+            SqlConversationMetadata.id,
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.live_status,
+        ).where(SqlConversationMetadata.workspace_id == current_workspace_id())
+        # Two bounded lookups: an OR across them reads every row bound to the hosts.
         with self._session("list_running_host_sessions") as meta_sess:
-            rows = list(
-                meta_sess.execute(
-                    select(
-                        SqlConversationMetadata.id,
-                        SqlConversationMetadata.host_id,
-                        SqlConversationMetadata.live_status,
-                    ).where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+            rows = {
+                row[0]: row
+                for row in fetch_rows(
+                    meta_sess,
+                    candidates.where(
                         SqlConversationMetadata.host_id.in_(valid_host_ids),
-                        status_filter,
-                    )
+                        SqlConversationMetadata.live_status.in_(running_codes),
+                    ),
                 )
-            )
+            }
+            host_id_set = set(valid_host_ids)
+            unseen_ids = [cid for cid in dict.fromkeys(valid_extra_ids) if cid not in rows]
+            for batch in batched(unseen_ids, 500):
+                for row in fetch_rows(
+                    meta_sess, candidates.where(SqlConversationMetadata.id.in_(list(batch)))
+                ):
+                    if row[1] in host_id_set:
+                        rows[row[0]] = row
         if not rows:
             return []
-        candidate_ids = [row[0] for row in rows]
+        candidate_ids = list(rows)
         roots: dict[str, str] = {}
         with self._conv_session("filter_unarchived_host_sessions") as conv_sess:
             for batch in batched(candidate_ids, 500):
-                for conv_id, root_id in conv_sess.execute(
+                for conv_id, root_id in fetch_rows(
+                    conv_sess,
                     select(SqlConversation.id, SqlConversation.root_conversation_id).where(
                         SqlConversation.workspace_id == current_workspace_id(),
                         SqlConversation.id.in_(list(batch)),
                         SqlConversation.archived.is_(False),
-                    )
+                    ),
                 ):
                     roots[conv_id] = root_id
         results: list[tuple[str, str, str, str | None]] = []
-        for session_id, host_id, live_status in rows:
+        for session_id, host_id, live_status in rows.values():
             root_id = roots.get(session_id)
             if root_id is None or host_id is None:
                 continue
@@ -6762,20 +6772,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).scalar_one_or_none()
                     if cursor_exists is None:
                         raise StaleCursorError(after)
-                joined = session.execute(query.order_by(SqlConversation.id).limit(limit + 1)).all()
+                joined = fetch_rows(session, query.order_by(SqlConversation.id).limit(limit + 1))
             has_more = len(joined) > limit
             joined = joined[:limit]
             rows = [
                 SpawnTreeUsage(
-                    id=str(row.id),
-                    parent_conversation_id=(
-                        str(row.parent_conversation_id) if row.parent_conversation_id else None
-                    ),
-                    session_usage=(
-                        pydantic_core.from_json(row.session_usage) if row.session_usage else {}
-                    ),
+                    id=conversation_id,
+                    parent_conversation_id=parent_id,
+                    session_usage=pydantic_core.from_json(usage) if usage else {},
                 )
-                for row in joined
+                for conversation_id, parent_id, usage in joined
             ]
         else:
             conv_query = select(SqlConversation.id, SqlConversation.parent_conversation_id).where(

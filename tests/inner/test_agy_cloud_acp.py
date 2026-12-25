@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import importlib.util
 import io
 import json
 import os
 import signal
 import stat
+import subprocess
+import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import IO
 
 import pytest
 
@@ -33,6 +40,7 @@ def bridge(tmp_path: Path) -> ModuleType:
     spec.loader.exec_module(module)
     module.STATE_FILE = tmp_path / "sessions.json"
     module.ANSWERS_DIR = tmp_path / "answers"
+    module.AGY_SETTINGS_FILE = tmp_path / "agy-settings.json"
     return module
 
 
@@ -798,7 +806,6 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
     bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A fast-exiting ``agy --remote-agent`` still resolves its conversation on the final poll."""
-    bridge.CREATE_LOCK_FILE = tmp_path / "create.lock"
     calls = {"n": 0}
 
     launch: list[str] = []
@@ -845,7 +852,7 @@ def test_create_remote_conversation_checks_list_conversations_on_early_exit(
     monkeypatch.setattr(bridge.select, "select", lambda *_a, **_kw: ([], [], []))
     monkeypatch.setattr(bridge.os, "killpg", lambda *_a, **_kw: None)
 
-    tid = bridge.create_remote_conversation("hi", str(tmp_path), project_id="proj-1")
+    tid = bridge.create_remote_conversation("hi", project_id="proj-1")
     assert tid == "tid-created-fast"
     assert 999999 not in bridge._active_create_pgids
 
@@ -1080,17 +1087,12 @@ def test_step_projector_extracts_generic_step_args_and_strips_display_keys(
 def test_concurrent_launches_on_one_workspace_get_their_own_conversations(
     bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Each launch takes the conversation holding its own prompt, not just any new one."""
-    # One lock file per launch: the lock does not reach other hosts or state dirs.
+    """Concurrent launches run side by side and each takes the conversation with its prompt."""
     locks = threading.local()
-
-    class LockFile:
-        parent = tmp_path
-
-        def open(self, mode: str) -> IO[str]:
-            return (tmp_path / locks.name).open(mode)
-
-    bridge.CREATE_LOCK_FILE = LockFile()
+    # A lock left by an older bridge on this host no longer holds up a launch.
+    bridge.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    old_lock = (bridge.STATE_FILE.parent / "create.lock").open("w")
+    fcntl.flock(old_lock.fileno(), fcntl.LOCK_EX)
     conversations: dict[str, str] = {}
     both_created = threading.Barrier(2)
 
@@ -1132,10 +1134,11 @@ def test_concurrent_launches_on_one_workspace_get_their_own_conversations(
 
     def _launch(name: str) -> str:
         locks.name = name
-        return bridge.create_remote_conversation("hi", str(tmp_path), project_id="proj-1")
+        return bridge.create_remote_conversation("hi", project_id="proj-1")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(_launch, ["a", "b"])) == ["tid-a", "tid-b"]
+        assert list(pool.map(_launch, ["a", "b"], timeout=20)) == ["tid-a", "tid-b"]
+    old_lock.close()
 
 
 def test_markerless_replay_is_adopted_only_by_the_session_that_wrote_it(
@@ -1164,3 +1167,435 @@ def test_inspect_backlog_matches_a_retried_launch_prompt(
         lambda _cid: {"update": {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": [step]}}}},
     )
     assert bridge.inspect_backlog("cid-tagged", "retry me")[2] is True
+
+
+# Behaves like agy's folder-trust gate: an untrusted cwd blocks on the prompt forever.
+_FAKE_AGY = """\
+import json, os, pathlib, sys, time
+
+settings = pathlib.Path(os.environ["FAKE_AGY_SETTINGS"])
+launches = pathlib.Path(os.environ["FAKE_AGY_CREATED"] + ".launches")
+with launches.open("a") as fh:
+    fh.write(sys.argv[-1].rsplit("\\n", 1)[-1] + "\\n")
+trusted = json.loads(settings.read_text()).get("trustedWorkspaces", [])
+if os.getcwd() not in trusted or os.environ.get("FAKE_AGY_HANG"):
+    print(os.environ.get("FAKE_AGY_HANG") or "Do you trust the contents of this project?")
+    sys.stdout.flush()
+elif len(launches.read_text().splitlines()) <= int(os.environ.get("FAKE_AGY_EMPTY_BOX", "0")):
+    rule = "\u2500" * 160
+    echo = sys.argv[-1] if os.environ.get("FAKE_AGY_ECHO") else ""
+    print(echo, rule, "> ", rule, "? for shortcuts", sep="\\n", flush=True)
+else:
+    pathlib.Path(os.environ["FAKE_AGY_CREATED"]).write_text(sys.argv[-1])
+time.sleep(30)
+"""
+
+
+def _fake_agy(bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    script = tmp_path / "agy"
+    script.write_text(f"#!{sys.executable}\n{_FAKE_AGY}")
+    script.chmod(0o755)
+    created = tmp_path / "created"
+    monkeypatch.setenv("FAKE_AGY_SETTINGS", str(bridge.AGY_SETTINGS_FILE))
+    monkeypatch.setenv("FAKE_AGY_CREATED", str(created))
+    monkeypatch.delenv("FAKE_AGY_HANG", raising=False)
+    monkeypatch.delenv("FAKE_AGY_EMPTY_BOX", raising=False)
+    monkeypatch.delenv("FAKE_AGY_ECHO", raising=False)
+    monkeypatch.setattr(bridge, "AGY_CLI", str(script))
+    monkeypatch.setattr(bridge, "resolve_cli_model", lambda _m: None)
+
+    def _fake_api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            return {"conversations": [{"trajectoryId": "tid-1"}] if created.exists() else []}
+        return {"prompt": created.read_text()}
+
+    monkeypatch.setattr(bridge, "call_api", _fake_api)
+    return script
+
+
+def test_create_remote_conversation_launches_in_a_trusted_empty_directory(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A launch from a never-trusted checkout gets past agy's folder-trust prompt."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 10)
+    bridge.AGY_SETTINGS_FILE.write_text(
+        json.dumps({"model": "keep-me", "trustedWorkspaces": ["/already/trusted"]})
+    )
+    bridge.AGY_SETTINGS_FILE.chmod(0o640)
+
+    assert bridge.create_remote_conversation("hi", project_id="proj-1") == "tid-1"
+
+    launch_dir = (bridge.STATE_FILE.parent / "launch-cwd").resolve()
+    assert list(launch_dir.iterdir()) == []
+    assert json.loads(bridge.AGY_SETTINGS_FILE.read_text()) == {
+        "model": "keep-me",
+        "trustedWorkspaces": ["/already/trusted", str(launch_dir)],
+    }
+    assert stat.S_IMODE(bridge.AGY_SETTINGS_FILE.stat().st_mode) == 0o640
+
+
+def test_prepare_launch_dir_trusts_once_through_a_symlinked_or_missing_settings_file(
+    bridge: ModuleType, tmp_path: Path
+) -> None:
+    """A missing file is created, a symlink stays a symlink, and repeats add nothing."""
+    target = tmp_path / "dotfiles" / "settings.json"
+    bridge.AGY_SETTINGS_FILE.symlink_to(target)
+    workspace = bridge._prepare_launch_dir()
+    assert bridge._prepare_launch_dir() == workspace
+    assert bridge.AGY_SETTINGS_FILE.is_symlink()
+    assert json.loads(target.read_text()) == {"trustedWorkspaces": [workspace]}
+    assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1]", '{"trustedWorkspaces": "/a/string"}'])
+def test_prepare_launch_dir_leaves_unreadable_settings_untouched(
+    bridge: ModuleType, content: str
+) -> None:
+    """Settings the bridge does not understand are never rewritten."""
+    bridge.AGY_SETTINGS_FILE.write_text(content)
+    bridge._prepare_launch_dir()
+    assert bridge.AGY_SETTINGS_FILE.read_text() == content
+
+
+def test_create_remote_conversation_timeout_reports_the_terminal_output(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The timeout names what the TUI showed, without escape codes or credentials."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 2)
+    monkeypatch.setenv(
+        "FAKE_AGY_HANG",
+        "\x1b]0;title\x07\x1b[1mSi\x1b[0mgn\x1b[5Cin required\n"
+        "open https://example.com/auth?code=sekrit-query\n"
+        "access_token=sekrit-pair ya29.sekrit-google Authorization: Bearer sekrit-bearer "
+        '{"refresh_token": "sekrit-json"}',
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+    message = str(excinfo.value)
+    assert message.startswith(
+        "timed out after 2s waiting for remote conversation: Sign in required"
+    )
+    assert "https://example.com/auth?***" in message
+    assert "sekrit" not in message
+    assert "title" not in message
+    assert message.isprintable()
+
+
+def test_pty_excerpt_keeps_only_the_end(bridge: ModuleType) -> None:
+    """A long screen is cut from the front, after masking."""
+    excerpt = bridge._pty_excerpt(b"x" * 1000 + b" the end")
+    assert len(excerpt) == bridge.PTY_EXCERPT_CHARS
+    assert excerpt.endswith("the end")
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_detect_checkout_github_sends_only_branches_origin_has(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Local-only and deleted-on-origin branches are not offered as ``defaultBranch``."""
+    monkeypatch.setenv("AGY_CLOUD_REPO", "org/proj")
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "pushed", str(work)], check=True)
+    _git(work, "commit", "-q", "--allow-empty", "-m", "init")
+    _git(work, "remote", "add", "origin", str(origin))
+    _git(work, "push", "-q", "origin", "pushed", "pushed:gone", "pushed:nested/local-only")
+
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", "pushed")
+    _git(work, "checkout", "-q", "-b", "local-only")
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", None)
+    # The stale tracking ref must not outvote a reachable origin.
+    _git(work, "checkout", "-q", "-b", "gone")
+    _git(origin, "branch", "-D", "gone")
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", None)
+
+    # Unreachable origin: the tracking refs answer.
+    _git(work, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", "gone")
+    _git(work, "checkout", "-q", "local-only")
+    assert bridge.detect_checkout_github(str(work)) == ("org/proj", None)
+
+
+def test_branch_on_origin_falls_back_when_origin_hangs(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled remote is bounded and answered by the tracking ref."""
+    monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+    seen: list[dict] = []
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "ls-remote" in cmd:
+            seen.append(kwargs)
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bridge.subprocess, "run", _run)
+    assert bridge._branch_on_origin("/repo", "feature") is True
+    assert seen[0]["timeout"] == bridge.GIT_REMOTE_TIMEOUT_S
+    assert seen[0]["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    assert seen[0]["stdin"] == subprocess.DEVNULL
+
+
+def _launches(tmp_path: Path) -> list[str]:
+    return (tmp_path / "created.launches").read_text().splitlines()
+
+
+def test_create_remote_conversation_retries_an_idle_empty_prompt_box(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A TUI that never submits ``-i`` is killed and relaunched with the same tag."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setenv("FAKE_AGY_EMPTY_BOX", "1")
+    monkeypatch.setattr(bridge, "PROMPT_IDLE_S", 1)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 20)
+    killed: list[int] = []
+    real_killpg = os.killpg
+
+    def _killpg(pgid: int, sig: int) -> None:
+        killed.append(pgid)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(bridge.os, "killpg", _killpg)
+
+    assert bridge.create_remote_conversation("hi", project_id="proj-1") == "tid-1"
+
+    first, second = _launches(tmp_path)
+    assert first == second
+    assert len(set(killed)) == 2
+    assert not bridge._active_create_pgids
+
+
+def test_create_remote_conversation_stops_retrying_after_the_last_attempt(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The last attempt waits out the deadline and reports the empty box."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setenv("FAKE_AGY_EMPTY_BOX", "99")
+    monkeypatch.setattr(bridge, "PROMPT_IDLE_S", 0.5)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 6)
+
+    with pytest.raises(RuntimeError, match=r"timed out after 6s.*> ─"):
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+
+    assert len(_launches(tmp_path)) == bridge.LAUNCH_ATTEMPTS
+
+
+def test_create_remote_conversation_does_not_relaunch_an_echoed_prompt(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A submitted prompt also leaves an empty box; its echoed tag stops the retry."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setenv("FAKE_AGY_EMPTY_BOX", "99")
+    monkeypatch.setenv("FAKE_AGY_ECHO", "1")
+    monkeypatch.setattr(bridge, "PROMPT_IDLE_S", 0.5)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 3)
+
+    with pytest.raises(RuntimeError, match="timed out after 3s"):
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+
+    assert len(_launches(tmp_path)) == 1
+
+
+def test_create_remote_conversation_adopts_a_late_conversation_instead_of_relaunching(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A conversation that appears as the stalled launch is killed is used, not duplicated."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setenv("FAKE_AGY_EMPTY_BOX", "99")
+    monkeypatch.setattr(bridge, "PROMPT_IDLE_S", 0.5)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 20)
+    late: dict[str, str] = {}
+    real_run = bridge._run_launch
+
+    def _run(cmd: list[str], *args: object, **kwargs: object) -> str | None:
+        tid = real_run(cmd, *args, **kwargs)
+        late["tid-late"] = cmd[-1]
+        return tid
+
+    def _fake_api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            return {"conversations": [{"trajectoryId": tid} for tid in late]}
+        return {"prompt": late[path.partition("=")[2]]}
+
+    monkeypatch.setattr(bridge, "_run_launch", _run)
+    monkeypatch.setattr(bridge, "call_api", _fake_api)
+
+    assert bridge.create_remote_conversation("hi", project_id="proj-1") == "tid-late"
+    assert len(_launches(tmp_path)) == 1
+
+
+def test_trust_workspace_keeps_every_concurrent_entry(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two launches editing ``trustedWorkspaces`` at once do not drop each other's entry."""
+    bridge.AGY_SETTINGS_FILE.write_text("{}")
+    real_loads = json.loads
+    both_read = threading.Barrier(2)
+
+    def _loads(text: str) -> object:
+        data = real_loads(text)
+        # Unlocked, both readers meet here holding the same old content.
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_read.wait(timeout=1)
+        return data
+
+    monkeypatch.setattr(bridge.json, "loads", _loads)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(bridge._trust_workspace, ["/a", "/b"]))
+    monkeypatch.undo()
+
+    assert sorted(json.loads(bridge.AGY_SETTINGS_FILE.read_text())["trustedWorkspaces"]) == [
+        "/a",
+        "/b",
+    ]
+
+
+@pytest.mark.parametrize("recorded", [None, "cid-recorded"])
+def test_session_ended_deletes_the_conversation_the_server_names(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, recorded: str | None
+) -> None:
+    """A bridge that recorded nothing, or something else, still deletes what the server saw."""
+    deleted: list[str] = []
+    monkeypatch.setattr(bridge, "delete_conversation", deleted.append)
+    if recorded:
+        bridge.remember("acp-1", recorded)
+
+    result = bridge.handle_session_ended({"sessionId": "acp-1", "cloudSessionId": "cid-named"})
+
+    expected = [cid for cid in (recorded, "cid-named") if cid]
+    assert deleted == expected and result == {"deleted": expected}
+
+
+@pytest.mark.parametrize(("status", "answer"), [(500, "error"), (404, "result")])
+def test_session_ended_answers_an_error_when_the_conversation_may_still_run(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, status: int, answer: str
+) -> None:
+    """A failed delete must fail the archive; a conversation already gone must not."""
+    out = io.StringIO()
+
+    def _delete(cascade_id: str) -> None:
+        raise RuntimeError(f"remote:deleteConversation failed ({status}): nope")
+
+    bridge.remember("acp-1", "cid-1")
+    monkeypatch.setattr(bridge, "delete_conversation", _delete)
+    request = {
+        "id": 7,
+        "method": bridge.SESSION_ENDED_METHOD,
+        "params": {"sessionId": "acp-1"},
+    }
+    monkeypatch.setattr(bridge.sys, "stdin", io.StringIO(json.dumps(request) + "\n"))
+    monkeypatch.setattr(bridge.sys, "stdout", out)
+
+    bridge._read_requests()
+
+    [reply] = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert reply["id"] == 7 and answer in reply
+
+
+_LIMIT = (
+    "Reached the limit of 15 running environments; wait for one to stop or delete a conversation"
+)
+
+
+def test_create_remote_conversation_fails_at_once_at_the_environment_limit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The refusal ends the launch long before the create timeout."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 30)
+    monkeypatch.setenv("FAKE_AGY_HANG", f"\x1b[31mHTTP 429:\x1b[0m {_LIMIT}")
+    started = time.monotonic()
+
+    with pytest.raises(bridge.CapacityError, match=r"\(429\).* 15 running environments"):
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+
+    assert time.monotonic() - started < 15
+
+
+def test_a_prompt_quoting_the_environment_limit_is_not_a_refusal(bridge: ModuleType) -> None:
+    """agy echoes the prompt, so a task about this very error must still launch."""
+    screen = f"> fix the bug: {_LIMIT}".encode()
+    bridge._raise_if_at_capacity(screen, f"fix the bug:\n{_LIMIT}")
+    with pytest.raises(bridge.CapacityError):
+        bridge._raise_if_at_capacity(screen, "say hi")
+
+
+_DAILY = (
+    "You've used today's allowance of remote agent environment time, "
+    "so a new environment can't start right now."
+)
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        _DAILY,
+        _DAILY.replace("'", "’"),
+        # A TUI redraw can position words without emitting the spaces between them.
+        _DAILY.replace(" ", "\x1b[1C"),
+        _DAILY.replace(" ", ""),
+        "Your daily allowance of remote agent environment time is used up.",
+    ],
+    ids=["plain", "curly-apostrophe", "cursor-moves", "no-spaces", "daily-wording"],
+)
+def test_create_remote_conversation_fails_at_once_at_the_daily_allowance(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, screen: str
+) -> None:
+    """A spent daily allowance ends the launch and is not reported as the running cap."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 30)
+    monkeypatch.setenv("FAKE_AGY_HANG", f"\x1b[31mHTTP 429:\x1b[0m {screen}")
+    started = time.monotonic()
+
+    with pytest.raises(bridge.CapacityError, match=r"daily quota exhausted \(429\)"):
+        bridge.create_remote_conversation("hi", project_id="proj-1")
+
+    assert time.monotonic() - started < 15
+
+
+def test_a_prompt_quoting_the_daily_allowance_is_not_a_refusal(bridge: ModuleType) -> None:
+    screen = f"> fix the bug: {_DAILY}".encode()
+    bridge._raise_if_at_capacity(screen, f"fix the bug:\n{_DAILY}")
+    with pytest.raises(bridge.CapacityError):
+        bridge._raise_if_at_capacity(screen, "say hi")
+
+
+@pytest.mark.parametrize(
+    ("body", "error", "message"),
+    [
+        (_LIMIT, "CapacityError", "15 running environments"),
+        (json.dumps({"error": {"code": 429, "message": _DAILY}}), "CapacityError", "daily quota"),
+        (_DAILY.replace("'", "\\u0027"), "CapacityError", "daily quota"),
+        # Past the 300 characters that an error message keeps.
+        (" " * 400 + _DAILY, "CapacityError", "daily quota"),
+        ("slow down", "RuntimeError", "slow down"),
+    ],
+    ids=["running-cap", "daily-json", "daily-escaped", "daily-long-body", "other"],
+)
+def test_call_api_names_the_capacity_limit(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, body: str, error: str, message: str
+) -> None:
+    """Only the capacity limits are capacity errors; other 429s keep their detail."""
+
+    def _refuse(req: urllib.request.Request, **_kw: object) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url, 429, "busy", Message(), io.BytesIO(body.encode())
+        )
+
+    monkeypatch.setattr(bridge, "_headers", lambda **_kw: {})
+    monkeypatch.setattr(bridge.urllib.request, "urlopen", _refuse)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        bridge.call_api("remote:sendUserCascadeMessage", {})
+
+    assert type(excinfo.value).__name__ == error
+    assert message in str(excinfo.value)

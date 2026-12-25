@@ -88,14 +88,14 @@ async def test_required_stop_failure_is_502_even_without_a_remote_id() -> None:
     harness = _HarnessClient(status_code=500)
     response = await _send(_app(harness), "session_ended", require_stop=True)
     assert response.status_code == 502
-    assert "claude.ai cloud session" in response.json()["detail"]
+    assert "remote cloud session" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
 async def test_required_stop_without_a_live_harness_is_502() -> None:
     response = await _send(_app(None), "session_ended", require_stop=True)
     assert response.status_code == 502
-    assert "claude.ai cloud session" in response.json()["detail"]
+    assert "remote cloud session" in response.json()["detail"]
 
 
 class _IdleExitedProcessManager(_ProcessManager):

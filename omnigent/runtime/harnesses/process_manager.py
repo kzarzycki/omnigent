@@ -55,6 +55,7 @@ from omnigent.runtime.harnesses._harness_zygote_client import (
 from omnigent.runtime.harnesses._shared_worker_pool import (
     SHARED_WORKER_FLAG,
     SharedWorkerEndpoint,
+    SharedWorkerHandle,
     SharedWorkerPool,
     wants_shared_worker,
 )
@@ -1138,6 +1139,22 @@ class HarnessProcessManager:
             or entry.process.returncode is not None
             or entry.ending_file_exists()
         )
+
+    def on_shared_worker(self, conversation_id: str) -> bool:
+        """Whether this conversation's worker is one that serves several."""
+        entry = self._entries.get(conversation_id)
+        return entry is not None and isinstance(entry.process, SharedWorkerHandle)
+
+    async def shared_worker_died(self, conversation_id: str, client: httpx.AsyncClient) -> bool:
+        """Whether ``client``'s shared worker died, rather than left idle or was let go."""
+        entry = self._entries.get(conversation_id)
+        if entry is None or entry.client is not client:
+            return False
+        handle = entry.process
+        if not isinstance(handle, SharedWorkerHandle) or not await handle.worker_died():
+            return False
+        # A release or a respawn may have come in while this waited for the exit.
+        return self._entries.get(conversation_id) is entry and not self._shutting_down
 
     def worker_released(self, conversation_id: str) -> bool:
         """Whether this conversation's worker ended itself and has fully exited."""

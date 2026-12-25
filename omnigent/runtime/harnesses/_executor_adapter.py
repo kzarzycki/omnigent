@@ -30,6 +30,7 @@ from omnigent.harnesses.codex_native.shell_input import native_shell_authorizati
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.egress.ask_owner import AskDecision, EgressAskOwner
 from omnigent.inner.executor import (
+    SHARED_AGENT_LOST_CODE,
     CompactionComplete,
     CompactionStarted,
     Executor,
@@ -41,6 +42,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    PromptResendable,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -482,6 +484,17 @@ class ExecutorAdapter(HarnessApp):
                             record_cancellation(agent_span)
                             tctx.end_agent_span(agent_span, response=None)
                             agent_span = None
+                        if (
+                            isinstance(event, ExecutorError)
+                            and event.code == SHARED_AGENT_LOST_CODE
+                        ):
+                            from omnigent.server.schemas import PromptResendableEvent
+
+                            ctx.emit(
+                                PromptResendableEvent(
+                                    type="prompt.resendable", allowed=True, cancel_lost=True
+                                )
+                            )
                         # Mark clean_exit AFTER the interrupt completes: if it raises,
                         # the finally's _safe_interrupt fallback still fires.
                         await executor.interrupt_session(self._session_key)
@@ -701,23 +714,28 @@ class ExecutorAdapter(HarnessApp):
                 self._current_ctx = None
                 self._current_agent = None
             if not clean_exit:
-                self._abandon_executor(executor)
+                self._abandon_executor(executor, stopped=ctx.stopped)
             turn_finished.set()
 
     def _abandon_executor(
-        self, executor: Executor, pending_interrupt: asyncio.Task[bool] | None = None
+        self,
+        executor: Executor,
+        pending_interrupt: asyncio.Task[bool] | None = None,
+        *,
+        stopped: bool = False,
     ) -> None:
         """Detach *executor* and reap it in the background so no later turn can reuse it.
 
         No-op once *executor* is detached: whoever detached it owns its teardown, and a
         late-ending turn must not reap the executor that replaced it. The reap finishes
-        *pending_interrupt* instead of starting another interrupt.
+        *pending_interrupt* instead of starting another interrupt. *stopped* says that a
+        person stopped the turn, which an executor still starting up could not act on then.
         """
         if self._executor is not executor:
             return
         self._executor = None
         cleanup = asyncio.create_task(
-            self._safe_interrupt(executor, self._session_key, pending_interrupt)
+            self._safe_interrupt(executor, self._session_key, pending_interrupt, stopped=stopped)
         )
         self._abandoned_executor_cleanup = cleanup
         self._bg_tasks.add(cleanup)
@@ -801,6 +819,8 @@ class ExecutorAdapter(HarnessApp):
         executor: Executor | None,
         session_key: str,
         pending_interrupt: asyncio.Task[bool] | None = None,
+        *,
+        stopped: bool = False,
     ) -> bool:
         """Best-effort bounded interrupt + close of a detached abandoned executor.
 
@@ -816,8 +836,8 @@ class ExecutorAdapter(HarnessApp):
         if executor is None:
             return True
         try:
-            # A person's pending interrupt always runs; a new one only when the executor wants it.
-            if pending_interrupt is not None or executor.interrupt_on_abandon():
+            # A person's Stop always reaches the harness; otherwise the executor decides.
+            if pending_interrupt is not None or stopped or executor.interrupt_on_abandon():
                 await asyncio.wait_for(
                     executor.interrupt_session(session_key)
                     if pending_interrupt is None
@@ -1434,6 +1454,9 @@ class ExecutorAdapter(HarnessApp):
             # (observed_call_completed) was never cached, so it is not re-emitted — that
             # is what prevents a duplicate card. This mirrors how a dispatched call
             # re-emits completed once its dispatch resolves.
+            # Finished without a dispatch, as in a replayed turn: no later one may take its id.
+            with contextlib.suppress(ValueError):
+                self._pending_mcp_call_ids.remove(call_id)
             observed = self._observed_tool_calls.pop(call_id, None)
             cached_started_at = self._tool_call_started_at.pop(call_id, None)
             started_at = (
@@ -1505,6 +1528,10 @@ class ExecutorAdapter(HarnessApp):
                         usage=event.usage,
                     )
                 )
+        elif isinstance(event, PromptResendable):
+            from omnigent.server.schemas import PromptResendableEvent
+
+            ctx.emit(PromptResendableEvent(type="prompt.resendable", allowed=event.allowed))
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

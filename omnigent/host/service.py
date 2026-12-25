@@ -221,6 +221,8 @@ def _systemd_unit(
         "Type=simple",
         # Stop only the daemon: its runners keep serving through a restart.
         "KillMode=process",
+        # An out-of-memory kill of one session's process must not stop the host.
+        "OOMPolicy=continue",
         *env_lines,
         # systemd expands dollars in arguments, but treats argv[0] literally.
         "ExecStart="

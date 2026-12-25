@@ -408,6 +408,22 @@ class ExecutorError(ExecutorEvent):
     undelivered: bool = False
 
 
+# ``ExecutorError.code`` when an agent process several conversations share died under a turn
+# whose prompt may be sent again.
+SHARED_AGENT_LOST_CODE = "shared_agent_lost"
+
+
+@dataclass
+class PromptResendable(ExecutorEvent):
+    """Whether this turn's prompt may be sent again, should its shared process die.
+
+    :param allowed: ``True`` while nothing was sent yet, or when the agent recognises a
+        prompt it already got; ``False`` when sending it again would run it twice.
+    """
+
+    allowed: bool
+
+
 @dataclass
 class UsageDelta(ExecutorEvent):
     """Incremental mid-turn token/cost usage emitted before turn completion.

@@ -484,6 +484,8 @@ def test_enable_systemd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "RestartPreventExitStatus=78 143" in unit
     # Stopping the unit ends only the daemon; runners keep serving.
     assert "\nKillMode=process\n" in unit
+    # Running out of memory ends the process the kernel chose, not the host and every session.
+    assert "\nOOMPolicy=continue\n" in unit.partition("[Service]")[2].partition("[Install]")[0]
     assert calls == [
         ["systemctl", "--user", "daemon-reload"],
         ["systemctl", "--user", "enable", "--now", "omnigent-host.service"],
@@ -683,7 +685,7 @@ def test_service_persists_explicit_host_credentials_privately(
                 "x-databricks-use-coding-agent-mode: true\n"
                 "Databricks-Custom-Coding-Agent: claude-code"
             ),
-            "UNRELATED_SHELL_SECRET": "unrelated-secret",
+            "UNRELATED_SHELL_SECRET": "unrelated-secret",  # pragma: allowlist secret
         },
     )
     monkeypatch.setattr(service.platform, "system", lambda: system)
@@ -702,7 +704,8 @@ def test_service_persists_explicit_host_credentials_privately(
             "x-databricks-use-coding-agent-mode: true\nDatabricks-Custom-Coding-Agent: claude-code"
         )
     else:
-        assert b'Environment="MY_GATEWAY_TOKEN=synthetic-provider-key"' in contents
+        line = b'Environment="MY_GATEWAY_TOKEN=synthetic-provider-key"'  # pragma: allowlist secret
+        assert line in contents
         unit_lines = [line for line in contents.decode().splitlines() if line]
         assert all(line.startswith("[") or "=" in line for line in unit_lines), unit_lines
         assert (

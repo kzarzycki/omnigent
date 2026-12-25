@@ -46,6 +46,7 @@ from omnigent.runner.native import (
 )
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.session_limits import apply_spec_session_limits
+from omnigent.runner.shared_runner import SharedMcpManager, session_mcp_manager
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -98,7 +99,7 @@ def register_mcp_routes(
     _session_spec_cache: dict[str, _SpecEntry | None],
     filesystem_registry: FilesystemRegistry | None,
     mcp_execution_registry: McpExecutionRegistry,
-    mcp_manager: RunnerMcpManager | None,
+    mcp_manager: RunnerMcpManager | SharedMcpManager | None,
     process_manager: HarnessProcessManager | None,
     resource_registry: SessionResourceRegistry,
     runner_workspace: Path | None,
@@ -204,7 +205,7 @@ def register_mcp_routes(
             # Discovery starts the session's MCP servers, so its limits come first.
             apply_spec_session_limits(session_id, spec)
             try:
-                result = await mcp_manager.schemas_for(spec)
+                result = await session_mcp_manager(mcp_manager, session_id).schemas_for(spec)
             except Exception as exc:  # noqa: BLE001
                 return JSONResponse(
                     status_code=200,
@@ -275,7 +276,9 @@ def register_mcp_routes(
 
                 try:
                     if input_responses is not None:
-                        route = mcp_manager._resolve_tool_route(spec, tool_name)
+                        route = session_mcp_manager(mcp_manager, session_id)._resolve_tool_route(
+                            spec, tool_name
+                        )
                         if route is None:
                             raise RuntimeError(
                                 f"runner has no live MCP serving tool {tool_name!r}"
@@ -292,7 +295,7 @@ def register_mcp_routes(
                             request_state=request_state,
                         )
                     else:
-                        output = await mcp_manager.call_tool(
+                        output = await session_mcp_manager(mcp_manager, session_id).call_tool(
                             spec,
                             tool_name,
                             arguments,

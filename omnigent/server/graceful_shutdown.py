@@ -11,6 +11,7 @@ drift from ``omnigent server``.
 from __future__ import annotations
 
 import contextlib
+import gc
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -51,6 +52,14 @@ class ShutdownSignalingServer(uvicorn.server.Server):
         # uvicorn.Config's dictConfig reset the uvicorn loggers' handlers.
         attach_server_log_bridge()
         super().run(sockets=sockets)
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        # A full collection holds the GIL while it walks every tracked object, so
+        # the modules and app graph loaded so far would stall each request with
+        # them. They live until exit: take them out of the collector's reach.
+        gc.collect()
+        gc.freeze()
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         import asyncio

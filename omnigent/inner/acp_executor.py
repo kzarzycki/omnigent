@@ -70,7 +70,7 @@ from omnigent.debug_logging import (
     debug_event,
 )
 from omnigent.inner import _proc
-from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
+from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID, _META_SESSION_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_output_scrubber import (
@@ -83,12 +83,14 @@ from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_s
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
+    SHARED_AGENT_LOST_CODE,
     Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
     Message,
     MidTurnUsageReconciler,
+    PromptResendable,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -130,6 +132,9 @@ _IDLE_EXIT_CAPABILITY = "omnigentIdleExit"
 _SESSION_ENDED_CAPABILITY = "omnigentSessionEnded"
 # An agent that declares this calls Omnigent's tool relay over HTTP itself.
 _MCP_OVER_HTTP_CAPABILITY = "omnigentMcpOverHttp"
+# An agent that declares this shows the turn of a prompt whose ``inputItemId`` it already got
+# instead of running it again, also when an earlier process got it.
+_PROMPT_PICKUP_CAPABILITY = "omnigentPromptPickup"
 # Above the bridge's 30 s archive call, which it makes before answering.
 _SESSION_ENDED_TIMEOUT_SECONDS = 40.0
 _ACP_CLEANUP_HEADROOM_SECONDS = 1.0
@@ -283,6 +288,8 @@ class AcpAgentConfig:
         default. Set to ``False`` for an agent whose work runs elsewhere and
         outlives the process, such as a bridge to a cloud session: the work
         goes on, the next turn joins it again, and only Stop cancels it.
+    :param cancel_on_abandon_set: The user chose ``cancel_on_abandon``. Otherwise an agent
+        that declares it recognises a repeated prompt is not cancelled either.
     :param available_models: Curated model ids from the agent's explicitly bound
         provider (``HARNESS_ACP_MODEL_LIST``). Empty (the default) means nothing was
         curated: every model the agent accepts is allowed. When set, warm
@@ -319,6 +326,7 @@ class AcpAgentConfig:
     permission_mode: str = "auto"
     inject_system_prompt: bool = True
     cancel_on_abandon: bool = True
+    cancel_on_abandon_set: bool = False
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
@@ -654,6 +662,7 @@ class AcpExecutor(Executor):
 
         self._session_id: str | None = None
         self._initialized: bool = False
+        self._recognises_prompts: bool = False
         self._image_supported: bool = False
         # One-way latch per subprocess: set after a successful ACP
         # ``authenticate``; reset on restart so a fresh process re-auths.
@@ -869,6 +878,8 @@ class AcpExecutor(Executor):
                     for fut in self._pending.values():
                         if not fut.done():
                             fut.set_exception(EOFError("ACP subprocess closed stdout"))
+                    if self._open_shared_process is not None:
+                        await self._queue.put({})  # wakes the turn now, not on its next poll
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -1051,6 +1062,10 @@ class AcpExecutor(Executor):
         self._mcp_over_http = bool(
             isinstance(result, dict)
             and result.get("agentCapabilities", {}).get(_MCP_OVER_HTTP_CAPABILITY)
+        )
+        self._recognises_prompts = bool(
+            isinstance(result, dict)
+            and result.get("agentCapabilities", {}).get(_PROMPT_PICKUP_CAPABILITY)
         )
         idle_exit = (
             result.get("agentCapabilities", {}).get(_IDLE_EXIT_CAPABILITY)
@@ -2235,10 +2250,43 @@ class AcpExecutor(Executor):
                 # Raised only before the prompt is sent, so nothing ran and nothing was yielded.
                 async for event in self._run_turn(messages, tools, system_prompt, config):
                     yield event
+        except ConnectionError as exc:
+            if self._open_shared_process is None:
+                raise
+            yield self._agent_process_error(exc, may_resend=self._may_resend(messages))
         finally:
             self._turns_active -= 1
             if not self._turns_active:
                 self._between_turns.set()
+
+    def _may_resend(self, messages: Sequence[Message]) -> bool:
+        """Whether the agent would recognise this turn's prompt if it got it again."""
+        item_id = messages[-1].get("input_item_id") if messages else None
+        return self._recognises_prompts and isinstance(item_id, str)
+
+    def _agent_process_error(self, exc: BaseException, *, may_resend: bool) -> ExecutorError:
+        """The turn's error for an agent process that went away under it."""
+        shared = self._open_shared_process is not None
+        return ExecutorError(
+            message=f"ACP process error: {exc}",
+            retryable=True,
+            code=SHARED_AGENT_LOST_CODE if shared and may_resend else None,
+        )
+
+    async def _respond_while_agent_lives(
+        self, request: _AcpJsonObject, prompt_answer: asyncio.Future[_AcpJsonObject]
+    ) -> None:
+        """Answer *request*, but stop waiting on a person once the shared agent has died."""
+        answering = asyncio.create_task(self._respond_to_agent_request(request))
+        try:
+            await asyncio.wait({answering, prompt_answer}, return_when=asyncio.FIRST_COMPLETED)
+            if answering.done() or prompt_answer.exception() is None:
+                await answering
+        finally:
+            if not answering.done():
+                answering.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await answering
 
     async def _run_turn(
         self,
@@ -2266,15 +2314,23 @@ class AcpExecutor(Executor):
         # to back the MCP relay. Storing them when the relay is disabled would
         # let stale data accidentally reach the session/prompt path (#4917).
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
+        process_gone = (
+            self._proc is None
+            or self._proc.returncode is not None
+            # A shared process that closed its output is gone before its status is known.
+            or (isinstance(self._proc, AgentProcessHandle) and self._proc.agent.ended)
+        )
+        shared = self._open_shared_process is not None
+        if shared:
+            # Before the handshake the agent has nothing, whatever it turns out to recognise.
+            unstarted = process_gone or not self._initialized
+            yield PromptResendable(allowed=unstarted or self._may_resend(messages))
         try:
-            if (
-                self._proc is None
-                or self._proc.returncode is not None
-                # A shared process that closed its output is gone before its status is known.
-                or (isinstance(self._proc, AgentProcessHandle) and self._proc.agent.ended)
-            ):
+            if process_gone:
                 await self._start_process()
             await self._ensure_initialized()
+            if shared and not self._may_resend(messages):
+                yield PromptResendable(allowed=False)
             session_id = await self._ensure_session()
         except (
             HarnessSandboxPreparationError,
@@ -2283,7 +2339,13 @@ class AcpExecutor(Executor):
         ):
             raise
         except Exception as exc:  # noqa: BLE001
-            yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
+            # The prompt was not sent yet, so a shared process that died here can be replaced.
+            lost = shared and isinstance(exc, (EOFError, ConnectionError))
+            yield ExecutorError(
+                message=self._startup_error_message(exc),
+                retryable=False,
+                code=SHARED_AGENT_LOST_CODE if lost else None,
+            )
             return
 
         # Apply a ``/model`` pick to the live session before prompting, so the
@@ -2402,6 +2464,9 @@ class AcpExecutor(Executor):
         self._message_scrubber = StreamScrubber()
         self._thought_scrubber = StreamScrubber()
 
+        prompt_meta = {_META_INPUT_ITEM_ID: input_item_id}
+        if shared and self._handoff_key is not None:
+            prompt_meta[_META_SESSION_ID] = self._handoff_key
         await self._send(
             {
                 "jsonrpc": "2.0",
@@ -2410,7 +2475,7 @@ class AcpExecutor(Executor):
                 "params": {
                     "sessionId": session_id,
                     "prompt": prompt_blocks,
-                    "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                    "_meta": prompt_meta,
                 },
             }
         )
@@ -2458,7 +2523,9 @@ class AcpExecutor(Executor):
                         return
                     logger.exception("ACP process response retrieval failed")
                     self._reset_session_state()
-                    yield ExecutorError(message=f"ACP process error: {exc}", retryable=True)
+                    yield self._agent_process_error(
+                        exc, may_resend=isinstance(exc, EOFError) and self._may_resend(messages)
+                    )
                     return
                 if "error" in response:
                     error_msg = response["error"].get("message", "Unknown ACP error")
@@ -2507,7 +2574,10 @@ class AcpExecutor(Executor):
                     if isinstance(event, TextChunk):
                         accumulated_text.append(event.text)
                     yield event
-                await self._respond_to_agent_request(notification)
+                if shared:
+                    await self._respond_while_agent_lives(notification, fut)
+                else:
+                    await self._respond_to_agent_request(notification)
 
             # Inbound message = progress; reset the idle deadline.
             deadline = time.monotonic() + _PROMPT_TIMEOUT_SECONDS
@@ -2540,7 +2610,13 @@ class AcpExecutor(Executor):
             return False
 
     def interrupt_on_abandon(self) -> bool:
-        """Per the agent's ``cancel_on_abandon`` setting."""
+        """Per the agent's ``cancel_on_abandon`` setting, else per what it declared.
+
+        An agent that recognises a prompt it already got shows the rest of the turn later, so
+        a stopped runner or host must not end its work.
+        """
+        if not self._config.cancel_on_abandon_set and self._recognises_prompts:
+            return False
         return self._config.cancel_on_abandon
 
     async def close_session(self, session_key: str) -> None:

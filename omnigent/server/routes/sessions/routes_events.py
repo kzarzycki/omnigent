@@ -103,6 +103,7 @@ from omnigent.server import (
     presence,
     session_revival,
     session_subscriptions,
+    shared_runners,
 )
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -1649,7 +1650,8 @@ def register_events_routes(
         )
         with traced as posted:
             try:
-                result = await _post_event_unreserved(request, session_id, body, in_flight)
+                with shared_runners.message_on_its_way(session_id, body.type == "message"):
+                    result = await _post_event_unreserved(request, session_id, body, in_flight)
             except BaseException:
                 await idle_queue.release_admission()
                 raise
@@ -2765,11 +2767,19 @@ def register_events_routes(
             owns_runner = stop_conv is not None and await _owns_host_runner(
                 stop_conv, conversation_store
             )
+            # A top-level session always owns its host runner, unless others share it.
+            on_shared_runner = (
+                stop_conv is not None
+                and stop_conv.parent_conversation_id is None
+                and bool(stop_conv.host_id and stop_conv.runner_id)
+                and not owns_runner
+            )
             if (
                 stop_delivered
                 and not owns_runner
                 and (
-                    (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
+                    on_shared_runner
+                    or (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
                     or (
                         conv.parent_conversation_id is not None
                         and await asyncio.to_thread(routing_host_id, conv, conversation_store)
@@ -2794,6 +2804,10 @@ def register_events_routes(
                         "Couldn't release the session's resources. Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     ) from exc
+                if on_shared_runner and stop_conv is not None:
+                    await shared_runners.release_descendants(
+                        stop_conv, conversation_store, runner_router, stopped=True
+                    )
             # Only the runner's owner stops it: the process serves every chat
             # bound to it, so a sub-agent riding an ancestor's runner leaves it up.
             if stop_conv is not None and stop_conv.host_id and stop_conv.runner_id and owns_runner:
@@ -2860,7 +2874,8 @@ def register_events_routes(
                     and runner_seen_is_fresh(stop_conn.runner_last_seen)
                     and not owns_runner
                     and (
-                        conv.parent_conversation_id is not None
+                        on_shared_runner
+                        or conv.parent_conversation_id is not None
                         or (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
                     )
                     and await asyncio.to_thread(routing_host_id, conv, conversation_store)
@@ -5020,7 +5035,7 @@ def register_events_routes(
             raise _session_not_found()
         stops_cloud_runner = False
         if not conv.archived:
-            from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
+            from omnigent.server.machine_access import is_cloud_session_harness
             from omnigent.server.session_ended import (
                 notify_session_ended,
                 resolve_ended_harness,
@@ -5037,7 +5052,7 @@ def register_events_routes(
                     exc_info=True,
                 )
                 delete_harness = None
-            if delete_harness == CLOUD_SESSION_HARNESS:
+            if is_cloud_session_harness(delete_harness):
                 stops_cloud_runner = True
                 await stop_remote_session_or_raise(
                     conv,
@@ -5090,6 +5105,7 @@ def register_events_routes(
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(session_id)
+        await shared_runners.release_descendants(conv, conversation_store, runner_router)
         # Ending the cloud session may have started a runner; stop it, as archive does.
         if stops_cloud_runner:
             bound = await asyncio.to_thread(conversation_store.get_conversation, session_id)

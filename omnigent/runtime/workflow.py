@@ -2202,6 +2202,7 @@ def _build_acp_spawn_env(
             omnigent_mcp=omnigent_mcp,
             inject_system_prompt=inject_system_prompt,
             cancel_on_abandon=cancel_on_abandon,
+            cancel_on_abandon_set="cancel_on_abandon" in embedded,
             shared_worker=shared_worker,
             env_passthrough=parse_env_passthrough(embedded.get("env_passthrough")),
         )
@@ -2229,8 +2230,8 @@ def _build_acp_spawn_env(
         env["HARNESS_ACP_OMNIGENT_MCP"] = "1" if agent.omnigent_mcp else "0"
         if not agent.inject_system_prompt:
             env["HARNESS_ACP_INJECT_SYSTEM_PROMPT"] = "0"
-        if not agent.cancel_on_abandon:
-            env["HARNESS_ACP_CANCEL_ON_ABANDON"] = "0"
+        if agent.cancel_on_abandon_set or not agent.cancel_on_abandon:
+            env["HARNESS_ACP_CANCEL_ON_ABANDON"] = "1" if agent.cancel_on_abandon else "0"
         if agent.shared_worker and _may_share_acp_worker(spec.os_env):
             env[ACP_SHARED_WORKER_ENV_VAR] = "1"
         if agent.env_passthrough:

@@ -84,6 +84,7 @@ from omnigent.server.schemas import (
     InProgressEvent,
     OutputItemDoneEvent,
     PolicyEvaluationRequestEvent,
+    PromptResendableEvent,
     ResponseObject,
     RetryErrorDetail,
     RetryEvent,
@@ -527,6 +528,8 @@ class TurnContext:
         self.response_id = response_id
         self._event_queue = event_queue
         self.cancelled = cancelled
+        # Set with ``cancelled`` when a person stopped the turn, not when the harness shuts down.
+        self.stopped = False
         # Layer 3 per-tool-dispatch state: ``call_id`` →
         # Future[ToolResult-output-string]. Populated by
         # ``dispatch_tool``; resolved by the ``tool_result``
@@ -600,7 +603,7 @@ class TurnContext:
         # the idle window open then — via the idle-only hook, so the
         # absolute ceiling stays the hard cap even for an ignored approval.
         if not isinstance(event, HeartbeatEvent):
-            if not isinstance(event, RetryEvent) and not (
+            if not isinstance(event, (RetryEvent, PromptResendableEvent)) and not (
                 isinstance(event, PolicyEvaluationRequestEvent)
                 and event.phase == "PHASE_LLM_REQUEST"
             ):
@@ -1566,6 +1569,7 @@ class HarnessApp:
                 code=ErrorCode.NOT_FOUND,
             )
         for ctx in self._in_flight.values():
+            ctx.stopped = True
             ctx.cancelled.set()
             ctx._cancel_pending()
         # Drop the cancelled turn as the inject target so the next message

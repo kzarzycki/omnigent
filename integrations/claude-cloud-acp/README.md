@@ -67,15 +67,35 @@ on macOS, or `~/.claude/.credentials.json`.
    The bridge never answers the trust prompt and fails with that instruction
    instead.
 
-Each session has its own bridge and harness worker. With `shared_worker: true` in the
-`config.yaml` entry (off by default), the sessions on one runner share one of each, and one
-more working session costs about 1 MB instead of a whole pair of processes. The sessions
-stay apart: tools, approvals, cancel, archive and the cloud source belong to the one that
-asked, and stopping one leaves the others' turns running. They share their fate only when
-the bridge or the worker is killed: each running turn fails, and the next message in each
-session picks its cloud session up again. The command must not depend on the session's
-workspace, because the shared bridge starts in the temporary directory. A sandboxed or
-resource-limited session keeps processes of its own.
+Each session has its own runner, bridge and harness worker. With `shared_worker: true` in
+the `config.yaml` entry (off by default), the host's top-level sessions of that agent share
+one of each, and one more working session costs about 2 MB instead of a whole set of
+processes. The host has to reconnect to the server after the entry changes.
+
+- **Who shares:** sessions with the same owner, provider configuration and launch settings.
+  A sandboxed or resource-limited session, and one a CLI passed its own environment to,
+  keeps processes of its own.
+- **What stays apart:** files, terminals, MCP servers, tools, approvals, cancel, archive and
+  the cloud source belong to the session that asked. Ending one session leaves the others'
+  turns running; the last one to leave ends the runner.
+- **What is shared:** the processes' fate. When the runner is killed, each running turn
+  fails, and the next message in each session picks its cloud session up again. A killed
+  worker or bridge is replaced, as described below.
+
+The command must not depend on the session's workspace, because the shared bridge starts in
+the temporary directory. `omnigent debug logs --session` finds the shared runner's log for
+each of its sessions.
+
+When a shared worker or bridge is killed, the runner starts it again and picks up every running
+turn, once: it sends each prompt again, and the bridge, which records each prompt's Omnigent
+message id in its state file, shows that turn from its start instead of posting the message. The
+session shows only what it did not have yet. A tool call that was running is not run again: the
+cloud agent is told that it may have taken effect. An open approval card is replaced by a new one.
+A turn whose process is killed again fails, and the next message picks its cloud session up. Only
+a bridge killed in the instant between the cloud's answer to a post and the record of it can post
+a message twice. Any ACP agent with a shared worker gets the same once it declares
+`omnigentPromptPickup` in its `initialize` capabilities and recognises a repeated
+`_meta["ai.omnigent/inputItemId"]`; without that, the turn fails as before.
 
 An idle bridge exits after `CLAUDE_CLOUD_IDLE_EXIT_S` seconds (default 60, `0` keeps
 it), taking its MCP server child with it, and a bridge whose runner is gone exits
@@ -99,9 +119,8 @@ machines. Repeat the setup above on each one:
 
 - **A login of its own.** Run `claude auth login` on that host. Never copy a
   credentials file: two hosts sharing one refresh token can log each other out.
-- **The same `Claude Cloud` entry** under `acp.agents`, with `inject_system_prompt: false`
-  and `cancel_on_abandon: false`. Without the second, a turn Omnigent gives up on
-  interrupts the cloud session. Omnigent refuses to create a session for
+- **The same `Claude Cloud` entry** under `acp.agents`, with `inject_system_prompt: false`.
+  Omnigent refuses to create a session for
   `acp:claude-cloud` on a host that does not report this entry, naming the agent.
 - **A pinned, trusted launch dir.** Put `remote.defaultEnvironmentId` in the launch dir's
   `.claude/settings.local.json`, and run `claude` there once to trust the folder.
@@ -206,13 +225,15 @@ read-only, such as `Read` and `Grep`, never ask.
   names the reason.
 - **Server restarts:** the bridge runs under the host's runner, not the server,
   so a server restart leaves a running turn running and its output reaches the
-  session once the runner reconnects. A host restart keeps it only with
-  `host.keep_runners_on_restart: true`.
-- **A turn Omnigent gives up on:** Omnigent sends `session/cancel` when a turn
-  fails or times out on its side, which would interrupt the cloud session.
-  `cancel_on_abandon: false` in the agent's config turns that off, so only
-  Stop cancels. The session then shows a failed turn while the cloud session
-  works on; the next message mirrors what it did.
+  session once the runner reconnects. A host restart does the same with
+  `host.keep_runners_on_restart: true`; without it the cloud session still works
+  on, and its output waits for the next message, as below.
+- **A turn Omnigent gives up on:** when a turn fails or times out on Omnigent's side, or its
+  runner or host stops, the cloud session works on: the bridge declares
+  `omnigentPromptPickup`, so only Stop cancels, unless the agent's config sets
+  `cancel_on_abandon: true`. The session then shows a failed turn while the cloud session
+  works on; the next message mirrors what it did. Text already shown before a
+  timeout is shown once more there.
 - **While no bridge is attached:** a tool call to an MCP server on this host,
   or a permission request, waits in the cloud session until a bridge answers
   it. A request that the CLI gave up on, in a turn that still runs, is answered

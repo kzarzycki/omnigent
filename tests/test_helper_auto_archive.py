@@ -25,6 +25,7 @@ from omnigent.host.identity import HostIdentity
 from omnigent.runtime import pending_elicitations
 from omnigent.server import helper_auto_archive, pr_watches
 from omnigent.server.host_registry import canonical_host_id
+from omnigent.server.machine_access import CLOUD_SESSION_HARNESSES
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.stores.conversation_store import (
@@ -578,18 +579,92 @@ async def test_activity_after_the_pr_ended_keeps_it(pr_fleet) -> None:
     assert await pr_fleet.sweep(600) is False
 
 
-async def test_uncommitted_changes_keep_a_helper_whose_pr_ended(pr_fleet) -> None:
+@pytest.mark.parametrize("role", ["worker", "verifier"])
+async def test_uncommitted_changes_keep_a_helper_whose_pr_ended(pr_fleet, role) -> None:
+    pr_fleet.label("o/r#1", role=role)
     pr_fleet.prs.closed("o/r#1")
     (pr_fleet.fleet.workspace / "new.txt").write_text("new\n")
     assert await pr_fleet.sweep(600) is False
 
 
-async def test_a_cloud_helper_stays_after_its_pr_ended(pr_fleet, monkeypatch) -> None:
-    monkeypatch.setattr(
-        helper_auto_archive, "resolve_ended_harness", lambda *_a, **_k: "acp:claude-cloud"
-    )
-    pr_fleet.prs.closed("o/r#1")
-    assert await pr_fleet.sweep(600) is False
+def _in_the_cloud(monkeypatch: pytest.MonkeyPatch, harness: str) -> None:
+    monkeypatch.setattr(helper_auto_archive, "resolve_ended_harness", lambda *_a, **_k: harness)
+
+
+@pytest.fixture(params=sorted(CLOUD_SESSION_HARNESSES))
+def cloud_fleet(
+    pr_fleet: _PrFleet, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> _PrFleet:
+    _in_the_cloud(monkeypatch, request.param)
+    # Nothing on the host may decide it: a dirty launch folder is not the cloud VM.
+    (pr_fleet.fleet.workspace / "new.txt").write_text("new\n")
+    pr_fleet.label("o/r#1", role="verifier")
+    return pr_fleet
+
+
+@pytest.mark.parametrize("merged", [True, False])
+async def test_a_cloud_verifier_goes_after_its_prs_ended(cloud_fleet, merged) -> None:
+    cloud_fleet.label("o/r#1,o/r#2", role="verifier")
+    cloud_fleet.prs.closed("o/r#1", 5, merged=merged)
+    cloud_fleet.prs.closed("o/r#2", 10, merged=merged)
+    assert await cloud_fleet.sweep(39) is False
+    assert await cloud_fleet.sweep(40) is True
+    assert cloud_fleet.fleet.registry.asked == []
+
+
+@pytest.mark.parametrize("role", ["worker", "lead", ""])
+@pytest.mark.parametrize("parent_ended", [False, True])
+async def test_another_cloud_helper_stays_after_its_pr_ended(
+    cloud_fleet, role, parent_ended
+) -> None:
+    cloud_fleet.label("o/r#1", role=role)
+    cloud_fleet.fleet.store.update_conversation(cloud_fleet.fleet.parent_id, archived=parent_ended)
+    cloud_fleet.prs.closed("o/r#1")
+    assert await cloud_fleet.sweep(600) is False
+    row = cloud_fleet.fleet.row(cloud_fleet.fleet.helper_id)
+    reason = await helper_auto_archive.workspace_keep_reason(cloud_fleet.fleet.app_state, row)
+    assert reason == "its workspace can't be read from here"
+
+
+@pytest.mark.parametrize("guard", ["keep", "active_after", "open_pr", "unarchived"])
+@pytest.mark.parametrize("parent_ended", [False, True])
+async def test_a_guard_keeps_a_cloud_verifier(cloud_fleet, guard, parent_ended) -> None:
+    cloud_fleet.fleet.store.update_conversation(cloud_fleet.fleet.parent_id, archived=parent_ended)
+    cloud_fleet.prs.closed("o/r#1", -1 if guard == "active_after" else 1)
+    if guard == "keep":
+        cloud_fleet.label("o/r#1", role="verifier", **{"omnigent.keep": ""})
+    elif guard == "open_pr":
+        cloud_fleet.prs.open("o/r#1")
+    elif guard == "unarchived":
+        cloud_fleet.label("o/r#1", role="verifier", **{AUTO_ARCHIVED_AT_LABEL_KEY: "1"})
+    assert await cloud_fleet.sweep(600) is False
+
+
+async def test_an_ended_parent_and_ended_pr_finish_a_cloud_verifier(cloud_fleet) -> None:
+    cloud_fleet.fleet.store.update_conversation(cloud_fleet.fleet.parent_id, archived=True)
+    cloud_fleet.prs.closed("o/r#1")
+    assert await cloud_fleet.sweep(600) is True
+    assert cloud_fleet.prs.read == ["o/r#1"]
+
+
+@pytest.mark.parametrize("change", ["new_pr", "keep"])
+@pytest.mark.parametrize("parent_ended", [False, True])
+async def test_a_change_during_the_pr_read_keeps_a_cloud_verifier(
+    cloud_fleet, monkeypatch, change, parent_ended
+) -> None:
+    fleet = cloud_fleet.fleet
+    fleet.store.update_conversation(fleet.parent_id, archived=parent_ended)
+    cloud_fleet.prs.closed("o/r#1")
+    read = helper_auto_archive.ClosedPullRequests.read
+
+    async def read_then_change(self, pull_requests):
+        await read(self, pull_requests)
+        extra = {"omnigent.keep": ""} if change == "keep" else {}
+        value = "o/r#1,o/r#2" if change == "new_pr" else "o/r#1"
+        cloud_fleet.label(value, role="verifier", **extra)
+
+    monkeypatch.setattr(helper_auto_archive.ClosedPullRequests, "read", read_then_change)
+    assert await cloud_fleet.sweep(600) is False
 
 
 @pytest.mark.parametrize("guard", ["running", "question", "keep", "child", "recent"])

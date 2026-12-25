@@ -111,3 +111,22 @@ def test_run_reattaches_the_server_log_bridge_after_uvicorns_logging_config(
     _server().run()
 
     assert order == ["bridge", "serve"]
+
+
+def test_startup_takes_the_loaded_app_out_of_the_collectors_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A full collection stops every thread while it walks the heap, so the objects
+    alive once startup is done are frozen: after the app is built, garbage first."""
+    order: list[str] = []
+
+    async def _base_startup(self: uvicorn.server.Server, sockets: object = None) -> None:
+        order.append("startup")
+
+    monkeypatch.setattr(uvicorn.server.Server, "startup", _base_startup)
+    monkeypatch.setattr(graceful_shutdown.gc, "collect", lambda: order.append("collect"))
+    monkeypatch.setattr(graceful_shutdown.gc, "freeze", lambda: order.append("freeze"))
+
+    asyncio.run(_server().startup())
+
+    assert order == ["startup", "collect", "freeze"]

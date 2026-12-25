@@ -1,4 +1,4 @@
-"""What the server does for a claude-cloud runner that has exited, or is exiting, idle."""
+"""What the server does for a cloud session's runner that has exited, or is exiting, idle."""
 
 from __future__ import annotations
 
@@ -30,6 +30,11 @@ _HOST_ID = "a1b2c3d4e5f61234567890abcdef0123"
 _OLD_RUNNER_ID = "b1b2c3d4e5f61234567890abcdef0123"
 _NEW_RUNNER_ID = "c1b2c3d4e5f61234567890abcdef0123"
 _CLOUD_ID = "session_01ArchiveWake99"
+_AGY_ID = "v1/default/jetski_remote_agents_3p_devbox/22222222-3333-4444-5555-666666666666"
+_CLOUDS = {
+    "acp:claude-cloud": (_CLOUD_ID, f"cloud session: https://claude.ai/code/{_CLOUD_ID}"),
+    "acp:agy-cloud": (_AGY_ID, f"cloud session: antigravity-remote://{_AGY_ID}\n\nDone."),
+}
 
 
 @dataclass
@@ -85,29 +90,27 @@ async def host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_
         yield state
 
 
-async def _exited_cloud_session(client: httpx.AsyncClient, db_uri: str) -> str:
+def _message(role: str, text: str) -> NewConversationItem:
+    part = {"type": "input_text" if role == "user" else "output_text", "text": text}
+    agent = None if role == "user" else "cloud"
+    return NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(role=role, agent=agent, content=[part]),
+    )
+
+
+async def _exited_cloud_session(
+    client: httpx.AsyncClient, db_uri: str, harness: str = "acp:claude-cloud"
+) -> str:
     session = await create_test_session(
         client,
-        executor={"type": "omnigent", "config": {"harness": "acp:claude-cloud"}},
+        executor={"type": "omnigent", "config": {"harness": harness}},
     )
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(session["id"], _HOST_ID, workspace="/tmp/cloud-ws")
     store.set_runner_id(session["id"], _OLD_RUNNER_ID)
-    text = f"cloud session: https://claude.ai/code/{_CLOUD_ID}"
-    store.append(
-        session["id"],
-        [
-            NewConversationItem(
-                type="message",
-                response_id="resp_1",
-                data=MessageData(
-                    role="assistant",
-                    agent="claude-cloud",
-                    content=[{"type": "output_text", "text": text}],
-                ),
-            )
-        ],
-    )
+    store.append(session["id"], [_message("assistant", _CLOUDS[harness][1])])
     return session["id"]
 
 
@@ -126,11 +129,12 @@ def exiting(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Itera
     session_revival.configure(None, None)
 
 
+@pytest.mark.parametrize("harness", sorted(_CLOUDS))
 @pytest.mark.parametrize("action", ["archive", "delete"])
 async def test_an_exited_runner_is_started_to_end_the_cloud_session(
-    client: httpx.AsyncClient, db_uri: str, host: _Host, action: str
+    client: httpx.AsyncClient, db_uri: str, host: _Host, action: str, harness: str
 ) -> None:
-    session_id = await _exited_cloud_session(client, db_uri)
+    session_id = await _exited_cloud_session(client, db_uri, harness)
 
     response = await _end(client, session_id, action)
 
@@ -141,7 +145,7 @@ async def test_an_exited_runner_is_started_to_end_the_cloud_session(
     ended = f"/v1/sessions/{session_id}/events"
     ends = [body for path, body in posted if path == ended and body["type"] == "session_ended"]
     assert ends == [
-        {"type": "session_ended", "remote_session_id": _CLOUD_ID, "require_stop": True}
+        {"type": "session_ended", "remote_session_id": _CLOUDS[harness][0], "require_stop": True}
     ]
     # The new runner learns the session before it is told the end.
     assert paths.index("/v1/sessions") < paths.index(ended)
@@ -165,21 +169,41 @@ async def test_a_runner_closing_idle_is_replaced_to_end_the_cloud_session(
     assert len(ends) == 2
 
 
+@pytest.mark.parametrize("harness", sorted(_CLOUDS))
 @pytest.mark.parametrize("action", ["archive", "delete"])
 async def test_an_offline_host_fails_naming_the_cloud_session(
-    client: httpx.AsyncClient, db_uri: str, host: _Host, action: str
+    client: httpx.AsyncClient, db_uri: str, host: _Host, action: str, harness: str
 ) -> None:
     host.online = False
-    session_id = await _exited_cloud_session(client, db_uri)
+    session_id = await _exited_cloud_session(client, db_uri, harness)
 
     response = await _end(client, session_id, action)
 
     assert response.status_code == 503, response.text
     message = response.json()["error"]["message"]
-    assert _CLOUD_ID in message and "bridge runner is offline" in message
+    assert _CLOUDS[harness][0] in message and "bridge runner is offline" in message
+    assert ("claude.ai" in message) == (harness == "acp:claude-cloud")
     assert host.launched == []
     kept = await client.get(f"/v1/sessions/{session_id}")
     assert kept.status_code == 200 and kept.json()["archived"] is False
+
+
+async def test_a_quoted_agy_marker_never_names_a_conversation_to_delete(
+    client: httpx.AsyncClient, db_uri: str, host: _Host
+) -> None:
+    """Deleting is irreversible, so only the bridge's own announcement names a conversation."""
+    session_id = await _exited_cloud_session(client, db_uri, "acp:agy-cloud")
+    other = "cloud session: antigravity-remote://v1/default/x/someone-elses"
+    SqlAlchemyConversationStore(db_uri).append(
+        session_id,
+        [_message("user", other), _message("assistant", f"The brief says: {other}")],
+    )
+
+    response = await _end(client, session_id, "archive")
+
+    assert response.status_code == 200, response.text
+    named = [b["remote_session_id"] for _, _, b in host.requests if "remote_session_id" in b]
+    assert named == [_AGY_ID]
 
 
 async def test_deleting_a_sub_agent_leaves_the_runner_it_shares_running(

@@ -136,6 +136,7 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
+from omnigent.runner.shared_runner import inherited_workspace
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.spec.tool_restrictions import (
     executor_tool_names,
@@ -1408,6 +1409,8 @@ async def _kiro_native_launch_config(
     ):
         raise RuntimeError(f"Invalid terminal_launch_args for Kiro session {session_id!r}.")
     session_workspace = snapshot.get("workspace")
+    if session_workspace is None:
+        session_workspace = await inherited_workspace(session_id)
     if session_workspace is not None and (
         not isinstance(session_workspace, str) or not session_workspace
     ):
@@ -1468,6 +1471,8 @@ async def _pi_native_launch_config(
     ):
         raise RuntimeError(f"Invalid external_session_id for Pi session {session_id!r}.")
     session_workspace = snapshot.get("workspace")
+    if session_workspace is None:
+        session_workspace = await inherited_workspace(session_id)
     if session_workspace is not None and (
         not isinstance(session_workspace, str) or not session_workspace
     ):
@@ -1651,6 +1656,8 @@ async def _codex_native_launch_config(
     # otherwise. Use it as the Codex terminal cwd so worktree sessions
     # land in the worktree, matching claude-native and the Files panel.
     session_workspace = snapshot.get("workspace")
+    if session_workspace is None:
+        session_workspace = await inherited_workspace(session_id)
     if session_workspace is not None and (
         not isinstance(session_workspace, str) or not session_workspace
     ):
@@ -1789,6 +1796,8 @@ async def _opencode_native_launch_config(
     ):
         raise RuntimeError(f"Invalid external_session_id for OpenCode session {session_id!r}.")
     session_workspace = snapshot.get("workspace")
+    if session_workspace is None:
+        session_workspace = await inherited_workspace(session_id)
     if session_workspace is not None and (
         not isinstance(session_workspace, str) or not session_workspace
     ):
@@ -7525,6 +7534,8 @@ async def _auto_create_antigravity_terminal(
         raise RuntimeError(f"Could not fetch Antigravity launch config for {session_id!r}.")
 
     session_workspace = snapshot.get("workspace")
+    if session_workspace is None:
+        session_workspace = await inherited_workspace(session_id)
     if session_workspace is not None and (
         not isinstance(session_workspace, str) or not session_workspace
     ):
@@ -10149,7 +10160,11 @@ async def _auto_create_claude_terminal(
         session_init=session_init,
     )
     timings.mark("launch_metadata")
-    workspace = str(_claude_session_workspace(launch_metadata.workspace))
+    workspace = str(
+        _claude_session_workspace(
+            launch_metadata.workspace or await inherited_workspace(session_id)
+        )
+    )
     _logger.info(
         "Claude terminal auto-create starting: session=%s workspace=%s bundle_dir=%s "
         "agent_name=%s skills_filter=%s",
@@ -11269,7 +11284,7 @@ async def _auto_create_repl_terminal(
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 
     started_at = time.monotonic()
-    workspace = _runner_workspace_dir()
+    workspace = await inherited_workspace(session_id) or _runner_workspace_dir()
     server_url = os.environ.get("RUNNER_SERVER_URL", "http://localhost:6767")
     # Inherit the agent's os_env so its sandbox (e.g. ``type: none``) is honoured;
     # without sandbox= here and parent_os_env below, launch_terminal falls back to

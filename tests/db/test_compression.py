@@ -14,9 +14,11 @@ import string
 import pytest
 
 from omnigent.db.compression import (
+    _MAX_REMEMBERED_TEXT_BYTES,
     _MIN_COMPRESS_BYTES,
     CompressedText,
     EncryptedTextPayload,
+    _decompress_remembered,
     decode,
     encode,
     encode_encrypted,
@@ -48,6 +50,26 @@ def test_encrypted_envelopes_require_a_deployment_decryptor() -> None:
     assert decode(memoryview(envelope), decrypt=decrypt, max_decoded_bytes=5) == "café"
     with pytest.raises(ValueError, match="size limit"):
         decode(envelope, decrypt=decrypt, max_decoded_bytes=4)
+
+
+def test_identical_small_values_decompress_once() -> None:
+    """A tree of unchanged rows is decompressed once; a changed row is never stale."""
+    _decompress_remembered.cache_clear()
+    before, after = (json.dumps({"cost": cost, "pad": "x" * 200}) for cost in (1, 2))
+    stored = encode(before)
+    assert [decode(stored) for _ in range(5)] == [before] * 5
+    assert _decompress_remembered.cache_info().misses == 1
+    assert decode(encode(after)) == after
+    assert _decompress_remembered.cache_info().currsize == 2
+
+
+def test_large_values_are_not_remembered() -> None:
+    """The cache's memory bound holds because it skips values above the size limit."""
+    _decompress_remembered.cache_clear()
+    for size, remembered in ((_MAX_REMEMBERED_TEXT_BYTES, 1), (_MAX_REMEMBERED_TEXT_BYTES + 1, 1)):
+        text = "x" * size
+        assert decode(encode(text)) == text
+        assert _decompress_remembered.cache_info().currsize == remembered
 
 
 @pytest.mark.parametrize(
