@@ -1,4 +1,8 @@
-"""Read many small rows without handing the GIL back for each one.
+"""Cheaper bulk reads than the ORM's defaults.
+
+:func:`fetch_rows` reads many small rows without handing the GIL back for each
+one, and :func:`fetch_with_map` reads a row, its one-to-one extension and its
+key/value map in one PostgreSQL statement, without building ORM entities.
 
 Python's ``sqlite3`` releases the GIL around every row step. While another
 thread is busy, winning it back takes up to one interpreter switch interval
@@ -8,11 +12,13 @@ a busy one. Aggregated in SQL, the same rows cross in a single step.
 
 from __future__ import annotations
 
+import functools
 import json
+from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import LargeBinary, Select, case, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, LargeBinary, Select, case, func, inspect, select
+from sqlalchemy.orm import InstrumentedAttribute, Session
 from sqlalchemy.types import TypeDecorator, TypeEngine
 
 
@@ -61,3 +67,84 @@ def fetch_rows(session: Session, statement: Select[Any]) -> list[tuple[Any, ...]
             values.append(stored if convert is None else convert(stored))
         rows.append(tuple(values))
     return rows
+
+
+def reads_in_one_statement(session: Session) -> bool:
+    """Whether :func:`fetch_with_map` can read through *session*."""
+    return session.get_bind().dialect.name == "postgresql"
+
+
+@functools.lru_cache(maxsize=32)
+def _column_attributes(model: type, skip: frozenset[str]) -> tuple[tuple[str, Any], ...]:
+    return tuple(
+        (attribute.key, getattr(model, attribute.key))
+        for attribute in inspect(model).column_attrs
+        if attribute.key not in skip
+    )
+
+
+def fetch_with_map(
+    session: Session,
+    parent: type,
+    extension: type,
+    *,
+    on: ColumnElement[bool],
+    map_key: InstrumentedAttribute[str],
+    map_value: InstrumentedAttribute[str],
+    map_on: ColumnElement[bool],
+    where: ColumnElement[bool],
+    skip: frozenset[str] = frozenset(),
+) -> list[tuple[SimpleNamespace, SimpleNamespace | None, dict[str, str]]]:
+    """Read rows of *parent* with their *extension* row and key/value map.
+
+    PostgreSQL only (see :func:`reads_in_one_statement`). Values pass through
+    the columns' usual type conversions, so they match the ORM's. The records
+    are plain objects outside the session's identity map: every call reads the
+    database.
+
+    :param on: Join condition from *parent* to *extension*.
+    :param map_key: Key column of the map's table.
+    :param map_value: Value column of the map's table.
+    :param map_on: Condition tying a map row to its *parent* row.
+    :param where: Which *parent* rows to read.
+    :param skip: Attribute names of *extension* not to read.
+    :returns: One ``(parent, extension, map)`` per row; *extension* is ``None``
+        when its row is absent, and the map is empty when it has no rows.
+    """
+    parent_columns = _column_attributes(parent, frozenset())
+    extension_columns = _column_attributes(extension, skip)
+    pairs = (
+        select(func.json_object_agg(map_key, map_value))
+        .where(map_on)
+        .correlate(parent)
+        .scalar_subquery()
+    )
+    statement = (
+        select(
+            *(column.label(f"p_{name}") for name, column in parent_columns),
+            *(column.label(f"e_{name}") for name, column in extension_columns),
+            pairs.label("pairs"),
+        )
+        .select_from(parent)
+        .outerjoin(extension, on)
+        .where(where)
+    )
+    found = []
+    split = len(parent_columns)
+    for row in session.execute(statement):
+        values = tuple(row)
+        record = SimpleNamespace(
+            **{
+                name: value
+                for (name, _), value in zip(parent_columns, values[:split], strict=True)
+            }
+        )
+        joined = SimpleNamespace(
+            **{
+                name: value
+                for (name, _), value in zip(extension_columns, values[split:-1], strict=True)
+            }
+        )
+        # An absent extension row reads as all NULL, its primary key included.
+        found.append((record, joined if joined.id is not None else None, values[-1] or {}))
+    return found

@@ -644,7 +644,7 @@ def register_agent_routes(
             )
 
         user_id = _require_user(request, auth_provider)
-        await _require_access(
+        access = await _require_access_and_level(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )
 
@@ -736,7 +736,11 @@ def register_agent_routes(
                         rpc_id, -32601, "Gadgets are disabled on this server"
                     )
 
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            # Reuse the row the access check read for this request; admins and
+            # servers without permissions have none.
+            conv = access.conversation
+            if conv is None:
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
             return await _handle_mcp_tools_call(
                 rpc_id,
