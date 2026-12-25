@@ -249,6 +249,7 @@ from omnigent.server.server_config import (
     admin_session_access,
 )
 from omnigent.server.session_recaps import SessionRecapCoordinator
+from omnigent.server.shared_runners import SharedRunners
 from omnigent.server.step_up import (
     REAUTH_PAGE_PATH,
     oidc_step_up_available,
@@ -2743,6 +2744,25 @@ def create_app(
         autocompact_tokens=autocompact_tokens,
     )
     host_registry.autocompact_tokens = autocompact_tokens
+
+    async def _attach_joined_session(conv: "Conversation") -> None:
+        from omnigent.server.routes.sessions import _ensure_runner_relay
+
+        try:
+            routed = await asyncio.to_thread(
+                runner_router.client_for_session_resources, conv.id, conversation=conv
+            )
+        except OmnigentError as exc:
+            if exc.code not in (ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.WRONG_REPLICA):
+                raise
+            return  # The runner left again; the next message starts another.
+        _ensure_runner_relay(
+            conv.id, routed.runner_id, routed.client, conversation_store, conversation=conv
+        )
+
+    host_registry.shared_runners = SharedRunners(
+        lambda runner_id: tunnel_registry.get(runner_id) is not None, _attach_joined_session
+    )
     user_settings_store = open_user_settings_store(conversation_store)
     if user_settings_store is not None:
         host_registry.thinking_summaries_resolver = session_owner_thinking_summaries(

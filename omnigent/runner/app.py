@@ -182,6 +182,7 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
 )
+from omnigent.runner.shared_runner import SessionFilesystemRegistries, SharedMcpManager
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
 from omnigent.runner.subagent_routing import (
@@ -1599,10 +1600,11 @@ def create_runner_app(
     resource_registry: SessionResourceRegistry | None = None,
     runner_workspace: Path | None = None,
     per_session_workspace: bool = True,
-    mcp_manager: RunnerMcpManager | None = None,
+    mcp_manager: RunnerMcpManager | SharedMcpManager | None = None,
     auth_token: str | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
     native_pane_idle_timeout_s: float | None = None,
+    shared_runner: bool = False,
 ) -> FastAPI:
     """Build a fresh runner FastAPI app.
 
@@ -1646,6 +1648,8 @@ def create_runner_app(
     :param native_pane_idle_timeout_s: Resolved native-pane idle timeout. ``0``
         disables reaping; ``None`` uses the pane environment override or default.
         Sub-agent panes are capped at the native-pane default window.
+    :param shared_runner: Whether several top-level sessions use this runner, each in
+        its own workspace, with *runner_workspace* none of theirs.
     """
     import hmac
 
@@ -2313,6 +2317,13 @@ def create_runner_app(
         primary = runner_primary_session_id()
         if primary:
             served.add(primary)
+        if shared_runner and process_manager is not None:
+            # No session is the runner's own: one that is gone or never ran holds nothing,
+            # but the first one may still be on its way.
+            app.state.has_served = served or getattr(app.state, "has_served", False)
+            served = {sid for sid in served if process_manager.has_session(sid)}
+            if not served:
+                return bool(app.state.has_served)
         if process_manager is None or not served:
             return False
         # A sub-agent riding another's runner has no host to be woken on by itself.
@@ -2520,6 +2531,10 @@ def create_runner_app(
             runner_workspace=runner_workspace,
             per_session_workspace=per_session_workspace,
         )
+    if shared_runner:
+        resource_registry.session_workspace_of = lambda sid: _shared_workspace_of(sid)
+        if isinstance(mcp_manager, SharedMcpManager):
+            mcp_manager.workspace_of = lambda sid: _shared_workspace_of(sid)
     app.state.session_resource_registry = resource_registry
     _configure_egress_ask_owner(mcp_reattach_client_factory)
 
@@ -2992,6 +3007,21 @@ def create_runner_app(
     app.state.filesystem_registry = filesystem_registry
 
     _session_fs_registries: dict[str, FilesystemRegistry] = {}
+    default_filesystem_registry = filesystem_registry
+    if shared_runner:
+
+        def _shared_fs_registry(session_id: str) -> FilesystemRegistry:
+            registry = _session_fs_registries.get(session_id)
+            if registry is None:
+                workspace = _shared_workspace_of(session_id) or runner_workspace or Path.cwd()
+                registry = create_filesystem_registry(watch_path=workspace)
+                registry.start()
+                _session_fs_registries[session_id] = registry
+            return registry
+
+        filesystem_registry = cast(
+            "FilesystemRegistry", SessionFilesystemRegistries(_shared_fs_registry)
+        )
     # Roots whose search registry stays warm; bounded so distinct generated
     # workspaces cannot accumulate for the runner's lifetime.
     _search_fs_registries: OrderedDict[str, FilesystemRegistry] = OrderedDict()
@@ -3099,7 +3129,25 @@ def create_runner_app(
                 return None
             if _session_cache_generation_is_current(session_id, generation):
                 _session_workspace_cache[session_id] = snapshot.workspace
-        return _session_workspace_cache.get(session_id)
+        workspace = _session_workspace_cache.get(session_id)
+        if workspace is None and shared_runner:
+            parent = _session_snapshot_cache.get(session_id)
+            if parent is not None and parent.parent_session_id:
+                return await _session_workspace_value(parent.parent_session_id)
+        return workspace
+
+    def _shared_workspace_of(session_id: str) -> Path | None:
+        """A shared runner's directory for a session: its own, else its nearest ancestor's."""
+        seen: set[str] = set()
+        current: str | None = session_id
+        while current and current not in seen:
+            seen.add(current)
+            workspace = (_session_workspace_cache.get(current) or "").strip()
+            if workspace:
+                return Path(workspace).expanduser().resolve()
+            snapshot = _session_snapshot_cache.get(current)
+            current = snapshot.parent_session_id if snapshot is not None else None
+        return None
 
     async def _fetch_session_model_override(session_id: str) -> str | None:
         """One-shot uncached read of the persisted ``/model`` override.
@@ -3288,12 +3336,12 @@ def create_runner_app(
 
         session_workspace = await _session_workspace_value(session_id)
         if session_workspace is None:
-            return filesystem_registry
+            return default_filesystem_registry
 
         session_ws_path = Path(session_workspace).resolve()
         runner_ws_resolved = runner_workspace.resolve() if runner_workspace is not None else None
         if runner_ws_resolved is not None and session_ws_path == runner_ws_resolved:
-            return filesystem_registry
+            return default_filesystem_registry
 
         registry = create_filesystem_registry(watch_path=session_ws_path)
         registry.start()
@@ -4783,7 +4831,11 @@ def create_runner_app(
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
-        _session_fs_registries.pop(session_id, None)
+        _fs_registry = _session_fs_registries.pop(session_id, None)
+        if shared_runner and _fs_registry is not None:
+            _fs_registry.stop()
+        if isinstance(mcp_manager, SharedMcpManager):
+            await mcp_manager.forget_session(session_id)
         _session_agent_ids.pop(session_id, None)
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)

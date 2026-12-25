@@ -1743,8 +1743,10 @@ class ServerBreakerActions:
 
     async def hard_stop(self, session_id: str) -> bool:
         """Stop the session's runner and, for a host-launched session, the host's runner."""
+        from omnigent.server import shared_runners
         from omnigent.server.routes._sessions.helpers import _owns_host_runner
         from omnigent.server.routes.sessions import (
+            _get_runner_client,
             _interrupt_fenced_sessions,
             _stop_host_runner_intentionally,
             _stop_session_via_runner,
@@ -1774,6 +1776,9 @@ class ServerBreakerActions:
         await notify_session_ended(
             conv, runner_router=self._runner_router, agent_store=self._agent_store
         )
+        if await shared_runners.kept_by_others(conv, self._store):
+            client = await _get_runner_client(session_id, self._runner_router, for_control=True)
+            await shared_runners.release_session_quietly(client, session_id)
         return delivered
 
 

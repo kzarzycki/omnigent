@@ -195,6 +195,7 @@ from omnigent.server import (
     session_live_state,
     session_revival,
     session_subscriptions,
+    shared_runners,
     shutdown_state,
     turn_wedged,
 )
@@ -1036,6 +1037,10 @@ async def _stop_host_runner_intentionally(
     """
     from omnigent.server.routes import sessions as _facade
 
+    # A session may have joined a shared runner since the caller found it unused.
+    stopping = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if not await shared_runners.claim_end(stopping, runner_id, host_registry, conversation_store):
+        return True
     # An unsuccessful concurrent stop must not roll back a delivered stop's intent.
     lock = _intentional_runner_stop_locks.setdefault(runner_id, asyncio.Lock())
     async with lock:

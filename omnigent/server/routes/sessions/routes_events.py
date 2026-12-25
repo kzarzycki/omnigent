@@ -103,6 +103,7 @@ from omnigent.server import (
     presence,
     session_revival,
     session_subscriptions,
+    shared_runners,
 )
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -1649,7 +1650,8 @@ def register_events_routes(
         )
         with traced as posted:
             try:
-                result = await _post_event_unreserved(request, session_id, body, in_flight)
+                with shared_runners.message_on_its_way(session_id, body.type == "message"):
+                    result = await _post_event_unreserved(request, session_id, body, in_flight)
             except BaseException:
                 await idle_queue.release_admission()
                 raise
@@ -2765,11 +2767,19 @@ def register_events_routes(
             owns_runner = stop_conv is not None and await _owns_host_runner(
                 stop_conv, conversation_store
             )
+            # A top-level session always owns its host runner, unless others share it.
+            on_shared_runner = (
+                stop_conv is not None
+                and stop_conv.parent_conversation_id is None
+                and bool(stop_conv.host_id and stop_conv.runner_id)
+                and not owns_runner
+            )
             if (
                 stop_delivered
                 and not owns_runner
                 and (
-                    (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
+                    on_shared_runner
+                    or (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
                     or (
                         conv.parent_conversation_id is not None
                         and await asyncio.to_thread(routing_host_id, conv, conversation_store)
@@ -2860,7 +2870,8 @@ def register_events_routes(
                     and runner_seen_is_fresh(stop_conn.runner_last_seen)
                     and not owns_runner
                     and (
-                        conv.parent_conversation_id is not None
+                        on_shared_runner
+                        or conv.parent_conversation_id is not None
                         or (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY)
                     )
                     and await asyncio.to_thread(routing_host_id, conv, conversation_store)

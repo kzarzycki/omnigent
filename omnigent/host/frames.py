@@ -404,6 +404,9 @@ class HostHelloFrame:
         unset or from older hosts.
     :param max_running_sessions: ``host.max_running_sessions``, a positive
         integer. ``None`` when unset or from older hosts.
+    :param shared_worker_agents: Slugs of this host's ACP agent entries with
+        ``shared_worker: true``, whose sessions may share one runner. ``None`` when
+        the host can't run a shared runner (an older host, or Windows).
     """
 
     version: str
@@ -430,6 +433,7 @@ class HostHelloFrame:
     placement: str | None = None
     max_load: float | None = None
     max_running_sessions: int | None = None
+    shared_worker_agents: list[str] | None = None
 
 
 @dataclass
@@ -540,6 +544,11 @@ class HostLaunchRunnerFrame:
         the field and launches as before.
     :param autocompact_tokens: Optional positive integer auto-compaction token
         cap from central server config. ``None`` leaves harness defaults untouched.
+    :param shared_agent: Agent whose sessions share the runner this starts, e.g.
+        ``"claude-cloud"``. ``None`` starts a runner for ``session_id`` alone.
+    :param join_runner_id: Running shared runner the session should use. The host
+        starts a runner from this frame when that one can't take it, so the result's
+        ``runner_id`` says which one the session got.
     """
 
     request_id: str
@@ -556,6 +565,8 @@ class HostLaunchRunnerFrame:
     thinking_summaries: bool | None = None
     recovery: bool = False
     autocompact_tokens: int | None = None
+    shared_agent: str | None = None
+    join_runner_id: str | None = None
 
 
 @dataclass
@@ -2143,6 +2154,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "max_load": frame.max_load,
                 "max_running_sessions": frame.max_running_sessions,
                 **(
+                    {"shared_worker_agents": list(frame.shared_worker_agents)}
+                    if frame.shared_worker_agents is not None
+                    else {}
+                ),
+                **(
                     {"voice_available": frame.voice_available}
                     if frame.voice_available is not None
                     else {}
@@ -2210,6 +2226,10 @@ def encode_host_frame(frame: HostFrame) -> str:
             payload["thinking_summaries"] = frame.thinking_summaries
         if frame.autocompact_tokens is not None:
             payload["autocompact_tokens"] = frame.autocompact_tokens
+        if frame.shared_agent is not None:
+            payload["shared_agent"] = frame.shared_agent
+        if frame.join_runner_id is not None:
+            payload["join_runner_id"] = frame.join_runner_id
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -3585,6 +3605,11 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         placement=_optional_nullable_str(msg, "placement"),
         max_load=_optional_positive_float(msg, "max_load"),
         max_running_sessions=_optional_positive_int(msg, "max_running_sessions"),
+        shared_worker_agents=(
+            _optional_str_list(msg, "shared_worker_agents")
+            if msg.get("shared_worker_agents") is not None
+            else None
+        ),
     )
 
 
@@ -3667,6 +3692,8 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
             _optional_bool(msg, "thinking_summaries") if "thinking_summaries" in msg else None
         ),
         autocompact_tokens=autocompact_tokens,
+        shared_agent=_optional_nullable_str(msg, "shared_agent"),
+        join_runner_id=_optional_nullable_str(msg, "join_runner_id"),
     )
 
 
