@@ -733,6 +733,8 @@ class AcpExecutor(Executor):
             # Never name one session in the environment of a process others use.
             for name in (SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR):
                 env.pop(name, None)
+            # The next process has no session on that model yet, so the pick must be sent again.
+            self._active_model = None
             self._proc = await self._open_shared_process(
                 (launch_path, *argv), env, cancel_on_close=self._config.cancel_on_abandon
             )

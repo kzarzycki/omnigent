@@ -194,6 +194,20 @@ async def test_only_the_last_conversation_out_ends_the_worker(
     assert not worker.endpoint.socket_path.exists() and not worker.ending_file.exists()
 
 
+async def test_an_idle_exit_stays_visible_until_every_conversation_has_seen_it(
+    pool: SharedWorkerPool, workers: list[FakeWorker]
+) -> None:
+    a, b = await _attach(pool, "a"), await _attach(pool, "b")
+    (worker,) = workers
+    worker.ending_file.touch()
+    worker.process.exits(-15)
+
+    a.endpoint.cleanup()
+    assert worker.ending_file.exists()  # what says b's worker left by itself
+    b.endpoint.cleanup()
+    assert not worker.ending_file.exists()
+
+
 async def test_a_slow_detach_is_let_go_without_ending_the_worker(
     pool: SharedWorkerPool, workers: list[FakeWorker]
 ) -> None:
@@ -387,6 +401,26 @@ async def test_a_running_turn_or_a_newer_agent_keeps_the_worker(
 
         newer.returncode = 75
         harness.apps["b"].left_idle()
+        assert ended == [True]
+
+
+async def test_a_turn_that_has_no_agent_yet_keeps_the_worker(
+    harness: FakeHarness, ended: list[bool]
+) -> None:
+    app = SharedWorkerApp("acp", "fake_shared_harness")
+    async with _client(app) as client:
+        await _put(client, "a")
+        await _put(client, "starting")
+        (handle,) = await _agents(app, harness, "a")
+        turn = asyncio.create_task(_post(client, "starting", "turn"))
+        await asyncio.sleep(0.05)
+        handle.returncode = 75
+
+        harness.apps["a"].left_idle()
+        assert ended == []
+
+        harness.release_turn.set()
+        await turn
         assert ended == [True]
 
 

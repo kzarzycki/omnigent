@@ -21,6 +21,9 @@ sys.modules["claude_cloud_acp_shared"] = bridge
 _spec.loader.exec_module(bridge)
 
 
+_REAL_SEND = bridge._send  # the fixture replaces it
+
+
 class Cloud:
     def __init__(self) -> None:
         self.sent: list[dict] = []  # to Omnigent
@@ -28,12 +31,18 @@ class Cloud:
         self.interrupted: list[str] = []
         self.archived: list[str] = []
 
+    def send(self, message: dict) -> None:
+        self.sent.append(message)
+        if acp_id := (message.get("params") or {}).get("sessionId"):
+            bridge._last_sent[acp_id] = time.monotonic()  # or its keepalive never rests
+
 
 @pytest.fixture
 def cloud(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Cloud]:
     fake = Cloud()
     monkeypatch.setattr(bridge, "STATE_FILE", tmp_path / "state" / "sessions.json")
-    monkeypatch.setattr(bridge, "send", fake.sent.append)
+    monkeypatch.setattr(bridge, "send", fake.send)
+    bridge._last_sent.clear()
     monkeypatch.setattr(bridge, "interrupt", fake.interrupted.append)
     monkeypatch.setattr(bridge, "archive", fake.archived.append)
     monkeypatch.setattr(bridge, "respond", lambda s, _r, body: fake.posted.append((s, body)))
@@ -80,6 +89,21 @@ def test_one_sessions_result_does_not_end_anothers_sub_agent() -> None:
 
     (end,), done = bridge.to_updates({"type": "result"}, a.open_subagents)
     assert done and end["toolCallId"] == "helper"
+
+
+def test_a_mirrored_turn_keeps_its_sub_agents_to_its_session(cloud: Cloud) -> None:
+    a, b = _session("a"), _session("b")
+    turns = {"a": _prompt("a"), "b": _prompt("b")}
+    call = {"type": "tool_use", "id": "helper", "name": "Agent", "input": {"prompt": "look"}}
+    a.events.put(_event(1, type="assistant", message={"content": [call]}))
+    _until(lambda: a.open_subagents)
+
+    for name, session in (("b", b), ("a", a)):
+        session.events.put(_event(2, type="result"))
+        turns[name].join(10)
+
+    ends = [m["params"]["sessionId"] for m in cloud.sent if '"event": "end"' in json.dumps(m)]
+    assert ends == ["a"]
 
 
 def test_a_busy_session_does_not_silence_a_quiet_ones_keepalive(
@@ -133,6 +157,41 @@ def test_a_detached_turn_stops_here_and_is_not_recorded_as_seen(cloud: Cloud) ->
     assert list(answers) == ["b"] and answers["b"]["result"]["stopReason"] == "end_turn"
     known = bridge.recall()
     assert known.get("seen:cse_b") == "2" and "seen:cse_a" not in known
+
+
+def test_a_session_detached_before_its_prompt_went_out_sends_nothing(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reached: list[str] = []
+    monkeypatch.setattr(
+        bridge, "create_cloud_session", lambda *_a, **_k: reached.append("create") or "cse_new"
+    )
+    monkeypatch.setattr(bridge, "send_message", lambda *_: reached.append("send") or (0, False))
+    monkeypatch.setattr(bridge, "_send", _REAL_SEND)
+    for name in ("fresh", "going"):
+        session = _session(name)
+        session.detached.set()
+        if name == "fresh":
+            session.cloud_id = None
+        with pytest.raises(bridge.SessionDetached):
+            bridge.run_turn(name, "go")
+
+    assert reached == [] and cloud.interrupted == []
+
+
+@pytest.mark.usefixtures("cloud")
+def test_a_detached_sessions_stream_is_no_longer_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    keepalives = iter(lambda: time.sleep(0.01), "never")
+    monkeypatch.setattr(bridge, "stream_events", lambda *_: keepalives)
+    session = _session("a")
+    session.reader = None
+    session.follow(0)
+    assert session.reader.is_alive()
+
+    bridge.detach_session("a")
+
+    session.reader.join(10)
+    assert not session.reader.is_alive()
 
 
 def test_a_cancel_still_on_its_way_is_delivered_for_a_detached_session(cloud: Cloud) -> None:
@@ -230,8 +289,13 @@ def test_a_detach_ends_only_that_sessions_tool_servers() -> None:
 def test_a_slow_interrupt_does_not_hold_up_other_sessions(
     cloud: Cloud, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    released = threading.Event()
-    monkeypatch.setattr(bridge, "interrupt", lambda _id: released.wait(10))
+    released, delivered = threading.Event(), []
+
+    def interrupt(cloud_id: str) -> None:
+        released.wait(10)
+        delivered.append(cloud_id)
+
+    monkeypatch.setattr(bridge, "interrupt", interrupt)
     _session("a").running = True
     _session("b")
     lines = [
@@ -243,6 +307,7 @@ def test_a_slow_interrupt_does_not_hold_up_other_sessions(
 
     bridge.read_requests()  # returns at EOF, with the interrupt still under way
 
-    assert cloud.sent == [{"jsonrpc": "2.0", "id": 5, "result": {}}]
+    assert delivered == [] and cloud.sent == [{"jsonrpc": "2.0", "id": 5, "result": {}}]
     assert list(bridge.SESSIONS) == ["a"] and bridge.SESSIONS["a"].cancelled.is_set()
     released.set()
+    _until(lambda: delivered == ["cse_a"])

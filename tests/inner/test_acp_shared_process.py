@@ -367,8 +367,11 @@ async def test_noise_from_the_agent_ends_nobodys_turn(started: list[FakeAgent]) 
     processes = SharedAgentProcesses()
     a, b = await _open(processes), await _open(processes)
     (agent,) = started
+    _ask(b, 1, "x/pending")
     agent.stdout.feed_data(b"not json\n\n[1]\n" + b'{"id": [], "result": 1}\n')
     await agent.says(id=999, result={})
+    await agent.answers("x/pending", {"still": "routed"})
+    assert [m["result"] for m in await _heard(b)] == [{"still": "routed"}]
     await _session(agent, a, "s-a")
 
     agent.stderr.feed_data(b"no API key\n")
@@ -385,6 +388,7 @@ _LEAVING_AGENT = r"""
 import json, os, sys
 leave_on, marker = sys.argv[1], sys.argv[2]
 sessions = 0
+models = {}
 def send(**m):
     print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
 for line in sys.stdin:
@@ -397,10 +401,15 @@ for line in sys.stdin:
     if method == "initialize":
         send(id=mid, result={"agentCapabilities": {"omnigentIdleExit": {"status": 75}}})
     elif method == "session/new":
-        models = {"availableModels": [{"modelId": "m1"}, {"modelId": "m2"}]}
-        send(id=mid, result={"sessionId": "s%d-%d" % (os.getpid(), sessions), "models": models})
+        catalog = {"availableModels": [{"modelId": "m1"}, {"modelId": "m2"}]}
+        send(id=mid, result={"sessionId": "s%d-%d" % (os.getpid(), sessions), "models": catalog})
+    elif method == "session/set_model":
+        models[m["params"]["sessionId"]] = m["params"]["modelId"]
+        send(id=mid, result={})
     elif method == "session/prompt":
-        text = "%s %s" % (os.environ.get("OMNIGENT_SESSION_ID"), m["params"]["prompt"][0]["text"])
+        model = models.get(m["params"]["sessionId"])
+        text = m["params"]["prompt"][0]["text"] + " on " + str(model)
+        text = str(os.environ.get("OMNIGENT_SESSION_ID")) + " " + text
         send(method="session/update", params={"sessionId": m["params"]["sessionId"], "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
         send(id=mid, result={"stopReason": "end_turn"})
@@ -444,5 +453,6 @@ async def test_a_conversation_that_joins_a_leaving_agent_is_served_by_the_next(
     assert (tmp_path / "left").exists()
     assert not [e for e in first + second if isinstance(e, ExecutorError)]
     # The shared agent's environment names no session, not even the one that started it.
-    assert isinstance(first[-1], TurnComplete) and first[-1].response == "None hello from conv_a"
-    assert isinstance(second[-1], TurnComplete) and second[-1].response == "None hello from conv_b"
+    for events, conversation in ((first, "conv_a"), (second, "conv_b")):
+        assert isinstance(events[-1], TurnComplete)
+        assert events[-1].response == f"None hello from {conversation} on m2"
