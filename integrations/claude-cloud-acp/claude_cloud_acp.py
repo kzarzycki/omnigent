@@ -39,6 +39,7 @@ import json
 import os
 import pwd
 import queue
+import random
 import re
 import runpy
 import shutil
@@ -69,6 +70,11 @@ STALL_TIMEOUT_S = float(os.environ.get("CLAUDE_CLOUD_STALL_TIMEOUT_S", "1800"))
 # A cloud session this bridge just created that has shown no model output this long
 # after its first prompt is not starting (setup stuck, sandbox never came up).
 FIRST_TURN_TIMEOUT_S = float(os.environ.get("CLAUDE_CLOUD_FIRST_TURN_TIMEOUT_S", "600"))
+# Bounded jittered backoff when Claude Cloud refuses a new session for concurrency/rate limits.
+CAPACITY_RETRY_MAX_ATTEMPTS = int(os.environ.get("CLAUDE_CLOUD_CAPACITY_RETRY_ATTEMPTS", "3"))
+CAPACITY_RETRY_BASE_S = float(os.environ.get("CLAUDE_CLOUD_CAPACITY_RETRY_BASE_S", "10"))
+CAPACITY_RETRY_MAX_S = float(os.environ.get("CLAUDE_CLOUD_CAPACITY_RETRY_MAX_S", "45"))
+CAPACITY_RETRY_BUDGET_S = float(os.environ.get("CLAUDE_CLOUD_CAPACITY_RETRY_BUDGET_S", "90"))
 # One poll of a waiting turn counts this much at most: a longer step is this host
 # asleep, not the cloud session quiet.
 STALL_STEP_S = 2.0
@@ -380,25 +386,147 @@ def send_message(session_id: str, text: str) -> tuple[int, bool]:
     )
 
 
+_CAPACITY_REFUSAL_RE = re.compile(
+    r"too many tasks at once"
+    r"|too many concurrent (?:tasks|sessions|requests)"
+    r"|concurrent[- ]?(?:task|session|request)s? limit"
+    r"|concurrency limit"
+    r"|rate[- ]?limit(?:ed| exceeded|_error)?"
+    r"|too many requests",
+    re.IGNORECASE,
+)
+
+
+class RemoteCapacityRefused(RuntimeError):
+    """The cloud service refused a new session due to a concurrency or rate limit."""
+
+    def __init__(self, detail: str, *, retry_after: float | None = None) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.retry_after = retry_after
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> bytes:
+    """Read an HTTPError body at most once, caching the raw bytes on the exception."""
+    cached = getattr(exc, "_claude_cloud_body", None)
+    if cached is not None:
+        return cached
+    raw = b""
+    with contextlib.suppress(Exception):
+        raw = exc.read() or b""
+    with contextlib.suppress(Exception):
+        exc._claude_cloud_body = raw  # type: ignore[attr-defined]
+    return raw
+
+
+def _http_error_detail(exc: urllib.error.HTTPError) -> str:
+    """Extract a concise error string from an HTTPError JSON or plain-text body."""
+    raw = _read_http_error_body(exc)
+    if not raw:
+        return ""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return " ".join(raw.decode(errors="replace").split())[:300]
+    err = body.get("error", body) if isinstance(body, dict) else {}
+    if isinstance(err, dict):  # `reason` is often the only specific part
+        return ": ".join(str(err[k]) for k in ("reason", "message") if err.get(k))
+    return str(err)
+
+
+def _retry_after_seconds(exc: urllib.error.HTTPError) -> float | None:
+    """Parse a numeric Retry-After header from *exc*, or None when absent/unusable."""
+    headers = getattr(exc, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _capacity_refusal_from_http(exc: urllib.error.HTTPError) -> RemoteCapacityRefused | None:
+    """Return a RemoteCapacityRefused if *exc* signals a concurrency or rate limit."""
+    detail = _http_error_detail(exc)
+    reason = str(getattr(exc, "reason", "") or "")
+    if (
+        exc.code == 429
+        or _CAPACITY_REFUSAL_RE.search(detail)
+        or _CAPACITY_REFUSAL_RE.search(reason)
+    ):
+        summary = detail or f"HTTP {exc.code} {reason}".strip()
+        return RemoteCapacityRefused(summary, retry_after=_retry_after_seconds(exc))
+    return None
+
+
+def _capacity_refusal_from_payload(payload: dict) -> RemoteCapacityRefused | None:
+    """Return a RemoteCapacityRefused if a startup/error event signals a concurrency/rate limit.
+
+    Never inspects ``assistant`` or ``user`` messages so model prose quoting the error
+    cannot trigger a false refusal.
+    """
+    kind = payload.get("type")
+    text = ""
+    if kind == "env_manager_log":
+        data = payload.get("data")
+        if isinstance(data, dict):
+            text = str(data.get("content") or data.get("message") or data.get("error") or "")
+        elif data is not None:
+            text = str(data)
+    elif kind == "error":
+        err = payload.get("error")
+        if isinstance(err, dict):
+            text = ": ".join(str(err[k]) for k in ("type", "reason", "message") if err.get(k))
+        else:
+            text = str(err or payload.get("message") or "")
+    elif kind == "system":
+        text = " ".join(str(payload[k]) for k in ("error", "message", "content") if payload.get(k))
+    elif kind == "result" and payload.get("is_error"):
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            text = "; ".join(str(item) for item in errors if item)
+        else:
+            text = str(payload.get("result") or "")
+    else:
+        return None
+    cleaned = " ".join(text.split())
+    if cleaned and _CAPACITY_REFUSAL_RE.search(cleaned):
+        return RemoteCapacityRefused(cleaned[:300])
+    return None
+
+
+def _capacity_backoff_delay(
+    attempt: int, remaining_budget: float, retry_after: float | None = None
+) -> float | None:
+    """Compute a bounded jittered backoff delay in seconds, or None when budget is spent."""
+    if remaining_budget <= 0:
+        return None
+    base = max(0.0, CAPACITY_RETRY_BASE_S)
+    cap = max(0.0, CAPACITY_RETRY_MAX_S)
+    raw = min(base * (2 ** max(0, attempt - 1)), cap)
+    delay = min(raw * random.uniform(0.75, 1.25), cap)
+    if retry_after is not None and retry_after > 0:
+        delay = max(delay, min(retry_after, cap))
+    return min(delay, remaining_budget)
+
+
 def describe_api_error(exc: BaseException, doing: str) -> str:
     """Name why a sessions-API call failed: the status and the API's own message, or the network.
 
     Never empty: Omnigent shows only the message, so a bare one hides the cause.
     """
     if isinstance(exc, urllib.error.HTTPError):
-        detail = ""
-        with contextlib.suppress(Exception):
-            body = json.loads(exc.read() or b"{}")
-            err = body.get("error", body) if isinstance(body, dict) else {}
-            if isinstance(err, dict):  # `reason` is often the only specific part
-                detail = ": ".join(str(err[k]) for k in ("reason", "message") if err.get(k))
-            else:
-                detail = str(err)
+        detail = _http_error_detail(exc)
         cause = {
             401: "the claude.ai login expired; log in again",
             403: "the claude.ai login may not use this cloud session",
             404: "the cloud session no longer exists (expired or deleted)",
             409: "the cloud session cannot take messages (archived, and unarchiving failed)",
+            429: "the remote concurrency or rate limit was reached",
         }.get(exc.code, "the API refused the request")
         return f"{doing}: HTTP {exc.code}, {cause}" + (f": {detail}" if detail else "")
     if unreachable(exc):
@@ -691,6 +819,8 @@ def create_cloud_session(
             "/v1/code/sessions", creation_body(text, src, model, effort, servers=servers)
         )
     except urllib.error.HTTPError as exc:
+        if refusal := _capacity_refusal_from_http(exc):
+            raise refusal from exc
         message = describe_api_error(exc, doing)  # reads the API's error body once
         if exc.code not in FALLBACK_STATUSES:
             raise RuntimeError(message) from exc
@@ -699,6 +829,10 @@ def create_cloud_session(
         try:
             body = creation_body(text, src, model, effort, servers=servers, legacy=True)
             reply = call_api("/v1/sessions", body)
+        except urllib.error.HTTPError as exc2:
+            if refusal := _capacity_refusal_from_http(exc2):
+                raise refusal from exc2
+            raise RuntimeError(both + describe_api_error(exc2, "retry")) from exc2
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc2:
             raise RuntimeError(both + describe_api_error(exc2, "retry")) from exc2
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
@@ -1558,6 +1692,7 @@ class Session:
         self.usage = UsageTracker()
         self.events: queue.Queue[dict] = queue.Queue()
         self.reader: threading.Thread | None = None
+        self._reader_stop: threading.Event | None = None
         # Events the turns since the last completed one took off the queue. Omnigent
         # drops what a failed turn showed, so its retry in this bridge shows them again.
         self.taken: list[dict] = []
@@ -1584,6 +1719,29 @@ class Session:
         # State-file key of the first prompt the cloud session was recorded under.
         self.first_key: str | None = None
 
+    def reset_unstarted(self) -> None:
+        """Drop an unstarted cloud session so a fresh creation attempt can reuse this Session."""
+        if self._reader_stop is not None:
+            self._reader_stop.set()
+            self._reader_stop = None
+        self.reader = None
+        self.cloud_id = None
+        self.created_here = False
+        self.progressed = False
+        self.setup_note = ""
+        self.first_key = None
+        self.stream_error = None
+        self.taken.clear()
+        self.events = queue.Queue()
+        self.open_subagents.clear()
+        self.answering.clear()
+        self.marked = False
+        self.mirrored = 0
+        self.caught_up = False
+        self.unsent_mode = ""
+        self.started_model = None
+        self.started_effort = None
+
     def follow(self, after: int, settled: frozenset[str] = frozenset()) -> None:
         """Read the cloud session's stream from *after* for the rest of the bridge's life.
 
@@ -1595,15 +1753,21 @@ class Session:
         """
         if self.reader is not None:
             return
+        stop = threading.Event()
+        self._reader_stop = stop
+        cloud_id = self.cloud_id
+        events_q = self.events
 
         def read() -> None:
-            for event in stream_events(self.cloud_id, after):
-                if self.detached.is_set():
+            for event in stream_events(cloud_id, after):
+                if self.detached.is_set() or stop.is_set():
                     return
                 if isinstance(event, Exception):
-                    self.stream_error = event
+                    if not stop.is_set():
+                        self.stream_error = event
                     continue
-                self.stream_error = None
+                if not stop.is_set():
+                    self.stream_error = None
                 payload = (event or {}).get("payload") or {}
                 if (
                     payload.get("type") == "control_request"
@@ -1611,8 +1775,8 @@ class Session:
                 ):
                     # Off the reader: a tool call can outlast the CLI's wait for other events.
                     threading.Thread(target=self.answer, args=(payload,), daemon=True).start()
-                if event is not None:
-                    self.events.put(event)
+                if event is not None and not stop.is_set():
+                    events_q.put(event)
 
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
@@ -1642,10 +1806,16 @@ class Session:
         while True:
             self.check_attached()
             first_turn = self.created_here and not self.progressed
+            if first_turn and isinstance(self.stream_error, urllib.error.HTTPError):
+                if refusal := _capacity_refusal_from_http(self.stream_error):
+                    raise refusal from self.stream_error
             limit = min(FIRST_TURN_TIMEOUT_S, STALL_TIMEOUT_S) if first_turn else STALL_TIMEOUT_S
             try:
                 event = self.events.get(timeout=1)
             except queue.Empty:
+                if first_turn and isinstance(self.stream_error, urllib.error.HTTPError):
+                    if refusal := _capacity_refusal_from_http(self.stream_error):
+                        raise refusal from self.stream_error
                 now = time.monotonic()
                 quiet, last = quiet + min(now - last, STALL_STEP_S), now
                 if self.answering or self.offline:
@@ -1676,6 +1846,9 @@ class Session:
                 self.progressed = True
             elif payload.get("type") == "env_manager_log":
                 self.setup_note = str((payload.get("data") or {}).get("content") or "")[-300:]
+            if first_turn and payload.get("type") != "result":
+                if refusal := _capacity_refusal_from_payload(payload):
+                    raise refusal
             yield event
 
     def check_attached(self) -> None:
@@ -1967,6 +2140,59 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     announce(acp_id, s)
 
 
+def _sleep_retry(s: Session, delay: float) -> None:
+    """Wait *delay* seconds before a capacity retry, aborting if detached."""
+    s.check_attached()
+    if delay > 0:
+        time.sleep(delay)
+    s.check_attached()
+
+
+def _create_and_mirror(acp_id: str, s: Session, text: str) -> str:
+    """Create a cloud session and mirror its first turn, retrying remote capacity refusals."""
+    started_at = time.monotonic()
+    max_retries = max(0, CAPACITY_RETRY_MAX_ATTEMPTS)
+    attempt = 0
+    while True:
+        attempt += 1
+        s.check_attached()
+        try:
+            _create(acp_id, s, text)
+            s.follow(0)
+            return _continued(acp_id, s, _mirror(acp_id, s, 0))
+        except RemoteCapacityRefused as exc:
+            if s.cloud_id:
+                forget_unstarted(s)
+            s.reset_unstarted()
+            if s.cancelled.is_set():
+                return "cancelled"
+            remaining = CAPACITY_RETRY_BUDGET_S - (time.monotonic() - started_at)
+            delay = (
+                _capacity_backoff_delay(attempt, remaining, exc.retry_after)
+                if attempt <= max_retries
+                else None
+            )
+            detail = exc.detail.rstrip(".")
+            if delay is None:
+                raise RuntimeError(
+                    f"Claude Cloud remote concurrency/rate limit refused the session after "
+                    f"{attempt} attempt(s): {detail}. Wait a few minutes or close idle "
+                    "cloud sessions and try again."
+                ) from exc
+            log(
+                f"{acp_id}: remote capacity refusal ({detail}); "
+                f"retrying in {delay:.1f}s (retry {attempt}/{max_retries})"
+            )
+            thought(
+                acp_id,
+                f"[cloud] remote concurrency/rate limit ({detail}); "
+                f"retrying in {delay:.1f}s ({attempt}/{max_retries})\n",
+            )
+            _sleep_retry(s, delay)
+            if s.cancelled.is_set():
+                return "cancelled"
+
+
 def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     prompt, again = text, True
     if s.caught_up:
@@ -1974,9 +2200,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     if s.cloud_id is None:
         s.cloud_id, text = split_replay(text, s.cwd)
         if s.cloud_id is None:
-            _create(acp_id, s, text)
-            s.follow(0)
-            return _continued(acp_id, s, _mirror(acp_id, s, 0))
+            return _create_and_mirror(acp_id, s, text)
         log(f"re-attaching to {s.cloud_id}")
         if first := replayed_first_prompt(prompt):
             s.first_key = first_prompt_key(s.cwd, first)
@@ -2100,6 +2324,8 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
         if done:
             unstarted = s.created_here and not s.progressed and not s.interrupted
             if unstarted and payload.get("is_error"):
+                if refusal := _capacity_refusal_from_payload(payload):
+                    raise refusal
                 _drop_failed_start(acp_id, s, payload)
             s.mirrored, s.caught_up = int(event["sequence_num"]), True
             return "cancelled" if s.interrupted else "end_turn"

@@ -1,0 +1,360 @@
+"""Remote concurrency and rate-limit refusals fail fast and retry with bounded jittered backoff."""
+
+import importlib.util
+import io
+import sys
+import time
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location(
+    "claude_cloud_acp", Path(__file__).with_name("claude_cloud_acp.py")
+)
+bridge = importlib.util.module_from_spec(_spec)
+sys.modules["claude_cloud_acp"] = bridge
+_spec.loader.exec_module(bridge)
+
+BRIEF = "run the task"
+TOO_MANY = "Too many tasks at once. Try again in a few minutes."
+ASSISTANT_OK = {
+    "type": "assistant",
+    "message": {"content": [{"type": "text", "text": "done"}]},
+}
+RESULT_OK = {"type": "result", "subtype": "success", "is_error": False}
+
+
+def _http_error(
+    code: int,
+    body: bytes = b"",
+    reason: str = "Too Many Requests",
+    headers: dict[str, str] | None = None,
+) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://api.example.invalid/v1/code/sessions",
+        code,
+        reason,
+        headers or {},
+        io.BytesIO(body),
+    )
+
+
+def _stream_from(items: list[dict | Exception]):
+    """Yield *items* as numbered cloud events (or exceptions), then hold the stream quiet."""
+    seq = 0
+    for item in items:
+        if isinstance(item, Exception):
+            yield item
+        else:
+            seq += 1
+            yield {"sequence_num": str(seq), "payload": item}
+    while True:
+        time.sleep(0.05)
+        yield None
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    """Isolated bridge state with recorded ACP messages, created sessions, and retry sleeps."""
+    sent: list[dict] = []
+    sleeps: list[float] = []
+    created: list[str] = []
+
+    monkeypatch.setattr(bridge, "STATE_FILE", tmp_path / "state" / "sessions.json")
+    monkeypatch.setattr(bridge, "send", sent.append)
+    monkeypatch.setattr(bridge, "_sleep_retry", lambda _s, delay: sleeps.append(delay))
+    monkeypatch.setattr(bridge, "FIRST_TURN_TIMEOUT_S", 600.0)
+    monkeypatch.setattr(bridge, "STALL_TIMEOUT_S", 1800.0)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_BASE_S", 10.0)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_S", 45.0)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_BUDGET_S", 90.0)
+    bridge.SESSIONS.clear()
+    return {"sent": sent, "sleeps": sleeps, "created": created}
+
+
+def _new_session(acp_id: str = "acp-a") -> bridge.Session:
+    session = bridge.SESSIONS[acp_id] = bridge.Session("/repo", acp_id)
+    return session
+
+
+@pytest.mark.usefixtures("env")
+def test_env_manager_log_too_many_tasks_fails_fast_without_600s_wait(monkeypatch):
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_ATTEMPTS", 0)
+    monkeypatch.setattr(bridge, "create_cloud_session", lambda *_, **__: "session_00000000000")
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from(
+            [{"type": "env_manager_log", "data": {"content": TOO_MANY}}]
+        ),
+    )
+    _new_session()
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError) as caught:
+        bridge.run_turn("acp-a", BRIEF)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 10.0, f"waited {elapsed:.2f}s instead of failing fast"
+    msg = str(caught.value)
+    assert "concurrency/rate limit" in msg
+    assert "Too many tasks at once" in msg
+    assert "1 attempt(s)" in msg
+    assert not bridge.recall()
+    assert bridge.SESSIONS["acp-a"].cloud_id is None
+
+
+def test_env_manager_log_and_error_event_retry_with_bounded_jittered_backoff_then_succeed(
+    env, monkeypatch
+):
+    streams = [
+        [{"type": "env_manager_log", "data": {"content": TOO_MANY}}],
+        [
+            {
+                "type": "error",
+                "error": {"type": "rate_limit_error", "message": "Rate limit exceeded"},
+            }
+        ],
+        [ASSISTANT_OK, RESULT_OK],
+    ]
+
+    def create(*_args, **_kwargs):
+        cid = f"session_0000000000{len(env['created'])}"
+        env["created"].append(cid)
+        return cid
+
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda cid, _after: _stream_from(streams[int(cid[-1])]),
+    )
+    _new_session()
+    assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
+    assert env["created"] == [
+        "session_00000000000",
+        "session_00000000001",
+        "session_00000000002",
+    ]
+    assert len(env["sleeps"]) == 2
+    assert 7.5 <= env["sleeps"][0] <= 12.5, env["sleeps"]
+    assert 15.0 <= env["sleeps"][1] <= 25.0, env["sleeps"]
+    assert sum(env["sleeps"]) <= bridge.CAPACITY_RETRY_BUDGET_S
+    thoughts = [
+        m["params"]["update"]["content"]["text"]
+        for m in env["sent"]
+        if m.get("method") == "session/update"
+        and m["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+    ]
+    assert any("retrying in" in t and "(1/3)" in t for t in thoughts), thoughts
+    assert any("retrying in" in t and "(2/3)" in t for t in thoughts), thoughts
+    recalled = bridge.recall()
+    assert recalled["acp-a"] == "session_00000000002"
+    assert "seen:session_00000000000" not in recalled
+    assert "seen:session_00000000001" not in recalled
+
+
+def test_exhausted_retries_fail_fast_with_actionable_error_and_clean_state(env, monkeypatch):
+    def create(*_args, **_kwargs):
+        cid = f"session_0000000000{len(env['created'])}"
+        env["created"].append(cid)
+        return cid
+
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from(
+            [{"type": "env_manager_log", "data": {"content": TOO_MANY}}]
+        ),
+    )
+    _new_session()
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError) as caught:
+        bridge.run_turn("acp-a", BRIEF)
+    assert time.monotonic() - t0 < 10.0
+    msg = str(caught.value)
+    assert "4 attempt(s)" in msg
+    assert "concurrency/rate limit" in msg
+    assert "Too many tasks at once" in msg
+    assert "Wait a few minutes" in msg
+    assert len(env["created"]) == 4
+    assert len(env["sleeps"]) == 3
+    assert all(0 < d <= bridge.CAPACITY_RETRY_MAX_S for d in env["sleeps"]), env["sleeps"]
+    assert sum(env["sleeps"]) <= bridge.CAPACITY_RETRY_BUDGET_S
+    assert not bridge.recall()
+    assert bridge.SESSIONS["acp-a"].cloud_id is None
+
+
+def test_http_429_on_session_create_retries_and_honors_bounded_retry_after(env, monkeypatch):
+    calls: list[str] = []
+
+    def api(path, _body=None, _method=None):
+        calls.append(path)
+        if len(calls) == 1:
+            raise _http_error(
+                429,
+                body=f'{{"error": {{"message": "{TOO_MANY}"}}}}'.encode(),
+                headers={"Retry-After": "18"},
+            )
+        if len(calls) == 2:
+            raise _http_error(
+                429,
+                body=b'{"error": {"message": "Too many tasks at once"}}',
+                headers={"Retry-After": "600"},
+            )
+        return {"id": "session_00000000002"}
+
+    monkeypatch.setattr(bridge, "call_api", api)
+    monkeypatch.setattr(
+        bridge,
+        "resolve_source",
+        lambda _cwd, _src=None: {"remote_url": "https://github.com/o/r"},
+    )
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from([ASSISTANT_OK, RESULT_OK]),
+    )
+    _new_session()
+    assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
+    assert calls == ["/v1/code/sessions", "/v1/code/sessions", "/v1/code/sessions"]
+    assert len(env["sleeps"]) == 2
+    assert 18.0 <= env["sleeps"][0] <= bridge.CAPACITY_RETRY_MAX_S
+    assert env["sleeps"][1] == bridge.CAPACITY_RETRY_MAX_S
+
+
+def test_http_429_on_event_stream_fails_fast_and_retries(env, monkeypatch):
+    def create(*_args, **_kwargs):
+        cid = f"session_0000000000{len(env['created'])}"
+        env["created"].append(cid)
+        return cid
+
+    def stream(cid, _after):
+        if cid.endswith("0"):
+            return _stream_from([_http_error(429, b'{"error": {"message": "Too many requests"}}')])
+        return _stream_from([ASSISTANT_OK, RESULT_OK])
+
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(bridge, "stream_events", stream)
+    _new_session()
+    t0 = time.monotonic()
+    assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
+    assert time.monotonic() - t0 < 10.0
+    assert env["created"] == ["session_00000000000", "session_00000000001"]
+    assert len(env["sleeps"]) == 1
+
+
+def test_unstarted_result_error_retries_for_capacity_but_not_setup_failure(env, monkeypatch):
+    def create(*_args, **_kwargs):
+        cid = f"session_0000000000{len(env['created'])}"
+        env["created"].append(cid)
+        return cid
+
+    def stream_capacity(cid, _after):
+        if cid.endswith("0"):
+            return _stream_from([{"type": "result", "is_error": True, "errors": [TOO_MANY]}])
+        return _stream_from([ASSISTANT_OK, RESULT_OK])
+
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(bridge, "stream_events", stream_capacity)
+    _new_session("acp-cap")
+    assert bridge.run_turn("acp-cap", BRIEF) == "end_turn"
+    assert len(env["sleeps"]) == 1
+
+    env["created"].clear()
+    env["sleeps"].clear()
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from(
+            [{"type": "result", "is_error": True, "errors": ["Setup script failed."]}]
+        ),
+    )
+    _new_session("acp-setup")
+    with pytest.raises(RuntimeError, match="setup failed: Setup script failed"):
+        bridge.run_turn("acp-setup", BRIEF)
+    assert len(env["created"]) == 1
+    assert env["sleeps"] == []
+
+
+def test_retry_budget_caps_total_wait_and_stops_early(env, monkeypatch):
+    now = [100.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(_s, delay):
+        env["sleeps"].append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(bridge.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(bridge, "_sleep_retry", fake_sleep)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_ATTEMPTS", 5)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_BASE_S", 20.0)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_S", 30.0)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_BUDGET_S", 40.0)
+    monkeypatch.setattr(bridge, "create_cloud_session", lambda *_, **__: "session_00000000000")
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from(
+            [{"type": "env_manager_log", "data": {"content": TOO_MANY}}]
+        ),
+    )
+    _new_session()
+    with pytest.raises(RuntimeError, match="concurrency/rate limit"):
+        bridge.run_turn("acp-a", BRIEF)
+    assert sum(env["sleeps"]) <= 40.0 + 1e-6
+    assert len(env["sleeps"]) < 5
+
+
+def test_assistant_message_quoting_too_many_tasks_is_not_treated_as_refusal(env, monkeypatch):
+    monkeypatch.setattr(bridge, "create_cloud_session", lambda *_, **__: "session_00000000000")
+    quoted = {
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": f"Handling: {TOO_MANY}"}]},
+    }
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from([quoted, RESULT_OK]),
+    )
+    _new_session()
+    assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
+    assert env["sleeps"] == []
+
+
+def test_cancel_during_retry_backoff_returns_cancelled_without_next_attempt(env, monkeypatch):
+    def create(*_args, **_kwargs):
+        cid = f"session_0000000000{len(env['created'])}"
+        env["created"].append(cid)
+        return cid
+
+    def cancel_during_sleep(session, delay):
+        env["sleeps"].append(delay)
+        session.cancelled.set()
+
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(bridge, "_sleep_retry", cancel_during_sleep)
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda _cid, _after: _stream_from(
+            [{"type": "env_manager_log", "data": {"content": TOO_MANY}}]
+        ),
+    )
+    _new_session()
+    assert bridge.run_turn("acp-a", BRIEF) == "cancelled"
+    assert len(env["created"]) == 1
+    assert len(env["sleeps"]) == 1
+
+
+def test_backoff_delay_uses_jitter_within_expected_bounds(monkeypatch):
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_BASE_S", 10.0)
+    monkeypatch.setattr(bridge, "CAPACITY_RETRY_MAX_S", 45.0)
+    samples = [bridge._capacity_backoff_delay(1, 90.0) for _ in range(50)]
+    assert all(7.5 <= s <= 12.5 for s in samples), samples
+    assert len(set(samples)) > 1, "expected jittered delays, got identical values"
+    assert bridge._capacity_backoff_delay(1, 0.0) is None
+    assert bridge._capacity_backoff_delay(3, 20.0) == 20.0
