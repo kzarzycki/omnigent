@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     # import annotations`` is in effect).
     from omnigent.inner.datamodel import OSEnvSpec
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.acp_cloud_environment import apply_cloud_environment_env
 from omnigent.acp_permission_mode import acp_permission_mode_from_config
 from omnigent.cli_invocation import cli_invocation
@@ -100,6 +101,7 @@ from omnigent.runtime.compaction import (
     count_tokens,
 )
 from omnigent.runtime.content_resolver import resolve_content_references
+from omnigent.runtime.harnesses._shared_worker_pool import ACP_SHARED_WORKER_ENV_VAR
 from omnigent.runtime.prompt import build_instructions, history_to_input_items
 from omnigent.spec import AgentSpec
 from omnigent.spec.parser import _api_key_source_env_names, check_unresolved_env_vars
@@ -213,7 +215,7 @@ _UCODE_HARNESS_CONFIGS: dict[AgentHarnessType, UcodeHarnessConfig] = {
         base_url_family="claude",
         base_urls_key=None,
         host_key="HARNESS_CLAUDE_SDK_GATEWAY_HOST",
-        auth_key="HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND",
+        auth_key="HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND",  # pragma: allowlist secret
         refresh_key="HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
         catalog_family="claude",
     ),
@@ -224,7 +226,7 @@ _UCODE_HARNESS_CONFIGS: dict[AgentHarnessType, UcodeHarnessConfig] = {
         base_url_family="codex",
         base_urls_key=None,
         host_key="HARNESS_CODEX_GATEWAY_HOST",
-        auth_key="HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
+        auth_key="HARNESS_CODEX_GATEWAY_AUTH_COMMAND",  # pragma: allowlist secret
         refresh_key="HARNESS_CODEX_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
         catalog_family="openai",
     ),
@@ -235,7 +237,7 @@ _UCODE_HARNESS_CONFIGS: dict[AgentHarnessType, UcodeHarnessConfig] = {
         base_url_family="claude",
         base_urls_key="HARNESS_PI_GATEWAY_BASE_URLS",
         host_key="HARNESS_PI_GATEWAY_HOST",
-        auth_key="HARNESS_PI_GATEWAY_AUTH_COMMAND",
+        auth_key="HARNESS_PI_GATEWAY_AUTH_COMMAND",  # pragma: allowlist secret
         refresh_key="HARNESS_PI_GATEWAY_AUTH_REFRESH_INTERVAL_MS",
         catalog_family="claude",
     ),
@@ -246,7 +248,7 @@ _UCODE_HARNESS_CONFIGS: dict[AgentHarnessType, UcodeHarnessConfig] = {
         base_url_family="codex",
         base_urls_key=None,
         host_key="HARNESS_OPENAI_AGENTS_GATEWAY_HOST",
-        auth_key="HARNESS_OPENAI_AGENTS_GATEWAY_AUTH_COMMAND",
+        auth_key="HARNESS_OPENAI_AGENTS_GATEWAY_AUTH_COMMAND",  # pragma: allowlist secret
         refresh_key=None,
         catalog_family="openai",
     ),
@@ -257,7 +259,7 @@ _UCODE_HARNESS_CONFIGS: dict[AgentHarnessType, UcodeHarnessConfig] = {
         base_url_family="openai",
         base_urls_key=None,
         host_key="HARNESS_QWEN_GATEWAY_HOST",
-        auth_key="HARNESS_QWEN_GATEWAY_AUTH_COMMAND",
+        auth_key="HARNESS_QWEN_GATEWAY_AUTH_COMMAND",  # pragma: allowlist secret
         refresh_key=None,
         catalog_family="openai",
     ),
@@ -2094,6 +2096,20 @@ def _build_acp_cli_spawn_env(
     return env
 
 
+def _may_share_acp_worker(os_env: OSEnvSpec | None) -> bool:
+    """Whether a session with this OS environment may run in a worker other sessions use.
+
+    A sandbox confines one session's process tree, and resource limits budget it, so either
+    needs a process of its own. So does Windows, whose workers sit behind a per-worker token.
+    """
+    if IS_WINDOWS:
+        return False
+    if os_env is None:
+        return True
+    sandbox = os_env.sandbox
+    return sandbox is not None and sandbox.type == "none" and sandbox.resources is None
+
+
 def _build_acp_spawn_env(
     spec: AgentSpec,
     *,
@@ -2161,6 +2177,9 @@ def _build_acp_spawn_env(
         cancel_on_abandon = embedded.get("cancel_on_abandon", True)
         if not isinstance(cancel_on_abandon, bool):
             raise ValueError("executor acp_agent cancel_on_abandon must be a boolean")
+        shared_worker = embedded.get("shared_worker", False)
+        if not isinstance(shared_worker, bool):
+            raise ValueError("executor acp_agent shared_worker must be a boolean")
         session_id_mode = embedded.get("session_id_mode", "server")
         if session_id_mode not in ("server", "client"):
             raise ValueError(
@@ -2183,6 +2202,7 @@ def _build_acp_spawn_env(
             omnigent_mcp=omnigent_mcp,
             inject_system_prompt=inject_system_prompt,
             cancel_on_abandon=cancel_on_abandon,
+            shared_worker=shared_worker,
             env_passthrough=parse_env_passthrough(embedded.get("env_passthrough")),
         )
     else:
@@ -2211,6 +2231,8 @@ def _build_acp_spawn_env(
             env["HARNESS_ACP_INJECT_SYSTEM_PROMPT"] = "0"
         if not agent.cancel_on_abandon:
             env["HARNESS_ACP_CANCEL_ON_ABANDON"] = "0"
+        if agent.shared_worker and _may_share_acp_worker(spec.os_env):
+            env[ACP_SHARED_WORKER_ENV_VAR] = "1"
         if agent.env_passthrough:
             # Names only; the harness reads each value from its own environment.
             env["HARNESS_ACP_ENV_PASSTHROUGH"] = ",".join(agent.env_passthrough)
@@ -2250,7 +2272,9 @@ def _build_acp_spawn_env(
     permission_mode = acp_permission_mode_from_config(spec.executor.config)
     if permission_mode is not None:
         env["HARNESS_ACP_PERMISSION_MODE"] = permission_mode
-    apply_cloud_environment_env(env, spec.executor.config)
+    apply_cloud_environment_env(
+        env, spec.executor.config, meta_only=ACP_SHARED_WORKER_ENV_VAR in env
+    )
     return env
 
 

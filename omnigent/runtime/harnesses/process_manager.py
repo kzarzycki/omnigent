@@ -52,6 +52,12 @@ from omnigent.runtime.harnesses._harness_zygote_client import (
     HarnessZygoteClient,
     ZygoteHarnessUnavailable,
 )
+from omnigent.runtime.harnesses._shared_worker_pool import (
+    SHARED_WORKER_FLAG,
+    SharedWorkerEndpoint,
+    SharedWorkerPool,
+    wants_shared_worker,
+)
 from omnigent.runtime.harnesses.paths import (
     HARNESS_TMP_PARENT_ENV_VAR,
     harness_tmp_parent,
@@ -509,7 +515,7 @@ class _SubprocessEntry:
         self,
         process: asyncio.subprocess.Process | Any,
         client: httpx.AsyncClient,
-        endpoint: _HarnessEndpoint,
+        endpoint: _HarnessEndpoint | SharedWorkerEndpoint,
         harness: str,
         model: str | None = None,
         acp_config: dict[str, str] | None = None,
@@ -680,6 +686,8 @@ class HarnessProcessManager:
         # first failure so we fall back to a direct exec for the process's life.
         self._harness_zygote = HarnessZygoteClient.from_env()
         self._harness_zygote_disabled = False
+        # Workers that serve several conversations, for ACP agents that opt in.
+        self._shared_workers = SharedWorkerPool(self._spawn_shared_worker)
         # Hook called when a mid-response entry is respawned (model/harness switch).
         # Only fires when the replaced process had an in-flight response; invoked
         # outside the spawn lock so the callback can re-enter get_client without deadlock.
@@ -1341,6 +1349,7 @@ class HarnessProcessManager:
             conv_ids = list(set(self._entries) | set(self._spawn_locks))
         for conv_id in conv_ids:
             await self.release(conv_id)
+        await self._shared_workers.close()
         # Best-effort cleanup of our instance dir. If a subprocess
         # we couldn't kill is still holding a socket file, the
         # rmtree leaves it behind; the next Omnigent boot's orphan
@@ -1369,11 +1378,41 @@ class HarnessProcessManager:
         self._instance_dir.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
         write_owner_claim(self._instance_dir, filename=_AP_PID_FILE)
 
+    async def _spawn_shared_worker(
+        self, name: str, harness: str, env: dict[str, str]
+    ) -> _SubprocessEntry:
+        """Start a worker that conversations attach to, under *name* instead of a conversation."""
+        return await self._spawn_entry(name, harness, env, runner_flags=(SHARED_WORKER_FLAG,))
+
+    async def _attach_entry(
+        self, conversation_id: str, harness: str, env: dict[str, str]
+    ) -> _SubprocessEntry:
+        """Give the conversation an entry on a shared worker, with a client of its own."""
+        handle = await self._shared_workers.attach(conversation_id, harness, env)
+        policy_key = _os_env_key(harness)
+        entry = _SubprocessEntry(
+            process=handle,
+            client=_HarnessHttpClient(
+                transport=handle.endpoint.make_transport(),
+                base_url=handle.endpoint.base_url,
+                timeout=httpx.Timeout(5.0, read=None),
+            ),
+            endpoint=handle.endpoint,
+            harness=harness,
+            model=env.get(_model_env_key(harness)),
+            acp_config=_acp_startup_config(env) if harness == "acp" else None,
+            os_env_config=env.get(policy_key, os.environ.get(policy_key)),
+        )
+        entry.ending_file = handle.worker.entry.ending_file
+        return entry
+
     async def _spawn_entry(
         self,
         conversation_id: str,
         harness: str,
         env: dict[str, str] | None,
+        *,
+        runner_flags: tuple[str, ...] = (),
     ) -> _SubprocessEntry:
         """
         Launch the runner subprocess and build its client.
@@ -1389,11 +1428,14 @@ class HarnessProcessManager:
             stripped by ``_build_harness_spawn_env``.
             See :meth:`get_client` for the rationale (per-spec config
             without polluting AP's own ``os.environ``).
+        :param runner_flags: Extra ``_runner`` CLI flags.
         :returns: A populated :class:`_SubprocessEntry`.
         :raises RuntimeError: If the subprocess exits during
             spawn or fails to bind its socket within
             ``_SPAWN_READY_TIMEOUT_S``.
         """
+        if not runner_flags and env is not None and wants_shared_worker(harness, env):
+            return await self._attach_entry(conversation_id, harness, env)
         module_path = _resolve_module_path(harness)
         preparation = asyncio.create_task(asyncio.to_thread(self._ensure_instance_dir))
         try:
@@ -1455,6 +1497,7 @@ class HarnessProcessManager:
             conversation_id,
             "--parent-pid",
             str(parent_pid),
+            *runner_flags,
         ]
         spawn_started_at = time.monotonic()
         process = await self._spawn_harness_process(runner_argv, effective_env)

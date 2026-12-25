@@ -60,6 +60,7 @@ import json
 import logging
 import os
 import signal
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,7 @@ from fastapi import FastAPI
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import AcpExtension, generic_acp_extension
+from omnigent.inner.acp_shared_process import OpenAgentProcess
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
@@ -94,26 +96,26 @@ _ENV_SESSION_NEW_META = "HARNESS_ACP_SESSION_NEW_META"
 _DEFAULT_PERMISSION_MODE = "auto"
 
 
-def _env_enabled(name: str, *, default: bool) -> bool:
-    raw = os.environ.get(name)
+def _env_enabled(name: str, settings: Mapping[str, str], *, default: bool) -> bool:
+    raw = settings.get(name)
     if raw is None:
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _env_passthrough_names() -> tuple[str, ...]:
+def _env_passthrough_names(settings: Mapping[str, str]) -> tuple[str, ...]:
     """Variable names the configured agent may read, from the spawn env.
 
     Comma-separated names (never values — the parent forwards only names, and
     the value is read from this process's own environment at spawn).
     """
-    raw = os.environ.get(_ENV_ENV_PASSTHROUGH, "")
+    raw = settings.get(_ENV_ENV_PASSTHROUGH, "")
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
-def _csv_names(env_name: str) -> tuple[str, ...]:
+def _csv_names(env_name: str, settings: Mapping[str, str]) -> tuple[str, ...]:
     """Parse a comma-separated, deduplicated name list from the env."""
-    raw = os.environ.get(env_name, "")
+    raw = settings.get(env_name, "")
     names: list[str] = []
     for part in raw.split(","):
         name = part.strip()
@@ -122,14 +124,14 @@ def _csv_names(env_name: str) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _resolve_os_env() -> OSEnvSpec:
+def _resolve_os_env(settings: Mapping[str, str]) -> OSEnvSpec:
     """Decode the supplied policy without downgrading malformed configuration."""
-    return resolve_harness_os_env(_ENV_OS_ENV)
+    return resolve_harness_os_env(_ENV_OS_ENV, settings)
 
 
-def _parse_session_new_meta() -> dict[str, Any] | None:
+def _parse_session_new_meta(settings: Mapping[str, str]) -> dict[str, Any] | None:
     """Parse optional JSON ``_meta`` payload for ``session/new``."""
-    raw = os.environ.get(_ENV_SESSION_NEW_META, "").strip()
+    raw = settings.get(_ENV_SESSION_NEW_META, "").strip()
     if not raw:
         return None
     parsed = json.loads(raw)
@@ -138,49 +140,62 @@ def _parse_session_new_meta() -> dict[str, Any] | None:
     return parsed or None
 
 
-def _build_acp_executor(extension: AcpExtension | None = None) -> Executor:
+def _build_acp_executor(
+    extension: AcpExtension | None = None,
+    *,
+    settings: Mapping[str, str] | None = None,
+    open_shared_process: OpenAgentProcess | None = None,
+    on_idle_exit: Callable[[], None] | None = None,
+) -> Executor:
     """Construct an :class:`AcpExecutor` from env-var config (lazily, on first turn).
 
     :param extension: Vendor behavior to inject, from the calling wrap. Defaults
         to :func:`generic_acp_extension` for the generic ``acp`` harness.
+    :param settings: The ``HARNESS_ACP_*`` values. Defaults to ``os.environ``; a worker that
+        serves several conversations passes each one's own.
+    :param open_shared_process: See :class:`AcpExecutor`; ``None`` gives it its own process.
+    :param on_idle_exit: Called when the agent has left idle. Defaults to ending this worker.
     """
-    command = os.environ.get(_ENV_COMMAND, "").strip()
+    if settings is None:
+        settings = os.environ
+    command = settings.get(_ENV_COMMAND, "").strip()
     if not command:
         raise RuntimeError(
             f"{_ENV_COMMAND} is not set — no ACP agent command configured. "
             f"Add one via `{cli_invocation()} setup` → configure harnesses → Custom ACP agent."
         )
-    name = os.environ.get(_ENV_NAME, "").strip() or "ACP agent"
-    model = os.environ.get(_ENV_MODEL, "").strip() or None
-    session_id_mode = os.environ.get(_ENV_SESSION_ID_MODE, "").strip() or "server"
-    send_model = _env_enabled(_ENV_SEND_MODEL, default=False)
-    omnigent_mcp = _env_enabled(_ENV_OMNIGENT_MCP, default=True)
-    inject_system_prompt = _env_enabled(_ENV_INJECT_SYSTEM_PROMPT, default=True)
-    cwd = os.environ.get(_ENV_CWD) or os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or None
-    permission_mode = os.environ.get(_ENV_PERMISSION_MODE, "").strip() or _DEFAULT_PERMISSION_MODE
+    name = settings.get(_ENV_NAME, "").strip() or "ACP agent"
+    model = settings.get(_ENV_MODEL, "").strip() or None
+    session_id_mode = settings.get(_ENV_SESSION_ID_MODE, "").strip() or "server"
+    send_model = _env_enabled(_ENV_SEND_MODEL, settings, default=False)
+    omnigent_mcp = _env_enabled(_ENV_OMNIGENT_MCP, settings, default=True)
+    inject_system_prompt = _env_enabled(_ENV_INJECT_SYSTEM_PROMPT, settings, default=True)
+    cwd = settings.get(_ENV_CWD) or settings.get("OMNIGENT_RUNNER_WORKSPACE") or None
+    permission_mode = settings.get(_ENV_PERMISSION_MODE, "").strip() or _DEFAULT_PERMISSION_MODE
 
     config = AcpAgentConfig(
         command=command,
         name=name,
         model=model,
-        default_model=os.environ.get(_ENV_DEFAULT_MODEL),
+        default_model=settings.get(_ENV_DEFAULT_MODEL),
         session_id_mode=session_id_mode,
         send_model_in_session_new=send_model,
         omnigent_mcp=omnigent_mcp,
-        env_passthrough=_env_passthrough_names(),
-        available_models=_csv_names(_ENV_MODEL_LIST),
-        env_unset=_csv_names(_ENV_ENV_UNSET),
+        env_passthrough=_env_passthrough_names(settings),
+        available_models=_csv_names(_ENV_MODEL_LIST, settings),
+        env_unset=_csv_names(_ENV_ENV_UNSET, settings),
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
-        cancel_on_abandon=_env_enabled(_ENV_CANCEL_ON_ABANDON, default=True),
-        session_new_meta=_parse_session_new_meta(),
+        cancel_on_abandon=_env_enabled(_ENV_CANCEL_ON_ABANDON, settings, default=True),
+        session_new_meta=_parse_session_new_meta(settings),
     )
     return AcpExecutor(
         config=config,
         cwd=cwd,
-        os_env=_resolve_os_env(),
+        os_env=_resolve_os_env(settings),
         extension=extension if extension is not None else generic_acp_extension(),
-        on_idle_exit=_end_this_worker,
+        on_idle_exit=on_idle_exit if on_idle_exit is not None else _end_this_worker,
+        open_shared_process=open_shared_process,
     )
 
 
@@ -199,7 +214,13 @@ def _end_this_worker() -> None:
     signal.raise_signal(signal.SIGTERM)
 
 
-def create_app(extension: AcpExtension | None = None) -> FastAPI:
+def create_app(
+    extension: AcpExtension | None = None,
+    *,
+    settings: Mapping[str, str] | None = None,
+    open_shared_process: OpenAgentProcess | None = None,
+    on_idle_exit: Callable[[], None] | None = None,
+) -> FastAPI:
     """Build the generic ACP harness's FastAPI app (required entry point).
 
     The wrapped :class:`AcpExecutor` is constructed lazily on the first turn, so
@@ -211,10 +232,18 @@ def create_app(extension: AcpExtension | None = None) -> FastAPI:
         a vendor wrap); the runner calls it with no
         argument for ``harness: acp`` and for a builtin ACP CLI row that declares
         no vendor behavior.
+    :param settings: With the two below, passed by a worker that serves several conversations;
+        see :func:`_build_acp_executor`.
     :returns: The app the runner serves.
     """
-    label = os.environ.get(_ENV_NAME, "").strip() or "ACP agent"
+    label = (os.environ if settings is None else settings).get(_ENV_NAME, "").strip()
     adapter = ExecutorAdapter(
-        executor_factory=lambda: _build_acp_executor(extension), harness_label=label
+        executor_factory=lambda: _build_acp_executor(
+            extension,
+            settings=settings,
+            open_shared_process=open_shared_process,
+            on_idle_exit=on_idle_exit,
+        ),
+        harness_label=label or "ACP agent",
     )
     return adapter.build()

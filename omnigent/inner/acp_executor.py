@@ -63,11 +63,17 @@ from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
 from omnigent._platform import stable_user_id
-from omnigent.debug_logging import current_session_id, debug_event
+from omnigent.debug_logging import (
+    SESSION_ID_ENV_VAR,
+    SESSION_URL_ENV_VAR,
+    current_session_id,
+    debug_event,
+)
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_shared_process import AgentProcessHandle, OpenAgentProcess
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
@@ -319,6 +325,10 @@ class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
 
 
+class _SharedAgentLeftIdle(RuntimeError):
+    """The shared agent left idle before this turn's prompt was sent; a new process takes it."""
+
+
 class _AcpRequestError(Exception):
     """A handler failure to return as a JSON-RPC error on a server request.
 
@@ -552,6 +562,7 @@ class AcpExecutor(Executor):
         *,
         extension: AcpExtension = NO_ACP_EXTENSION,
         on_idle_exit: Callable[[], None] | None = None,
+        open_shared_process: OpenAgentProcess | None = None,
     ) -> None:
         """Initialize the generic ACP executor.
 
@@ -569,8 +580,11 @@ class AcpExecutor(Executor):
             exit has left with that status between turns. The harness process passes the call
             that ends itself, so the runner holds no worker for a session whose agent is gone;
             the next message starts a worker, which starts the agent again.
+        :param open_shared_process: Gives this executor a handle on an agent process it shares
+            with other conversations, in place of a process of its own.
         """
         self._config = config
+        self._open_shared_process = open_shared_process
         self._on_idle_exit = on_idle_exit
         self._idle_watch_task: asyncio.Task[None] | None = None
         self._handoff_key: str | None = None
@@ -605,7 +619,7 @@ class AcpExecutor(Executor):
         if not self._argv:
             raise ValueError("AcpAgentConfig.command is empty")
 
-        self._proc: asyncio.subprocess.Process | None = None
+        self._proc: asyncio.subprocess.Process | AgentProcessHandle | None = None
         self._resent_after_idle_exit = False
         self._idle_exit_status: int | None = None
         self._session_ended_method: str | None = None
@@ -715,19 +729,27 @@ class AcpExecutor(Executor):
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
-        self._proc = await asyncio.create_subprocess_exec(
-            launch_path,
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            cwd=spawn_cwd,
-            limit=_STREAM_LIMIT,
-            # Own session/group: the sandbox launcher forks the real agent,
-            # and without a group boundary teardown reaches only the wrapper.
-            **_proc.spawn_kwargs(),
-        )
+        if self._open_shared_process is not None:
+            # Never name one session in the environment of a process others use.
+            for name in (SESSION_ID_ENV_VAR, SESSION_URL_ENV_VAR):
+                env.pop(name, None)
+            self._proc = await self._open_shared_process(
+                (launch_path, *argv), env, cancel_on_close=self._config.cancel_on_abandon
+            )
+        else:
+            self._proc = await asyncio.create_subprocess_exec(
+                launch_path,
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                cwd=spawn_cwd,
+                limit=_STREAM_LIMIT,
+                # Own session/group: the sandbox launcher forks the real agent,
+                # and without a group boundary teardown reaches only the wrapper.
+                **_proc.spawn_kwargs(),
+            )
         self._reader_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._read_stderr())
 
@@ -890,9 +912,21 @@ class AcpExecutor(Executor):
         """Write one newline-terminated JSON message to the agent's stdin."""
         assert self._proc and self._proc.stdin
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
-        async with self._write_lock:
-            self._proc.stdin.write(encoded)
-            await self._proc.stdin.drain()
+        try:
+            async with self._write_lock:
+                self._proc.stdin.write(encoded)
+                await self._proc.stdin.drain()
+        except ConnectionError as exc:
+            await self._raise_if_shared_agent_left_idle(exc)
+            raise
+
+    async def _raise_if_shared_agent_left_idle(self, exc: Exception) -> None:
+        """Raise :class:`_SharedAgentLeftIdle` when that is why the shared process is gone.
+
+        Another conversation's process may already be leaving when this one joins it.
+        """
+        if self._open_shared_process is not None and await self._exited_idle():
+            raise _SharedAgentLeftIdle(str(exc)) from exc
 
     async def _rpc(
         self,
@@ -910,6 +944,9 @@ class AcpExecutor(Executor):
         await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
+        except EOFError as exc:
+            await self._raise_if_shared_agent_left_idle(exc)
+            raise
         except TimeoutError as exc:
             self._pending.pop(req_id, None)
             # asyncio.TimeoutError carries no message, so a caller reporting it
@@ -2147,8 +2184,13 @@ class AcpExecutor(Executor):
         self._turns_active += 1
         self._between_turns.clear()
         try:
-            async for event in self._run_turn(messages, tools, system_prompt, config):
-                yield event
+            try:
+                async for event in self._run_turn(messages, tools, system_prompt, config):
+                    yield event
+            except _SharedAgentLeftIdle:
+                # Raised only before the prompt is sent, so nothing ran and nothing was yielded.
+                async for event in self._run_turn(messages, tools, system_prompt, config):
+                    yield event
         finally:
             self._turns_active -= 1
             if not self._turns_active:
@@ -2185,7 +2227,11 @@ class AcpExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
-        except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
+        except (
+            HarnessSandboxPreparationError,
+            HarnessSandboxValidationError,
+            _SharedAgentLeftIdle,
+        ):
             raise
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
@@ -2198,6 +2244,8 @@ class AcpExecutor(Executor):
         await self._drain_stale_queue()
         try:
             await self._apply_model_override(session_id, requested_model)
+        except _SharedAgentLeftIdle:
+            raise
         except Exception as exc:  # noqa: BLE001
             if self._config.available_models:
                 if not isinstance(exc, _AcpModelSwitchError):

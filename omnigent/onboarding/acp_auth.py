@@ -63,6 +63,9 @@ class AcpAgentEntry:
     :param cancel_on_abandon: Send ``session/cancel`` when Omnigent gives up on a
         turn. Disable for an agent whose work outlives its process. See
         :attr:`omnigent.inner.acp_executor.AcpAgentConfig.cancel_on_abandon`.
+    :param shared_worker: Let this agent's sessions on one runner share a harness worker and
+        one agent process. The agent must hold many ACP sessions at once, and take what
+        differs per session from ``session/new``. A sandboxed session never shares.
     :param env_passthrough: Environment variable *names* the agent may read at
         spawn, e.g. ``("XAI_API_KEY",)``. The spawn env is deny-by-default and
         the executor cannot know which variable an arbitrary agent
@@ -83,6 +86,7 @@ class AcpAgentEntry:
     omnigent_mcp: bool = True
     inject_system_prompt: bool = True
     cancel_on_abandon: bool = True
+    shared_worker: bool = False
     env_passthrough: tuple[str, ...] = ()
     permission_mode: str | None = None
 
@@ -180,6 +184,9 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
         cancel_on_abandon = raw.get("cancel_on_abandon", True)
         if not isinstance(cancel_on_abandon, bool):
             raise ValueError("acp agent cancel_on_abandon must be a boolean")
+        shared_worker = raw.get("shared_worker", False)
+        if not isinstance(shared_worker, bool):
+            raise ValueError("acp agent shared_worker must be a boolean")
         permission_mode = raw.get("permission_mode")
         if permission_mode is not None:
             if not isinstance(permission_mode, str):
@@ -196,6 +203,7 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
                 omnigent_mcp=omnigent_mcp,
                 inject_system_prompt=inject_system_prompt,
                 cancel_on_abandon=cancel_on_abandon,
+                shared_worker=shared_worker,
                 env_passthrough=parse_env_passthrough(raw.get("env_passthrough")),
                 permission_mode=permission_mode,
             )
@@ -262,6 +270,8 @@ def acp_agents_settings(entries: list[AcpAgentEntry]) -> dict[str, object]:
             item["inject_system_prompt"] = False
         if not e.cancel_on_abandon:
             item["cancel_on_abandon"] = False
+        if e.shared_worker:
+            item["shared_worker"] = True
         if e.env_passthrough:
             item["env_passthrough"] = list(e.env_passthrough)
         if e.permission_mode:
