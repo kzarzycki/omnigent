@@ -714,23 +714,28 @@ class ExecutorAdapter(HarnessApp):
                 self._current_ctx = None
                 self._current_agent = None
             if not clean_exit:
-                self._abandon_executor(executor)
+                self._abandon_executor(executor, stopped=ctx.stopped)
             turn_finished.set()
 
     def _abandon_executor(
-        self, executor: Executor, pending_interrupt: asyncio.Task[bool] | None = None
+        self,
+        executor: Executor,
+        pending_interrupt: asyncio.Task[bool] | None = None,
+        *,
+        stopped: bool = False,
     ) -> None:
         """Detach *executor* and reap it in the background so no later turn can reuse it.
 
         No-op once *executor* is detached: whoever detached it owns its teardown, and a
         late-ending turn must not reap the executor that replaced it. The reap finishes
-        *pending_interrupt* instead of starting another interrupt.
+        *pending_interrupt* instead of starting another interrupt. *stopped* says that a
+        person stopped the turn, which an executor still starting up could not act on then.
         """
         if self._executor is not executor:
             return
         self._executor = None
         cleanup = asyncio.create_task(
-            self._safe_interrupt(executor, self._session_key, pending_interrupt)
+            self._safe_interrupt(executor, self._session_key, pending_interrupt, stopped=stopped)
         )
         self._abandoned_executor_cleanup = cleanup
         self._bg_tasks.add(cleanup)
@@ -814,6 +819,8 @@ class ExecutorAdapter(HarnessApp):
         executor: Executor | None,
         session_key: str,
         pending_interrupt: asyncio.Task[bool] | None = None,
+        *,
+        stopped: bool = False,
     ) -> bool:
         """Best-effort bounded interrupt + close of a detached abandoned executor.
 
@@ -829,8 +836,8 @@ class ExecutorAdapter(HarnessApp):
         if executor is None:
             return True
         try:
-            # A person's pending interrupt always runs; a new one only when the executor wants it.
-            if pending_interrupt is not None or executor.interrupt_on_abandon():
+            # A person's Stop always reaches the harness; otherwise the executor decides.
+            if pending_interrupt is not None or stopped or executor.interrupt_on_abandon():
                 await asyncio.wait_for(
                     executor.interrupt_session(session_key)
                     if pending_interrupt is None

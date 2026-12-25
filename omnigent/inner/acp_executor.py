@@ -283,6 +283,8 @@ class AcpAgentConfig:
         default. Set to ``False`` for an agent whose work runs elsewhere and
         outlives the process, such as a bridge to a cloud session: the work
         goes on, the next turn joins it again, and only Stop cancels it.
+    :param cancel_on_abandon_set: The user chose ``cancel_on_abandon``. Otherwise an agent
+        that declares it recognises a repeated prompt is not cancelled either.
     :param available_models: Curated model ids from the agent's explicitly bound
         provider (``HARNESS_ACP_MODEL_LIST``). Empty (the default) means nothing was
         curated: every model the agent accepts is allowed. When set, warm
@@ -316,6 +318,7 @@ class AcpAgentConfig:
     permission_mode: str = "auto"
     inject_system_prompt: bool = True
     cancel_on_abandon: bool = True
+    cancel_on_abandon_set: bool = False
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
@@ -2552,7 +2555,13 @@ class AcpExecutor(Executor):
             return False
 
     def interrupt_on_abandon(self) -> bool:
-        """Per the agent's ``cancel_on_abandon`` setting."""
+        """Per the agent's ``cancel_on_abandon`` setting, else per what it declared.
+
+        An agent that recognises a prompt it already got shows the rest of the turn later, so
+        a stopped runner or host must not end its work.
+        """
+        if not self._config.cancel_on_abandon_set and self._recognises_prompts:
+            return False
         return self._config.cancel_on_abandon
 
     async def close_session(self, session_key: str) -> None:
