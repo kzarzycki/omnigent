@@ -58,6 +58,11 @@ _FORWARDED_NATIVE_NAMES: frozenset[str] = frozenset(
 )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Register the marker this directory's tests that wait on real time carry."""
+    config.addinivalue_line("markers", "slow: waits on real time; the reason stands beside it.")
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Iterator[None]:
     """Un-materialize native helpers leaked into ``omnigent.runner.app`` globals.
@@ -614,7 +619,7 @@ class _FakeFileServerClient:
             return _Response(body=b"png-bytes")
         return _Response(
             payload={
-                "id": "07b38328508bae2010c8b9933a310846",
+                "id": "07b38328508bae2010c8b9933a310846",  # pragma: allowlist secret
                 "filename": "photo.png",
                 "content_type": "image/png",
             }

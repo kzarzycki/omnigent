@@ -22,6 +22,8 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
 from tests.harnesses.claude_native.forwarder._support import (
+    _backlog_records,
+    _compact_records,
     _get_recorded_request,
     _seed_subagent_on_disk,
     _start_recording_server_with_responses,
@@ -1626,3 +1628,81 @@ async def test_timed_out_batch_is_split_not_dropped(
     updated = checkpoint.state.subagents["split"]
     assert updated.byte_offset == 30
     assert updated.seen_source_ids == tuple(item.source_id for item in items)
+
+
+@pytest.mark.asyncio
+async def test_a_childs_backlog_drained_in_batches_matches_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One poll drains a child's whole backlog, keeping its turns, and never calls it idle."""
+
+    async def drain(batch_bytes: int, *, server_up: bool = True) -> tuple[int, tuple[Any, ...]]:
+        monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", batch_bytes)
+        directory = tmp_path / f"{batch_bytes}-{server_up}"
+        bridge_dir = directory / "bridge"
+        bridge_dir.mkdir(parents=True)
+        transcript = directory / "session.jsonl"
+        transcript.write_text("", encoding="utf-8")
+        child = _seed_subagent_on_disk(
+            transcript_path=transcript,
+            subagent_id="long",
+            agent_type="Explore",
+            description="long history",
+            tool_use_id="toolu_long",
+            transcript_records=[
+                *_backlog_records(sidechain=True),
+                *_compact_records(declined=True, sidechain=True),
+                {**_compact_records(declined=False, sidechain=True)[0], "uuid": "again"},
+            ],
+        )
+        items: list[dict[str, Any]] = []
+        statuses: list[object] = []
+        requests = 0
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            nonlocal requests
+            body = json.loads(request.content)
+            if not isinstance(body, list):
+                if body["type"] in ("external_session_status", "subagent.status"):
+                    statuses.append(body["data"])
+                return httpx.Response(202, json={})
+            requests += 1
+            if not server_up:
+                return httpx.Response(503, json={})
+            items.extend(event["data"] for event in body)
+            return httpx.Response(202, json=[{"item_id": "item"} for _ in body])
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle), base_url="http://ap"
+        ) as client:
+            retry = forwarder._PostRetryTracker(base_delay_s=0.0)
+            state = await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript,
+                state=forwarder.SubagentForwardState(
+                    subagents={
+                        "long": forwarder.SubagentEntry(
+                            subagent_id="long",
+                            child_conversation_id="conv_child_long",
+                            # Quiet for long enough to look idle, were it not for the backlog.
+                            last_activity_ts=1.0,
+                        )
+                    }
+                ),
+                agent_name="claude-native-ui",
+                start_retry_tracker=retry,
+                item_retry_tracker=retry,
+                status_retry_tracker=retry,
+            )
+        entry = state.subagents["long"]
+        assert (entry.byte_offset == child.stat().st_size) is server_up
+        return requests, (items, statuses, entry.seen_source_ids, entry.mid_turn)
+
+    one_request, whole = await drain(10**9)
+    assert one_request == 1
+    assert len(whole[0]) == 11, "ten turn items and one declined /compact"
+    assert whole[1] == [{"status": "running"}]
+    assert await drain(1) == (11, whole)
+    assert (await drain(1, server_up=False))[0] == 1, "a failed batch waits for the next poll"

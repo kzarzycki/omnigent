@@ -55,6 +55,7 @@ import select
 import selectors
 import shlex
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -92,6 +93,10 @@ from omnigent.harnesses.claude_native.submit_verification import (
     has_recorded_prompt,
     hook_blocked_prompt,
     transcript_timestamp,
+)
+from omnigent.harnesses.claude_native.transcript_reader import (
+    IncrementalTranscriptReader,
+    read_edge_lines,
 )
 from omnigent.harnesses.diagnostics import (
     SIGN_IN_RESEND_STEP,
@@ -1106,6 +1111,10 @@ class TranscriptReadResult:
     :param record_items: Parsed items grouped by their complete source JSONL
         record, with the byte offset immediately after each record. Native
         child-transcript batching uses these boundaries for partial checkpoints.
+    :param more_available: Whether the read stopped at its byte limit with
+        more of the transcript left.
+    :param compact_declined: Whether a declined ``/compact`` was met, so the
+        next part of the same backlog drops its bare echoes too.
     """
 
     line_cursor: int
@@ -1116,6 +1125,8 @@ class TranscriptReadResult:
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: tuple[TranscriptRecordItems, ...] = ()
+    more_available: bool = False
+    compact_declined: bool = False
 
 
 @dataclass(frozen=True)
@@ -3897,17 +3908,9 @@ def transcript_has_recent_local_command(
     :returns: ``True`` when a matching ``local_command`` transcript
         record exists near ``recorded_at`` for ``claude_session_id``.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return False
-    for line in lines[-_RECENT_LOCAL_COMMAND_LINE_LIMIT:]:
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
+    for record in _transcript_edge_records(
+        transcript_path, head=0, tail=_RECENT_LOCAL_COMMAND_LINE_LIMIT
+    ):
         if record.get("sessionId") != claude_session_id:
             continue
         if record.get("subtype") != "local_command":
@@ -3948,17 +3951,9 @@ def transcript_has_forked_from_marker(
     :returns: ``True`` when the transcript records a fork from the
         expected source session.
     """
-    try:
-        lines = transcript_path.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        return False
-    for line in _sample_transcript_edges(lines, _FORKED_FROM_LINE_LIMIT):
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
+    for record in _transcript_edge_records(
+        transcript_path, head=_FORKED_FROM_LINE_LIMIT, tail=_FORKED_FROM_LINE_LIMIT
+    ):
         if record.get("sessionId") != claude_session_id:
             continue
         forked_from = record.get("forkedFrom")
@@ -3978,18 +3973,27 @@ def transcript_has_forked_from_marker(
     return False
 
 
-def _sample_transcript_edges(lines: list[str], limit: int) -> list[str]:
+def _transcript_edge_records(
+    transcript_path: Path, *, head: int, tail: int
+) -> Iterator[_JsonObject]:
     """
-    Return transcript lines from the start and end of a file.
+    Yield the JSON objects among a transcript's first and last lines.
 
-    :param lines: Transcript JSONL lines.
-    :param limit: Maximum number of lines to take from each edge,
-        e.g. ``200``.
-    :returns: Sampled lines, preserving file order.
+    :param transcript_path: Claude transcript JSONL path; a missing file yields nothing.
+    :param head: Lines to take from the start, e.g. ``200``.
+    :param tail: Lines to take from the end, e.g. ``200``.
+    :returns: Decoded records in file order; malformed lines are skipped.
     """
-    if limit <= 0 or len(lines) <= limit * 2:
-        return lines
-    return [*lines[:limit], *lines[-limit:]]
+    try:
+        for line in read_edge_lines(transcript_path, head=head, tail=tail):
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+    except FileNotFoundError:
+        return
 
 
 def _local_command_name(content: str) -> str | None:
@@ -4087,6 +4091,8 @@ def read_transcript_items_since_with_position(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    max_bytes: int | None = None,
+    compact_declined: bool = False,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4110,14 +4116,11 @@ def read_transcript_items_since_with_position(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; used only to identify peer inputs that wake a new turn.
     :param pending_settled_at: Stop timestamp; earlier peer input belongs to the stopped turn.
+    :param max_bytes: See :func:`read_transcript_items_from_offset`.
+    :param compact_declined: See :func:`read_transcript_items_from_offset`.
     :returns: Parsed items plus line and byte cursors.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
-        emit_after_line=start_line,
-    )
+    cursor = _JsonlCursor(line=0, byte_offset=0)
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
     active_settled_id = settled_response_id
@@ -4126,7 +4129,9 @@ def read_transcript_items_since_with_position(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: list[TranscriptRecordItems] = []
-    for record in read_result.records:
+    for record in _iter_complete_jsonl_records(
+        transcript_path, cursor, emit_after_line=start_line, max_bytes=max_bytes
+    ):
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
             record_items.append(
@@ -4177,7 +4182,10 @@ def read_transcript_items_since_with_position(
                 items=tuple(parsed),
             )
         )
-    items = _dedupe_compact_noop_echo(items)
+    compact_declined = compact_declined or _compact_declined_in_read(
+        transcript_path, cursor, items
+    )
+    items = _dedupe_compact_noop_echo(items, compact_declined=compact_declined)
     retained_source_ids = {item.source_id for item in items}
     record_items = [
         TranscriptRecordItems(
@@ -4187,14 +4195,16 @@ def read_transcript_items_since_with_position(
         for record in record_items
     ]
     return TranscriptReadResult(
-        line_cursor=read_result.line_cursor,
-        byte_offset=read_result.byte_offset,
+        line_cursor=cursor.line,
+        byte_offset=cursor.byte_offset,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        more_available=cursor.more_available,
+        compact_declined=compact_declined,
     )
 
 
@@ -4283,6 +4293,8 @@ def read_transcript_items_from_offset(
     pending_settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
+    max_bytes: int | None = None,
+    compact_declined: bool = False,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4316,13 +4328,15 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
+    :param max_bytes: Stop after the record that brings the read to this many
+        bytes, so a long backlog is taken in parts; ``None`` reads all of it.
+        :attr:`TranscriptReadResult.more_available` says whether to go on.
+    :param compact_declined: The previous part's
+        :attr:`TranscriptReadResult.compact_declined`, so parts drop the same
+        ``/compact`` echoes as one read.
     :returns: Parsed items plus updated line and byte cursors.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=byte_offset,
-        start_line=start_line,
-    )
+    cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
     active_settled_id = settled_response_id
@@ -4331,7 +4345,7 @@ def read_transcript_items_from_offset(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     record_items: list[TranscriptRecordItems] = []
-    for record in read_result.records:
+    for record in _iter_complete_jsonl_records(transcript_path, cursor, max_bytes=max_bytes):
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
             record_items.append(
@@ -4387,7 +4401,10 @@ def read_transcript_items_from_offset(
                 items=tuple(parsed),
             )
         )
-    items = _dedupe_compact_noop_echo(items)
+    compact_declined = compact_declined or _compact_declined_in_read(
+        transcript_path, cursor, items, include_sidechains=include_sidechains
+    )
+    items = _dedupe_compact_noop_echo(items, compact_declined=compact_declined)
     retained_source_ids = {item.source_id for item in items}
     record_items = [
         TranscriptRecordItems(
@@ -4397,14 +4414,16 @@ def read_transcript_items_from_offset(
         for record in record_items
     ]
     return TranscriptReadResult(
-        line_cursor=read_result.line_cursor,
-        byte_offset=read_result.byte_offset,
+        line_cursor=cursor.line,
+        byte_offset=cursor.byte_offset,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
         latest_model=latest_model,
         latest_custom_title=latest_custom_title,
         record_items=tuple(record_items),
+        more_available=cursor.more_available,
+        compact_declined=compact_declined,
     )
 
 
@@ -4488,14 +4507,15 @@ def compute_transcript_cumulative_usage(
     """
     Sum the USD cost and token counts of every assistant message in a transcript.
 
-    Reads the whole transcript and prices each assistant record's
-    ``message.usage`` by that record's ``message.model`` (so a
-    mid-session ``/model`` switch is billed at the right rate), summing
-    the per-message costs. This is the forwarder's *real-time* cost
-    estimate for a transcript whose authoritative cumulative cost lags —
-    specifically a Task sub-agent's own ``agent-<id>.jsonl``, which has
-    no statusLine of its own, so its spend is otherwise invisible to the
-    cost-budget policy until the sub-agent finishes.
+    Prices each assistant record's ``message.usage`` by that record's
+    ``message.model`` (so a mid-session ``/model`` switch is billed at the
+    right rate), summing the per-message costs. Reads only what was
+    appended since the previous call for the same transcript. This is the
+    forwarder's *real-time* cost estimate for a transcript whose
+    authoritative cumulative cost lags — specifically a Task sub-agent's
+    own ``agent-<id>.jsonl``, which has no statusLine of its own, so its
+    spend is otherwise invisible to the cost-budget policy until the
+    sub-agent finishes.
 
     Cost is linear in token counts, so summing per-message costs equals
     pricing the token totals — but per-message pricing also stays correct
@@ -4526,80 +4546,27 @@ def compute_transcript_cumulative_usage(
         "cache_creation_input_tokens": 400, "output_tokens": 350}``; empty
         when no record carries usage.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
-    )
-    from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
 
     provider_config = load_config()
     provider_config_fingerprint = hashlib.sha256(repr(provider_config).encode("utf-8")).digest()
 
-    # Per response: its last usage (for tokens) and its last priceable usage
-    # with pricing and record index (for cost), so an unpriced fragment never
-    # drops a priced one and merged identities keep the newest priced record.
-    usage_by_response: dict[
-        tuple[str, str | int],
-        tuple[dict[str, int], tuple[int, dict[str, int], ModelPricing] | None],
-    ] = {}
-    message_keys_by_request: dict[str, tuple[str, str | int]] = {}
-    for index, record in enumerate(read_result.records):
-        if record.text is None:
-            continue
-        try:
-            entry = json.loads(record.text)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        if not include_sidechains and entry.get("isSidechain") is True:
-            continue
-        usage = _usage_from_transcript_entry(entry)
-        if usage is None:
-            continue
-        model = _model_from_transcript_entry(entry)
-        pricing = (
-            _transcript_model_pricing(
-                model,
-                provider_config=provider_config,
-                provider_config_fingerprint=provider_config_fingerprint,
-            )
-            if model is not None
-            else None
+    def price(model: str) -> ModelPricing | None:
+        return _transcript_model_pricing(
+            model,
+            provider_config=provider_config,
+            provider_config_fingerprint=provider_config_fingerprint,
         )
-        message = entry.get("message")
-        message_id = message.get("id") if isinstance(message, dict) else None
-        if not isinstance(message_id, str) or not message_id:
-            message_id = None
-        request_id = entry.get("requestId")
-        if not isinstance(request_id, str) or not request_id:
-            request_id = None
-        request_prior = None
-        if message_id is not None:
-            key = ("message", message_id)
-            if request_id is not None:
-                # A later fragment can supply the identity missing from earlier ones.
-                request_prior = usage_by_response.pop(("request", request_id), None)
-                message_keys_by_request[request_id] = key
-        elif request_id is not None:
-            key = message_keys_by_request.get(request_id, ("request", request_id))
-        else:
-            key = ("record", index)
-        priors = [p[1] for p in (request_prior, usage_by_response.get(key)) if p and p[1]]
-        priced = (
-            (index, usage, pricing)
-            if pricing is not None
-            else max(priors, key=lambda p: p[0], default=None)
+
+    try:
+        return _TRANSCRIPT_USAGE_READER.read(
+            transcript_path,
+            variant=include_sidechains,
+            new_fold=lambda: _TranscriptUsageFold(include_sidechains=include_sidechains),
+            summarize=lambda fold: fold.totals(price),
         )
-        usage_by_response[key] = (usage, priced)
-    costs = [compute_llm_cost(p[1], p[2]) for _usage, p in usage_by_response.values() if p]
-    tokens: dict[str, int] = {}
-    for usage, _priced in usage_by_response.values():
-        for token_key in _TRANSCRIPT_TOKEN_KEYS:
-            tokens[token_key] = tokens.get(token_key, 0) + usage.get(token_key, 0)
-    return (sum(costs) if costs else None), tokens
+    except FileNotFoundError:
+        return None, {}
 
 
 # Additive Anthropic usage buckets summed by :func:`compute_transcript_cumulative_usage`.
@@ -4608,6 +4575,143 @@ _TRANSCRIPT_TOKEN_KEYS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
     "output_tokens",
+)
+# One usage record of a response: its index in the transcript, its model's number (-1 for
+# none) and its token counts. Packed, since a fold keeps one or more per response.
+_USAGE_RECORD = struct.Struct(f"<qi{len(_TRANSCRIPT_TOKEN_KEYS)}q")
+_MAX_PACKED_COUNT = 2**63 - 1
+
+
+class _TranscriptUsageFold:
+    """
+    Running usage of a transcript for :func:`compute_transcript_cumulative_usage`.
+
+    Holds token sums, not prices: cost is linear in tokens, so responses with the same models
+    share one sum, priced when read. Every response's usage is kept, packed, because a later
+    record may replace it however far back it is.
+
+    :param include_sidechains: See :func:`compute_transcript_cumulative_usage`.
+    """
+
+    def __init__(self, *, include_sidechains: bool) -> None:
+        self._include_sidechains = include_sidechains
+        self._record_index = 0
+        self._response_count = 0
+        self._tokens = [0] * len(_TRANSCRIPT_TOKEN_KEYS)
+        self._model_numbers: dict[str, int] = {}
+        # Model numbers (newest first) -> one token sum per model.
+        self._sums_by_models: dict[tuple[int, ...], list[list[int]]] = {}
+        # Response -> its last usage record, then its last one per other model, newest first,
+        # so the newest one with pricing is found whenever pricing is known.
+        self._responses: dict[str, bytes] = {}
+        self._message_keys_by_request: dict[str, str] = {}
+
+    @property
+    def carried(self) -> int:
+        """Responses held to recognise their later records."""
+        return len(self._responses)
+
+    def add(self, line: bytes) -> None:
+        """Fold in one transcript record."""
+        self._record_index += 1
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return
+        if not isinstance(entry, dict):
+            return
+        if not self._include_sidechains and entry.get("isSidechain") is True:
+            return
+        usage = _usage_from_transcript_entry(entry)
+        if usage is None:
+            return
+        model = _model_from_transcript_entry(entry)
+        model_number = (
+            -1
+            if model is None
+            else self._model_numbers.setdefault(model, len(self._model_numbers))
+        )
+        counts = (min(usage.get(key, 0), _MAX_PACKED_COUNT) for key in _TRANSCRIPT_TOKEN_KEYS)
+        records = [(self._record_index, model_number, *counts)]
+
+        message = entry.get("message")
+        message_id = message.get("id") if isinstance(message, dict) else None
+        request_id = entry.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            request_id = None
+        key: str | None = None
+        priors: list[bytes | None] = []
+        if isinstance(message_id, str) and message_id:
+            key = f"message:{message_id}"
+            if request_id is not None:
+                # A later fragment can supply the identity missing from earlier ones.
+                priors.append(self._responses.pop(f"request:{request_id}", None))
+                self._message_keys_by_request[request_id] = key
+        elif request_id is not None:
+            key = self._message_keys_by_request.get(request_id, f"request:{request_id}")
+        if key is not None:
+            priors.append(self._responses.get(key))
+        for prior in priors:
+            if prior is not None:
+                self._tally(prior, -1)
+                records.extend(_USAGE_RECORD.iter_unpack(prior))
+        newest: dict[int, tuple[int, ...]] = {}
+        for record in sorted(records, reverse=True):
+            newest.setdefault(record[1], record)
+        response = b"".join(_USAGE_RECORD.pack(*record) for record in newest.values())
+        self._tally(response, 1)
+        if key is not None:
+            self._responses[key] = response
+
+    def _tally(self, response: bytes, sign: int) -> None:
+        """Add (``1``) or take back (``-1``) one response's share of the sums."""
+        records = list(_USAGE_RECORD.iter_unpack(response))
+        self._response_count += sign
+        _add_scaled(self._tokens, records[0][2:], sign)
+        priceable = [record for record in records if record[1] >= 0]
+        sums = self._sums_by_models.setdefault(
+            tuple(record[1] for record in priceable),
+            [[0] * len(_TRANSCRIPT_TOKEN_KEYS) for _ in priceable],
+        )
+        for total, record in zip(sums, priceable, strict=True):
+            _add_scaled(total, record[2:], sign)
+
+    def totals(
+        self, price: Callable[[str], ModelPricing | None]
+    ) -> tuple[float | None, dict[str, int]]:
+        """
+        Price the sums, each response at its newest model that has pricing.
+
+        :param price: Looks up a model's pricing, ``None`` when it has none.
+        :returns: See :func:`compute_transcript_cumulative_usage`.
+        """
+        from omnigent.llms.context_window import compute_llm_cost
+
+        models = list(self._model_numbers)
+        costs: list[float] = []
+        for model_numbers, sums in self._sums_by_models.items():
+            for model_number, tokens in zip(model_numbers, sums, strict=True):
+                pricing = price(models[model_number])
+                if pricing is not None:
+                    usage = dict(zip(_TRANSCRIPT_TOKEN_KEYS, tokens, strict=True))
+                    costs.append(compute_llm_cost(usage, pricing))
+                    break
+        token_totals = (
+            dict(zip(_TRANSCRIPT_TOKEN_KEYS, self._tokens, strict=True))
+            if self._response_count
+            else {}
+        )
+        return (sum(costs) if costs else None), token_totals
+
+
+def _add_scaled(totals: list[int], values: Sequence[int], factor: int) -> None:
+    """Add *values* times *factor* to *totals*, element by element."""
+    for position, value in enumerate(values):
+        totals[position] += value * factor
+
+
+_TRANSCRIPT_USAGE_READER: IncrementalTranscriptReader[_TranscriptUsageFold] = (
+    IncrementalTranscriptReader(max_transcripts=256, max_carried=65_536)
 )
 
 
@@ -5071,6 +5175,21 @@ def _bounded_hook_text(value: object, max_chars: int) -> str | None:
     return text[:max_chars] if text else None
 
 
+@dataclass
+class _JsonlCursor:
+    """
+    Where :func:`_iter_complete_jsonl_records` stands, advanced as it reads.
+
+    :param line: Count of complete records consumed.
+    :param byte_offset: Byte offset after the last one.
+    :param more_available: Whether it stopped at its byte limit with bytes left to read.
+    """
+
+    line: int
+    byte_offset: int
+    more_available: bool = False
+
+
 def _read_complete_jsonl_records(
     path: Path,
     *,
@@ -5095,57 +5214,67 @@ def _read_complete_jsonl_records(
         not decoded or stored.
     :returns: Complete records plus updated line and byte cursors.
     """
-    if byte_offset < 0:
-        raise ValueError(f"byte_offset must be non-negative, got {byte_offset}")
-    if start_line < 0:
-        raise ValueError(f"start_line must be non-negative, got {start_line}")
-    records: list[_JsonlRecord] = []
-    cursor = start_line
-    position = byte_offset
+    cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
+    records = list(_iter_complete_jsonl_records(path, cursor, emit_after_line=emit_after_line))
+    return _JsonlReadResult(
+        line_cursor=cursor.line,
+        byte_offset=cursor.byte_offset,
+        records=records,
+    )
+
+
+def _iter_complete_jsonl_records(
+    path: Path,
+    cursor: _JsonlCursor,
+    *,
+    emit_after_line: int | None = None,
+    max_bytes: int | None = None,
+) -> Iterator[_JsonlRecord]:
+    """
+    Yield what :func:`_read_complete_jsonl_records` reads, holding one record at a time.
+
+    :param path: JSONL file path.
+    :param cursor: Where to start; moved past each record before it is yielded.
+    :param emit_after_line: See :func:`_read_complete_jsonl_records`.
+    :param max_bytes: Stop once this many bytes of records were yielded, e.g.
+        ``1048576``; the record that crosses the limit is still yielded.
+        ``None`` reads to the end.
+    :returns: Complete records in file order.
+    """
+    if cursor.byte_offset < 0:
+        raise ValueError(f"byte_offset must be non-negative, got {cursor.byte_offset}")
+    if cursor.line < 0:
+        raise ValueError(f"start_line must be non-negative, got {cursor.line}")
+    yielded_bytes = 0
     try:
         with path.open("rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            file_size = handle.tell()
-            if byte_offset > file_size:
-                handle.seek(0)
-                cursor = 0
-                position = 0
-            else:
-                handle.seek(byte_offset)
-            while True:
-                record_start = position
-                raw = handle.readline()
-                if not raw:
-                    break
-                if not raw.endswith(b"\n"):
-                    break
-                position = handle.tell()
-                cursor += 1
-                if emit_after_line is not None and cursor <= emit_after_line:
+            file_size = handle.seek(0, os.SEEK_END)
+            if cursor.byte_offset > file_size:
+                cursor.line = 0
+                cursor.byte_offset = 0
+            handle.seek(cursor.byte_offset)
+            while (raw := handle.readline()).endswith(b"\n"):
+                record_start = cursor.byte_offset
+                cursor.byte_offset += len(raw)
+                cursor.line += 1
+                if emit_after_line is not None and cursor.line <= emit_after_line:
                     continue
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     text = None
-                records.append(
-                    _JsonlRecord(
-                        line_number=cursor,
-                        byte_offset=record_start,
-                        next_byte_offset=position,
-                        text=text,
-                    )
+                yielded_bytes += len(raw)
+                yield _JsonlRecord(
+                    line_number=cursor.line,
+                    byte_offset=record_start,
+                    next_byte_offset=cursor.byte_offset,
+                    text=text,
                 )
+                if max_bytes is not None and yielded_bytes >= max_bytes:
+                    cursor.more_available = cursor.byte_offset < file_size
+                    return
     except FileNotFoundError:
-        return _JsonlReadResult(
-            line_cursor=start_line,
-            byte_offset=byte_offset,
-            records=[],
-        )
-    return _JsonlReadResult(
-        line_cursor=cursor,
-        byte_offset=position,
-        records=records,
-    )
+        return
 
 
 def write_tmux_target(
@@ -10812,8 +10941,62 @@ _COMPACT_NOOP_STDOUT_MARKERS: tuple[str, ...] = (
 )
 
 
-def _dedupe_compact_noop_echo(
+def _is_bare_compact_echo(item: ClaudeTranscriptItem) -> bool:
+    """Return whether *item* is a ``/compact`` echo that carries no output."""
+    return (
+        not item.is_compact_noop
+        and item.item_type == "slash_command"
+        and item.data.get("name") == "compact"
+        and not item.data.get("output")
+    )
+
+
+def _compact_declined_in_read(
+    transcript_path: Path,
+    cursor: _JsonlCursor,
     items: list[ClaudeTranscriptItem],
+    *,
+    include_sidechains: bool = False,
+) -> bool:
+    """
+    Return whether a declined ``/compact`` is among *items* or what a capped read left.
+
+    The rest is looked at only while an echo waits for its refusal, one record
+    at a time.
+
+    :param transcript_path: Transcript the items came from.
+    :param cursor: Where the read stopped; left as it is.
+    :param items: Items the read parsed.
+    :param include_sidechains: As the read had it.
+    """
+    if any(item.is_compact_noop for item in items):
+        return True
+    if not cursor.more_available or not any(_is_bare_compact_echo(item) for item in items):
+        return False
+    rest = _JsonlCursor(line=cursor.line, byte_offset=cursor.byte_offset)
+    for record in _iter_complete_jsonl_records(transcript_path, rest):
+        if record.text is None or "local-command-stdout" not in record.text:
+            continue
+        try:
+            entry = json.loads(record.text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        _response_id, later_items = _transcript_items_from_entry(
+            entry,
+            line_number=record.line_number,
+            agent_name="",
+            current_response_id=None,
+            include_sidechains=include_sidechains,
+        )
+        if any(item.is_compact_noop for item in later_items):
+            return True
+    return False
+
+
+def _dedupe_compact_noop_echo(
+    items: list[ClaudeTranscriptItem], *, compact_declined: bool
 ) -> list[ClaudeTranscriptItem]:
     """
     Drop the bare ``/compact`` echo when its refusal item is in the same batch.
@@ -10826,21 +11009,14 @@ def _dedupe_compact_noop_echo(
     carries the message — so the web shows a single bubble like the terminal.
 
     :param items: Items parsed from one read batch, in order.
+    :param compact_declined: Whether the backlog the batch belongs to holds an
+        ``is_compact_noop`` item.
     :returns: The items with any redundant bare ``/compact`` echo removed;
-        unchanged when the batch holds no ``is_compact_noop`` item.
+        unchanged when no ``/compact`` was declined.
     """
-    if not any(item.is_compact_noop for item in items):
+    if not compact_declined:
         return items
-    return [
-        item
-        for item in items
-        if not (
-            not item.is_compact_noop
-            and item.item_type == "slash_command"
-            and item.data.get("name") == "compact"
-            and not item.data.get("output")
-        )
-    ]
+    return [item for item in items if not _is_bare_compact_echo(item)]
 
 
 def _compact_noop_stdout(content: str) -> str | None:
