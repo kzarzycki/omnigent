@@ -92,6 +92,7 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.server import shared_runners
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -734,10 +735,10 @@ def _build_fire_dispatch(deps: FireDeps, launch_dispatch: LaunchDispatch | None)
             reuse=launch_dispatch,
         )
     return _FireDispatch(
-        connected=_make_connected_host_dispatch(deps),
+        connected=shared_runners.announced(_make_connected_host_dispatch(deps)),
         connected_preflight=_make_connected_host_preflight(deps),
         managed=_make_managed_sandbox_dispatch(deps),
-        reuse=_make_reuse_dispatch(deps),
+        reuse=shared_runners.announced(_make_reuse_dispatch(deps)),
         managed_start=_make_managed_sandbox_start(deps),
     )
 
