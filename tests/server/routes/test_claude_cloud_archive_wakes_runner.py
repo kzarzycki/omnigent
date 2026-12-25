@@ -52,7 +52,7 @@ async def host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_
     def runner(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content or b"{}")
         state.requests.append((request.method, request.url.path, body))
-        if state.closing and body.get("type") == "message":
+        if state.closing and body.get("type") in ("message", "session_ended"):
             state.closing -= 1
             state.up = False
             raise RunnerClosedIdleError("runner exited idle before taking the request")
@@ -117,6 +117,15 @@ async def _end(client: httpx.AsyncClient, session_id: str, action: str) -> httpx
     return await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
 
 
+@pytest.fixture
+def exiting(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """A server that can start runners itself, with no runner stream to subscribe to."""
+    monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())
+    session_revival.configure(app, SqlAlchemyConversationStore(db_uri))
+    yield
+    session_revival.configure(None, None)
+
+
 @pytest.mark.parametrize("action", ["archive", "delete"])
 async def test_an_exited_runner_is_started_to_end_the_cloud_session(
     client: httpx.AsyncClient, db_uri: str, host: _Host, action: str
@@ -138,6 +147,22 @@ async def test_an_exited_runner_is_started_to_end_the_cloud_session(
     assert paths.index("/v1/sessions") < paths.index(ended)
     # The runner started for this does not stay behind.
     await poll_until_async(lambda: host.stop_runner.await_count, timeout_s=5)
+
+
+@pytest.mark.parametrize("action", ["archive", "delete"])
+async def test_a_runner_closing_idle_is_replaced_to_end_the_cloud_session(
+    client: httpx.AsyncClient, db_uri: str, host: _Host, exiting: None, action: str
+) -> None:
+    session_id = await _exited_cloud_session(client, db_uri)
+    host.up, host.closing = True, 1
+
+    response = await _end(client, session_id, action)
+
+    assert response.status_code == 200, response.text
+    assert host.launched == [session_id]
+    ends = [body for _, _, body in host.requests if body.get("type") == "session_ended"]
+    # The exiting runner took nothing; the new one is told.
+    assert len(ends) == 2
 
 
 @pytest.mark.parametrize("action", ["archive", "delete"])
@@ -181,15 +206,6 @@ async def test_deleting_a_sub_agent_leaves_the_runner_it_shares_running(
     # The end is told on the shared runner, which is not stopped under the parent.
     assert any(body.get("type") == "session_ended" for _, _, body in host.requests)
     host.stop_runner.assert_not_awaited()
-
-
-@pytest.fixture
-def exiting(app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """A server that can start runners itself, with no runner stream to subscribe to."""
-    monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())
-    session_revival.configure(app, SqlAlchemyConversationStore(db_uri))
-    yield
-    session_revival.configure(None, None)
 
 
 def _messages(host: _Host) -> list[str]:

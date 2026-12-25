@@ -345,3 +345,21 @@ async def test_a_message_still_being_ingested_keeps_the_runner(
             runner.monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await post
+
+
+async def test_activity_during_the_client_probe_restarts_the_window(runner: _Runner) -> None:
+    loop = asyncio.get_running_loop()
+    probed: list[float] = []
+
+    def probe() -> bool:
+        if not probed:
+            runner.last_activity = loop.time()  # a request arrives while the probe runs
+        probed.append(loop.time())
+        return False
+
+    runner.app.state.terminal_has_attached_client = probe
+    runner.workers.worker(runner.session_id, left=True)
+    runner.start()
+    await runner.exits()
+
+    assert runner.shutdowns[0] - probed[0] >= _WINDOW_S

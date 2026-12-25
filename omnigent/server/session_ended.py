@@ -21,6 +21,8 @@ import httpx
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.runner.transports.ws_tunnel.transport import RunnerClosedIdleError
+from omnigent.server import session_revival
 from omnigent.server.machine_access import CLOUD_SESSION_HARNESS, spec_harness_id
 
 _logger = logging.getLogger(__name__)
@@ -308,11 +310,24 @@ async def _end_remote_session(
         payload["require_stop"] = True
 
     try:
-        resp = await client.post(
-            f"/v1/sessions/{conv.id}/events",
-            json=payload,
-            timeout=_SESSION_ENDED_TIMEOUT_S,
-        )
+        try:
+            resp = await client.post(
+                f"/v1/sessions/{conv.id}/events",
+                json=payload,
+                timeout=_SESSION_ENDED_TIMEOUT_S,
+            )
+        except RunnerClosedIdleError:
+            # The runner was exiting and took nothing: start one and tell it once.
+            async with session_revival.relaunched_after_idle_exit(
+                conv, conversation_store
+            ) as woken:
+                if woken is None:
+                    raise
+                resp = await woken[0].post(
+                    f"/v1/sessions/{conv.id}/events",
+                    json=payload,
+                    timeout=_SESSION_ENDED_TIMEOUT_S,
+                )
     except (httpx.HTTPError, ConnectionError, OSError) as exc:
         _logger.warning(
             "Could not tell the runner that session %s ended",
