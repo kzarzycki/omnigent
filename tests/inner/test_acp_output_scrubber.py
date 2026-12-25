@@ -24,6 +24,7 @@ from omnigent.inner.executor import (
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
+    TurnComplete,
 )
 from omnigent.onboarding.acp_auth import AcpAgentEntry
 from omnigent.runtime.workflow import _build_acp_spawn_env
@@ -550,6 +551,12 @@ def test_large_odd_payloads_finish_quickly(text: str) -> None:
         'env=dict(os.environ, GH_TOKEN=os.environ["MERGE_TOKEN"]),',
         'target: { value: "GITHUB_TOKEN=a1b2c3d4e5f6" },'.replace("a1b2c3d4e5f6", "..."),
         "postgresql://<user>:<password>@host/db",
+        "{WRAPPER_LABEL_KEY: WRAPPER_LABEL_VALUE, CLOSED_LABEL_KEY: summary.response_id}",
+        "x if y else NO_TERMINAL_KEY : terminalTabKey(agentTerminal);",
+        "# No bare ACCESS_TOKEN: case-insensitively it matches",
+        'export GH_TOKEN="$(git config --get extraheader \\\n  | cut -d: -f2)"',
+        "OIDC_CLIENT_SECRET=<client-secret> \\",
+        "export API_KEY=sk-ant-…   # on the server",
         '["-----BEGIN ' + 'PRIVATE KEY-----", *lines, "-----END ' + 'PRIVATE KEY-----"]',
     ],
 )
@@ -664,3 +671,207 @@ def test_build_acp_spawn_env_scrubs_bare_acp_resolving_to_a_cloud_agent(
 def test_a_quote_after_a_masked_value_survives() -> None:
     assert scrub_secret_text(f'run("GH_TOKEN={_OPAQUE}")') == f'run("GH_TOKEN={REDACTED}")'
     assert scrub_secret_text('API_KEY="mock-key",') == f'API_KEY="{REDACTED}",'
+
+
+# ---------------------------------------------------------------------------
+# Regressions: symbol passwords in dumps, transcript order, held-text releases
+# ---------------------------------------------------------------------------
+
+_SYMBOLS = "p!" + "Q$w;e(R)t<Y>u|9z#Kd"
+_LETTERS = "qWeRtY" + "uIoPaSdFgHjK"
+_DIGITS = "4815" + "16234299"
+
+
+@pytest.mark.parametrize("value", [_SYMBOLS, _LETTERS, _DIGITS])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda v: f"DB_PASSWORD={v}",
+        lambda v: f"DB_PASSWORD: {v}",
+        lambda v: json.dumps({"DB_PASSWORD": v}),
+        lambda v: repr({"DB_PASSWORD": v}),
+        lambda v: json.dumps({"env": json.dumps({"DB_PASSWORD": v})}),
+        lambda v: f"| DB_PASSWORD | {v} |",
+        lambda v: scrub_acp_payload({"DB_PASSWORD": v}),
+    ],
+    ids=["env", "yaml", "json", "repr", "escaped", "table", "payload"],
+)
+def test_environment_names_mask_any_password(shape: Any, value: str) -> None:
+    out = shape(value)
+    scrubbed = scrub_secret_text(out) if isinstance(out, str) else str(out)
+    assert value not in scrubbed
+    assert REDACTED in scrubbed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"password": _SYMBOLS}),
+        json.dumps({"client_secret": _LETTERS}),
+        f"tool --password {_SYMBOLS}",
+        f"Authorization: Bearer {_LETTERS}",
+        f"PGPASSWORD={_LETTERS}",
+        f"GITHUB_PAT={_LETTERS}",
+        f"redis://:{_LETTERS}@host:6379",
+        json.dumps({"tokens": [_LETTERS, _LETTERS]}),
+        f"API_TOKEN=abc({_LETTERS})",
+        f"API_TOKEN=<{_LETTERS}",
+        f"API_TOKEN={_LETTERS}...x",
+        f'GH_TOKEN="{_LETTERS}\n{_LETTERS}"',
+        f"{_PEM_BEGIN}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0A\n\n{_LETTERS}",
+        f"     1\t{_PEM_BEGIN}\n     2\t{_LETTERS}\n     3\t{_LETTERS}",
+    ],
+)
+def test_rarer_secret_shapes_are_masked(text: str) -> None:
+    scrubbed = scrub_secret_text(text)
+    assert _LETTERS not in scrubbed
+    assert _SYMBOLS not in scrubbed
+    assert REDACTED in scrubbed
+    assert scrub_secret_text(scrubbed) == scrubbed
+    assert f"{REDACTED}]" not in scrubbed.replace(f"[{REDACTED}]", "")
+
+
+def test_stream_scrubber_drops_the_rest_of_a_key_cut_by_the_hold_limit() -> None:
+    line = "Ab3d" * 16 + "\n"
+    stream = StreamScrubber()
+    pem = f"{_PEM_BEGIN}\n" + line * 20
+    out = stream.feed("x" * 65000 + "\n" + pem[:700]) + stream.feed(pem[700:])
+    out += stream.feed(line * 3 + f"{_PEM_END}\nafter\n") + stream.flush()
+    assert "Ab3d" not in out
+    assert out.endswith("after\n")
+
+
+def _chunk(kind: str, text: str) -> dict[str, Any]:
+    return {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
+
+
+def test_executor_keeps_thoughts_and_answer_in_order() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
+    events = []
+    for kind, text in [
+        ("agent_thought_chunk", "Let me compare."),
+        ("agent_message_chunk", "Use A.\nIt is simpler."),
+        ("agent_thought_chunk", "A second thought."),
+    ]:
+        events += ex._handle_session_update(_chunk(kind, text))
+    events += ex._flush_stream_text()
+
+    assert [e.text if isinstance(e, TextChunk) else e.delta for e in events] == [
+        "Let me compare.",
+        "Use A.\n",
+        "It is simpler.",
+        "A second thought.",
+    ]
+
+
+def test_quiet_stream_releases_a_sentence_but_not_a_half_token() -> None:
+    stream = StreamScrubber()
+    stream.feed(f"GITHUB_TOKEN={_PREFIXED[:12]}")
+    assert stream.flush_if_sentence() == ""
+    stream = StreamScrubber()
+    stream.feed("Waiting for the build.")
+    assert stream.flush_if_sentence() == "Waiting for the build."
+
+
+@pytest.mark.parametrize("stop", ["turn_end", "permission", "quiet"])
+async def test_run_turn_releases_held_text(stop: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
+    order: list[str] = []
+
+    async def _noop(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def _session() -> str:
+        return "s"
+
+    async def _answer(request: dict[str, Any]) -> None:
+        order.append("permission asked")
+        ex._pending[ex._rpc_id].set_result({"result": {"stopReason": "end_turn"}})
+
+    async def _send(message: dict[str, Any]) -> None:
+        text = "Finished." if stop == "quiet" else "no line break"
+        update = _chunk("agent_message_chunk", text)
+        ex._queue.put_nowait({"method": "session/update", "params": {"update": update}})
+        if stop == "permission":
+            ex._queue.put_nowait({"id": 9, "method": "session/request_permission"})
+        elif stop == "turn_end":
+            ex._pending[message["id"]].set_result({"result": {"stopReason": "end_turn"}})
+
+    for name, fake in [
+        ("_start_process", _noop),
+        ("_ensure_initialized", _noop),
+        ("_ensure_session", _session),
+        ("_apply_model_override", _noop),
+        ("_apply_effort_override", _noop),
+        ("_respond_to_agent_request", _answer),
+        ("_send", _send),
+    ]:
+        monkeypatch.setattr(ex, name, fake)
+
+    async for event in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
+        if isinstance(event, TextChunk):
+            order.append(event.text)
+            if stop == "quiet":
+                ex._pending[ex._rpc_id].set_result({"result": {"stopReason": "end_turn"}})
+        elif isinstance(event, TurnComplete):
+            order.append(f"done: {event.response}")
+
+    text = "Finished." if stop == "quiet" else "no line break"
+    asked = ["permission asked"] if stop == "permission" else []
+    assert order == [text, *asked, f"done: {text}"]
+
+
+def test_executor_scrubs_subagent_start_and_activity() -> None:
+    ex = AcpExecutor(
+        AcpAgentConfig(command="fake-acp", scrub_output=True),
+        extension=generic_acp_extension(),
+    )
+    secret = f"export GITHUB_TOKEN={_PREFIXED}"
+    events = []
+    for meta in (
+        {"event": "start", "id": "a", "title": secret, "task": secret},
+        {"event": "tool", "id": "a", "callId": "c", "name": secret, "args": {"c": secret}},
+    ):
+        events += ex._handle_session_update(
+            {"sessionUpdate": "tool_call_update", "_meta": {"omnigent/subagent": meta}}
+        )
+
+    assert len(events) == 2
+    assert _PREFIXED not in str(events)
+
+
+def test_a_tool_frame_between_two_halves_of_a_token_does_not_split_it() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
+    full = f"GITHUB_TOKEN={_PREFIXED}\n"
+    frame = {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "bg",
+        "status": "completed",
+        "content": [],
+    }
+    out = ""
+    for update in (
+        _chunk("agent_message_chunk", full[:25]),
+        frame,
+        _chunk("agent_message_chunk", full[25:]),
+    ):
+        out += "".join(
+            e.text for e in ex._handle_session_update(update) if isinstance(e, TextChunk)
+        )
+    assert out == f"GITHUB_TOKEN={REDACTED}\n"
+
+
+def test_text_after_a_cut_off_key_is_released_again() -> None:
+    stream = StreamScrubber()
+    pem = f"{_PEM_BEGIN}\n" + ("Ab3d" * 16 + "\n") * 20
+    out = stream.feed("x" * 65000 + "\n" + pem[:700]) + stream.feed(pem[700:])
+    out += stream.feed("That was the key.\n") + stream.flush()
+    assert "Ab3d" not in out
+    assert out.endswith("That was the key.\n")
+
+
+def test_a_cut_off_key_before_bracketed_text_and_an_end_marker_is_masked() -> None:
+    body = "Ab3d" * 16
+    scrubbed = scrub_secret_text(f"{_PEM_BEGIN}\n{body}\nnote: [cut]\n{_PEM_END}\n")
+    assert body not in scrubbed
+    assert ": [cut]" in scrubbed

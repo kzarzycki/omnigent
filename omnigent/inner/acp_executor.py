@@ -1814,12 +1814,29 @@ class AcpExecutor(Executor):
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
 
-    def _flush_stream_text(self) -> list[ExecutorEvent]:
-        """Release text the stream scrubbers still hold (thoughts first, then the answer)."""
+    def _flush_stream_text(self, *, keep_open_value: bool = False) -> list[ExecutorEvent]:
+        """Release all text the stream scrubbers still hold.
+
+        At most one of them holds any: each releases when the other kind of chunk arrives.
+        """
+        return self._held_text_events(
+            self._thought_scrubber.flush(keep_open_value=keep_open_value),
+            self._message_scrubber.flush(keep_open_value=keep_open_value),
+        )
+
+    def _flush_quiet_text(self) -> list[ExecutorEvent]:
+        """Release held text that reads as a finished sentence."""
+        return self._held_text_events(
+            self._thought_scrubber.flush_if_sentence(),
+            self._message_scrubber.flush_if_sentence(),
+        )
+
+    @staticmethod
+    def _held_text_events(thought: str, message: str) -> list[ExecutorEvent]:
         events: list[ExecutorEvent] = []
-        if thought := self._thought_scrubber.flush():
+        if thought:
             events.append(ReasoningChunk(delta=thought, event_type="reasoning_text"))
-        if message := self._message_scrubber.flush():
+        if message:
             events.append(TextChunk(text=message))
         return events
 
@@ -1844,7 +1861,10 @@ class AcpExecutor(Executor):
         sub_events = read_subagent_events(update, self._extension.subagent_sources)
         # A tool or sub-agent frame ends the text before it: keep the transcript in order.
         if sub_events or update_type in (_UPDATE_TOOL_CALL, _UPDATE_TOOL_CALL_UPDATE):
-            events.extend(self._flush_stream_text())
+            # A completion can arrive while a value is still streaming; a new call cannot.
+            events.extend(
+                self._flush_stream_text(keep_open_value=update_type == _UPDATE_TOOL_CALL_UPDATE)
+            )
         if sub_events:
             for sub in sub_events:
                 if isinstance(sub, SubAgentStart):
@@ -1879,6 +1899,8 @@ class AcpExecutor(Executor):
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
             if text and self._config.scrub_output:
+                # A thought still held came first: release it ahead of the answer.
+                events.extend(self._held_text_events(self._thought_scrubber.flush(), ""))
                 text = self._message_scrubber.feed(text)
             if text:
                 events.append(TextChunk(text=text))
@@ -1886,6 +1908,7 @@ class AcpExecutor(Executor):
             content = update.get("content", {})
             text = content.get("text", "") if isinstance(content, dict) else ""
             if text and self._config.scrub_output:
+                events.extend(self._held_text_events("", self._message_scrubber.flush()))
                 text = self._thought_scrubber.feed(text)
             if text:
                 events.append(ReasoningChunk(delta=text, event_type="reasoning_text"))
@@ -2253,6 +2276,8 @@ class AcpExecutor(Executor):
         except ConnectionError as exc:
             if self._open_shared_process is None:
                 raise
+            for event in self._flush_stream_text():
+                yield event
             yield self._agent_process_error(exc, may_resend=self._may_resend(messages))
         finally:
             self._turns_active -= 1
@@ -2556,6 +2581,11 @@ class AcpExecutor(Executor):
                     self._queue.get(), timeout=min(remaining, 2.0)
                 )
             except TimeoutError:
+                # A quiet stream: show a finished sentence that has no line break yet.
+                for event in self._flush_quiet_text():
+                    if isinstance(event, TextChunk):
+                        accumulated_text.append(event.text)
+                    yield event
                 continue
 
             method = notification.get("method", "")

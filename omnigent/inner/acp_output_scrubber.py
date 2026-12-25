@@ -67,13 +67,16 @@ _SENSITIVE_EXACT_KEYS = frozenset(
     {
         "AUTHORIZATION",
         "TOKEN",
+        "TOKENS",
         "SECRET",
+        "SECRETS",
         "APIKEY",
         "PASSWORD",
         "PASSWD",
         "PASSPHRASE",
         "AUTH_JSON",
         "COOKIE",
+        "PGPASSWORD",
     }
 )
 
@@ -90,6 +93,7 @@ _SENSITIVE_SUFFIXES = (
     "_PASSPHRASE",
     "_AUTH_JSON",
     "_COOKIE",
+    "_PAT",
 )
 
 _NON_SECRET_VALUES = frozenset(
@@ -106,6 +110,7 @@ _NON_SECRET_VALUES = frozenset(
         "redacted",
         "[redacted]",
         "<redacted>",
+        "changeme",
     }
 )
 
@@ -134,10 +139,24 @@ _PATH_ROOTS = (
     "/workspace/",
 )
 
-# A call such as ``os.getenv("X")`` bound to an upper-case name is code, not a value.
-_CALL_RE = re.compile(r"^[A-Za-z_][\w.]{0,80}\(.*\)$")
+# A call (``os.getenv("X")``, ``str()``) or a type (``Optional[str]``) is code, not a value.
+_CODE_VALUE_RE = re.compile(
+    r"""^(?:[A-Za-z_]\w{0,80}(?:\.\w{1,80}){1,8}\(.*\)|[A-Za-z_]\w{0,80}\((?:["'].*)?\)"""
+    r"""|[A-Za-z_][\w.]{0,80}\[[A-Za-z_ ,.|\[\]]{0,80})$"""
+)
+# A documentation placeholder (``<your-token>``).
+_ANGLE_PLACEHOLDER_RE = re.compile(r"""^["']?<[A-Za-z0-9_ .:-]{1,80}>""")
+# What ``NAME: value`` holds in source code or prose rather than in a dump.
+_COLON_CODE_RE = re.compile(
+    r"^(?:_?[A-Za-z]{1,80}(?:[_.]\w{1,80}){1,12}[,})\]]*|[A-Za-z_]{1,80}[,})\]]+"
+    r"|[A-Za-z_]\w{0,80}(?:[._]\w{1,80}){1,8}\(.*|(?:[A-Z][a-z]{1,30}){2,8}\(.*"
+    r"""|[a-z]{1,10}\(.*\),|[a-z]{1,30}(?:-[a-z]{1,30}){1,8}|\[["'].*)$"""
+)
+# Words, not a generated value: ``required``, ``x-api-key``, ``ArrowDown``, ``proactive.v1``.
+_WORD = r"(?:v\d{1,3}|\d{1,3}[a-z]{0,2}|[A-Z]?[a-z]+(?:[A-Z][a-z]{2,})*|[A-Z]+)"
+_PLAIN_WORDS_RE = re.compile(rf"^_?{_WORD}(?:[._:/ -]{_WORD})*$")
 # The start of a shell substitution or expansion, or a documentation placeholder.
-_NOT_A_LITERAL_RE = re.compile(r"""^["']?(?:\$[({]|<|\(\)|[A-Za-z_][\w.]{0,80}\[["'])""")
+_NOT_A_LITERAL_RE = re.compile(r"""^["']?(?:\$[({]|\(\)|\{\{|[A-Za-z_][\w.]{0,80}\[["'])""")
 # One token with none of the punctuation code and prose are made of.
 _PLAIN_TOKEN_RE = re.compile(r"""^[^\s(){}\[\]<>"'`$\\,;|…]{8,}$""")
 _SEGMENT_RE = re.compile(r"[._:/-]")
@@ -147,8 +166,11 @@ _SEGMENT_RE = re.compile(r"[._:/-]")
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 # The body of a key cut off before its END line: base64 lines after real or escaped newlines.
+# Lines may carry a ``cat -n`` number, and an encrypted key starts with header lines.
+_PEM_NEWLINE = r"(?:(?:\\{1,8}r)?\\{1,8}n|\r?\n)(?:[ \t]{0,8}\d{1,6}[ \t|:]{1,3})?"
 _PEM_BODY_RE = re.compile(
-    r"(?:(?:\\{1,8}r)?(?:\\{1,8}n|\r?\n)[A-Za-z0-9+/=]{16,})+(?:(?:\\{1,8}n|\r?\n)[A-Za-z0-9+/=]+)?"
+    rf"(?:{_PEM_NEWLINE}(?:(?:Proc-Type|DEK-Info):[ A-Za-z0-9,-]{{0,80}})?){{0,4}}"
+    rf"(?:{_PEM_NEWLINE}[A-Za-z0-9+/=]{{16,}})+(?:{_PEM_NEWLINE}[A-Za-z0-9+/=]+(?![^\\r\\n\\\\\"]))?"
 )
 
 _KNOWN_TOKEN_RE = re.compile(
@@ -179,8 +201,22 @@ _QUOTED_KV_RE = re.compile(
 _ESCAPED_KV_RE = re.compile(
     r"""((?<!\\)(\\{1,7}")([A-Za-z0-9_.-]{1,80})\2[ \t]*:[ \t]*\2)([^"\\\r\n]*)(\2)"""
 )
+# A YAML or ``docker inspect`` style line holding one upper-case name and one value.
+_COLON_LINE_RE = re.compile(
+    r"(?m)^([ \t]{0,40}(?:- )?([A-Z][A-Z0-9_]{0,80}):[ \t]{1,8})(\S+)(?=[ \t]*(?:#[^\r\n]*)?\r?$)"
+)
 # A table row: ``| DB_PASSWORD | value |``.
-_TABLE_ROW_RE = re.compile(r"(\|[ \t]*([A-Z][A-Z0-9_]{0,80})[ \t]*\|[ \t]*)([^|\s]+)")
+_TABLE_ROW_RE = re.compile(r"(\|[ \t]+([A-Z][A-Z0-9_]{0,80})[ \t]+\|[ \t]+)([^|\s]+)(?=[ \t]*\|)")
+# A one-line list under a key: ``"tokens": ["..."]``.
+_QUOTED_LIST_RE = re.compile(
+    r"""((["'])([A-Za-z0-9_.-]{1,80})\2[ \t]*:[ \t]*\[)([^\[\]\r\n]{0,4000})(\])"""
+)
+_QUOTED_ITEM_RE = re.compile(r"""(["'])((?:\\.|(?!\1)[^\\\r\n])*)\1""")
+# An upper-case assignment whose quoted value runs over several lines.
+_MULTILINE_ENV_RE = re.compile(
+    r"""(?m)^([ \t]*(?:export[ \t]+)?([A-Z_][A-Z0-9_]{0,80})=(["']))"""
+    r"""((?:[^\s"'$<]{1,400}\r?\n){1,60}[^\s"'$<]{0,400})(\3)"""
+)
 _FLAG_RE = re.compile(
     r"(?<![\w-])(--(?:[a-z0-9]{1,30}-){0,4}(?:token|secret|password|passwd|api-key|apikey)[ \t]+)"
     r"""([^\s"'-][^\s"']*)"""
@@ -209,7 +245,7 @@ _INLINE_KV_RE = re.compile(
 _BEARER_TOKEN_RE = re.compile(r"(?i)(\bbearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})")
 
 # The password may itself hold ``@``: it runs to the last ``@`` of the authority.
-_URL_PASSWORD_RE = re.compile(r"""(://)([^:\s/?#@"'$]+):([^\s/?#"']{4,})(?=@)""")
+_URL_PASSWORD_RE = re.compile(r"""(://)([^:\s/?#@"'$]*):([^\s/?#"']{4,})(?=@)""")
 
 _TRAILING_PUNCT = ",;)]}\"'`"
 # What a PEM key block never holds: its presence means source code that names the markers.
@@ -272,8 +308,36 @@ def _should_redact_value(raw_value: str) -> bool:
     return len(inner) >= MIN_GENERIC_SECRET_LEN
 
 
+def _is_env_secret(value: str) -> bool:
+    """Decide for a value bound to an upper-case environment name, where code is rare."""
+    bare = value.rstrip(",;")
+    if _NOT_A_LITERAL_RE.match(value) or _ANGLE_PLACEHOLDER_RE.match(bare) or "…" in value:
+        return False
+    # A value cut short (``sk-ant-...``) is an example, not a secret.
+    first_word = bare.split(" #", 1)[0].rstrip(" \"'")
+    if first_word.endswith(("...", "…")) or _CODE_VALUE_RE.fullmatch(bare):
+        return False
+    return _should_redact_value(value)
+
+
+def _is_field_secret(key: str, value: str) -> bool:
+    """Decide for a quoted JSON or dict field, a list item, a table cell or a flag.
+
+    Punctuation never clears a value; only words, placeholders and paths do.
+    """
+    if value.startswith(REDACTED):
+        return False
+    if _is_env_name(key):
+        return _is_env_secret(value)
+    if _KNOWN_TOKEN_RE.search(value):
+        return True
+    if " " in value or _PLAIN_WORDS_RE.fullmatch(value):
+        return False
+    return _is_env_secret(value)
+
+
 def _is_opaque(value: str) -> bool:
-    """Return True for a generated-looking value: letters and digits packed together.
+    """Return True for a generated-looking value in text that may be code or prose.
 
     Source code, identifiers, namespaced keys (``app.state.v1``) and prose are not.
     """
@@ -281,6 +345,9 @@ def _is_opaque(value: str) -> bool:
         return True
     if not _PLAIN_TOKEN_RE.fullmatch(value) or not _should_redact_value(value):
         return False
+    has_digit = any(char.isdigit() for char in value)
+    if has_digit and any(char in "!#%^&*+=`@?" for char in value):
+        return True
     return any(
         len(part) >= MIN_GENERIC_SECRET_LEN
         and any(char.isdigit() for char in part)
@@ -296,20 +363,14 @@ def _is_env_name(key: str) -> bool:
 
 def _redact_bare(raw_value: str, *, env_style: bool) -> str:
     """Mask an unquoted or quoted value, keeping its quotes and trailing punctuation."""
-    if raw_value.startswith(REDACTED):  # an earlier pass already masked it
+    if raw_value.lstrip("\"'").startswith(REDACTED):  # an earlier pass already masked it
         return raw_value
     _, quote = _strip_matching_quotes(raw_value)
     # An environment value that opens a JSON object or list owns its closing bracket.
     keep_tail = bool(quote) or (env_style and raw_value[:1] in "{[")
     trimmed = raw_value if keep_tail else raw_value.rstrip(_TRAILING_PUNCT)
     if env_style:
-        redact = (
-            not _NOT_A_LITERAL_RE.match(raw_value)
-            and "…" not in raw_value
-            and "..." not in raw_value
-            and not _CALL_RE.fullmatch(raw_value.rstrip(",;"))
-            and _should_redact_value(trimmed)
-        )
+        redact = _is_env_secret(raw_value if keep_tail else trimmed)
     else:
         redact = _is_opaque(_strip_matching_quotes(trimmed)[0])
     if not redact:
@@ -329,28 +390,70 @@ def _replace_env_line(match: re.Match[str]) -> str:
 
 def _replace_quoted_kv(match: re.Match[str]) -> str:
     prefix, key, value, suffix = match.group(1, 3, 5, 6)
-    if not _is_sensitive_key(key) or not _is_opaque(value):
+    if not _is_sensitive_key(key) or not _is_field_secret(key, value):
         return match.group(0)
     return f"{prefix}{REDACTED}{suffix}"
 
 
 def _replace_escaped_kv(match: re.Match[str]) -> str:
     prefix, key, value, suffix = match.group(1, 3, 4, 5)
-    if not _is_sensitive_key(key) or not _is_opaque(value):
+    if not _is_sensitive_key(key) or not _is_field_secret(key, value):
         return match.group(0)
     return f"{prefix}{REDACTED}{suffix}"
 
 
+def _replace_colon_line(match: re.Match[str]) -> str:
+    prefix, key, value = match.groups()
+    if (
+        _normalize_key(key) == "AUTHORIZATION"
+        or not _is_sensitive_key(key)
+        or _COLON_CODE_RE.match(value)
+    ):
+        return match.group(0)
+    return f"{prefix}{_redact_bare(value, env_style=True)}"
+
+
 def _replace_table_row(match: re.Match[str]) -> str:
     prefix, key, value = match.groups()
-    if not _is_sensitive_key(key) or not _is_opaque(value):
+    if not _is_sensitive_key(key) or not _is_field_secret(key, value):
         return match.group(0)
     return f"{prefix}{REDACTED}"
 
 
 def _replace_flag(match: re.Match[str]) -> str:
     prefix, value = match.groups()
-    return prefix + _redact_bare(value, env_style=False)
+    trimmed = value.rstrip(_TRAILING_PUNCT)
+    # A template, a truncated example or an already masked value.
+    if value.startswith(("{", "<", REDACTED)) or "..." in value:
+        return match.group(0)
+    # A password flag is followed by the password itself, words or not.
+    is_secret = (
+        _is_env_secret(trimmed)
+        if prefix.rstrip().endswith(("password", "passwd"))
+        else _is_field_secret("flag", trimmed)
+    )
+    if not is_secret:
+        return match.group(0)
+    return f"{prefix}{REDACTED}{value[len(trimmed) :]}"
+
+
+def _replace_quoted_list(match: re.Match[str]) -> str:
+    prefix, key, items, suffix = match.group(1, 3, 4, 5)
+    if not _is_sensitive_key(key):
+        return match.group(0)
+
+    def _item(item: re.Match[str]) -> str:
+        quote, value = item.groups()
+        return f"{quote}{REDACTED}{quote}" if _is_field_secret(key, value) else item.group(0)
+
+    return f"{prefix}{_QUOTED_ITEM_RE.sub(_item, items)}{suffix}"
+
+
+def _replace_multiline_env(match: re.Match[str]) -> str:
+    prefix, key, quote = match.group(1, 2, 5)
+    if not _is_sensitive_key(key):
+        return match.group(0)
+    return f"{prefix}{REDACTED}{quote}"
 
 
 def _replace_cookie_header(match: re.Match[str]) -> str:
@@ -369,7 +472,10 @@ def _replace_authorization(match: re.Match[str]) -> str:
     scheme_match = re.match(r"(?i)^(bearer|basic|token)([ \t]+)(.+)$", inner)
     if scheme_match:
         scheme, sep, token = scheme_match.groups()
-        if not _is_opaque(token.rstrip("\"'" + _TRAILING_PUNCT)):
+        # A variable or placeholder after the scheme is not the credential itself.
+        token_text = token.rstrip("\"'" + _TRAILING_PUNCT)
+        literal = not any(char in "$<>{}*()" for char in token_text)
+        if not literal or not _is_env_secret(token_text):
             return match.group(0)
         masked = f"{scheme}{sep}{REDACTED}"
     else:
@@ -388,6 +494,8 @@ def _replace_inline_kv(match: re.Match[str]) -> str:
     # A cookie header is masked pair by pair; its first pair is not one value.
     if key.lower() in ("cookie", "set-cookie") and "=" in raw_val:
         return match.group(0)
+    # "NAME=value" and "NAME: value" are dumps; "NAME = value" is source code.
+    # "NAME=value" is a dump; "NAME = value" is source code.
     env_style = _is_env_name(key) and sep == "="
     return f"{key}{sep}{_redact_bare(raw_val, env_style=env_style)}"
 
@@ -415,7 +523,10 @@ def _scrub_private_keys(text: str) -> str:
             if end is None:
                 continue
         elif _NOT_KEY_BODY_RE.search(text, begin.end(), end.start()):
-            continue
+            # Code that names both markers, or a cut-off key followed by another one.
+            end = _PEM_BODY_RE.match(text, begin.end())
+            if end is None:
+                continue
         out.append(text[done : begin.start()])
         out.append(REDACTED)
         done = end.end()
@@ -427,6 +538,7 @@ def _replace_url_password(match: re.Match[str]) -> str:
     if (
         password in _URL_PASSWORD_PLACEHOLDERS
         or password.startswith("{")
+        or _ANGLE_PLACEHOLDER_RE.match(password)
         or _NOT_A_LITERAL_RE.match(password)
     ):
         return match.group(0)
@@ -440,9 +552,12 @@ def scrub_secret_text(text: str) -> str:
     result = _scrub_private_keys(text)
     result = _AUTHORIZATION_HEADER_RE.sub(_replace_authorization, result)
     result = _COOKIE_HEADER_RE.sub(_replace_cookie_header, result)
+    result = _MULTILINE_ENV_RE.sub(_replace_multiline_env, result)
     result = _ENV_LINE_RE.sub(_replace_env_line, result)
+    result = _COLON_LINE_RE.sub(_replace_colon_line, result)
     result = _QUOTED_KV_RE.sub(_replace_quoted_kv, result)
     result = _ESCAPED_KV_RE.sub(_replace_escaped_kv, result)
+    result = _QUOTED_LIST_RE.sub(_replace_quoted_list, result)
     result = _TABLE_ROW_RE.sub(_replace_table_row, result)
     result = _FLAG_RE.sub(_replace_flag, result)
     result = _INLINE_KV_RE.sub(_replace_inline_kv, result)
@@ -450,6 +565,15 @@ def scrub_secret_text(text: str) -> str:
     result = _KNOWN_TOKEN_RE.sub(REDACTED, result)
     return _URL_PASSWORD_RE.sub(_replace_url_password, result)
 
+
+# Base64 key lines with real or escaped line breaks.
+_KEY_LINES_RE = re.compile(r"(?:(?:[A-Za-z0-9+/=]{16,})?(?:\r?\n|\\[rn]))*(?:[A-Za-z0-9+/=]*\Z)?")
+# Held text that stops inside the value of a credential name.
+_OPEN_VALUE_RE = re.compile(
+    r"""(?i)(?:token|secret|password|passwd|key|authorization)[A-Za-z0-9_]{0,40}["']?"""
+    r"""[ \t]{0,8}[:=][ \t]{0,8}["']?[^\s"']{0,4000}$"""
+)
+_SENTENCE_END_RE = re.compile(r"(?:^|\s)[A-Za-z]{2,30}[.!?…:)]{1,3}$")
 
 # Held text past this size is emitted anyway, so a stream with no line break stays bounded.
 _STREAM_HOLD_LIMIT = 64 * 1024
@@ -464,12 +588,24 @@ class StreamScrubber:
 
     def __init__(self) -> None:
         self._held = ""
+        # Set when the hold limit cut a key block: the rest of the key is dropped.
+        self._in_key = False
 
     def feed(self, delta: str) -> str:
         """Take one delta and return the scrubbed text that is now safe to emit."""
         self._held += delta
+        if self._in_key:
+            self._drop_key_body()
+            if self._in_key:
+                return ""
         if len(self._held) > _STREAM_HOLD_LIMIT:
-            return self.flush()
+            in_key = False
+            for begin in _PEM_BEGIN_RE.finditer(self._held):
+                if not _PEM_END_RE.search(self._held, begin.end()):
+                    in_key = _PEM_BODY_RE.match(self._held, begin.end()) is not None
+            ready = self.flush()
+            self._in_key = in_key
+            return ready
         if "\n" not in delta:
             return ""
         cut = self._held.rfind("\n") + 1
@@ -480,10 +616,33 @@ class StreamScrubber:
         ready, self._held = self._held[:cut], self._held[cut:]
         return scrub_secret_text(ready)
 
-    def flush(self) -> str:
-        """Return everything still held, scrubbed."""
+    def _drop_key_body(self) -> None:
+        """Discard held key lines, up to the END line or the first text that is not a key."""
+        body = _KEY_LINES_RE.match(self._held)
+        assert body is not None  # the pattern also matches nothing
+        self._held = self._held[body.end() :]
+        if end := _PEM_END_RE.match(self._held):
+            self._held, self._in_key = self._held[end.end() :], False
+        elif self._held and not "-----END ".startswith(self._held[:9]):
+            self._in_key = False
+
+    def flush(self, *, keep_open_value: bool = False) -> str:
+        """Return everything still held, scrubbed.
+
+        :param keep_open_value: Keep holding text that ends inside a credential's value,
+            as when a tool frame lands between its two halves.
+        """
+        if self._in_key or (keep_open_value and _OPEN_VALUE_RE.search(self._held)):
+            return ""
         ready, self._held = self._held, ""
         return scrub_secret_text(ready)
+
+    def flush_if_sentence(self) -> str:
+        """Release a held line that ends like a sentence, for a stream that went quiet.
+
+        A token cut in two does not end in a word followed by punctuation.
+        """
+        return self.flush() if _SENTENCE_END_RE.search(self._held) else ""
 
 
 def scrub_acp_payload(value: Any) -> Any:
@@ -499,13 +658,15 @@ def scrub_acp_payload(value: Any) -> Any:
     if isinstance(value, dict):
         out_dict: dict[Any, Any] = {}
         for k, v in value.items():
-            if (
-                isinstance(k, str)
-                and isinstance(v, str)
-                and _is_sensitive_key(k)
-                and _is_opaque(v)
-            ):
+            sensitive = isinstance(k, str) and _is_sensitive_key(k)
+            if sensitive and isinstance(v, str) and _is_field_secret(k, v):
                 out_dict[k] = REDACTED
+            elif sensitive and isinstance(v, list):
+                items = [
+                    REDACTED if isinstance(item, str) and _is_field_secret(k, item) else item
+                    for item in v
+                ]
+                out_dict[k] = v if items == v else items
             else:
                 out_dict[k] = scrub_acp_payload(v)
         return out_dict if any(out_dict[k] is not v for k, v in value.items()) else value
