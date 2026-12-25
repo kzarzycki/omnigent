@@ -343,7 +343,8 @@ def _next_run_at(task: ScheduledTask, request: Request) -> str | None:
     if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
         return (
             datetime.fromtimestamp(task.next_run_at, UTC).isoformat()
-            if task.next_run_at is not None
+            # A paused one-time message keeps its due time; nothing is scheduled.
+            if task.next_run_at is not None and task.state == "active"
             else None
         )
     scheduler = getattr(request.app.state, "scheduled_task_scheduler", None)

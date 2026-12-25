@@ -18,16 +18,15 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from omnigent.harnesses.antigravity_native.bridge import (
-    ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
-)
+from omnigent.native import policy_allow_cache
 from omnigent.native.native_policy_hook import (
     PolicyHookEvaluationRequest,
     hook_payload_to_evaluation_request,
-    post_evaluate_with_retry,
+    post_relay_evaluate,
     read_relay_policy_config,
     relay_policy_evaluate_url,
 )
@@ -35,6 +34,10 @@ from omnigent.native.native_policy_hook import (
 # Long-poll budget matching claude-native and codex-native so server-side ASK
 # gates can wait for a human approval without timing out prematurely.
 _EVALUATE_POLICY_TIMEOUT_S = 86400.0
+# The bridge's ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR: importing the bridge here
+# would cost every tool call more than the policy check does.
+_BRIDGE_DIR_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR"
+_BRIDGE_STATE_FILE = "state.json"
 _HARNESS_NAME = "antigravity-native"
 _HOOK_LABEL = "antigravity evaluate-policy hook"
 
@@ -181,10 +184,19 @@ def _parse_bridge_dir(argv: Sequence[str]) -> Path:
         index += 1
 
     if not bridge_dir:
-        bridge_dir = os.environ.get(ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR)
+        bridge_dir = os.environ.get(_BRIDGE_DIR_ENV_VAR)
     if not bridge_dir or not bridge_dir.strip():
         raise ValueError("Missing --bridge-dir argument for Omnigent policy hook.")
     return Path(bridge_dir)
+
+
+def _bridge_session_id(bridge_dir: Path) -> object:
+    """Return the session the bridge currently serves, or ``None`` before launch state."""
+    try:
+        state = json.loads((bridge_dir / _BRIDGE_STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return state.get("session_id") if isinstance(state, dict) else None
 
 
 def evaluate_pre_tool_use(
@@ -209,20 +221,23 @@ def evaluate_pre_tool_use(
         # Omnigent MCP tools (mcp__omnigent__*) are already policy-enforced on the relay path.
         return {"decision": "allow"}
 
+    # Read before the relay identity, so a session switch discards this answer.
+    cache_generation = policy_allow_cache.generation(bridge_dir)
     relay = read_relay_policy_config(bridge_dir)
     if relay is None:
         return deny_output(
             "Omnigent policy evaluation unavailable (missing relay configuration); "
             "failing closed for this tool call."
         )
-    relay_url, relay_token, _session_id = relay
+    relay_url, relay_token, session_id = relay
     url = relay_policy_evaluate_url(relay_url)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {relay_token}",
     }
 
-    resp, api_error = post_evaluate_with_retry(
+    requested_at = time.time()
+    resp, api_error = post_relay_evaluate(
         url,
         headers,
         eval_request,
@@ -253,6 +268,9 @@ def evaluate_pre_tool_use(
             "failing closed for this tool call."
         )
 
+    # The relay evaluated its own session, which can trail a session switch.
+    if _bridge_session_id(bridge_dir) in (None, session_id):
+        policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
     return evaluation_response_to_agy_output(eval_response)
 
 

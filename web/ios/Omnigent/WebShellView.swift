@@ -11,6 +11,7 @@ struct WebShellView: View {
   var serverURL: URL?
   /// Signed out of a native-OIDC server: the server and the Connect screen message.
   var serverSignedOut: ((URL, String) -> Void)?
+  var accountsLogin = AccountsPasskeyLogin.shared
 
   @Environment(\.colorScheme) private var colorScheme
   @EnvironmentObject private var settings: SettingsStore
@@ -71,7 +72,8 @@ struct WebShellView: View {
             reauthenticationMessage = message
             needsReauthentication = true
           },
-          serverSignedOut: serverSignedOut
+          serverSignedOut: serverSignedOut,
+          accountsLogin: accountsLogin
         )
         .id(DatabricksWebContext.viewIdentity(for: initialURL) + connectionID.uuidString)
         .ignoresSafeArea()

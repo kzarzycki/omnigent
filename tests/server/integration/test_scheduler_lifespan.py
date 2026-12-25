@@ -851,3 +851,17 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
     assert not scheduler.is_started
     assert scheduler.job_count == 0
     assert scheduler.next_run_at(task.id) is None
+
+
+async def test_lifespan_makes_reminders_wait_for_offline_hosts(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """The database scheduler gets the offline-host check, so due reminders can wait."""
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri))
+
+    async with app.router.lifespan_context(app):
+        scheduler = app.state.scheduled_task_scheduler
+        assert isinstance(scheduler, PersistentTaskScheduler)
+        assert scheduler._offline_until is not None

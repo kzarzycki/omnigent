@@ -84,7 +84,7 @@ args = []
         "args": [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -450,7 +450,7 @@ async def test_start_writes_fresh_mcp_config_without_leading_blanks(
         "args": [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.native_mcp_server",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),

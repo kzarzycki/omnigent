@@ -2967,6 +2967,7 @@ def create_app(
                 ClaimedRunExecutor,
                 FireDeps,
                 build_busy_until,
+                build_offline_until,
                 build_on_fire,
                 build_run_now,
             )
@@ -3033,6 +3034,9 @@ def create_app(
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
+                    ),
+                    offline_until=(
+                        build_offline_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
@@ -5261,6 +5265,7 @@ def create_app(
         app.include_router(
             create_default_policies_router(
                 policy_store,
+                conversation_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),
@@ -6387,6 +6392,8 @@ def create_app(
         # Children elsewhere whose runner went away while this one was absent
         # may have missed telling their parent here.
         await _resend_lost_subagent_notices(sorted(bound_ids), conversation_store)
+        # Last, so recovery has settled each session's status before the queue reads it.
+        idle_queue.notify_reconnected(convs)
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None
@@ -6478,6 +6485,7 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
             session_revival.schedule_host_coordinator_revival(host_id)
+            await idle_queue.notify_host_reconnected(host_id)
 
         app.include_router(
             create_host_tunnel_router(

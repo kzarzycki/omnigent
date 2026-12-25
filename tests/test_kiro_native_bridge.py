@@ -143,7 +143,7 @@ def test_build_terminal_env_keeps_variables_forwarded_for_the_session(
             "ARCATERM_CAPABILITY": "capability-for-pane-1",
             "MACTERM_SOCKET": "/tmp/mt.sock",
             "ARCATERM_PROJECTS_ROOT": "",
-            "UNLISTED_SECRET": "nope",
+            "UNLISTED_SECRET": "nope",  # pragma: allowlist secret
         },
     )
 
@@ -553,7 +553,7 @@ def test_build_kiro_mcp_config_targets_serve_mcp(tmp_path: Path) -> None:
     assert server["args"] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         str(bridge_dir),

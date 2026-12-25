@@ -30,6 +30,8 @@ struct OmnigentWebView: UIViewRepresentable {
   var requireSignIn: ((URL, String) -> Void)?
   /// The user signed out of a native-OIDC server: the server and the Connect screen message.
   var serverSignedOut: ((URL, String) -> Void)?
+  /// Signs in to accounts servers that hand passkey sign-ins to the app.
+  var accountsLogin = AccountsPasskeyLogin.shared
 
   static func connectionErrorMessage(
     for error: Error, databricksInternalFeaturesEnabled: Bool
@@ -455,6 +457,9 @@ struct OmnigentWebView: UIViewRepresentable {
     private var oidcRenewalCause: OidcSignInError?
     /// The "Sign in again?" alert is up; the stalled page must not trigger more renewals.
     private var oidcSignInRequired = false
+    /// Set while an accounts server's sign-ins open the system sheet, where passkeys work. Nil on
+    /// any other server, and once the user closes the sheet to use the page's own login form.
+    private var accountsConnection: OidcConnection?
     private var windowWaiter: (id: UUID, continuation: CheckedContinuation<UIWindow, Error>)?
     let websiteDataStore: WKWebsiteDataStore
     private let contextResult: Result<DatabricksWebContext?, Error>
@@ -839,6 +844,9 @@ struct OmnigentWebView: UIViewRepresentable {
         else { return }
         guard let cookieName = manifest.nativeSignInCookieName else {
           effectiveOrigin = pageURL.omnigentOrigin
+          accountsConnection = manifest.passkeySignInCookieName.map {
+            OidcConnection(serverURL: serverURL, cookieName: $0)
+          }
           webView.load(URLRequest(url: pageURL))
           return
         }
@@ -972,6 +980,47 @@ struct OmnigentWebView: UIViewRepresentable {
       }
     }
 
+    // MARK: Accounts passkey sign-in
+
+    /// Signs in through the system sheet instead of the web app's login page at `formURL`, then
+    /// opens `returnURL`. Cancelling opens the login page after all, for a password sign-in.
+    private func startAccountsSignIn(
+      _ connection: OidcConnection, formURL: URL, returnURL: URL, in webView: WKWebView
+    ) {
+      guard authenticationTask == nil else { return }
+      let id = navigationID
+      let model = parent.model
+      model.isAuthenticating = true
+      model.serverSwitcherHidden = false
+      model.cancelAuthentication = { [weak self] in self?.authenticationTask?.cancel() }
+      authenticationTask = Task { [weak self, weak webView] in
+        guard let self, let webView else { return }
+        defer { if navigationID == id { authenticationTask = nil } }
+        var destination = returnURL
+        do {
+          let window = try await presentationWindow(for: webView, host: connection.host)
+          let generation = OidcSignOutGenerations.shared.current(origin: connection.origin)
+          let minted = try await parent.accountsLogin.signIn(
+            serverURL: connection.serverURL, anchor: window)
+          try await installOidcCookie(
+            minted, for: connection, generation: generation,
+            in: webView.configuration.websiteDataStore.httpCookieStore)
+        } catch {
+          guard navigationID == id, isCurrent(webView) else { return }
+          guard error is CancellationError else {
+            showWorkspaceFailure(error)
+            return
+          }
+          accountsConnection = nil
+          destination = formURL
+        }
+        guard navigationID == id, isCurrent(webView) else { return }
+        parent.model.isAuthenticating = false
+        parent.model.cancelAuthentication = nil
+        webView.load(URLRequest(url: destination))
+      }
+    }
+
     /// The window to present the sign-in sheet from, waiting for the web view to join one.
     private func presentationWindow(for webView: WKWebView, host: String) async throws -> UIWindow {
       if let window = webView.window { return window }
@@ -1015,8 +1064,9 @@ struct OmnigentWebView: UIViewRepresentable {
       model.cancelServerSwitcherWatchdog()
     }
 
-    /// Ends this view's native-OIDC lifecycle; the stored grant and cookie are left alone.
+    /// Ends this view's native sign-in lifecycle; the stored grant and cookie are left alone.
     private func stopOidcSession() {
+      accountsConnection = nil
       oidcConnection = nil
       oidcPageURL = nil
       oidcRenewalTask?.cancel()
@@ -1552,6 +1602,17 @@ struct OmnigentWebView: UIViewRepresentable {
         case .login: recoverOidcSession()
         case .logout: requestOidcSignOut()
         }
+        return
+      }
+
+      // Passkeys can't be used in the web view, so an accounts sign-in opens the system sheet.
+      if let connection = accountsConnection, navigationAction.targetFrame?.isMainFrame == true,
+        ["http", "https"].contains(scheme),
+        let returnURL = AccountsPasskeyLogin.returnURL(
+          forLoginPage: url, serverURL: connection.serverURL)
+      {
+        decisionHandler(.cancel)
+        startAccountsSignIn(connection, formURL: url, returnURL: returnURL, in: webView)
         return
       }
 

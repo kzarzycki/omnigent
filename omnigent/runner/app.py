@@ -69,7 +69,7 @@ from omnigent.harness_aliases import (
     is_native_harness,
 )
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
-from omnigent.harness_capabilities import InstructionDelivery
+from omnigent.harness_capabilities import InstructionDelivery, IntegrationMode
 from omnigent.harness_plugins import (
     harness_capabilities,
     load_object,
@@ -4907,6 +4907,13 @@ def create_runner_app(
     def _is_native_harness(conv_id: str) -> bool:
         return is_native_harness(_session_harness_name(conv_id))
 
+    def _is_acp_harness(conv_id: str) -> bool:
+        capabilities = harness_capabilities().get(_session_harness_name(conv_id) or "")
+        return (
+            capabilities is not None
+            and capabilities.integration_mode is IntegrationMode.ACP_SUBPROCESS
+        )
+
     async def _codex_native_bridge_state_and_dir_for_session(
         conv_id: str,
         *,
@@ -5812,6 +5819,21 @@ def create_runner_app(
         )
         return bridge_dir_for_bridge_id(bridge_id)
 
+    async def _antigravity_native_bridge_dir(session_id: str) -> Path:
+        """Resolve an antigravity-native session's bridge directory from its label."""
+        from omnigent.harnesses.antigravity_native.bridge import (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            bridge_dir_for_bridge_id,
+        )
+
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=session_id,
+        )
+        return bridge_dir_for_bridge_id(
+            labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id
+        )
+
     async def _pending_claude_prompt_bridge_dir(session_id: str) -> Path | None:
         """Return the bridge whose question or approval currently owns input."""
         if _session_harness_name(session_id) != "claude-native":
@@ -6190,7 +6212,13 @@ def create_runner_app(
             # message and silently no-opping it (the runner already returned 200,
             # so the server won't fall back). Drain one at a time (like native)
             # whenever a /compact is buffered, so each lands as its own turn.
-            if _is_native_harness(session_id) or any(_is_sdk_compact_body(b) for b in buf):
+            # An ACP agent is sent only a turn's last user message, so coalescing
+            # loses the others: it drains one at a time too.
+            if (
+                _is_native_harness(session_id)
+                or _is_acp_harness(session_id)
+                or any(_is_sdk_compact_body(b) for b in buf)
+            ):
                 next_body = buf.pop(0)
                 all_bodies = [next_body]
                 if not buf:
@@ -9763,16 +9791,21 @@ def create_runner_app(
             # A policy list changed on the server: close any no-policy ALLOW
             # window the session's native hooks are reusing.
             harness = _session_harness_name(conversation_id)
-            if harness not in ("claude-native", "codex-native"):
+            if harness is None:
+                # After a restart a native pane can outlive what names its
+                # harness; refusing makes the server wait the window out.
+                return JSONResponse(status_code=503, content={"error": "session_harness_unknown"})
+            if harness not in ("claude-native", "codex-native", "antigravity-native"):
                 return Response(status_code=204)
             from omnigent.native import policy_allow_cache
 
             try:
-                bridge_dir = (
-                    await _claude_prompt_bridge_dir(conversation_id)
-                    if harness == "claude-native"
-                    else await _codex_native_bridge_dir_for_session(conversation_id)
-                )
+                if harness == "claude-native":
+                    bridge_dir = await _claude_prompt_bridge_dir(conversation_id)
+                elif harness == "codex-native":
+                    bridge_dir = await _codex_native_bridge_dir_for_session(conversation_id)
+                else:
+                    bridge_dir = await _antigravity_native_bridge_dir(conversation_id)
                 await asyncio.to_thread(policy_allow_cache.invalidate, bridge_dir)
             except (OSError, httpx.HTTPError) as exc:
                 _logger.warning(

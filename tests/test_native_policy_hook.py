@@ -676,7 +676,7 @@ def test_post_evaluate_with_retry_recovers_from_429_with_stable_elicitation_id(
     request_bodies: list[dict[str, object]] = []
     sleeps: list[float] = []
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_sequence_client(responses, request_bodies),
     )
@@ -708,7 +708,7 @@ def test_post_evaluate_with_retry_bounds_retry_after(
     request_bodies: list[dict[str, object]] = []
     sleeps: list[float] = []
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_sequence_client(responses, request_bodies),
     )
@@ -737,7 +737,7 @@ def test_post_evaluate_with_retry_fails_closed_after_repeated_429(
         now += delay
 
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_sequence_client(responses, request_bodies),
     )
@@ -764,7 +764,7 @@ def test_post_evaluate_with_retry_keeps_non_429_4xx_single_attempt(
     request_bodies: list[dict[str, object]] = []
     sleeps: list[float] = []
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_sequence_client(responses, request_bodies),
     )
@@ -818,7 +818,7 @@ def test_post_evaluate_with_retry_bypasses_proxies_only_for_loopback_targets(
                 request=httpx.Request("POST", request_url),
             )
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
 
     response, error = post_evaluate_with_retry(url, {}, {"event": {}}, 5.0, "evaluate-policy hook")
 
@@ -995,9 +995,7 @@ def test_post_evaluate_with_retry_retries_a_fast_torn_connection(
     ok = httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"}, request=request)
     request_bodies: list[dict[str, object]] = []
     sleeps: list[float] = []
-    monkeypatch.setattr(
-        native_policy_hook.httpx, "Client", _make_sequence_client([torn, ok], request_bodies)
-    )
+    monkeypatch.setattr(httpx, "Client", _make_sequence_client([torn, ok], request_bodies))
     monkeypatch.setattr(native_policy_hook.time, "sleep", sleeps.append)
 
     resp, error = post_evaluate_with_retry("https://ap/x", {}, {"event": {}}, 5.0, "hook")
@@ -1015,7 +1013,7 @@ def test_post_evaluate_with_retry_keeps_a_read_timeout_final(
     """A read timeout means the ask itself timed out, so it is not retried."""
     request_bodies: list[dict[str, object]] = []
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_sequence_client([httpx.ReadTimeout("timed out")], request_bodies),
     )
@@ -1051,7 +1049,7 @@ def test_post_evaluate_with_retry_reauths_on_login_redirect(
         request=httpx.Request("POST", "https://ap/x"),
     )
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_redirect_then_ok_client(seen_headers, redirect=redirect, ok=ok),
     )
@@ -1122,7 +1120,7 @@ def test_post_evaluate_with_retry_reparks_a_held_ask_poll_the_gateway_severed(
                 return httpx.Response(504, request=req)
             raise httpx.RemoteProtocolError("gateway severed the poll", request=req)
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
 
     resp, error = post_evaluate_with_retry(
         "https://ap/x", {}, {"event": {}}, 86400.0, "evaluate-policy hook"
@@ -1172,7 +1170,7 @@ def test_post_evaluate_with_retry_slow_429_spends_the_budget(
             clock["t"] += held
             return httpx.Response(429, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
 
     resp, error = post_evaluate_with_retry(
         "https://ap/x", {}, {"event": {}}, 86400.0, "evaluate-policy hook"
@@ -1226,7 +1224,7 @@ def test_post_evaluate_with_retry_fast_5xx_still_exhausts_the_budget(
             posts.append(url)
             return httpx.Response(503, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _Client)
+    monkeypatch.setattr(httpx, "Client", _Client)
 
     resp, error = post_evaluate_with_retry(
         "https://ap/x", {}, {"event": {}}, 86400.0, "evaluate-policy hook"
@@ -1258,7 +1256,7 @@ def test_post_evaluate_with_retry_reauths_on_403_invalid_token(
         request=httpx.Request("POST", "https://ap/x"),
     )
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_redirect_then_ok_client(seen_headers, redirect=forbidden, ok=ok),
     )
@@ -1303,7 +1301,7 @@ def test_post_evaluate_with_retry_no_reauth_fails_on_redirect(
         request=httpx.Request("POST", "https://ap/x"),
     )
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_redirect_then_ok_client(seen_headers, redirect=redirect, ok=redirect),
     )
@@ -1334,7 +1332,7 @@ def test_post_evaluate_with_retry_reauth_unavailable_fails_closed(
         request=httpx.Request("POST", "https://ap/x"),
     )
     monkeypatch.setattr(
-        native_policy_hook.httpx,
+        httpx,
         "Client",
         _make_redirect_then_ok_client(seen_headers, redirect=redirect, ok=redirect),
     )

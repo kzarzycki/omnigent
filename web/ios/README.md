@@ -37,7 +37,7 @@ never inside the web view. The sheet shares Safari's cookies, so an existing IdP
 session, passkeys, and saved passwords work there.
 
 Before loading a server that isn't a Databricks host, the app reads its
-unauthenticated `/.well-known/omnigent.json` manifest. Native sign-in applies
+unauthenticated `/.well-known/omnigent.json` manifest. Native OIDC sign-in applies
 only when `auth.mode` is `"oidc"`, `auth.native_redirect_uris` lists
 `ai.omnigent.ios:/oauth/callback`, and `auth.session_cookie` is set:
 
@@ -45,7 +45,8 @@ only when `auth.mode` is `"oidc"`, `auth.native_redirect_uris` lists
 | ---------------------------------------------------------- | ------------------------------------------------------- |
 | OIDC that lists the app's redirect                         | Sign-in sheet (below)                                   |
 | OIDC without the app's redirect (older servers)            | Unchanged: ticket sign-in in Safari (deprecated, 0.5.0) |
-| Accounts (username + password)                             | Unchanged: the server's own form, in the web view       |
+| Accounts with `passkey_login` in the manifest              | Sign-in sheet ([below](#accounts-passkey-sign-in))      |
+| Accounts without it (older servers)                        | Unchanged: the server's own form, in the web view       |
 | Header mode, custom providers, no auth                     | Unchanged                                               |
 | No `auth` in the manifest (older servers, subpath proxies) | Unchanged                                               |
 | Databricks workspaces and Apps                             | Unchanged: detected by URL, manifest not read           |
@@ -88,6 +89,30 @@ The refresh grant is stored per server origin in the Keychain (service
 floating **Debug** menu on these connections with **Clear Session Cookie** and
 **Clear Refresh Token**.
 
+### Accounts passkey sign-in
+
+Passkeys work in a web view only for hosts with public Associated Domains, which a
+private network or a port other than 443 can't serve. So when an accounts server's
+manifest has `passkey_login: true` and `auth.session_cookie`, the app signs in
+through the sheet instead:
+
+- The page loads as usual. When the web app finds no session and goes to
+  `<mount>/login?return_to=…`, the app stops that navigation and opens the sheet at
+  `<mount>/login?mobile_handoff=1` with the redirect `omnigent://auth/callback`, a
+  random `state`, and a PKCE S256 challenge. The page there takes a passkey or a
+  password.
+- The sheet returns a one-time code. The app checks the callback and its `state`,
+  exchanges the code and its verifier at
+  `POST <mount>/auth/mobile-handoff/exchange`, installs the session cookie as for
+  OIDC, and opens the `return_to` page. Any app can claim `omnigent://`, but only
+  this one holds the verifier that redeems the code.
+- **Cancel**, or closing the sheet, opens the server's own login form in the web view
+  for a password sign-in, and the sheet stays away until the next connect. A failed
+  handoff returns to the connect screen with the reason.
+- After **Sign out**, the web view shows the server's login form. Connect again to
+  use a passkey. A forced re-authentication and expired links also stay in the web
+  view.
+
 ### Manual verification
 
 Run an OIDC server whose manifest lists the app's redirect (for example
@@ -111,8 +136,12 @@ allow `http://` servers.
    **Sign in again?** says "Sign in to <host> to continue."
 7. Sign out from the web app's settings, the sidebar picker, or the native menu:
    "You're signed out of <host>.", and relaunch doesn't reconnect.
-8. An accounts-mode server, `http://localhost:6767` (header mode), an older OIDC
-   server (ticket sign-in), and a Databricks workspace behave as before.
+8. An accounts server without `passkey_login`, `http://localhost:6767` (header mode),
+   an older OIDC server (ticket sign-in), and a Databricks workspace behave as before.
+9. An accounts server with `passkey_login` and an enrolled passkey: connecting opens
+   the sheet, **Sign in with passkey** closes it, and the page you asked for opens
+   signed in. Close the sheet instead: the login form opens in the web view and a
+   password signs in.
 
 ## Managed app configuration
 

@@ -68,11 +68,13 @@ from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_MAX_AGE_SECONDS,
 )
 from omnigent.server.scheduled.schedule import (
+    HOST_OFFLINE_HOLD_S,
     continued_sandbox_host_id,
     fits_reminder,
     is_trigger_automation,
     next_scheduled_time,
     occurrence_host_id,
+    one_time_due,
     scheduled_trigger_key,
 )
 from omnigent.stores.host_store import (
@@ -742,7 +744,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 and is_trigger_automation(_to_entity(row)) != trigger_before
             )
             if (row.rrule, row.timezone, row.state) != schedule_before or trigger_changed:
-                self._refresh_schedule(row, updated_at)
+                self._refresh_schedule(
+                    row, updated_at, rrule_changed=row.rrule != schedule_before[0]
+                )
             if changed:
                 row.updated_at = updated_at
             session.flush()
@@ -1428,8 +1432,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             f"Resume it once the host is back. {run.error or ''}"
         ).rstrip()
 
-    def _refresh_schedule(self, row: SqlScheduledTask, after: int) -> None:
-        """Recompute the saved next run; persistent mode completes exhausted schedules."""
+    def _refresh_schedule(
+        self, row: SqlScheduledTask, after: int, *, rrule_changed: bool = False
+    ) -> None:
+        """Recompute the saved next run; persistent mode completes exhausted schedules.
+
+        A one-time message not yet claimed has a next run, which a pause keeps, so
+        resuming or editing it within the maximum age leaves it due.
+        """
+        unclaimed = row.next_run_at is not None
         if row.state == encode_scheduled_task_state("completed"):
             # A schedule edit or resume re-evaluates a finished schedule.
             row.state = encode_scheduled_task_state("active")
@@ -1438,6 +1449,19 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return
         task = _to_entity(row)
         row.next_run_at = next_scheduled_time(task, after)
+        due = one_time_due(task)
+        if due is not None:
+            # A new rule set while paused is kept only if it is still ahead.
+            held = task.state == "paused" and (due > after if rrule_changed else unclaimed)
+            missed = (
+                task.state == "active"
+                and row.next_run_at is None
+                and unclaimed
+                and not rrule_changed
+                and due >= after - HOST_OFFLINE_HOLD_S
+            )
+            if held or missed:
+                row.next_run_at = due
         if (
             row.next_run_at is not None
             and self._trigger_poll_seconds is not None
@@ -1680,7 +1704,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             or task.next_run_at > now
         ):
             return None
-        scheduled_at = task.next_run_at
+        # A wait moves next_run_at; the run keeps the due time, which also keys the claim.
+        scheduled_at = one_time_due(task) or task.next_run_at
         trigger_key = scheduled_trigger_key(scheduled_at)
         run_id = uuid.uuid4().hex
 

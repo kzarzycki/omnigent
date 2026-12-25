@@ -26,6 +26,9 @@ struct ServerManifest: Equatable {
   let manifestVersion: Double
   /// The `auth` block, or nil when absent or untrustworthy.
   let auth: Auth?
+  /// Accounts servers only: a passkey signs in, and a sign-in made in the system sheet can be
+  /// handed to this app. False when missing (older servers).
+  var passkeyLogin = false
 
   /// What a server without the manifest route implies.
   static let baseline = ServerManifest(manifestVersion: 0, auth: nil)
@@ -84,7 +87,8 @@ struct ServerManifest: Equatable {
       let version = number(body["manifest_version"])
     else { return baseline }
     return ServerManifest(
-      manifestVersion: version, auth: auth(body["auth"], serverURL: serverURL))
+      manifestVersion: version, auth: auth(body["auth"], serverURL: serverURL),
+      passkeyLogin: isTrue(body["passkey_login"]))
   }
 
   /// Only known modes and the two real cookie names pass, and `__Host-` only for https.
@@ -101,6 +105,14 @@ struct ServerManifest: Equatable {
     let nativeRedirectURIs = (raw["native_redirect_uris"] as? [Any])?.compactMap { $0 as? String }
     return Auth(
       mode: mode, sessionCookie: sessionCookie, nativeRedirectURIs: nativeRedirectURIs ?? [])
+  }
+
+  /// The JSON literal `true`; a number such as `1` also bridges to `Bool`, so it is excluded.
+  private static func isTrue(_ raw: Any?) -> Bool {
+    guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+      return false
+    }
+    return flag.boolValue
   }
 
   /// A finite JSON number; JSON booleans also bridge to `NSNumber`, so they are excluded.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import hashlib
 import json
@@ -17,6 +18,7 @@ import re
 import secrets
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -42,6 +44,7 @@ from omnigent.acp_permission_mode import (
     ACP_PERMISSION_MODE_LABEL_KEY,
     validate_acp_permission_mode,
 )
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.cli_invocation import cli_invocation
 from omnigent.context_fill import fallback_context_window
 from omnigent.db.utils import (
@@ -125,7 +128,11 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -147,6 +154,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import (
     activity_metrics,
+    attribution_spans,
     disconnect_outcome,
     get_policy_store,
     inflight_text,
@@ -162,8 +170,10 @@ from omnigent.runtime.policies.approval import (
     resolve_ask_timeout,
 )
 from omnigent.runtime.policies.builder import (
+    _resolve_sub_agent_spec,
     _sum_subtree_usage,
     ancestor_ids_from_tree,
+    any_policies_apply,
     load_session_usage,
     load_session_usage_and_spawn_tree,
     load_session_usage_tree,
@@ -487,6 +497,7 @@ from omnigent.server.sandbox_profile_launch import (
     record_profile,
     saved_profile,
 )
+from omnigent.server.scheduled.schedule import HOST_OFFLINE_HOLD_S
 from omnigent.server.schemas import (
     AgentCost,
     BackgroundTaskInfo,
@@ -9256,6 +9267,7 @@ async def _run_managed_wake(
         _publish_sandbox_status(session_id, "failed", "internal error during managed host wake")
 
 
+@attribution_spans.traced("api.session_init")
 async def _ensure_runner_session_initialized(
     session_id: str,
     conv: Conversation,
@@ -9437,6 +9449,7 @@ def _native_terminal_runtime(conv: Conversation) -> tuple[str, str, str]:
     )
 
 
+@attribution_spans.traced("api.terminal_init")
 async def _ensure_native_terminal_ready(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -9981,12 +9994,15 @@ async def _forward_native_terminal_message(
 
         forward_options["headers"] = {CODEX_SHELL_AUTHORIZED_HEADER: "1"}
     try:
-        resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=event,
-            timeout=_CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
-            **forward_options,
-        )
+        with attribution_spans.child_span("tunnel.dispatch") as dispatched:
+            resp = await runner_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=event,
+                timeout=_CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
+                **forward_options,
+            )
+            if getattr(resp, "status_code", 200) >= 400:
+                dispatched.set(outcome="rejected")
         _logger.info(
             "%s terminal message runner response: session=%s status=%s body=%s",
             display_name,
@@ -11030,11 +11046,14 @@ async def _forward_event_to_runner(
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
     try:
-        _forward_resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json=runner_body,
-            timeout=_RUNNER_FORWARD_TIMEOUT,
-        )
+        with attribution_spans.child_span("tunnel.dispatch") as dispatched:
+            _forward_resp = await runner_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=runner_body,
+                timeout=_RUNNER_FORWARD_TIMEOUT,
+            )
+            if getattr(_forward_resp, "status_code", 200) >= 400:
+                dispatched.set(outcome="rejected")
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
         # otherwise read as a started turn: input.consumed would tell the client
@@ -11410,21 +11429,28 @@ async def _forward_codex_side_chat_turn(
     child_thread_id = (conv.labels or {}).get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY)
     if not parent_id or not child_thread_id:
         return None
-    resp = await runner_client.post(
-        f"/v1/sessions/{url_component(parent_id)}/events",
-        json={
-            "type": "message",
-            "content": body.data.get("content"),
-            "codex_side_thread_id": child_thread_id,
-            **({"model_override": conv.model_override} if conv.model_override is not None else {}),
-            **(
-                {"reasoning_effort": conv.reasoning_effort}
-                if conv.reasoning_effort is not None
-                or conv.labels.get(EFFORT_RESET_LABEL) == "true"
-                else {}
-            ),
-        },
-    )
+    with attribution_spans.child_span("tunnel.dispatch") as dispatched:
+        resp = await runner_client.post(
+            f"/v1/sessions/{url_component(parent_id)}/events",
+            json={
+                "type": "message",
+                "content": body.data.get("content"),
+                "codex_side_thread_id": child_thread_id,
+                **(
+                    {"model_override": conv.model_override}
+                    if conv.model_override is not None
+                    else {}
+                ),
+                **(
+                    {"reasoning_effort": conv.reasoning_effort}
+                    if conv.reasoning_effort is not None
+                    or conv.labels.get(EFFORT_RESET_LABEL) == "true"
+                    else {}
+                ),
+            },
+        )
+        if getattr(resp, "status_code", 200) >= 400:
+            dispatched.set(outcome="rejected")
     if resp.status_code >= 400:
         raise _codex_side_chat_runner_error(resp)
     return _SessionEventDispatchResult(item_id=None, pending_id=None)
@@ -11578,6 +11604,7 @@ async def _dispatch_session_event_to_runner_impl(
             return side_result
     if body.type == "message" and _is_native_terminal_session(conv):
         native_harness = await asyncio.to_thread(_native_pane_harness, conv)
+        attribution_spans.annotate_root(harness=native_harness)
         # Validate before touching the runner. The ensure probe is only
         # for syntactically valid user messages; assistant/system-shaped
         # inputs should still fail locally without creating terminals.
@@ -11960,10 +11987,6 @@ _NATIVE_TERMINAL_ENSURE_TIMEOUT_S: float = 45.0
 # failure. ``waiting`` counts because the turn's background work (shells,
 # sub-agents) outlives the turn and dies with the runner.
 _MID_TURN_STATUSES = ("running", "waiting")
-# A laptop that sleeps or loses its network takes its runner with it and often
-# resumes the turn hours later, so a turn interrupted that way waits this long.
-# Three days covers a laptop closed over a weekend.
-HOST_OFFLINE_HOLD_S: float = 72 * 3600.0
 # How often a host-offline hold re-checks whether the host came back.
 HOST_OFFLINE_RECHECK_S: float = 60.0
 
@@ -13808,6 +13831,7 @@ async def _ensure_runner_relay_ready(*args: Any, **kwargs: Any) -> _RelayHandle 
     return await _facade._ensure_runner_relay_ready(*args, **kwargs)
 
 
+@attribution_spans.traced("api.relay_init")
 async def _ensure_runner_relay_ready_impl(
     session_id: str,
     runner_id: str | None,
@@ -14050,6 +14074,7 @@ async def _evaluate_tool_call_policy(
     }
 
 
+@attribution_spans.traced("api.input_policy")
 async def _evaluate_input_policy(
     request: Request | None,
     session_id: str,
@@ -17083,6 +17108,157 @@ async def _propose_scheduled_task_changes(
     return _mcp_tool_result(rpc_id, json.dumps(output))
 
 
+# ``sys_*`` tools that only call this server's REST API with the caller's
+# credentials. Every other tool stays on the runner, which owns processes, files,
+# inboxes, timers and the events a launch publishes; ``sys_session_share`` stays
+# there too because the runner's environment holds the share policy.
+_SERVER_EXECUTABLE_TOOLS: frozenset[str] = frozenset(
+    {
+        "sys_ask_user_question",
+        "sys_pr_unwatch",
+        "sys_pr_watch",
+        "sys_pr_watches",
+        "sys_read_answer",
+        "sys_resolve_question",
+        "sys_session_close",
+        "sys_session_get_history",
+        "sys_session_get_info",
+        "sys_session_keep",
+        "sys_session_list",
+        "sys_session_rename",
+        "sys_session_subscribe",
+        "sys_session_subscriptions",
+        "sys_session_unsubscribe",
+    }
+)
+
+# Request headers that describe the original HTTP message rather than its caller.
+_REQUEST_FRAMING_HEADERS: frozenset[str] = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "host",
+        "transfer-encoding",
+        "x-omnigent-session-id",
+    }
+)
+
+# Matches the runner's own default for the REST calls these tools make.
+_SERVER_TOOL_HTTP_TIMEOUT_S = 75.0
+
+# ``id(spec) -> (spec ref, spec without local tools)``, so the grant check's own
+# per-spec cache keeps hitting.
+_GRANT_CHECK_SPECS: WorkspaceScopedCache[int, tuple[weakref.ref[AgentSpec], AgentSpec]] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=256), reset_on_error=True)
+)
+
+
+def _spec_for_grant_check(spec: AgentSpec) -> AgentSpec:
+    """Drop local tools, so checking the granted surface imports no bundle code here."""
+    if not spec.local_tools:
+        return spec
+    cached = _GRANT_CHECK_SPECS.get(id(spec))
+    if cached is not None and cached[0]() is spec:
+        return cached[1]
+    stripped = dataclasses.replace(spec, local_tools=[])
+    _GRANT_CHECK_SPECS[id(spec)] = (weakref.ref(spec), stripped)
+    return stripped
+
+
+async def _execute_server_side_tool(
+    request: Request | None,
+    session_id: str,
+    conv: Conversation,
+    spec: AgentSpec,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> dict[str, Any] | None:
+    """
+    Run a REST-only orchestration tool here instead of on the session's runner.
+
+    The runner's own dispatcher runs the tool, with its REST calls sent back into
+    this app carrying the incoming request's headers and peer address. It only
+    does so for the session's runner, so those credentials are the ones the runner
+    would have used.
+
+    :param request: The ``tools/call`` request; its credentials are reused.
+    :param session_id: The calling session.
+    :param conv: The calling session's row.
+    :param spec: The session's agent spec (the root spec for a sub-agent).
+    :param tool_name: The tool being called.
+    :param arguments: Arguments after policy evaluation.
+    :returns: The runner-shaped execute response, or ``None`` to use the runner:
+        any other tool or caller, a host-sharded request, or a tool this spec
+        does not grant.
+    """
+    if tool_name not in _SERVER_EXECUTABLE_TOOLS or request is None or request.client is None:
+        return None
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    if not token or conv.runner_id is None or token_bound_runner_id(token) != conv.runner_id:
+        return None
+    # A host-sharded server routes each REST call by its target session. Calls
+    # made in-process would skip that routing, so the runner keeps making them.
+    if request.headers.get(OMNIGENT_SLICE_KEY_HEADER):
+        return None
+
+    from omnigent.runner.tool_dispatch import _ungranted_tool_reason, execute_tool
+
+    agent_spec = _spec_for_grant_check(_resolve_sub_agent_spec(spec, conv) or spec)
+    refusal = await asyncio.to_thread(
+        _ungranted_tool_reason, tool_name, agent_spec, conv.harness_override
+    )
+    if refusal is not None:
+        # The runner owns the refusal the model sees.
+        return None
+    transport = httpx.ASGITransport(
+        app=request.app,
+        root_path=request.scope.get("root_path", ""),
+        client=(request.client.host, request.client.port),
+        raise_app_exceptions=False,
+    )
+    headers = [
+        (name, value)
+        for name, value in request.headers.items()
+        if name not in _REQUEST_FRAMING_HEADERS
+    ]
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=str(request.base_url),
+            headers=[*headers, ("host", request.headers.get("host", request.base_url.netloc))],
+            timeout=_SERVER_TOOL_HTTP_TIMEOUT_S,
+        ) as server_client:
+            output = await execute_tool(
+                tool_name=tool_name,
+                arguments=json.dumps(arguments),
+                server_client=server_client,
+                agent_spec=agent_spec,
+                conversation_id=session_id,
+                task_id=session_id,
+                effective_harness=conv.harness_override,
+            )
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("Server-side tool %s failed", tool_name, exc_info=True)
+        return {"error": {"code": -32000, "message": f"{tool_name} failed: {type(exc).__name__}"}}
+    return {"result": {"output": output}}
+
+
+def _tool_result_policies_apply(spec: AgentSpec, session_id: str, conv: Conversation) -> bool:
+    """Whether any policy could act on a tool result for this session."""
+    return any_policies_apply(
+        spec=spec,
+        conversation_id=session_id,
+        default_policies=get_caps().default_policies,
+        policy_store=get_policy_store(),
+        phase=Phase.TOOL_RESULT,
+        conversation=conv,
+    )
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -17096,6 +17272,7 @@ async def _handle_mcp_tools_call(
     execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     credential_user: str | None = None,
     use_approval_broker: bool = False,
+    conversation: Conversation | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -17115,7 +17292,9 @@ async def _handle_mcp_tools_call(
     5. Delegate execution to the runner's ``POST
        /v1/sessions/{id}/mcp/execute`` endpoint via the WS tunnel so
        that stdio MCP subprocesses and runner-local tools execute on the
-       runner's machine (correct ``cwd``, environment, and tooling).
+       runner's machine (correct ``cwd``, environment, and tooling). The
+       REST-only tools in :data:`_SERVER_EXECUTABLE_TOOLS` run here instead
+       when the session's own runner is calling.
     6. Evaluate the TOOL_RESULT policy phase on the returned output;
        replace with a redaction notice on DENY.
     7. Return the result in MCP ``content`` format.
@@ -17136,6 +17315,8 @@ async def _handle_mcp_tools_call(
         authenticated caller for direct calls, or ``None`` when unknown.
     :param credential_user: Authenticated caller whose registry grant is used;
         independent of the initiating policy actor.
+    :param conversation: The session row, when the caller read it for this
+        request; ``None`` reads it here.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -17180,7 +17361,7 @@ async def _handle_mcp_tools_call(
     # bundle fetch + spec parse — are blocking IO. Run them off the event
     # loop so an MCP tool call doesn't stall the single-worker server and
     # serialize concurrent requests behind it.
-    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    conv = conversation or await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None or conv.agent_id is None:
         return _mcp_error_response(
             rpc_id, -32000, f"Session not found or has no agent: {session_id!r}"
@@ -17466,8 +17647,15 @@ async def _handle_mcp_tools_call(
             ),
             None,
         )
+    server_data: dict[str, Any] | None = None
+    if execute_tool is None and registry_config is None:
+        server_data = await _execute_server_side_tool(
+            request, session_id, conv, spec, namespaced_name, arguments
+        )
     if execute_tool is not None:
         exec_data = await execute_tool(arguments)
+    elif server_data is not None:
+        exec_data = server_data
     elif registry_config is not None:
         from omnigent.server.registry_gateway import execute_registry_tool
 
@@ -17622,48 +17810,52 @@ async def _handle_mcp_tools_call(
     )
 
     # ── TOOL_RESULT policy ───────────────────────────────────────────
-    result_ctx = EvaluationContext(
-        phase=Phase.TOOL_RESULT,
-        content={"result": output},
-        tool_name=namespaced_name,
-        request_data={"name": namespaced_name, "arguments": arguments},
-        actor=actor,
-    )
-    engine, result_policy = await _evaluate_policy_with_fresh_engine(
-        session_id, spec, conversation_store, conv, result_ctx
-    )
-
-    if result_policy.set_labels and result_policy.action != PolicyAction.ASK:
-        await asyncio.to_thread(engine.apply_label_writes, result_policy.set_labels)
-
-    _logger.debug(
-        "MCP tools/call TOOL_RESULT policy: session=%r tool=%r action=%r reason=%r",
-        session_id,
-        namespaced_name,
-        result_policy.action,
-        result_policy.reason,
-        extra={"session_id": session_id},
-    )
-
-    if result_policy.action == PolicyAction.ASK and (
-        execute_tool is not None or registry_config is not None
-    ):
-        output = "[Result withheld: MCP gateway result-review approval is not supported]"
-    elif result_policy.action == PolicyAction.DENY:
-        output = f"[Result suppressed by policy: {result_policy.reason or 'no reason given'}]"
-    elif result_policy.data is not None:
-        # Policy returned transformed output (e.g. PII-redacted content).
-        # The TOOL_RESULT phase contract requires data to be a str; coerce
-        # and warn rather than dropping the result if a policy author returns
-        # the wrong type (common mistake: returning the full content dict).
-        if not isinstance(result_policy.data, str):
-            _logger.warning(
-                "TOOL_RESULT policy data must be str; got %s — coercing via str()",
-                type(result_policy.data).__name__,
-            )
-        output = (
-            result_policy.data if isinstance(result_policy.data, str) else str(result_policy.data)
+    # Read after execution, so a policy the tool itself added still applies.
+    if await asyncio.to_thread(_tool_result_policies_apply, spec, session_id, conv):
+        result_ctx = EvaluationContext(
+            phase=Phase.TOOL_RESULT,
+            content={"result": output},
+            tool_name=namespaced_name,
+            request_data={"name": namespaced_name, "arguments": arguments},
+            actor=actor,
         )
+        engine, result_policy = await _evaluate_policy_with_fresh_engine(
+            session_id, spec, conversation_store, conv, result_ctx
+        )
+
+        if result_policy.set_labels and result_policy.action != PolicyAction.ASK:
+            await asyncio.to_thread(engine.apply_label_writes, result_policy.set_labels)
+
+        _logger.debug(
+            "MCP tools/call TOOL_RESULT policy: session=%r tool=%r action=%r reason=%r",
+            session_id,
+            namespaced_name,
+            result_policy.action,
+            result_policy.reason,
+            extra={"session_id": session_id},
+        )
+
+        if result_policy.action == PolicyAction.ASK and (
+            execute_tool is not None or registry_config is not None
+        ):
+            output = "[Result withheld: MCP gateway result-review approval is not supported]"
+        elif result_policy.action == PolicyAction.DENY:
+            output = f"[Result suppressed by policy: {result_policy.reason or 'no reason given'}]"
+        elif result_policy.data is not None:
+            # Policy returned transformed output (e.g. PII-redacted content).
+            # The TOOL_RESULT phase contract requires data to be a str; coerce
+            # and warn rather than dropping the result if a policy author returns
+            # the wrong type (common mistake: returning the full content dict).
+            if not isinstance(result_policy.data, str):
+                _logger.warning(
+                    "TOOL_RESULT policy data must be str; got %s — coercing via str()",
+                    type(result_policy.data).__name__,
+                )
+            output = (
+                result_policy.data
+                if isinstance(result_policy.data, str)
+                else str(result_policy.data)
+            )
 
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:

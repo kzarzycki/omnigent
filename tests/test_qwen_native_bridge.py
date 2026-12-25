@@ -38,7 +38,7 @@ def test_write_mcp_config_writes_into_bridge_dir_not_workspace(bridge_dir: Path)
     assert server["args"][:4] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
     ]
     assert str(bridge_dir) in server["args"]

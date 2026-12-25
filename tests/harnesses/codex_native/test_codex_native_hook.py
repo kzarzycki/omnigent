@@ -202,7 +202,7 @@ def test_pre_tool_use_converts_posts_and_returns_deny(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers={"Authorization": "Bearer test-token"},
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _DenyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _DenyHttpxClient)
 
     exit_code = _run_hook(
         bridge_dir,
@@ -254,7 +254,7 @@ def test_user_prompt_submit_converts_posts_and_blocks(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers={"Authorization": "Bearer test-token"},
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _DenyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _DenyHttpxClient)
 
     exit_code = _run_hook(
         bridge_dir,
@@ -300,7 +300,7 @@ def test_pre_tool_use_stamps_model_from_config(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers={"Authorization": "Bearer test-token"},
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _DenyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _DenyHttpxClient)
 
     exit_code = _run_hook(
         bridge_dir,
@@ -334,7 +334,7 @@ def test_pre_tool_use_stamps_harness_without_config_model(
         ap_server_url="http://127.0.0.1:8787",
         ap_auth_headers={"Authorization": "Bearer test-token"},
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _DenyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _DenyHttpxClient)
 
     exit_code = _run_hook(
         bridge_dir,
@@ -365,7 +365,7 @@ def test_missing_bridge_state_is_fail_open(
         "omnigent.harnesses.codex_native.bridge._BRIDGE_ROOT", tmp_path / "codex-native"
     )
     empty_dir = prepare_bridge_dir("bridge_no_state")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RaisesIfCalled)
+    monkeypatch.setattr(httpx, "Client", _RaisesIfCalled)
 
     exit_code = _run_hook(
         empty_dir,
@@ -390,7 +390,7 @@ def test_missing_policy_config_is_fail_open(
     local run with no Omnigent server), so there is nothing to enforce against.
     The hook returns 0 with no output and does not touch the network.
     """
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RaisesIfCalled)
+    monkeypatch.setattr(httpx, "Client", _RaisesIfCalled)
 
     exit_code = _run_hook(
         bridge_dir,
@@ -418,7 +418,7 @@ def test_pre_tool_use_fails_closed_when_verdict_unavailable(
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))
+    monkeypatch.setattr(httpx, "Client", make_failing_client(mode))
 
     exit_code = _run_hook(
         bridge_dir,
@@ -450,7 +450,7 @@ def test_user_prompt_submit_fails_closed_on_error(
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(httpx, "Client", make_failing_client("connect_error"))
 
     payload: dict[str, object] = {"hook_event_name": "UserPromptSubmit", "prompt": "hello"}
     exit_code = _run_hook(bridge_dir, payload, monkeypatch)
@@ -474,7 +474,7 @@ def test_post_tool_use_fails_open_on_error(
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(httpx, "Client", make_failing_client("connect_error"))
     payload: dict[str, object] = {
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
@@ -503,7 +503,7 @@ def test_pre_tool_use_uses_relay_when_tool_relay_json_has_session_id(
         json.dumps({"url": relay_url, "token": relay_token, "session_id": "conv_active"})
     )
     _DenyHttpxClient.captured = {}
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _DenyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _DenyHttpxClient)
 
     exit_code = _run_hook(
         bridge_dir,
@@ -542,7 +542,7 @@ def test_pre_tool_use_falls_back_to_policy_hook_json_when_relay_has_no_session_i
         ap_auth_headers={"Authorization": "Bearer direct-token"},
     )
     _DenyHttpxClient.captured = {}
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _DenyHttpxClient)
+    monkeypatch.setattr(httpx, "Client", _DenyHttpxClient)
 
     _run_hook(
         bridge_dir,
@@ -576,7 +576,7 @@ def test_no_policy_allow_lets_installed_command_answer_in_shell(
     deny output instead of exiting silently.
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={})
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
+    monkeypatch.setattr(httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}}
 
     assert _run_hook(bridge_dir, payload, monkeypatch) == 0
@@ -603,7 +603,7 @@ def test_answer_for_a_switched_session_opens_no_window(
     request, so the server answers for the old session.
     """
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={})
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
+    monkeypatch.setattr(httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
     read_state = codex_native_hook.read_bridge_state
 
     def read_then_switch(path: Path) -> CodexNativeBridgeState | None:
@@ -646,7 +646,7 @@ def test_relay_answer_opens_window_only_for_the_hooks_session(
             {"url": "http://127.0.0.1:19999", "token": "tok", "session_id": relay_session_id}
         )
     )
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
+    monkeypatch.setattr(httpx, "Client", make_verdict_client(_NO_POLICY_ALLOW))
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {}}
 
     assert _run_hook(bridge_dir, payload, monkeypatch) == 0

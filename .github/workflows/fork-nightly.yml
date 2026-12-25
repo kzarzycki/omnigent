@@ -26,7 +26,7 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
+  issues: write  # zizmor: ignore[excessive-permissions] only the red-issue job writes; narrowing it is its own change
   pull-requests: read
   actions: read
 
@@ -41,7 +41,7 @@ jobs:
       skip: ${{ steps.moved.outputs.skip }}
     steps:
       - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1  # zizmor: ignore[artipacked]
 
       - name: Has this commit already passed the nightly?
         id: moved
@@ -49,15 +49,21 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 .claude/skills/engineering-loop/scripts/nightly.py moved schedule
 
+  # The full suite as parallel shard jobs, the gate's hash partition by node id (gate.yml).
   full-suite:
+    name: full suite (shard ${{ matrix.shard }})
     needs: check
     # !cancelled(): a push run skips `check`, and a skipped need would skip this job too.
     if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - name: Check out repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1  # zizmor: ignore[artipacked]
         with:
           fetch-depth: 0
 
@@ -85,13 +91,30 @@ jobs:
 
       - name: Run the full suite
         env:
+          # The matrix's own size, so a shard dropped from the list is never silently skipped.
+          SHARDS: ${{ strategy.job-total }}
+          SHARD: ${{ matrix.shard }}
           OMNIGENT_SKIP_WEB_UI: "true"
           # Match ci.yml: shared runners can stall event loops past unscaled 1-2s hang guards.
           OMNIGENT_TEST_TIMEOUT_SCALE: "4"
-        run: uv run --no-sync pytest -n auto --dist=loadfile --timeout=90
+        run: uv run --no-sync pytest -n auto --dist=loadfile --timeout=90 --num-shards "$SHARDS" --shard-id "$SHARD"
+
+  # One red issue per run. A shard that hits its time limit reads as cancelled, so both results count;
+  # a run the concurrency group cancelled opens nothing, since the newer run covers it.
+  red-issue:
+    name: red issue
+    needs: full-suite
+    if: ${{ !cancelled() && (needs.full-suite.result == 'failure' || needs.full-suite.result == 'cancelled') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Open or update the red issue
-        if: ${{ failure() }}
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}

@@ -4463,7 +4463,8 @@ async def test_antigravity_native_relay_advertises_and_delivers_sys_session_mess
 ) -> None:
     """agy's MCP config, relay tools/list, and relay tools/call deliver sys_session_message."""
     from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
-    from omnigent.harnesses.claude_native.bridge import _handle_mcp_request, start_tool_relay
+    from omnigent.harnesses.claude_native.bridge import start_tool_relay
+    from omnigent.harnesses.native_mcp_server import _handle_mcp_request
     from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
     from omnigent.spec.types import AgentSpec
 

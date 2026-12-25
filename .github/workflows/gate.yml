@@ -2,8 +2,8 @@ name: Gate
 
 # Fork only. The one proof per change: `mise run check-fast` (the hooks, the skills' tests and the tests
 # the change touches) on Mergify's draft PR, the tree it merges. `.mergify.yml` merges only once this
-# `gate` check is green there; a PR's own head runs only the `lint` job, so a change is tested once. The full suite
-# is nightly (fork-nightly.yml). A PR's next gate run after a red one reruns through the pack's
+# `gate` check is green there; a PR's own head runs only the `lint` and `native-guard` jobs, so the rest of a
+# change is tested once. The full suite is nightly (fork-nightly.yml). A PR's next gate run after a red one reruns through the pack's
 # `approvals.py rerun-tests`: the failed tests plus what the fix reaches, else the red run's whole selection,
 # where a pass is a flake.
 # The selection runs as parallel shard jobs (a hash partition of the tests by node id, one record each), so a
@@ -62,6 +62,45 @@ jobs:
         run: |
           mise run check:setup
           pre-commit run --from-ref "$(git merge-base origin/mine HEAD)" --to-ref HEAD
+
+  # The native harnesses' speed and fail-closed policy guard (`ALWAYS` in affected_tests.py): on every PR push and on
+  # every Mergify draft, whatever changed. The shards select the same files, but a pass record or a rerun after a red
+  # run can narrow them; this job has no such step. A skipped test fails it.
+  native-guard:
+    name: native harness guard
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        env:
+          OMNIGENT_SKIP_WEB_UI: "true"
+        run: uv sync --locked --extra all --group test
+
+      - name: Run the guard
+        run: |
+          set -euo pipefail
+          files=$(python3 .claude/skills/cloud-dev/affected_tests.py --always)
+          # With no path pytest would run its default collection, not the guard.
+          [ -n "$files" ] || { echo "::error::affected_tests.py --always lists no guard tests"; exit 1; }
+          # Four workers: `auto` counts physical cores, two on this 4-vCPU runner.
+          # shellcheck disable=SC2086 # one path per word
+          uv run --no-sync pytest -n 4 --dist=load --timeout=90 --durations=10 -p tests._helpers.required_tests $files
 
   tests:
     name: tests (shard ${{ matrix.shard }})
@@ -298,19 +337,20 @@ jobs:
         if: steps.touched.outputs.run == 'true'
         run: uv run --no-sync pytest tests/e2e_ui/auth/test_passkey_login_e2e.py tests/e2e_ui/auth/test_reauth_e2e.py -v
 
-  # The one check the ruleset and Mergify require: green only if every shard and the browser test passed. `always()` keeps it
+  # The one check the ruleset and Mergify require: green only if every shard, the guard and the browser test passed. `always()` keeps it
   # running when a shard failed or was cancelled (a skipped required check would count as passed); the
   # `if` skips it, like the shards, outside Mergify drafts.
   gate:
-    needs: [tests, passkey-e2e]
+    needs: [tests, native-guard, passkey-e2e]
     if: always() && startsWith(github.head_ref, 'mergify/merge-queue/') && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every shard and the browser test passed
+      - name: Every shard, the guard and the browser test passed
         env:
+          GUARD_RESULT: ${{ needs.native-guard.result }}
           SHARDS_RESULT: ${{ needs.tests.result }}
           PASSKEY_RESULT: ${{ needs.passkey-e2e.result }}
         run: |
-          echo "tests shards: $SHARDS_RESULT, passkey sign-in: $PASSKEY_RESULT"
-          [ "$SHARDS_RESULT" = success ] && [ "$PASSKEY_RESULT" = success ]
+          echo "tests shards: $SHARDS_RESULT, native guard: $GUARD_RESULT, passkey sign-in: $PASSKEY_RESULT"
+          [ "$SHARDS_RESULT" = success ] && [ "$GUARD_RESULT" = success ] && [ "$PASSKEY_RESULT" = success ]

@@ -873,6 +873,7 @@ async def test_retry_dispatches_policy_owned_arguments(
 
     monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "spec")
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
+    monkeypatch.setattr(orchestration, "_tool_result_policies_apply", lambda *args: True)
     monkeypatch.setattr(orchestration, "_register_policy_elicitation", register)
 
     async with httpx.AsyncClient(

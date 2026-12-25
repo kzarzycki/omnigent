@@ -23,7 +23,7 @@ Merge this into the file's `mcpServers` and keep the organization's other server
       "args": [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         "${OMNIGENT_MCP_RELAY_BRIDGE_DIR}"

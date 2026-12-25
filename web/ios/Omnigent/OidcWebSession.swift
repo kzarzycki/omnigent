@@ -1,7 +1,7 @@
 import Foundation
 import WebKit
 
-/// A web view connection whose OIDC session the shell owns: the server and its session cookie.
+/// A web view connection whose session the shell signs in: the server and its session cookie.
 struct OidcConnection: Equatable {
   /// The clean server URL (origin plus mount), never a page under it.
   let serverURL: URL

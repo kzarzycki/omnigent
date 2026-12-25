@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent._platform import stable_user_id
+from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -470,7 +471,7 @@ def build_qwen_native_spawn_env(session_id: str) -> dict[str, str]:
 # Omnigent MCP server config — expose Omnigent's builtin tools (sys_*,
 # load_skill, web_fetch, …) to the qwen TUI so it can call them and ``/mcp``
 # lists them. Reuses the shared stdio relay implemented in
-# ``omnigent.harnesses.claude_native.bridge serve-mcp`` (same server cursor-/claude-/
+# ``omnigent.harnesses.native_mcp_server serve-mcp`` (same server cursor-/claude-/
 # opencode-native point at); only the *registration* surface differs per CLI.
 # ---------------------------------------------------------------------------
 
@@ -518,7 +519,7 @@ def build_mcp_server_entry(
         "args": [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            SERVE_MCP_MODULE,
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),

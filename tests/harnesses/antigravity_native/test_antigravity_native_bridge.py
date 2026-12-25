@@ -41,12 +41,20 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_mcp_config,
     write_tmux_target,
 )
+from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
+from omnigent.inner.executor import TurnComplete
 from omnigent.process_logging import data_dir
 from tests._helpers.owner_claim import claim_owner
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+from tests._helpers.spans import (
+    assert_no_text,
+    child_names,
+    install_span_exporter,
+    spans_named,
+)
 
 
 def _seed_active_turn(bridge_dir: Path, active_turn_id: str | None) -> None:
@@ -907,6 +915,56 @@ def test_inject_user_message_via_tui_happy_path(
         "main",
         "Enter",
     ]
+
+
+async def test_an_injected_turn_records_the_injection_span_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """One executor turn yields runner.inject with every phase, and no prompt text."""
+    content = "rotate the deploy key: marker-only prompt"
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    write_bridge_state(
+        tmp_path,
+        AntigravityNativeBridgeState(session_id="conv_test", conversation_id="agy_conv_test"),
+    )
+    tui = {"pane": "> \n? for shortcuts"}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        if "capture-pane" in cmd:
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        if "paste-buffer" in cmd:
+            tui["pane"] = f"> {content}\n? for shortcuts"
+        if cmd[-1] == "Enter":
+            tui["pane"] = "> \nesc to cancel"
+        return SimpleNamespace(returncode=0, stdout="0\n", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    exporter = install_span_exporter(monkeypatch)
+    executor = AntigravityNativeExecutor(bridge_dir=tmp_path)
+
+    events = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": content}], tools=[], system_prompt=""
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
+    (inject,) = spans_named(exporter, "runner.inject")
+    assert (inject.attributes or {})["omnigent.harness"] == "antigravity-native"
+    assert child_names(exporter, inject) == [
+        "lock_wait",
+        "ready_check",
+        "overlay_guard",
+        "ready_check",
+        "paste",
+        "verify",
+        "cli_accepted",
+    ]
+    assert_no_text(exporter, [content])
 
 
 def test_inject_user_message_via_tui_resends_enter_when_coalesced(
@@ -2272,7 +2330,7 @@ def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
     assert server["args"] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         str(tmp_path),

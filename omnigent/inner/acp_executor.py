@@ -117,6 +117,8 @@ _IDLE_EXIT_CAPABILITY = "omnigentIdleExit"
 # An agent that wants to hear that its Omnigent session ended (the claude-cloud bridge archives
 # its cloud session then) names the request in ``{"omnigentSessionEnded": {"method": ...}}``.
 _SESSION_ENDED_CAPABILITY = "omnigentSessionEnded"
+# An agent that declares this calls Omnigent's tool relay over HTTP itself.
+_MCP_OVER_HTTP_CAPABILITY = "omnigentMcpOverHttp"
 # Above the bridge's 30 s archive call, which it makes before answering.
 _SESSION_ENDED_TIMEOUT_SECONDS = 40.0
 _ACP_CLEANUP_HEADROOM_SECONDS = 1.0
@@ -607,6 +609,7 @@ class AcpExecutor(Executor):
         self._resent_after_idle_exit = False
         self._idle_exit_status: int | None = None
         self._session_ended_method: str | None = None
+        self._mcp_over_http = False
         # Survives a respawn, which clears the method: tells "agent never asked" apart.
         self._advertised_session_ended = False
         self._queue: asyncio.Queue[_AcpJsonObject] = asyncio.Queue()
@@ -995,6 +998,10 @@ class AcpExecutor(Executor):
             else {}
         )
         self._image_supported = bool(prompt_caps.get("image"))
+        self._mcp_over_http = bool(
+            isinstance(result, dict)
+            and result.get("agentCapabilities", {}).get(_MCP_OVER_HTTP_CAPABILITY)
+        )
         idle_exit = (
             result.get("agentCapabilities", {}).get(_IDLE_EXIT_CAPABILITY)
             if isinstance(result, dict)
@@ -1157,6 +1164,7 @@ class AcpExecutor(Executor):
                 tool_executor=getattr(self, "_tool_executor", None),
                 loop=asyncio.get_event_loop(),
                 enabled=True,
+                over_http=self._mcp_over_http,
             )
         servers = {str(s.get("name", "")) for s in mcp_servers if isinstance(s, dict)}
         servers.discard("")

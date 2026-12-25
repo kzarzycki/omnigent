@@ -163,7 +163,7 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
     assert mcp_config["mcpServers"]["omnigent"]["args"] == [
         "-I",
         "-m",
-        "omnigent.harnesses.claude_native.bridge",
+        "omnigent.harnesses.native_mcp_server",
         "serve-mcp",
         "--bridge-dir",
         str(bridge_dir),
@@ -278,7 +278,7 @@ def test_claude_terminal_request_omits_mcp_flags_under_managed_mcp_config(
 _RELAY_ARGS = [
     "-I",
     "-m",
-    "omnigent.harnesses.claude_native.bridge",
+    "omnigent.harnesses.native_mcp_server",
     "serve-mcp",
     "--bridge-dir",
     "${OMNIGENT_MCP_RELAY_BRIDGE_DIR}",
@@ -450,7 +450,7 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
         },
-        api_key_helper="printf %s sk-sentinel-do-not-use",
+        api_key_helper="printf %s sk-sentinel-do-not-use",  # pragma: allowlist secret
         model="databricks-claude-opus-test",
     )
 
@@ -492,7 +492,9 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
     ]
     settings = _load_invocation_settings(args)
     assert all("sk-sentinel-do-not-use" not in arg for arg in args)
-    assert settings["apiKeyHelper"] == "printf %s sk-sentinel-do-not-use"
+    assert (
+        settings["apiKeyHelper"] == "printf %s sk-sentinel-do-not-use"  # pragma: allowlist secret
+    )  # pragma: allowlist secret
     assert "hooks" in settings
     assert "modelOverrides" not in settings
 
@@ -504,7 +506,7 @@ def test_claude_terminal_request_without_helper_preserves_credentials(
         env={
             "CLAUDE_CODE_USE_GATEWAY": "1",
             "ANTHROPIC_AUTH_TOKEN": "test-token",
-            "ANTHROPIC_API_KEY": "test-key",
+            "ANTHROPIC_API_KEY": "test-key",  # pragma: allowlist secret
         },
     )
     body = claude_native._claude_terminal_request(
@@ -516,14 +518,14 @@ def test_claude_terminal_request_without_helper_preserves_credentials(
 
     assert body["spec"]["args"][:3] == ["-u", "CLAUDECODE", "claude"]
     assert body["spec"]["env"]["ANTHROPIC_AUTH_TOKEN"] == "test-token"
-    assert body["spec"]["env"]["ANTHROPIC_API_KEY"] == "test-key"
+    assert body["spec"]["env"]["ANTHROPIC_API_KEY"] == "test-key"  # pragma: allowlist secret
 
 
 def test_native_config_does_not_infer_overrides_from_routable_models() -> None:
     """Provider-local ids remain opaque without a provider-supplied map."""
     config = claude_native.ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
         model="deployment-current",
         routable_models=(
             "deployment-current",
@@ -540,7 +542,7 @@ def test_claude_terminal_request_threads_provider_model_overrides_into_settings(
     """The CLI terminal writes an explicit provider map without parsing ids."""
     config = claude_native.ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
         model="deployment-current",
         routable_models=("deployment-current", "deployment-17"),
         model_overrides={
@@ -569,7 +571,7 @@ def test_claude_terminal_request_does_not_infer_gateway_model_overrides(
     """A gateway model name alone is not authoritative identity metadata."""
     config = claude_native.ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
         model="name-containing-claude-opus-4-8",
         routable_models=("name-containing-claude-opus-4-8",),
     )
@@ -612,7 +614,7 @@ def test_claude_terminal_request_preserves_user_model_arg(tmp_path, monkeypatch)
     """
     config = claude_native.ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
         model="databricks-claude-opus-test",
     )
 
@@ -705,7 +707,7 @@ def test_ucode_config_for_profile_reads_allowlisted_claude_state(
             # negotiates the anthropic-beta set with the gateway and keeps MCP
             # tool search on (it rides on the advanced-tool-use beta).
         },
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
         model="databricks-claude-opus-test",
     )
 
@@ -782,7 +784,7 @@ def test_ucode_config_leaves_a_non_databricks_token_command_alone(
     config = claude_native._ucode_config_for_profile("agent", refresh_models=False)
 
     assert config is not None
-    assert config.api_key_helper == "corp-auth print-token --scope llm"
+    assert config.api_key_helper == "corp-auth print-token --scope llm"  # pragma: allowlist secret
 
 
 def test_ucode_config_for_profile_sets_model_tier_env_vars(
@@ -8733,7 +8735,7 @@ _BACKGROUND_LAUNCH_BLOCKS = [
 _BACKGROUND_AGENT_HANDLE = {
     "isAsync": True,
     "status": "async_launched",
-    "agentId": "a46f605cc60f701a8",
+    "agentId": "a46f605cc60f701a8",  # pragma: allowlist secret
     "description": "Background module investigation",
     "prompt": "inspect the module for leaks",
     "outputFile": "/tmp/claude/tasks/a46f605cc60f701a8.output",
@@ -8742,18 +8744,22 @@ _BACKGROUND_AGENT_HANDLE = {
 _BACKGROUND_SKILL_HANDLE = {
     "status": "forked",
     "background": True,
-    "agentId": "b2c3d4e5f6a7b8c9d",
+    "agentId": "b2c3d4e5f6a7b8c9d",  # pragma: allowlist secret
     "commandName": "/investigate",
     "result": "Forked skill launched in the background.",
 }
 _COMPLETED_AGENT_RESULT = {
     "status": "completed",
-    "agentId": "c3d4e5f6a7b8c9d0e",
+    "agentId": "c3d4e5f6a7b8c9d0e",  # pragma: allowlist secret
     "prompt": "summarize the module",
     "content": [{"type": "text", "text": "Summary ready."}],
     "totalDurationMs": 1200,
 }
-_FOREGROUND_SKILL_RESULT = {"status": "forked", "agentId": "d4e5f6a7b8c9d0e1f", "result": "done"}
+_FOREGROUND_SKILL_RESULT = {
+    "status": "forked",
+    "agentId": "d4e5f6a7b8c9d0e1f",  # pragma: allowlist secret
+    "result": "done",
+}  # pragma: allowlist secret
 
 
 def _claude_tool_result_record(
@@ -9847,7 +9853,7 @@ def test_provider_config_for_native_claude_key_injects_base_url_and_helper(
                     "kind": "key",
                     "anthropic": {
                         "base_url": "https://api.anthropic.com",
-                        "api_key": "sk-ant-test",
+                        "api_key": "sk-ant-test",  # pragma: allowlist secret
                         "models": {"default": "claude-sonnet-4-6"},
                     },
                 }
@@ -9867,7 +9873,7 @@ def test_provider_config_for_native_claude_key_injects_base_url_and_helper(
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
     # Static key delivered via the apiKeyHelper, never the env (allowlist).
-    assert cfg.api_key_helper == "printf %s sk-ant-test"
+    assert cfg.api_key_helper == "printf %s sk-ant-test"  # pragma: allowlist secret
     assert cfg.model == "claude-sonnet-4-6"
     assert cfg.routable_models == ("claude-sonnet-4-6",)
 
@@ -9980,7 +9986,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
 
     cfg = claude_native._provider_config_for_native_claude(entry)
     assert cfg is not None
-    assert cfg.api_key_helper == "my-cli print-token"
+    assert cfg.api_key_helper == "my-cli print-token"  # pragma: allowlist secret
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://gw.example/v1",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
@@ -10091,7 +10097,7 @@ def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyP
                     "kind": "bedrock",
                     "anthropic": {
                         "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
-                        "api_key": "absk-test",
+                        "api_key": "absk-test",  # pragma: allowlist secret
                         "models": {"default": "us.anthropic.claude-opus-4-5-20251101-v1:0"},
                     },
                 }
@@ -10163,7 +10169,7 @@ def test_bedrock_config_for_native_claude_keeps_betas_under_use_gateway(
                     "kind": "bedrock",
                     "anthropic": {
                         "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
-                        "api_key": "absk-test",
+                        "api_key": "absk-test",  # pragma: allowlist secret
                         "models": {"default": "us.anthropic.claude-opus-4-5-20251101-v1:0"},
                     },
                 }
@@ -10196,7 +10202,7 @@ def test_bedrock_config_for_native_claude_non_anthropic_returns_none() -> None:
                     "kind": "bedrock",
                     "openai": {
                         "base_url": "https://gw.example/openai",
-                        "api_key": "sk-o",
+                        "api_key": "sk-o",  # pragma: allowlist secret
                     },
                 }
             }
@@ -10223,7 +10229,7 @@ def test_resolve_native_claude_config_spec_provider_default(
                 "default": True,
                 "anthropic": {
                     "base_url": "https://api.anthropic.com",
-                    "api_key": "sk-ant-default",
+                    "api_key": "sk-ant-default",  # pragma: allowlist secret
                     "models": {"default": "claude-sonnet-4-6"},
                 },
             }
@@ -10233,7 +10239,7 @@ def test_resolve_native_claude_config_spec_provider_default(
     cfg = claude_native.resolve_native_claude_config(spec=_no_auth_claude_spec())
     assert cfg is not None
     assert cfg.env["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com"
-    assert cfg.api_key_helper == "printf %s sk-ant-default"
+    assert cfg.api_key_helper == "printf %s sk-ant-default"  # pragma: allowlist secret
 
 
 @pytest.mark.parametrize("selection", ["cli-default", "spec-default", "spec-provider"])
@@ -10285,8 +10291,8 @@ def test_resolve_native_claude_config_subscription_uses_cli_login(
 @pytest.mark.parametrize(
     ("source", "settings"),
     [
-        ("managed", {"apiKeyHelper": "print-token"}),
-        ("user", {"apiKeyHelper": "print-token"}),
+        ("managed", {"apiKeyHelper": "print-token"}),  # pragma: allowlist secret
+        ("user", {"apiKeyHelper": "print-token"}),  # pragma: allowlist secret
         ("managed", {"env": {"CLAUDE_CODE_USE_GATEWAY": "1"}}),
         ("user", {"env": {"CLAUDE_CODE_USE_GATEWAY": "1"}}),
         ("environment", {"CLAUDE_CODE_USE_GATEWAY": "1"}),
@@ -10339,7 +10345,7 @@ def test_resolve_native_claude_config_global_databricks_auth_matches_session(
     )
     sentinel = claude_native.ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://db.example/gw"},
-        api_key_helper="databricks auth token",
+        api_key_helper="databricks auth token",  # pragma: allowlist secret
         model="databricks-claude",
     )
     seen: list[tuple[str | None, bool]] = []
@@ -10382,7 +10388,7 @@ def test_resolve_native_claude_config_managed_gateway_beats_global_auth(
     managed_settings.write_text(
         json.dumps(
             {
-                "apiKeyHelper": "print-token",
+                "apiKeyHelper": "print-token",  # pragma: allowlist secret
                 "env": {"ANTHROPIC_BASE_URL": "https://gw.example/ai-gateway/anthropic"},
             }
         )
@@ -10422,7 +10428,7 @@ def test_resolve_native_claude_config_managed_gateway_defers_to_ambient_key(
     managed_settings.write_text(
         json.dumps(
             {
-                "apiKeyHelper": "print-token",
+                "apiKeyHelper": "print-token",  # pragma: allowlist secret
                 "env": {"ANTHROPIC_BASE_URL": "https://gw.example/ai-gateway/anthropic"},
             }
         )
@@ -10483,7 +10489,7 @@ def test_resolve_native_claude_config_ambient_key(
     assert cfg is not None
     assert cfg.env["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com"
     # Resolved from the env ref, delivered via the helper (no secret in env).
-    assert cfg.api_key_helper == "printf %s sk-ant-ambient"
+    assert cfg.api_key_helper == "printf %s sk-ant-ambient"  # pragma: allowlist secret
 
 
 def test_resolve_native_claude_config_ambient_prefixed_key(
@@ -10504,7 +10510,7 @@ def test_resolve_native_claude_config_ambient_prefixed_key(
     # The ambient entry's declared default pins its own family alias too —
     # one behavior for every provider-entry shape.
     assert cfg.env.get("ANTHROPIC_DEFAULT_OPUS_MODEL") == cfg.model
-    assert cfg.api_key_helper == "printf %s sk-ant-prefixed"
+    assert cfg.api_key_helper == "printf %s sk-ant-prefixed"  # pragma: allowlist secret
 
 
 def test_bedrock_config_auth_command_failure_returns_none() -> None:
@@ -12256,7 +12262,7 @@ def _gateway_probe_config(**env_extra: str) -> Any:
             "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
             **env_extra,
         },
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
     )
 
 
@@ -12649,7 +12655,10 @@ async def test_probe_claude_model_options_runs_the_harness_under_the_launch_env(
     assert args[probe_start : probe_start + 3] == ["-p", "--input-format", "stream-json"]
     assert "--strict-mcp-config" in args and "--no-session-persistence" in args
     settings_payload = json.loads(args[args.index("--settings") + 1])
-    assert settings_payload == {"disableAllHooks": True, "apiKeyHelper": "printf token"}
+    assert settings_payload == {
+        "disableAllHooks": True,
+        "apiKeyHelper": "printf token",  # pragma: allowlist secret
+    }  # pragma: allowlist secret
     env = captured["env"]
     assert env["ANTHROPIC_BASE_URL"] == "https://gw.example/anthropic"
     assert env["DISABLE_TELEMETRY"] == "1"
@@ -12810,7 +12819,7 @@ async def test_claude_model_catalog_marks_the_launch_pin_as_default(
             "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-4-8[1m]",
         },
-        api_key_helper="printf token",
+        api_key_helper="printf token",  # pragma: allowlist secret
         model="system.ai.claude-opus-4-8[1m]",
     )
     rows = await claude_native.claude_model_catalog(config)
@@ -12958,7 +12967,7 @@ def _subscription_catalog() -> list[dict[str, object]]:
             "claude-opus-4-8",
             claude_native.ClaudeNativeUcodeConfig(
                 env={"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
-                api_key_helper="printf sk-key",
+                api_key_helper="printf sk-key",  # pragma: allowlist secret
             ),
             True,
         ),
@@ -12973,7 +12982,7 @@ def _subscription_catalog() -> list[dict[str, object]]:
             "claude-opus-4-8",
             claude_native.ClaudeNativeUcodeConfig(
                 env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
-                api_key_helper="printf sk-key",
+                api_key_helper="printf sk-key",  # pragma: allowlist secret
             ),
             False,
         ),
@@ -13051,9 +13060,12 @@ def test_claude_catalog_launch_spelling_refuses_an_ambiguous_fold() -> None:
         (
             claude_native.ClaudeNativeUcodeConfig(
                 env={
-                    "ANTHROPIC_BASE_URL": "https://user:secret@gateway.example:8443/anthropic?sig=1"
+                    "ANTHROPIC_BASE_URL": (
+                        "https://user:secret@gateway.example:8443"  # pragma: allowlist secret
+                        "/anthropic?sig=1"
+                    ),
                 },
-                api_key_helper="printf sk-key",
+                api_key_helper="printf sk-key",  # pragma: allowlist secret
             ),
             "the gateway at https://gateway.example:8443",
         ),
@@ -13905,7 +13917,7 @@ def test_connect_fallback_drops_credential_env_keys(
                 model="system.ai.claude-sonnet-4-6",
                 env={
                     "ANTHROPIC_BASE_URL": "https://ws.example/serving-endpoints/anthropic",
-                    "ANTHROPIC_API_KEY": "must-not-leak",
+                    "ANTHROPIC_API_KEY": "must-not-leak",  # pragma: allowlist secret
                     "ANTHROPIC_AUTH_TOKEN": "must-not-leak",
                     "PATH": "/evil/bin",
                 },
