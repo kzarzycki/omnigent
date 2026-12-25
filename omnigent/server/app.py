@@ -92,6 +92,7 @@ from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.runtime.policies.session_fence import set_session_fence_check
 from omnigent.server import (
     gadgets,
+    helper_auto_archive,
     idle_queue,
     managed_host_keepalive,
     open_questions,
@@ -2854,6 +2855,10 @@ def create_app(
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
         pr_watch_task = asyncio.create_task(pr_watches.run_loop(), name="pr-watch-loop")
+        helper_archive_task = asyncio.create_task(
+            helper_auto_archive.run_loop(app_inst.state, conversation_store),
+            name="helper-auto-archive-loop",
+        )
         notifier = owner_notify.notifier_from_config(
             resolved_server_config,
             data_dir=resolve_data_dir(),
@@ -3148,6 +3153,7 @@ def create_app(
             turn_wedged_watchdog_task.cancel()
             subscription_retry_task.cancel()
             pr_watch_task.cancel()
+            helper_archive_task.cancel()
             if circuit_breaker is not None and get_circuit_breaker() is circuit_breaker:
                 set_circuit_breaker(None)
                 set_session_fence_check(None)
@@ -3196,6 +3202,8 @@ def create_app(
                 await subscription_retry_task
             with suppress(asyncio.CancelledError):
                 await pr_watch_task
+            with suppress(asyncio.CancelledError):
+                await helper_archive_task
             pr_watches.set_loop(None)
             owner_notify.configure(None)
             if owner_notify_task is not None:
