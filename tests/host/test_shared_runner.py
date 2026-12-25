@@ -148,7 +148,10 @@ async def test_an_unshared_runner_starts_as_before(
 
 
 async def test_a_session_joins_a_live_runner_and_gets_its_missing_workspace_back(
-    host: HostProcess, spawned: list[SimpleNamespace], tmp_path: Path
+    host: HostProcess,
+    spawned: list[SimpleNamespace],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     first = await host._handle_launch(_frame(tmp_path, session_id="d" * 32))
     missing = tmp_path / "missing"
@@ -160,6 +163,7 @@ async def test_a_session_joins_a_live_runner_and_gets_its_missing_workspace_back
     assert missing.is_dir()
     assert len(spawned) == 1
     assert len(list(tmp_path.glob(f"runner-{_SESSION}-*.log"))) == 1
+    assert "Could not name" not in caplog.text
 
 
 @pytest.mark.parametrize("state", ["unknown", "exited", "stopping", "older build"])

@@ -243,6 +243,18 @@ async def test_an_embedded_agent_entry_opts_in_for_itself(
     assert await _launch(store, hosts, _session(store), "r-3", connection=connection) == "r-3"
 
 
+async def test_an_older_host_shares_nothing_even_for_an_embedded_entry(
+    store: SqlAlchemyConversationStore, hosts: _Hosts, spec: SimpleNamespace
+) -> None:
+    connection = _connection()
+    connection.hello.shared_worker_agents = None
+    spec.value = _spec("acp", acp_agent={"name": "M", "command": "m", "shared_worker": True})
+    for runner in ("r-1", "r-2"):
+        assert (
+            await _launch(store, hosts, _session(store), runner, connection=connection) == runner
+        )
+
+
 async def test_telemetry_names_no_session_and_an_excluded_repository_splits_workspaces(
     store: SqlAlchemyConversationStore, hosts: _Hosts, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -286,8 +298,10 @@ async def test_joining_a_connected_runner_attaches_the_session_and_stamps_it_ali
         "touch_runner_liveness",
         lambda runners, *, force=False: stamped.append((runners, force)),
     )
-    first, second = _session(store), _session(store)
+    first, booting, second = (_session(store) for _ in range(3))
     await _launch(store, hosts, first, "runner-1")
+    # Connecting attaches every session bound by then, so a join before that does not.
+    await _launch(store, hosts, booting, "runner-0")
     assert (hosts.attached, stamped) == ([], [])
     hosts.online.add("runner-1")
     await _launch(store, hosts, second, "runner-2")
@@ -314,6 +328,7 @@ async def test_a_runner_that_never_connects_stops_counting_as_booting(
 ) -> None:
     await _launch(store, hosts, _session(store), "runner-1")
     assert hosts.shared_runners.usable("runner-1")
+    assert not hosts.shared_runners.usable("runner-never-started-here")
     monkeypatch.setattr(shared_runners, "_BOOT_WINDOW_S", 0.0)
     assert not hosts.shared_runners.usable("runner-1")
 
@@ -381,6 +396,18 @@ async def test_a_stopped_session_does_not_keep_the_runner(
     assert await kept_by_others(store.get_conversation(first.id), store)
 
 
+async def test_an_archived_sub_agent_does_not_keep_the_runner(
+    store: SqlAlchemyConversationStore, hosts: _Hosts
+) -> None:
+    last, elsewhere = _session(store), _session(store)
+    await _launch(store, hosts, last, "runner-1")
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=elsewhere.id)
+    store.set_runner_id(child.id, "runner-1")
+    assert await kept_by_others(store.get_conversation(last.id), store)
+    store.update_conversation(child.id, archived=True)
+    assert not await kept_by_others(store.get_conversation(last.id), store)
+
+
 async def test_a_session_without_the_label_on_a_shared_runner_does_not_end_it(
     store: SqlAlchemyConversationStore, hosts: _Hosts
 ) -> None:
@@ -414,20 +441,21 @@ async def test_a_session_joining_while_the_last_one_ends_keeps_the_runner(
         assert await placement.choose(joining, _connection(), store, "r-2") == "runner-1"
         assert not await claim_end(row, "runner-1", hosts, store)
 
-    # One that joins and is bound while the store is being read.
+    # One that joins and is bound just after the store was read.
     read = store.list_conversations_by_runner_id
+    loop = asyncio.get_running_loop()
     reads = 0
 
-    def join_during_first_read(runner_id: str) -> list[Conversation]:
+    def join_after_first_read(runner_id: str) -> list[Conversation]:
         nonlocal reads
         reads += 1
         rows = read(runner_id)
         if reads == 1:
-            hosts.shared_runners.joined["runner-1"] += 1
-            store.replace_runner_id(joining.id, "runner-1")
+            joined = _launch(store, hosts, joining, "r-3")
+            assert asyncio.run_coroutine_threadsafe(joined, loop).result(10) == "runner-1"
         return rows
 
-    monkeypatch.setattr(store, "list_conversations_by_runner_id", join_during_first_read)
+    monkeypatch.setattr(store, "list_conversations_by_runner_id", join_after_first_read)
     assert not await claim_end(row, "runner-1", hosts, store)
     assert reads == 2
 

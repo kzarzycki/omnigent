@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,6 +166,23 @@ async def test_a_sub_agent_without_a_workspace_works_in_its_parent_s(tmp_path: P
     assert await _files(runner, "one") == {"one.txt"}
     assert await _files(runner, "two") == {"two.txt"}
     assert await _files(runner, "child") == {"two.txt"}
+
+
+async def test_a_sub_agent_s_changed_files_are_those_of_its_parent_s_checkout(
+    tmp_path: Path,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    (checkout / "new.txt").write_text("new")
+    rows = {
+        "parent": _row("parent", workspace=str(checkout)),
+        "child": _row("child", workspace=None, parent_session_id="parent"),
+    }
+    runner = _runner(tmp_path, shared=True, rows=rows)
+    path = "/v1/sessions/child/resources/environments/default/changes"
+    response = await runner.client.get(path)
+    assert [entry["path"] for entry in response.json()["data"]] == ["new.txt"]
 
 
 @pytest.mark.parametrize("shared", [True, False])
