@@ -2712,6 +2712,7 @@ async def _run_antigravity_auto_create(
     auth_token_factory: Callable[[], str | None] | None = None,
     items: list[dict[str, Any]] | None = None,
     launched_specs: list[Any] | None = None,
+    until: asyncio.Event | None = None,
 ) -> tuple[Any, list[tuple[int, str]], list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
     """
     Drive ``_auto_create_antigravity_terminal`` with every live collaborator faked.
@@ -2747,6 +2748,7 @@ async def _run_antigravity_auto_create(
         ``extra_args``).
     :param auth_token_factory: Optional runner credential source for the launch.
     :param launched_specs: When provided, the launched terminal spec is appended here.
+    :param until: Tear down once this is set, instead of when the cold start ends.
     :returns: ``(bridge_state_after, start_cascade_calls, reader_calls,
         external_session_id_patch_calls)``.
     """
@@ -2755,6 +2757,7 @@ async def _run_antigravity_auto_create(
     import omnigent.harnesses.antigravity_native.rpc as rpc_mod
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
     from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native import orchestration as orchestration_mod
 
     monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
@@ -2805,12 +2808,12 @@ async def _run_antigravity_auto_create(
     # Mock the connect-RPC cold-start surface. Collapse the port-poll budget +
     # backoff so the no-port case bails immediately instead of waiting the real
     # 20s (and the success case still finds its port on the first probe).
-    monkeypatch.setattr(runner_app_mod, "_AGY_COLD_START_PORT_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(orchestration_mod, "_AGY_COLD_START_PORT_TIMEOUT_S", 0.0)
 
     async def _no_sleep(_seconds: float) -> None:
         return None
 
-    monkeypatch.setattr(runner_app_mod, "_agy_cold_start_poll_sleep", _no_sleep)
+    monkeypatch.setattr(orchestration_mod, "_agy_cold_start_poll_sleep", _no_sleep)
     monkeypatch.setattr(rpc_mod, "_candidate_agy_rpc_ports", lambda: list(candidate_ports))
     # Pinned so the cold-start's state-2 branch never reads the HOST's process
     # table: default False models restricted /proc (attribution impossible for
@@ -2886,6 +2889,19 @@ async def _run_antigravity_auto_create(
                 name="Antigravity",
             )
 
+    # The cold start runs beside the reader, after the launch has returned, so its
+    # fakes go on the module it runs from, not the app's launch-time overrides.
+    cold_start_done = asyncio.Event()
+    real_cold_start = orchestration_mod._cold_start_agy_conversation
+
+    async def _observed_cold_start(*args: Any, **kwargs: Any) -> str | None:
+        try:
+            return await real_cold_start(*args, **kwargs)
+        finally:
+            cold_start_done.set()
+
+    monkeypatch.setattr(orchestration_mod, "_cold_start_agy_conversation", _observed_cold_start)
+
     try:
         await _auto_create_antigravity_terminal(
             session_id,
@@ -2893,6 +2909,8 @@ async def _run_antigravity_auto_create(
             lambda _sid, _event: None,
             server_client=cast(httpx.AsyncClient, _SnapshotServerClient()),
         )
+        if snapshot.get("external_session_id") is None:
+            await asyncio.wait_for((until or cold_start_done).wait(), timeout=budget(5.0))
         await asyncio.sleep(0)
     finally:
         await runner_app_mod._cancel_auto_forwarder_task(session_id)
@@ -2904,6 +2922,50 @@ async def _run_antigravity_auto_create(
         reader_calls,
         patch_calls,
     )
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_does_not_wait_for_the_cold_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launch returns, with the pane advertised for the first turn, while agy
+    is still settling; tearing the reader down ends the cold start with it."""
+    from omnigent.harnesses.antigravity_native import bridge as bridge_mod
+    from omnigent.runner.native import orchestration as orchestration_mod
+
+    session_id = "81a4f9222c7ac0f45ba2736b57b51f99"
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def _settling(*_args: Any, **_kwargs: Any) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(orchestration_mod, "_cold_start_agy_conversation", _settling)
+    socket = tmp_path / "tmux.sock"
+    # The helper returns only if nothing on the launch path awaits the cold start.
+    state, start_cascade_calls, reader_calls, _patches = await asyncio.wait_for(
+        _run_antigravity_auto_create(
+            tmp_path,
+            monkeypatch,
+            session_id=session_id,
+            snapshot={},
+            candidate_ports=[],
+            pane=(socket, "main"),
+            until=started,
+        ),
+        timeout=budget(10.0),
+    )
+
+    assert len(reader_calls) == 1
+    assert start_cascade_calls == []
+    assert bridge_mod_is_placeholder(state.conversation_id)
+    pane = bridge_mod.read_tmux_info(bridge_mod.bridge_dir_for_bridge_id(session_id))
+    assert pane == {"socket_path": str(socket), "tmux_target": "main"}
+    assert cancelled.is_set()
 
 
 @pytest.mark.asyncio

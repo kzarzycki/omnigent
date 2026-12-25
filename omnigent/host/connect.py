@@ -2511,6 +2511,11 @@ class HostProcess:
             return self._launch_failed(
                 frame, self._credentials_rejected_error(), error_category=ErrorCategory.CONFIG
             )
+        # Read while the harness check below runs: neither needs the other, and
+        # each can take a subprocess or a network round trip.
+        auth_token_read = asyncio.create_task(
+            asyncio.to_thread(self._current_auth_token, initialize=False)
+        )
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
         # first turn dies confusingly inside the executor. ``None`` (an
@@ -2619,10 +2624,7 @@ class HostProcess:
             )
 
         runner_id = token_bound_runner_id(frame.binding_token)
-        initial_auth_token = await asyncio.to_thread(
-            self._current_auth_token,
-            initialize=False,
-        )
+        initial_auth_token = await auth_token_read
         session_env = (
             await asyncio.to_thread(
                 consume_session_env_handoff, frame.session_id, frame.session_env_handoff_id

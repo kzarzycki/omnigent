@@ -66,6 +66,7 @@ from omnigent.host_capabilities import PLACEMENTS, HostPlacement, normalize_capa
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
+from omnigent.util.readiness import ReadinessSignal
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -89,7 +90,7 @@ def host_owner_scope(user_id: str | None, generation: str | None) -> Iterator[No
         _expected_host_owner.reset(token)
 
 
-def _canonical_host_id(host_id: str) -> str:
+def canonical_host_id(host_id: str) -> str:
     """Reduce a host id to the canonical bare-hex form used as the key.
 
     Host ids reach the registry in every spelling ``uuid_to_bytes``
@@ -353,6 +354,8 @@ class RunnerExitReports:
             maxsize=_EXIT_REPORT_MAX_ENTRIES,
             ttl=_EXIT_REPORT_TTL_S,
         )
+        # Fires with the runner id each time a report is stored.
+        self.reported = ReadinessSignal()
 
     def record(
         self, runner_id: str, error: str, owner: str | None, *, had_connected: bool | None = None
@@ -369,6 +372,7 @@ class RunnerExitReports:
             self._reports[runner_id] = RunnerExitReport(
                 error=error, owner=owner, had_connected=had_connected
             )
+        self.reported.notify(runner_id)
 
     def was_connected(self, runner_id: str) -> bool:
         """Return whether the host's exit report proves this runner had connected.
@@ -726,6 +730,8 @@ class HostRegistry:
         self._mcp_disabled_servers = mcp_disabled_servers
         self._feature_flags = feature_flags or FeatureFlags()
         self._lock = threading.RLock()
+        # Fires with the canonical host id each time a host registers.
+        self.connected = ReadinessSignal()
         # Keyed by (workspace_id, host_id) to mirror the hosts-table PK:
         # one stable host_id can be live in more than one workspace.
         self._hosts: dict[tuple[int, str], HostConnection] = {}
@@ -804,7 +810,7 @@ class HostRegistry:
         current sessions.
 
         :param host_id: Host identifier from the tunnel path, in any accepted
-            spelling (see :func:`_canonical_host_id`).
+            spelling (see :func:`canonical_host_id`).
         :param hello: The connecting host's hello frame.
         :param owner: Authenticated owner of the connecting tunnel.
         :param max_silence_s: How recently the registered connection must have
@@ -820,7 +826,7 @@ class HostRegistry:
 
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
         with self._lock:
-            current = self._hosts.get((ws_id, _canonical_host_id(host_id)))
+            current = self._hosts.get((ws_id, canonical_host_id(host_id)))
             if current is None or current.owner != owner:
                 return None
             if time.monotonic() - current.last_frame_monotonic > max_silence_s:
@@ -867,10 +873,10 @@ class HostRegistry:
             authenticated with a valid managed-sandbox launch token, so
             the default-public policy can treat it as a genuine sandbox.
         :returns: The new :class:`HostConnection`. Its ``host_id`` is
-            the canonical form (see :func:`_canonical_host_id`).
+            the canonical form (see :func:`canonical_host_id`).
         """
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
-        host_id = _canonical_host_id(host_id)
+        host_id = canonical_host_id(host_id)
         now = time.time()
         conn = HostConnection(
             workspace_id=ws_id,
@@ -930,6 +936,7 @@ class HostRegistry:
                 )
             else:
                 self._host_placement.pop(host_id, None)
+        self.connected.notify(host_id)
         return conn
 
     def deregister(
@@ -943,7 +950,7 @@ class HostRegistry:
         No-op if ``(workspace_id, host_id)`` is not registered.
 
         :param host_id: Host identifier to remove, in any accepted
-            spelling (see :func:`_canonical_host_id`).
+            spelling (see :func:`canonical_host_id`).
         :param workspace_id: Tenant partition; defaults to
             :func:`current_workspace_id`.
         :param conn: Optional generation guard, as on
@@ -956,7 +963,7 @@ class HostRegistry:
         """
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
         with self._lock:
-            key = (ws_id, _canonical_host_id(host_id))
+            key = (ws_id, canonical_host_id(host_id))
             current = self._hosts.get(key)
             if current is None or (conn is not None and current is not conn):
                 return False
@@ -1001,7 +1008,7 @@ class HostRegistry:
         """Look up a live host connection.
 
         :param host_id: Host identifier, in any accepted spelling
-            (see :func:`_canonical_host_id`).
+            (see :func:`canonical_host_id`).
         :param workspace_id: Tenant partition; defaults to
             :func:`current_workspace_id`.
         :returns: The :class:`HostConnection` if online,
@@ -1009,7 +1016,7 @@ class HostRegistry:
         """
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
         with self._lock:
-            return self._hosts.get((ws_id, _canonical_host_id(host_id)))
+            return self._hosts.get((ws_id, canonical_host_id(host_id)))
 
     def online_host_ids(self, workspace_id: int | None = None) -> list[str]:
         """Return IDs of all hosts connected in one workspace.
@@ -1039,7 +1046,7 @@ class HostRegistry:
         if auth_enabled and not user_id:
             return []
         ws_id = current_workspace_id() if workspace_id is None else workspace_id
-        preferred = _canonical_host_id(preferred_host_id) if preferred_host_id else None
+        preferred = canonical_host_id(preferred_host_id) if preferred_host_id else None
         matches: list[HostConnection] = []
         with self._lock:
             for (ws, _hid), conn in self._hosts.items():
@@ -1149,11 +1156,11 @@ class HostRegistry:
         the entry back to unknown instead of recording "nothing is backed".
 
         :param host_id: Host identifier, in any accepted spelling (see
-            :func:`_canonical_host_id`).
+            :func:`canonical_host_id`).
         :param gateway_inference: Harness spelling → gateway-backed flag, e.g.
             ``{"claude-native": True, "codex": False}``, or ``None``.
         """
-        key = _canonical_host_id(host_id)
+        key = canonical_host_id(host_id)
         with self._lock:
             if gateway_inference is None:
                 self._gateway_inference.pop(key, None)
@@ -1169,7 +1176,7 @@ class HostRegistry:
             gateway-backed rather than unavailable.
         """
         with self._lock:
-            reported = self._gateway_inference.get(_canonical_host_id(host_id))
+            reported = self._gateway_inference.get(canonical_host_id(host_id))
         return dict(reported) if reported is not None else None
 
     def record_update_progress(self, host_id: str, progress: dict[str, Any]) -> None:
@@ -1180,18 +1187,18 @@ class HostRegistry:
             "request_id": ..., "message": ..., "exit_code": ..., "at": <epoch s>}``.
         """
         with self._lock:
-            self._update_progress[_canonical_host_id(host_id)] = dict(progress)
+            self._update_progress[canonical_host_id(host_id)] = dict(progress)
 
     def update_progress(self, host_id: str) -> dict[str, Any] | None:
         """Return a copy of the host's last "Update now" progress, if any."""
         with self._lock:
-            progress = self._update_progress.get(_canonical_host_id(host_id))
+            progress = self._update_progress.get(canonical_host_id(host_id))
         return dict(progress) if progress is not None else None
 
     def clear_update_progress(self, host_id: str) -> None:
         """Forget the host's "Update now" progress (it runs the target build)."""
         with self._lock:
-            self._update_progress.pop(_canonical_host_id(host_id), None)
+            self._update_progress.pop(canonical_host_id(host_id), None)
 
     def host_capabilities(self, host_id: str) -> list[str] | None:
         """Return the capability tags last reported by *host_id*.
@@ -1200,7 +1207,7 @@ class HostRegistry:
         on another replica); readers treat that as "unknown", not "none".
         """
         with self._lock:
-            reported = self._host_capabilities.get(_canonical_host_id(host_id))
+            reported = self._host_capabilities.get(canonical_host_id(host_id))
         return list(reported) if reported is not None else None
 
     def host_placement(self, host_id: str) -> HostPlacement:
@@ -1209,12 +1216,12 @@ class HostRegistry:
         The defaults (``auto``, no load or running-session limit) when this replica has no report.
         """
         with self._lock:
-            return self._host_placement.get(_canonical_host_id(host_id), HostPlacement())
+            return self._host_placement.get(canonical_host_id(host_id), HostPlacement())
 
     def interactive_shells(self, host_id: str) -> list[str] | None:
         """Return the ordered shell inventory last reported by *host_id*."""
         with self._lock:
-            reported = self._interactive_shells.get(_canonical_host_id(host_id))
+            reported = self._interactive_shells.get(canonical_host_id(host_id))
         return list(reported) if reported is not None else None
 
     async def admit_launch(

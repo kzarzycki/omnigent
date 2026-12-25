@@ -152,6 +152,7 @@ from omnigent.runner.identity import (
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
+from tests.budgets import budget
 
 pytestmark = pytest.mark.asyncio
 
@@ -1242,6 +1243,40 @@ async def test_recovery_launch_requires_restored_workspace(tmp_path: Path) -> No
     assert result.status == "failed"
     assert result.error_code == "workspace_missing"
     assert not workspace.exists()
+
+
+async def test_handle_launch_reads_the_auth_token_during_the_harness_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The harness check only passes once the token read has begun, so a launch
+    that did one after the other would be refused."""
+    host = _make_host_process()
+    token_read = threading.Event()
+
+    def _token(*, initialize: bool = True) -> str:
+        assert initialize is False
+        token_read.set()
+        return "host-bearer"
+
+    monkeypatch.setattr(host, "_current_auth_token", _token)
+    monkeypatch.setattr(
+        "omnigent.host.connect.harness_is_configured",
+        lambda _harness: token_read.wait(timeout=budget(5.0)),
+    )
+    spawn = Mock(side_effect=OSError("stop here"))
+    monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_overlap",
+            binding_token="token_overlap",
+            workspace=str(tmp_path),
+            harness="claude-native",
+        )
+    )
+
+    assert result.error == "failed to spawn runner: stop here"
+    assert "host-bearer" in spawn.call_args.args[0].values()
 
 
 async def test_handle_launch_refuses_when_workspace_parent_missing(

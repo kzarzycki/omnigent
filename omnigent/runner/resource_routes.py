@@ -85,6 +85,7 @@ from omnigent.terminals.shell_inspection import (
 from omnigent.terminals.ws_common import WS_CLOSE_TERMINAL_NOT_FOUND
 from omnigent.util.fresh_call_coalescer import FreshCallCoalescer
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.readiness import MAX_STATUS_HOLD_S, hold_until
 
 if TYPE_CHECKING:
     from omnigent.entities.environment_filesystem import FilesystemEntry
@@ -841,10 +842,13 @@ def register_resource_routes(
     async def get_session_terminal(
         session_id: str,
         terminal_id: str,
+        wait_s: float = Query(default=0.0, ge=0.0, le=MAX_STATUS_HOLD_S),
     ) -> JSONResponse:
-        resource = await resource_registry.get_terminal_resource(
-            session_id,
-            terminal_id,
+        resource = await hold_until(
+            lambda: resource_registry.get_terminal_resource(session_id, terminal_id),
+            lambda view: view is not None,
+            (resource_registry.terminal_started, session_id),
+            timeout_s=wait_s,
         )
         if resource is None:
             _log_terminal_lookup_miss(resource_registry, session_id, terminal_id)

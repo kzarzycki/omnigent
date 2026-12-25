@@ -15,12 +15,14 @@ Covers 8 gaps not exercised by test_hosts_api.py or test_hosts_filesystem.py:
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from omnigent.host.frames import HostHelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.server.host_registry import HostRegistry, RunnerExitReports
 from omnigent.server.routes.hosts import create_hosts_router
@@ -29,6 +31,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from tests._helpers.polling import poll_until_async
 
 pytestmark = pytest.mark.asyncio
 
@@ -276,3 +279,34 @@ async def test_get_host_detail_offline_status(
     body = resp.json()
     assert body["status"] == "offline"
     assert body["host_id"] == "ba0a675ffb72378982f8ef434478adc8"
+
+
+# ── Held host status ─────────────────────────────────────
+
+
+@pytest.mark.parametrize("connects_here", [True, False], ids=["this-replica", "another-replica"])
+async def test_host_status_hold_ends_when_the_host_connects(
+    management_app: tuple[
+        FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore, TunnelRegistry
+    ],
+    connects_here: bool,
+) -> None:
+    """A held ``GET /v1/hosts/{id}`` waits out "not found" and answers once the
+    host is online, also when only the shared database shows the connection."""
+    app, registry, host_store, *_ = management_app
+    host_id = "a4c07bfb42f687d53af44f018adebee4"  # pragma: allowlist secret
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        held = asyncio.create_task(client.get(f"/v1/hosts/{host_id}", params={"wait_s": 5.0}))
+        await poll_until_async(lambda: registry.connected._waiters)
+        assert not held.done()
+        host_store.upsert_on_connect(host_id, "laptop", "local")
+        if connects_here:
+            registry.register(
+                host_id,
+                type("FakeWS", (), {})(),
+                HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="laptop"),
+                owner="local",
+            )
+        response = await held
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "online"

@@ -154,6 +154,7 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
 from omnigent.terminals.shell_inspection import ShellInspection
+from omnigent.util.readiness import MAX_STATUS_HOLD_S
 
 if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
@@ -1961,6 +1962,7 @@ def register_resources_routes(
         request: Request,
         session_id: str,
         terminal_id: str,
+        wait_s: float = Query(default=0.0, ge=0.0, le=MAX_STATUS_HOLD_S),
     ) -> dict[str, Any]:
         """
         Return a single terminal resource by id.
@@ -1968,11 +1970,20 @@ def register_resources_routes(
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier.
         :param terminal_id: Opaque terminal resource id.
+        :param wait_s: Have the runner hold a miss up to this long, answering
+            the moment the terminal starts.
         :returns: The terminal resource object.
         """
         conv = await _validate_session(session_id, request, LEVEL_READ)
         path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}"
-        return await _proxy_get_to_runner(session_id, path, conv, for_control=True)
+        return await _proxy_get_to_runner(
+            session_id,
+            path,
+            conv,
+            params={"wait_s": str(wait_s)} if wait_s else None,
+            timeout=10.0 + wait_s,
+            for_control=True,
+        )
 
     @router.get(
         "/sessions/{session_id}/resources/terminals/{terminal_id}/shell",

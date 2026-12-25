@@ -99,6 +99,7 @@ from omnigent.server.host_registry import (
     HostConnection,
     HostLaunchResult,
     HostRegistry,
+    canonical_host_id,
     update_harness_accounts,
 )
 from omnigent.server.machine_access import refuse_machine_request
@@ -131,6 +132,7 @@ from omnigent.server.schemas import SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.readiness import MAX_STATUS_HOLD_S, hold_until
 
 _logger = logging.getLogger(__name__)
 
@@ -1356,13 +1358,18 @@ def create_hosts_router(
 
     @router.get("/hosts/{host_id}")
     async def get_host(
-        request: Request, host_id: str, include: str | None = Query(default=None)
+        request: Request,
+        host_id: str,
+        include: str | None = Query(default=None),
+        wait_s: float = Query(default=0.0, ge=0.0, le=MAX_STATUS_HOLD_S),
     ) -> dict[str, Any]:
         """Get details for a single host.
 
         :param request: The incoming request (for auth).
         :param host_id: Host identifier, e.g.
             ``"host_a1b2c3d4..."``.
+        :param wait_s: Hold the answer up to this long while the host is missing
+            or offline, returning the moment its tunnel registers.
         :returns: Host details dict — the ``list_hosts`` fields (including
             ``gateway_inference``, ``None`` when unreported) plus ``runners``.
         :raises HTTPException: 404 if the host does not exist.
@@ -1373,7 +1380,17 @@ def create_hosts_router(
         # exposing another user's host. user_id is None only when auth
         # is disabled entirely (single-user server).
         user_id = require_user(request, auth_provider)
-        host = await asyncio.to_thread(host_store.get_host, host_id)
+        host = await hold_until(
+            lambda: asyncio.to_thread(host_store.get_host, host_id),
+            lambda row: (
+                row is not None
+                and (host_is_live(row) or (user_id is not None and row.user_id != user_id))
+            ),
+            (host_registry.connected, canonical_host_id(host_id)),
+            timeout_s=wait_s,
+            # A host connected to another replica shows only in the database.
+            recheck_s=0.5,
+        )
         if host is None:
             raise HTTPException(status_code=404, detail="host not found")
         if user_id is not None and host.user_id != user_id:

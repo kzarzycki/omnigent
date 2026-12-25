@@ -59,6 +59,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -1090,6 +1091,25 @@ def _recover_placeholder_cascade(
     return cascade_id
 
 
+def _conversation_store_state(bridge_dir: Path) -> frozenset[tuple[str, int, int]]:
+    """
+    Fingerprint this session's own agy conversation store.
+
+    agy writes a conversation's files here as it mints and updates it, so a
+    change is the signal that a typed turn may have created a cascade to adopt.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :returns: Name, modification time and size of each file; empty with no store yet.
+    """
+    files = set()
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(agy_conversation_db(bridge_dir, "_").parent):
+            with contextlib.suppress(OSError):
+                info = entry.stat()
+                files.add((entry.name, info.st_mtime_ns, info.st_size))
+    return frozenset(files)
+
+
 async def _discover(
     bridge_dir: Path,
     *,
@@ -1105,9 +1125,10 @@ async def _discover(
     that confirms ownership of that cascade. Discovery work (file read + blocking
     httpx TLS probes) runs in a worker thread so the event loop stays responsive.
 
-    While the placeholder persists, the loop retries the recovery scan
-    (:func:`_recover_placeholder_cascade`) every
-    :data:`_PLACEHOLDER_RECOVERY_INTERVAL_S` and awaits ``on_adopted`` as soon as
+    While the placeholder persists, the loop runs the recovery scan
+    (:func:`_recover_placeholder_cascade`) as soon as agy writes to this session's
+    conversation store, else every :data:`_PLACEHOLDER_RECOVERY_INTERVAL_S` for a
+    change that left no trace there, and awaits ``on_adopted`` as soon as
     an adoption is persisted, before the port resolves.
 
     Readiness is checked BEFORE ``stop`` each round, so a discovery that resolves
@@ -1127,10 +1148,18 @@ async def _discover(
     """
     scan_log = _RecoveryScanLog()
     next_recovery_at = 0.0
+    scanned_store: frozenset[tuple[str, int, int]] = frozenset()
     started_ns = time.time_ns()
     while True:
         cascade_id = await asyncio.to_thread(_resolve_cascade_id, bridge_dir)
-        if cascade_id is None and time.monotonic() >= next_recovery_at:
+        # Read before the scan, so a write during the scan triggers another one.
+        store = (
+            await asyncio.to_thread(_conversation_store_state, bridge_dir)
+            if cascade_id is None
+            else scanned_store
+        )
+        if cascade_id is None and (store != scanned_store or time.monotonic() >= next_recovery_at):
+            scanned_store = store
             next_recovery_at = time.monotonic() + _PLACEHOLDER_RECOVERY_INTERVAL_S
             cascade_id = await asyncio.to_thread(
                 _recover_placeholder_cascade, bridge_dir, scan_log=scan_log

@@ -55,6 +55,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     WSCloseFrame,
     WSFrame,
 )
+from omnigent.util.readiness import ReadinessSignal
 
 _logger = logging.getLogger(__name__)
 _connection_generations = count(1)
@@ -294,6 +295,8 @@ class TunnelRegistry:
         self._on_retire = on_retire
         self._on_work_dispatched = on_work_dispatched
         self._lock = threading.RLock()
+        # Fires with the runner id each time a tunnel registers.
+        self.connected = ReadinessSignal()
 
     def note_work_dispatched(self, runner_id: str) -> None:
         """Report that a session event was just sent to *runner_id*; never raises.
@@ -370,6 +373,7 @@ class TunnelRegistry:
         if wait_state is not None:
             for waiter in list(wait_state.waiters):
                 _resolve_connect_waiter(waiter, session)
+        self.connected.notify(runner_id)
         return session
 
     def deregister(
