@@ -61,6 +61,8 @@ def test_replayed_polls_forward_the_whole_transcripts_usage(tmp_path: Path) -> N
     assert usage["cumulative_input_tokens"] == 3 * replay.turns
 
 
+@pytest.mark.slow  # The process sits idle for a real minute at the forwarder's poll interval.
+@pytest.mark.timeout(300)
 @pytest.mark.posix_only
 def test_memory_returned_after_replay_and_an_idle_minute() -> None:
     """A process with the runner's allocator settings ends near the size it started at."""
@@ -73,6 +75,7 @@ def test_memory_returned_after_replay_and_an_idle_minute() -> None:
             "--megabytes=40",
             "--polls=10",
             f"--idle-polls={_IDLE_MINUTE_POLLS}",
+            f"--idle-interval-s={_DEFAULT_POLL_INTERVAL_S}",
         ],
         cwd=Path(__file__).resolve().parents[2],
         env={**os.environ, **malloc_tuning_env()},
@@ -82,4 +85,5 @@ def test_memory_returned_after_replay_and_an_idle_minute() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     memory = json.loads(completed.stdout)
+    assert memory["idle_s"] >= 60
     assert memory["after_idle_mib"] - memory["before_mib"] < _RETURNED_LIMIT_MIB, memory
