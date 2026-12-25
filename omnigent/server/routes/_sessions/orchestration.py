@@ -10504,6 +10504,23 @@ def _out_of_family_spawn_notice(
     )
 
 
+def _persisted_routed_model(session_id: str, model: str) -> str:
+    """
+    The spelling of a routed model to save as the session's ``model_override``.
+
+    A pick that is what one of the pane's family aliases runs is saved as that
+    alias, so the session follows the family to later versions. A pick no alias
+    runs (an older version, another vendor) is saved as routed.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
+    :param model: The routed model id, e.g. ``"databricks-claude-opus-5"``.
+    :returns: The alias, e.g. ``"opus"``, or *model*.
+    """
+    from omnigent.models.claude_model_vocabulary import family_alias_for_model
+
+    return family_alias_for_model(model, _model_options_cache.get(session_id) or ()) or model
+
+
 def _publish_routed_model(session_id: str, model: str) -> None:
     """
     Publish a ``session.model`` SSE for a router-selected model.
@@ -11046,7 +11063,7 @@ async def _forward_event_to_runner(
                             await asyncio.to_thread(
                                 conversation_store.update_conversation,
                                 session_id,
-                                model_override=_routed_model,
+                                model_override=_persisted_routed_model(session_id, _routed_model),
                             )
                             _publish_routed_model(session_id, _turn_spelling)
                         except (OSError, ValueError):
@@ -11912,12 +11929,14 @@ async def _dispatch_session_event_to_runner_impl(
                         if _native_scope == "turn" or _native_pane_routed_before
                         else _native_routed_model
                     )
-                if _native_applied_model is not None:
+                if _native_routed_model is not None and _native_applied_model is not None:
                     try:
                         await asyncio.to_thread(
                             conversation_store.update_conversation,
                             session_id,
-                            model_override=_native_routed_model,
+                            model_override=_persisted_routed_model(
+                                session_id, _native_routed_model
+                            ),
                         )
                         _publish_routed_model(session_id, _native_applied_model)
                     except (OSError, ValueError):
@@ -19190,6 +19209,7 @@ __all__ = [
     "_persist_native_cumulative_usage",
     "_persist_native_terminal_failure",
     "_persist_session_event",
+    "_persisted_routed_model",
     "_post_question_card",
     "_publish_and_wait_for_harness_elicitation",
     "_publish_runner_recovered_status",

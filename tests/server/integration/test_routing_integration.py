@@ -1523,7 +1523,8 @@ async def test_a_childs_second_spawn_cannot_pin_a_model_the_pane_rejects(
         assert first.applied is True
         pinned = conv_store.get_conversation(child.id)
         assert pinned is not None
-        assert pinned.model_override == ROUTED_MODEL
+        # Saved as the alias that runs it; the turn itself carries the exact pick.
+        assert pinned.model_override == "opus"
         assert [f.get("model_override") for f in first_forwards] == [ROUTED_MODEL]
 
         # Second spawn, unspellable pick: recorded as not applied, and the
@@ -1537,7 +1538,7 @@ async def test_a_childs_second_spawn_cannot_pin_a_model_the_pane_rejects(
     assert "Not applied" in second.rationale
     refreshed = conv_store.get_conversation(child.id)
     assert refreshed is not None
-    assert refreshed.model_override == ROUTED_MODEL
+    assert refreshed.model_override == "opus"
     # Nothing was carried in-band either, so the executor never types a
     # ``/model`` the pane would drop.
     assert [f.get("model_override") for f in second_forwards] == [None]

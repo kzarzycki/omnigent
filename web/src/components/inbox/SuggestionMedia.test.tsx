@@ -18,6 +18,7 @@ const chart = {
 it("draws chart blocks and skips types this build does not know", () => {
   render(
     <SuggestionMedia
+      itemId="sug_1"
       media={[
         { type: "svg", svg: "<svg/>" },
         { type: "chart", chart },
@@ -51,6 +52,7 @@ it("draws a circuit_breaker block as the breaker card and skips a malformed one"
   render(
     <MemoryRouter>
       <SuggestionMedia
+        itemId="sug_1"
         media={[
           { type: "circuit_breaker", circuit_breaker: { trip_id: "x" } },
           { type: "circuit_breaker", circuit_breaker: breaker },

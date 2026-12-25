@@ -3,6 +3,7 @@
 // the mapping, cache updates, and link checks are unit-testable.
 import type { CircuitBreakerCardData } from "@/lib/circuitBreakerApi";
 import { authenticatedFetch } from "@/lib/identity";
+import type { ModelUpgradeCardData } from "@/lib/modelUpgradeApi";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
 export type SuggestionKind = "followup" | "info" | "reminder";
@@ -385,6 +386,18 @@ export function parseCircuitBreakerCard(raw: unknown): CircuitBreakerCardData | 
         : [],
     ),
   };
+}
+
+/** The topic of the server's newer-model offers. */
+export const MODEL_UPGRADE_TOPIC = "model-upgrade";
+export const MODEL_UPGRADE_KIND_LABEL = "Model upgrade";
+
+/** The offer in a `model_upgrade` media block's payload, or `null` when it is malformed. */
+export function parseModelUpgradeCard(raw: unknown): ModelUpgradeCardData | null {
+  if (!isRecord(raw)) return null;
+  const family = optionalText(raw.family);
+  const label = optionalText(raw.label);
+  return family && label ? { family, label } : null;
 }
 
 /** The circuit-breaker alert a suggestion carries in its media, if it carries one. */

@@ -5946,7 +5946,7 @@ def _publish_status(
         session_pull_requests.notify_turn_end(session_id)
         background_session_titles.notify_turn_end(session_id)
     # Messages held for this session go out once a confirmed turn end arrives, one per turn.
-    from omnigent.server import idle_queue
+    from omnigent.server import idle_queue, model_upgrade
 
     idle_queue.note_status(
         session_id,
@@ -5955,6 +5955,7 @@ def _publish_status(
         previous=previous_status,
         response_id=response_id,
     )
+    model_upgrade.note_status(session_id, status)
     # Mirror the transition onto the conversation row (best-effort,
     # deduplicated, off-loop) so replicas that don't hold this session's
     # runner tunnel serve the same sidebar status.

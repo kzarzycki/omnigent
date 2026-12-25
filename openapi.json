@@ -7166,6 +7166,57 @@
         "title": "MessageData",
         "type": "object"
       },
+      "ModelUpgradeAnswer": {
+        "additionalProperties": false,
+        "description": "Body for `POST /v1/model-upgrades/{item_id}`.",
+        "properties": {
+          "decision": {
+            "description": "`\"upgrade\"` moves the caller's default and open sessions to the newer version; `\"keep\"` changes nothing, and this version is not offered again.",
+            "enum": [
+              "upgrade",
+              "keep"
+            ],
+            "title": "Decision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "ModelUpgradeAnswer",
+        "type": "object"
+      },
+      "ModelUpgradeAnswerResponse": {
+        "description": "What the answer changed.",
+        "properties": {
+          "decision": {
+            "enum": [
+              "upgrade",
+              "keep"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "defaults_updated": {
+            "description": "Whether the caller's new-session default moved.",
+            "title": "Defaults Updated",
+            "type": "boolean"
+          },
+          "sessions_updated": {
+            "description": "How many open sessions moved; a busy one switches when its turn ends.",
+            "format": "int64",
+            "title": "Sessions Updated",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "decision",
+          "defaults_updated",
+          "sessions_updated"
+        ],
+        "title": "ModelUpgradeAnswerResponse",
+        "type": "object"
+      },
       "ModelUsage": {
         "description": "Cumulative token/cost usage attributed to a single LLM model.\n\nOne value in the `usage_by_model` map on `SessionResponse` /\n`SessionUsageEvent`, keyed by the raw harness-reported model id\n(e.g. `\"claude-sonnet-4-6\"`, `\"databricks-gpt-5-5\"`). Counts are\nsummed over the session's subtree (itself + sub-agent descendants), so a\nparent folds in sub-agents that ran a different model. Token buckets\nmirror the flat per-session breakdown.",
         "properties": {
@@ -27815,6 +27866,59 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/model-upgrades/{item_id}": {
+      "post": {
+        "description": "Upgrade the caller's default and open sessions, or keep the current version.",
+        "operationId": "answer_model_upgrade_v1_model_upgrades__item_id__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelUpgradeAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelUpgradeAnswerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Answer Model Upgrade",
+        "tags": [
+          "inbox_items"
         ]
       }
     },
