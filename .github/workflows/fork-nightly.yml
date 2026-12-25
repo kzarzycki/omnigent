@@ -56,7 +56,7 @@ jobs:
     # !cancelled(): a push run skips `check`, and a skipped need would skip this job too.
     if: ${{ !cancelled() && needs.check.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
