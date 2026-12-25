@@ -98,6 +98,7 @@ from omnigent.server import (
     session_live_state,
     session_subscriptions,
     session_wait_telemetry,
+    shared_runners,
 )
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -1464,8 +1465,17 @@ def register_core_routes(
             )
 
     async def _bind_and_launch_on_caller_host(
+        request: Request, **launch: Any
+    ) -> tuple[str, bool] | None:
+        """:func:`_bind_and_launch_placed`, on a shared runner when the agent opts in."""
+        host_registry = getattr(request.app.state, "host_registry", None)
+        async with shared_runners.Placement(host_registry) as placement:
+            return await _bind_and_launch_placed(request, placement=placement, **launch)
+
+    async def _bind_and_launch_placed(
         request: Request,
         *,
+        placement: shared_runners.Placement,
         user_id: str | None,
         session_id: str,
         host_id: str,
@@ -1495,6 +1505,7 @@ def register_core_routes(
         relaunch branch). No create-time harness gating.
 
         :param request: The create request (for ``app.state`` lookups).
+        :param placement: Picks the runner to bind, held for the launch.
         :param user_id: Authenticated caller, or ``None`` when auth is
             disabled.
         :param session_id: The newly-created session id, whose row
@@ -1550,7 +1561,9 @@ def register_core_routes(
         )
         await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
-        runner_id = token_bound_runner_id(binding_token)
+        runner_id = await placement.choose(
+            target.conv, conn, conversation_store, token_bound_runner_id(binding_token)
+        )
         # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
         bound = await asyncio.to_thread(
             conversation_store.set_runner_id,
@@ -1616,7 +1629,9 @@ def register_core_routes(
                 ),
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
-                harness_telemetry=harness_telemetry,
+                harness_telemetry=placement.telemetry(harness_telemetry),
+                shared_agent=placement.shared_agent,
+                join_runner_id=placement.join_runner_id,
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()
@@ -1638,6 +1653,7 @@ def register_core_routes(
             conn.pending_launches.pop(request_id, None)
             if not future.done():
                 future.cancel()
+        runner_id = await placement.settle(session_id, launch_result) or runner_id
         launch_failed = launch_result.get("status") == "failed"
         if launch_failed:
             # The runner failed to come up (generic launch-failure path with no

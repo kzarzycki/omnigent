@@ -63,9 +63,9 @@ class AcpAgentEntry:
     :param cancel_on_abandon: Send ``session/cancel`` when Omnigent gives up on a
         turn. Disable for an agent whose work outlives its process. See
         :attr:`omnigent.inner.acp_executor.AcpAgentConfig.cancel_on_abandon`.
-    :param shared_worker: Let this agent's sessions on one runner share a harness worker and
-        one agent process. The agent must hold many ACP sessions at once, and take what
-        differs per session from ``session/new``. A sandboxed session never shares.
+    :param shared_worker: Let this agent's sessions on a host share one runner, one harness
+        worker and one agent process. The agent must hold many ACP sessions at once, and take
+        what differs per session from ``session/new``. A sandboxed session never shares.
     :param env_passthrough: Environment variable *names* the agent may read at
         spawn, e.g. ``("XAI_API_KEY",)``. The spawn env is deny-by-default and
         the executor cannot know which variable an arbitrary agent
