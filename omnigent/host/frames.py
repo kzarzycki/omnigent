@@ -600,7 +600,7 @@ class HostStopRunnerFrame:
     :param runner_id: Runner to stop, e.g.
         ``"runner_token_abc123..."``.
     :param reason: Why the server stops it, for the host's log:
-        ``"archive"``, ``"stop"`` or ``"superseded"``. ``None`` from an
+        ``"archive"``, ``"delete"``, ``"stop"`` or ``"superseded"``. ``None`` from an
         older server.
     :param session_id: Session whose action stopped the runner.
     """

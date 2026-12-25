@@ -872,3 +872,33 @@ async def test_root_recovery_failure_is_quiet_only_after_tunnel_replacement(
             assert transport_warnings
         else:
             assert errors
+
+
+async def test_a_send_after_an_idle_exit_knows_the_runner_never_had_it(app: FastAPI) -> None:
+    """The server's own disconnect hook is what a later send learns it from."""
+    from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+    from omnigent.runner.transports.ws_tunnel.transport import (
+        RunnerClosedIdleError,
+        WSTunnelTransport,
+    )
+
+    registry = app.state.tunnel_registry
+    tunnel = await _connect_route(app, _TUNNEL_PATH)
+    try:
+        await _send_hello(tunnel, registry, connection_id="exiting-tunnel")
+        await tunnel.send_input(
+            {
+                "type": "websocket.disconnect",
+                "code": 1000,
+                "reason": RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+            }
+        )
+        await asyncio.wait_for(tunnel.future, budget(5))
+
+        transport = WSTunnelTransport(registry, _RUNNER_ID)
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+            with pytest.raises(RunnerClosedIdleError):
+                await client.post("/v1/sessions/a/events", json={})
+    finally:
+        tunnel.stop(exceptions=False)
+        await asyncio.gather(tunnel.future, return_exceptions=True)
