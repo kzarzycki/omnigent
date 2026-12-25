@@ -542,9 +542,10 @@ async def test_messages_and_new_conversations_during_the_exit_get_a_fresh_worker
 
 
 async def test_a_changed_setting_reattaches_only_that_conversation(stack: Stack) -> None:
-    b = stack.turn("b", "WORK")
+    policy = {"os_env": OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none"))}
+    b = stack.turn("b", "WORK", **policy)
     await b.started()
-    await stack.say("a")
+    await stack.say("a", **policy)
     (worker,) = stack.workers()
     changes: list[dict[str, str]] = [
         {"permission_mode": "bypassPermissions"},
@@ -554,11 +555,14 @@ async def test_a_changed_setting_reattaches_only_that_conversation(stack: Stack)
     ]
     client = stack.manager.registered_client("a")
     for change in changes:
-        fresh = await stack.manager.get_client("a", "acp", env=stack.env("a", **change))
+        fresh = await stack.manager.get_client("a", "acp", env=stack.env("a", **policy, **change))
         assert fresh is not client, change
-        assert await stack.manager.get_client("a", "acp", env=stack.env("a", **change)) is fresh
+        assert (
+            await stack.manager.get_client("a", "acp", env=stack.env("a", **policy, **change))
+            is fresh
+        )
         client = fresh
-    await stack.say("a")
+    await stack.say("a", **policy)
 
     stack.cloud.finish(stack.cloud.session_of("b"), "never noticed")
     assert await b.end() == "response.completed", b.events
