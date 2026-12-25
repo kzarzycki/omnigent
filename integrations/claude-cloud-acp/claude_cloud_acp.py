@@ -21,7 +21,9 @@ it as a plain ``acp:<slug>`` agent:
   ``result`` event. All calls use the Claude CLI's own claude.ai login;
 * the first answer starts with a ``cloud session: <url>`` line. A bridge that
   starts on a transcript Omnigent replays (after a restart) finds that line and
-  re-attaches to the same cloud session, unarchiving it when needed.
+  re-attaches to the same cloud session, unarchiving it when needed;
+* a prompt a bridge already sent, known by the id of its Omnigent message, is
+  mirrored from its start instead of sent again.
 
 Standard library only. Run ``python3 claude_cloud_acp.py --self-check`` to
 exercise the event mapping offline.
@@ -752,8 +754,10 @@ class McpProxy:
         method, mid = message.get("method"), message.get("id")
         with self.lock:
             try:
+                if self.closed:  # let go while this waited: the server may be dying already
+                    raise ShuttingDown
                 self._start()
-            except ShuttingDown:
+            except (ShuttingDown, CallCutShort):
                 if self.closed:
                     raise SessionDetached(f"{self.name} was let go") from None
                 error = {"code": -32000, "message": "the bridge is shutting down"}
@@ -1583,6 +1587,10 @@ class Session:
         self.setup_note = ""
         # State-file key of the first prompt the cloud session was recorded under.
         self.first_key: str | None = None
+        # The Omnigent message the running prompt delivers; "" for one without.
+        self.item_id = ""
+        # The Omnigent session the prompts come from; "" when Omnigent does not say.
+        self.conversation = ""
 
     def follow(self, after: int, settled: frozenset[str] = frozenset()) -> None:
         """Read the cloud session's stream from *after* for the rest of the bridge's life.
@@ -1712,15 +1720,26 @@ SESSIONS: dict[str, Session] = {}
 
 def remember(key: str, cloud_id: str | None) -> None:
     """Record *key*'s cloud session; None forgets it."""
+    remember_all({key: cloud_id})
+
+
+def remember_all(records: dict[str, str | None], obsolete: str = "") -> None:
+    """Record all of *records* in one write, which drops the other prompts of the cloud
+    session *obsolete* names: only its latest one can still be picked up."""
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     # The bridges of other Omnigent sessions write the same file.
     with STATE_FILE.with_suffix(".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         known = recall()
-        if cloud_id is None:
-            known.pop(key, None)
-        else:
-            known[key] = cloud_id
+        if obsolete:
+            for key in [k for k in known if k.startswith(PROMPT_KEY)]:
+                if json.loads(known[key])["cloud"] == obsolete:
+                    del known[key]
+        for key, value in records.items():
+            if value is None:
+                known.pop(key, None)
+            else:
+                known[key] = value
         tmp = STATE_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(known))
         tmp.replace(STATE_FILE)
@@ -1731,6 +1750,63 @@ def recall() -> dict[str, str]:
         return json.loads(STATE_FILE.read_text())
     except (OSError, ValueError):
         return {}
+
+
+# State-file key of a prompt, before the id of the Omnigent message it delivers.
+PROMPT_KEY = "prompt:"
+_posting = 0  # posts under way whose record is not written yet
+# Never closed: closing any handle on a file drops this process's locks on it.
+_posting_file: io.TextIOWrapper | None = None
+
+
+def recall_prompt(item_id: str) -> dict | None:
+    """What :func:`remember_prompt` recorded. Omnigent sends a prompt again when the bridge
+    died under its turn, and this is how the next bridge knows it."""
+    saved = recall().get(PROMPT_KEY + item_id) if item_id else None
+    return json.loads(saved) if saved else None
+
+
+def remember_prompt(item_id: str, record: dict, also: dict[str, str] | None = None) -> None:
+    """Record a prompt, and in the same write whatever *also* its post settles.
+
+    ``cloud`` is its cloud session; ``announced`` whether its turn started with the marker
+    line; ``behind`` the message whose turn was shown before this one was posted, if any;
+    ``after`` its own sequence number, once posted; ``usage`` the baseline it started from.
+    """
+    records: dict[str, str | None] = {**(also or {})}
+    if item_id:
+        records[PROMPT_KEY + item_id] = json.dumps(record)
+    if records:
+        remember_all(records, obsolete=record["cloud"] if item_id else "")
+
+
+@contextlib.contextmanager
+def posting(item_id: str) -> Iterator[None]:
+    """Hold *item_id* from the look at its record to the record of its post.
+
+    A bridge whose worker died may still be posting the prompt that the next bridge was
+    given; that one waits here, and then finds the record. The kernel frees the lock of a
+    bridge that is killed. ponytail: one killed between the cloud's answer to a post and its
+    record leaves none, and the prompt is posted again; closing that takes an id the cloud
+    itself refuses to take twice.
+    """
+    global _posting, _posting_file
+    with _lifecycle:
+        _posting += 1
+        if _posting_file is None:
+            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _posting_file = STATE_FILE.with_suffix(".posting").open("a")
+    # One byte of the file per prompt, so that prompts do not wait on each other.
+    byte = int(hashlib.sha256(item_id.encode()).hexdigest()[:12], 16)
+    try:
+        if item_id:
+            fcntl.lockf(_posting_file, fcntl.LOCK_EX, 1, byte)
+        yield
+    finally:
+        if item_id:
+            fcntl.lockf(_posting_file, fcntl.LOCK_UN, 1, byte)
+        with _lifecycle:
+            _posting -= 1
 
 
 def session_for(acp_id: str) -> Session:
@@ -1752,14 +1828,18 @@ def forget_unstarted(s: Session) -> None:
         if key and recall().get(key) == s.cloud_id:
             remember(key, None)
     remember(f"seen:{s.cloud_id}", None)
+    if (record := recall_prompt(s.item_id)) and record["cloud"] == s.cloud_id:
+        remember(PROMPT_KEY + s.item_id, None)
 
 
 def prompt_text(blocks: list[dict]) -> str:
     return "\n\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
 
 
-def first_prompt_key(cwd: str, text: str) -> str:
-    return "first:" + hashlib.sha256(f"{cwd}\0{text}".encode()).hexdigest()
+def first_prompt_key(cwd: str, text: str, conversation: str = "") -> str:
+    """*conversation* keeps two sessions that start alike apart, when Omnigent names it."""
+    start = "\0".join([cwd, text, *([conversation] if conversation else [])])
+    return "first:" + hashlib.sha256(start.encode()).hexdigest()
 
 
 def replayed_first_prompt(replay: str) -> str | None:
@@ -1779,13 +1859,13 @@ def replayed_first_prompt(replay: str) -> str | None:
     return (head + history.split("\nuser: ", 1)[0]).strip()
 
 
-def recall_first_prompt(cwd: str, replay: str) -> str | None:
+def recall_first_prompt(cwd: str, replay: str, conversation: str = "") -> str | None:
     """The cloud session this bridge created for the Omnigent session *replay* comes from."""
     first = replayed_first_prompt(replay)
-    return None if first is None else recall().get(first_prompt_key(cwd, first))
+    return None if first is None else recall().get(first_prompt_key(cwd, first, conversation))
 
 
-def split_replay(text: str, cwd: str) -> tuple[str | None, str]:
+def split_replay(text: str, cwd: str, conversation: str = "") -> tuple[str | None, str]:
     """Return the cloud session a replayed transcript belongs to, and the message to send.
 
     That is the session its marker names or, when the turn that would have
@@ -1794,12 +1874,14 @@ def split_replay(text: str, cwd: str) -> tuple[str | None, str]:
     session already holds the conversation, so only the latest user message is sent.
     """
     ids = MARKER_RE.findall(text)
-    cloud_id = ids[-1] if ids else recall_first_prompt(cwd, text)
-    if cloud_id is None:
-        return None, text
+    cloud_id = ids[-1] if ids else recall_first_prompt(cwd, text, conversation)
+    return cloud_id, text if cloud_id is None else latest_message(text)
+
+
+def latest_message(text: str) -> str:
+    """The message to send from a replayed transcript, or from a message with a marker."""
     latest = text.rsplit(REPLAY_TAIL, 1)[-1] if REPLAY_TAIL in text else text
-    latest = "\n".join(line for line in latest.splitlines() if MARKER not in line).strip()
-    return cloud_id, latest
+    return "\n".join(line for line in latest.splitlines() if MARKER not in line).strip()
 
 
 def same_message(posted: str, text: str, prompt: str) -> bool:
@@ -1819,7 +1901,9 @@ def same_message(posted: str, text: str, prompt: str) -> bool:
     return is_first and posted == replayed_first_prompt(prompt)
 
 
-def backlog(s: Session, text: str, prompt: str) -> tuple[int, bool, frozenset[str], int] | None:
+def backlog(
+    s: Session, text: str, prompt: str, shown_from: int | None = None
+) -> tuple[int, bool, frozenset[str], int] | None:
     """What a bridge new to its cloud session mirrors before it sends *text*.
 
     The session's last message is behind when Omnigent never got its turn: the
@@ -1830,6 +1914,9 @@ def backlog(s: Session, text: str, prompt: str) -> tuple[int, bool, frozenset[st
     request from before it still waits for an answer. None when nothing is behind.
     ponytail: without a ``seen:`` record (the session was created elsewhere), a
     finished turn counts as behind only when its message is *text*.
+
+    *shown_from* is the message a prompt that is picked up was mirrored from: it is behind,
+    whatever came after it.
     """
     events, _ = fetch_events(s.cloud_id, None)
     message = result = 0
@@ -1862,7 +1949,9 @@ def backlog(s: Session, text: str, prompt: str) -> tuple[int, bool, frozenset[st
     same = same_message(posted, text, prompt)
     seen = recall().get(f"seen:{s.cloud_id}")
     behind = message > int(seen) if seen else message > 0 and (result < message or same)
-    if not behind:
+    if shown_from is not None:
+        message = shown_from
+    elif not behind:
         return None
     waiting = [seq - 1 for request_id, seq in asked.items() if request_id not in settled]
     return message, same, frozenset(settled), min([message, *waiting])
@@ -1884,10 +1973,11 @@ def update(acp_id: str, upd: dict) -> None:
     )
 
 
-def run_turn(acp_id: str, text: str) -> str:
+def run_turn(acp_id: str, text: str, item_id: str = "", conversation: str = "") -> str:
     if acp_id in _let_go:
         raise SessionDetached(f"{acp_id} was detached")
     s = session_for(acp_id)
+    s.item_id, s.conversation = item_id, conversation
     if s.cloud_id and not s.usage.loaded:
         s.usage.load(s.cloud_id)
     s.cancelled.clear()
@@ -1958,39 +2048,84 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     s.started_effort = s.effort or ""
     mode = source_value(s.source, "permission_mode")
     s.unsent_mode = "" if mode in PERMISSION_MODES else mode
-    s.created_here, s.first_key = True, first_prompt_key(s.cwd, prompt)
+    s.created_here, s.first_key = True, first_prompt_key(s.cwd, prompt, s.conversation)
     # Recorded first: nothing after it may lose the link to a session that exists,
     # nor that Omnigent has none of its turns yet.
-    remember(f"seen:{s.cloud_id}", "0")
-    remember(s.first_key, s.cloud_id)
+    remember_prompt(
+        s.item_id,
+        {"cloud": s.cloud_id, "announced": True, "after": 0, "usage": s.usage.seen},
+        {f"seen:{s.cloud_id}": "0", s.first_key: s.cloud_id},
+    )
     log(f"created {s.cloud_id}")
     announce(acp_id, s)
 
 
 def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
-    prompt, again = text, True
-    if s.caught_up:
-        s.taken.clear()  # the last turn reached Omnigent
+    prompt, again, item_id = text, True, s.item_id
     if s.cloud_id is None:
-        s.cloud_id, text = split_replay(text, s.cwd)
-        if s.cloud_id is None:
-            _create(acp_id, s, text)
+        with posting(item_id):
+            record = recall_prompt(item_id)
+            s.cloud_id, text = split_replay(text, s.cwd, s.conversation)
+            if record and record["cloud"] != s.cloud_id:
+                s.cloud_id, text = record["cloud"], latest_message(text)
+            if new := s.cloud_id is None:
+                _create(acp_id, s, text)
+        if new:
             s.follow(0)
             return _continued(acp_id, s, _mirror(acp_id, s, 0))
         log(f"re-attaching to {s.cloud_id}")
-        if first := replayed_first_prompt(prompt):
-            s.first_key = first_prompt_key(s.cwd, first)
-    if not s.marked:
+        first = replayed_first_prompt(prompt)
+        if first is None and record and record.get("after") == 0:
+            first = prompt  # the first turn itself, picked up
+        if first:
+            s.first_key = first_prompt_key(s.cwd, first, s.conversation)
+    else:
+        record = recall_prompt(item_id)
+    if s.caught_up:
+        if record:
+            # Omnigent has this turn: a session's first message can reach its runner twice.
+            log(f"{s.cloud_id}: asked again for a message whose turn is over")
+            return "end_turn"
+        s.taken.clear()  # the last turn reached Omnigent
+    if record:
+        # What this turn spent is counted from where it started, whoever counted it before.
+        s.usage.seen, s.usage.loaded = dict(record["usage"]), True
+        s.created_here = record.get("after") == 0
+    elif not s.usage.loaded:
+        s.usage.load(s.cloud_id)
+    if record["announced"] if record else not s.marked:
         # A new bridge, or one whose announcing turn failed and Omnigent dropped it.
         announce(acp_id, s)
+    elif record:
+        remember(acp_id, s.cloud_id)
+    own = record.get("after") if record else None
     try:
-        behind = None if s.caught_up else backlog(s, text, prompt)
+        if record and own is None and "behind" in record:
+            # Its post may have got through without its record.
+            posted = backlog(s, text, prompt)
+            if posted and posted[1]:
+                own = record["after"] = posted[0]
+                remember_prompt(item_id, record)
+        shown_from = record.get("behind", own) if record else None
+        behind = None if s.caught_up else backlog(s, text, prompt, shown_from)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, "could not reach the cloud session")) from exc
+    if not record:
+        record = {
+            "cloud": s.cloud_id,
+            "announced": not s.marked,
+            "usage": dict(s.usage.seen),
+        }
+        if behind and not behind[1]:
+            record["behind"] = behind[0]
+        elif behind:
+            record["after"] = behind[0]
+        remember_prompt(item_id, record)
     if behind:
         # Attach before sending: the cloud session did not stop when its bridge did,
         # nor when this bridge's last turn failed.
         after, same, settled, start = behind
+        same = after == own or (same and "behind" not in record)
         log(f"{s.cloud_id}: mirroring from {after} before sending (same message: {same})")
         thought(
             acp_id,
@@ -2001,19 +2136,32 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         stop = _mirror(acp_id, s, after)
         if stop == "cut off":
             if same:  # this message's one continuation
-                text, again = CONTINUE_PROMPT, False
-        elif same or stop == "cancelled":
+                text, again, item_id = CONTINUE_PROMPT, False, ""
+        elif same or stop == "cancelled" or (own is not None and s.mirrored > own):
             return stop
     check_model(acp_id, s)
     check_effort(s)
     try:
-        after, unarchived = _send(s, text)
+        after, unarchived = _post_once(s, text, item_id, record)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, "could not resume the cloud session")) from exc
     if unarchived:
         thought(acp_id, "[cloud] unarchived the session; files from before the archive are gone\n")
     s.follow(after)
     return _continued(acp_id, s, _mirror(acp_id, s, after), again)
+
+
+def _post_once(s: Session, text: str, item_id: str, record: dict) -> tuple[int, bool]:
+    """:func:`_send` the prompt and record where it landed, unless another bridge did."""
+    if not item_id:
+        return _send(s, text)
+    with posting(item_id):
+        known = recall_prompt(item_id) or {}
+        if known.get("after") is not None:
+            return known["after"], False
+        after, unarchived = _send(s, text)
+        remember_prompt(item_id, {**record, "after": after})
+    return after, unarchived
 
 
 def _continued(acp_id: str, s: Session, stop: str, again: bool = True) -> str:
@@ -2199,7 +2347,13 @@ def handle_accepted(msg: dict) -> None:
 def handle_prompt(msg: dict) -> None:
     params = msg.get("params") or {}
     try:
-        stop = run_turn(params["sessionId"], prompt_text(params.get("prompt") or []))
+        meta = params.get("_meta") or {}
+        stop = run_turn(
+            params["sessionId"],
+            prompt_text(params.get("prompt") or []),
+            str(meta.get("ai.omnigent/inputItemId") or ""),
+            str(meta.get("ai.omnigent/sessionId") or ""),
+        )
         if params["sessionId"] not in SESSIONS:
             raise SessionDetached
         result: dict = {"stopReason": stop}
@@ -2438,10 +2592,16 @@ def leave() -> None:
     """End the children, then hand a cancel on its way to the cloud session.
 
     A cancel POST or the lock around it can hold this up, so a timer ends the
-    process after :data:`LEAVE_BOUND_S` whatever is stuck.
+    process after :data:`LEAVE_BOUND_S` whatever is stuck. A prompt being posted gets
+    the time its call may take: cut off before its record, it would be posted again.
     """
+    bound = LEAVE_BOUND_S
+    if _posting:
+        bound += API_CALL_TIMEOUT_S
+        for session in list(SESSIONS.values()):
+            session.detached.set()  # the next bridge answers what the cloud asks from here on
     if LEAVE_BOUND_S > 0:
-        timer = threading.Timer(LEAVE_BOUND_S, os._exit, args=(0,))
+        timer = threading.Timer(bound, os._exit, args=(0,))
         timer.daemon = True
         timer.start()
     end_children()
@@ -2450,6 +2610,8 @@ def leave() -> None:
             session.cancel()
         elif session.running:
             log(f"leaving {session.cloud_id} running")
+    while _posting:
+        time.sleep(0.05)
     log("stopping")
 
 
@@ -2501,6 +2663,7 @@ def read_requests() -> None:
                             "omnigentIdleExit": {"status": IDLE_EXIT_STATUS},
                             "omnigentSessionEnded": {"method": SESSION_ENDED_METHOD},
                             "omnigentSessionDetached": {"method": SESSION_DETACHED_METHOD},
+                            "omnigentPromptPickup": True,
                         },
                         "authMethods": [],
                     },

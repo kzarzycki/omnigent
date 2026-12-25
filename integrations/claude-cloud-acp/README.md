@@ -71,11 +71,20 @@ Each session has its own bridge and harness worker. With `shared_worker: true` i
 `config.yaml` entry (off by default), the sessions on one runner share one of each, and one
 more working session costs about 1 MB instead of a whole pair of processes. The sessions
 stay apart: tools, approvals, cancel, archive and the cloud source belong to the one that
-asked, and stopping one leaves the others' turns running. They share their fate only when
-the bridge or the worker is killed: each running turn fails, and the next message in each
-session picks its cloud session up again. The command must not depend on the session's
-workspace, because the shared bridge starts in the temporary directory. A sandboxed or
+asked, and stopping one leaves the others' turns running. The command must not depend on the
+session's workspace, because the shared bridge starts in the temporary directory. A sandboxed or
 resource-limited session keeps processes of its own.
+
+When a shared worker or bridge is killed, the runner starts it again and picks up every running
+turn, once: it sends each prompt again, and the bridge, which records each prompt's Omnigent
+message id in its state file, shows that turn from its start instead of posting the message. The
+session shows only what it did not have yet. A tool call that was running is not run again: the
+cloud agent is told that it may have taken effect. An open approval card is replaced by a new one.
+A turn whose process is killed again fails, and the next message picks its cloud session up. Only
+a bridge killed in the instant between the cloud's answer to a post and the record of it can post
+a message twice. Any ACP agent with a shared worker gets the same once it declares
+`omnigentPromptPickup` in its `initialize` capabilities and recognises a repeated
+`_meta["ai.omnigent/inputItemId"]`; without that, the turn fails as before.
 
 An idle bridge exits after `CLAUDE_CLOUD_IDLE_EXIT_S` seconds (default 60, `0` keeps
 it), taking its MCP server child with it, and a bridge whose runner is gone exits
