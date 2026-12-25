@@ -50,6 +50,7 @@ import shlex
 import socket
 import socketserver
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -4681,21 +4682,10 @@ _TRANSCRIPT_TOKEN_KEYS = (
     "cache_creation_input_tokens",
     "output_tokens",
 )
-# ponytail: a response repeated after this many newer ones counts again, which keeps a
-# transcript's fold bounded; Claude writes a response's records next to each other.
-_MAX_FOLDED_RESPONSES = 8192
-
-
-class _ResponseUsage(NamedTuple):
-    """One API response's usage, as :data:`_TRANSCRIPT_TOKEN_KEYS` counts.
-
-    :param tokens: Counts of its last record.
-    :param by_model: ``(record index, model, counts)`` of its last record per model, newest
-        first, so the newest one with pricing is found whenever pricing is known.
-    """
-
-    tokens: tuple[int, ...]
-    by_model: tuple[tuple[int, str, tuple[int, ...]], ...]
+# One usage record of a response: its index in the transcript, its model's number (-1 for
+# none) and its token counts. Packed, since a fold keeps one or more per response.
+_USAGE_RECORD = struct.Struct(f"<qi{len(_TRANSCRIPT_TOKEN_KEYS)}q")
+_MAX_PACKED_COUNT = 2**63 - 1
 
 
 class _TranscriptUsageFold:
@@ -4703,7 +4693,8 @@ class _TranscriptUsageFold:
     Running usage of a transcript for :func:`compute_transcript_cumulative_usage`.
 
     Holds token sums, not prices: cost is linear in tokens, so responses with the same models
-    share one sum, priced when read.
+    share one sum, priced when read. Every response's usage is kept, packed, because a later
+    record may replace it however far back it is.
 
     :param include_sidechains: See :func:`compute_transcript_cumulative_usage`.
     """
@@ -4713,11 +4704,13 @@ class _TranscriptUsageFold:
         self._record_index = 0
         self._response_count = 0
         self._tokens = [0] * len(_TRANSCRIPT_TOKEN_KEYS)
-        # Models (newest first) -> one token sum per model.
-        self._sums_by_models: dict[tuple[str, ...], list[list[int]]] = {}
-        # Least recently updated first.
-        self._responses: dict[tuple[str, str], _ResponseUsage] = {}
-        self._message_keys_by_request: dict[str, tuple[str, str]] = {}
+        self._model_numbers: dict[str, int] = {}
+        # Model numbers (newest first) -> one token sum per model.
+        self._sums_by_models: dict[tuple[int, ...], list[list[int]]] = {}
+        # Response -> its last usage record, then its last one per other model, newest first,
+        # so the newest one with pricing is found whenever pricing is known.
+        self._responses: dict[str, bytes] = {}
+        self._message_keys_by_request: dict[str, str] = {}
 
     @property
     def carried(self) -> int:
@@ -4738,55 +4731,61 @@ class _TranscriptUsageFold:
         usage = _usage_from_transcript_entry(entry)
         if usage is None:
             return
-        tokens = tuple(usage.get(key, 0) for key in _TRANSCRIPT_TOKEN_KEYS)
         model = _model_from_transcript_entry(entry)
-        by_model = [(self._record_index, sys.intern(model), tokens)] if model is not None else []
+        model_number = (
+            -1
+            if model is None
+            else self._model_numbers.setdefault(model, len(self._model_numbers))
+        )
+        counts = (min(usage.get(key, 0), _MAX_PACKED_COUNT) for key in _TRANSCRIPT_TOKEN_KEYS)
+        records = [(self._record_index, model_number, *counts)]
 
         message = entry.get("message")
         message_id = message.get("id") if isinstance(message, dict) else None
         request_id = entry.get("requestId")
         if not isinstance(request_id, str) or not request_id:
             request_id = None
-        key: tuple[str, str] | None = None
-        priors: list[_ResponseUsage | None] = []
+        key: str | None = None
+        priors: list[bytes | None] = []
         if isinstance(message_id, str) and message_id:
-            key = ("message", message_id)
+            key = f"message:{message_id}"
             if request_id is not None:
                 # A later fragment can supply the identity missing from earlier ones.
-                priors.append(self._responses.pop(("request", request_id), None))
+                priors.append(self._responses.pop(f"request:{request_id}", None))
                 self._message_keys_by_request[request_id] = key
         elif request_id is not None:
-            key = self._message_keys_by_request.get(request_id, ("request", request_id))
+            key = self._message_keys_by_request.get(request_id, f"request:{request_id}")
         if key is not None:
-            priors.append(self._responses.pop(key, None))
+            priors.append(self._responses.get(key))
         for prior in priors:
             if prior is not None:
                 self._tally(prior, -1)
-                by_model.extend(prior.by_model)
-        newest: dict[str, tuple[int, str, tuple[int, ...]]] = {}
-        for candidate in sorted(by_model, key=lambda c: c[0], reverse=True):
-            newest.setdefault(candidate[1], candidate)
-        response = _ResponseUsage(tokens, tuple(newest.values()))
+                records.extend(_USAGE_RECORD.iter_unpack(prior))
+        newest: dict[int, tuple[int, ...]] = {}
+        for record in sorted(records, reverse=True):
+            newest.setdefault(record[1], record)
+        # Without a model, only the last record counts.
+        response = b"".join(
+            _USAGE_RECORD.pack(*record)
+            for record in newest.values()
+            if record[1] >= 0 or record is records[0]
+        )
         self._tally(response, 1)
         if key is not None:
             self._responses[key] = response
-        if len(self._responses) > _MAX_FOLDED_RESPONSES:
-            del self._responses[next(iter(self._responses))]
-        if len(self._message_keys_by_request) > _MAX_FOLDED_RESPONSES:
-            del self._message_keys_by_request[next(iter(self._message_keys_by_request))]
 
-    def _tally(self, response: _ResponseUsage, sign: int) -> None:
+    def _tally(self, response: bytes, sign: int) -> None:
         """Add (``1``) or take back (``-1``) one response's share of the sums."""
+        records = list(_USAGE_RECORD.iter_unpack(response))
         self._response_count += sign
-        _add_scaled(self._tokens, response.tokens, sign)
-        if not response.by_model:
-            return
-        models = tuple(model for _index, model, _tokens in response.by_model)
+        _add_scaled(self._tokens, records[0][2:], sign)
+        priceable = [record for record in records if record[1] >= 0]
         sums = self._sums_by_models.setdefault(
-            models, [[0] * len(_TRANSCRIPT_TOKEN_KEYS) for _ in models]
+            tuple(record[1] for record in priceable),
+            [[0] * len(_TRANSCRIPT_TOKEN_KEYS) for _ in priceable],
         )
-        for total, (_index, _model, tokens) in zip(sums, response.by_model, strict=True):
-            _add_scaled(total, tokens, sign)
+        for total, record in zip(sums, priceable, strict=True):
+            _add_scaled(total, record[2:], sign)
 
     def totals(
         self, price: Callable[[str], ModelPricing | None]
@@ -4799,10 +4798,11 @@ class _TranscriptUsageFold:
         """
         from omnigent.llms.context_window import compute_llm_cost
 
+        models = list(self._model_numbers)
         costs: list[float] = []
-        for models, sums in self._sums_by_models.items():
-            for model, tokens in zip(models, sums, strict=True):
-                pricing = price(model)
+        for model_numbers, sums in self._sums_by_models.items():
+            for model_number, tokens in zip(model_numbers, sums, strict=True):
+                pricing = price(models[model_number])
                 if pricing is not None:
                     usage = dict(zip(_TRANSCRIPT_TOKEN_KEYS, tokens, strict=True))
                     costs.append(compute_llm_cost(usage, pricing))
@@ -4822,7 +4822,7 @@ def _add_scaled(totals: list[int], values: Sequence[int], factor: int) -> None:
 
 
 _TRANSCRIPT_USAGE_READER: IncrementalTranscriptReader[_TranscriptUsageFold] = (
-    IncrementalTranscriptReader(max_transcripts=256, max_carried=2 * _MAX_FOLDED_RESPONSES)
+    IncrementalTranscriptReader(max_transcripts=256, max_carried=65_536)
 )
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -375,11 +376,46 @@ def test_only_appended_bytes_are_folded(tmp_path: Path, monkeypatch: pytest.Monk
     assert sum(folded) == path.stat().st_size
 
 
+def test_a_response_is_replaced_however_many_came_after_it(tmp_path: Path) -> None:
+    """The last record of a response wins across any distance, by either of its ids."""
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(
+        _jsonl(
+            _usage(100, message_id="first", request_id="req"),
+            _usage(200, request_id="req-only"),
+            *(_usage(1, message_id=f"m{i}", request_id=f"r{i}") for i in range(20_000)),
+        )
+    )
+    _assert_reads_like_a_full_read(path)
+    with path.open("ab") as handle:
+        handle.write(_jsonl(_usage(7, request_id="req"), _usage(9, request_id="req-only")))
+    _assert_reads_like_a_full_read(path)
+    _cost, tokens = bridge.compute_transcript_cumulative_usage(path, include_sidechains=False)
+    assert tokens["input_tokens"] == 20_000 + 7 + 9
+
+
+def test_a_response_is_kept_in_a_few_hundred_bytes() -> None:
+    """Every response stays known, so what each one costs decides what a long session holds."""
+    fold = bridge._TranscriptUsageFold(include_sidechains=False)
+    lines = [
+        _jsonl(_usage(1000 + i, message_id=f"msg_{i:024}", request_id=f"req_{i:024}"))
+        for i in range(10_000)
+    ]
+    tracemalloc.start()
+    try:
+        for line in lines:
+            fold.add(line)
+        held, _peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert fold.carried == len(lines)
+    assert held / len(lines) < 512
+
+
 def test_what_is_carried_stays_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Neither more responses nor more transcripts grow the folds past their limits."""
-    monkeypatch.setattr(bridge, "_MAX_FOLDED_RESPONSES", 5)
+    """More transcripts do not grow the folds past their limits; a dropped one is read again."""
     reader: IncrementalTranscriptReader[bridge._TranscriptUsageFold] = IncrementalTranscriptReader(
-        max_transcripts=3, max_carried=12
+        max_transcripts=3, max_carried=45
     )
     monkeypatch.setattr(bridge, "_TRANSCRIPT_USAGE_READER", reader)
     paths = [tmp_path / f"transcript-{index}.jsonl" for index in range(6)]
@@ -388,15 +424,10 @@ def test_what_is_carried_stays_bounded(tmp_path: Path, monkeypatch: pytest.Monke
             _jsonl(*(_usage(1, message_id=f"m{i}", request_id=f"r{i}") for i in range(20)))
         )
         _assert_reads_like_a_full_read(path)
-        assert len(reader._progress) == 2, "12 entries hold two folds of 5"
-
-    folds = [progress.fold for progress in reader._progress.values()]
-    assert [fold.carried for fold in folds] == [5, 5]
-    assert all(len(fold._message_keys_by_request) == 5 for fold in folds)
+        assert len(reader._progress) == 2, "45 responses hold two folds of 20"
     for path in paths[:3]:
         bridge.compute_transcript_cumulative_usage(path, include_sidechains=False)
         assert len(reader._progress) == 2, "one fold over the limit drops one fold"
-    # A dropped transcript that grows is read again in full.
     with paths[0].open("ab") as handle:
         handle.write(_jsonl(_usage(1, message_id="m19")))
     _assert_reads_like_a_full_read(paths[0])
