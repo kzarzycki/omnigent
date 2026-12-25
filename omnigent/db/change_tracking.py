@@ -221,7 +221,8 @@ def _filtered_values(
         left, right = clause.left, clause.right
         if getattr(left, "name", None) != column or not isinstance(right, BindParameter):
             continue
-        if getattr(left, "table", None) is None or left.table.name != statement.table.name:
+        table = getattr(left, "table", None)
+        if getattr(table, "name", None) != getattr(statement.table, "name", ""):
             continue
         name = bind_names.get(right)
         if name is None:
@@ -258,10 +259,10 @@ def _statement_changes(context: Any, statement: str) -> _Changes:
     construct = getattr(compiled, "statement", None)
     if getattr(construct, "is_select", False):
         return _Changes()
-    if not isinstance(construct, (Insert, Update, Delete)):
+    if compiled is None or not isinstance(construct, (Insert, Update, Delete)):
         return _text_changes(statement)
 
-    table = construct.table.name
+    table = getattr(construct.table, "name", "")
     if table in _UNLISTED_TABLES:
         return _Changes()
     if table in _DELETE_ONLY_TABLES:
