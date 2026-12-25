@@ -15,6 +15,8 @@ from omnigent.tools.base import Tool
 
 # Prefix of a question's id; the elicitation it publishes carries the same id.
 QUESTION_ID_PREFIX = "question_"
+ASK_KINDS = ("decision", "approval", "owner_step")
+ASK_URGENCIES = ("normal", "urgent")
 
 
 class SysAskUserQuestionTool(Tool):
@@ -88,7 +90,30 @@ class SysAskUserQuestionTool(Tool):
                                 "required": ["question", "options"],
                                 "additionalProperties": False,
                             },
-                        }
+                        },
+                        "ask": {
+                            "type": "object",
+                            "description": (
+                                "Optional. What the card waits for, so it can be "
+                                "handled if this session is archived."
+                            ),
+                            "properties": {
+                                "kind": {"type": "string", "enum": list(ASK_KINDS)},
+                                "blocked_ref": {
+                                    "type": "string",
+                                    "description": (
+                                        "What is blocked: `owner/repo#123`, a ticket id, "
+                                        "or `session` when only this session is."
+                                    ),
+                                },
+                                "urgency": {"type": "string", "enum": list(ASK_URGENCIES)},
+                                "done_check": {
+                                    "type": "string",
+                                    "description": "A read-only check that the ask is done.",
+                                },
+                            },
+                            "additionalProperties": False,
+                        },
                     },
                     "required": ["questions"],
                     "additionalProperties": False,

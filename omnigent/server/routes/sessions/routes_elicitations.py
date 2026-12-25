@@ -33,6 +33,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
 )
+from omnigent.server.open_questions_archive import parse_ask_metadata
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -327,7 +328,8 @@ def register_elicitations_routes(
         :param request: The inbound request, used for identity extraction.
         :param session_id: Session that asks, e.g. ``"conv_abc123"``.
         :param body: ``{"questions": [{"question", "options", ...}]}``, the
-            ``AskUserQuestion`` input shape.
+            ``AskUserQuestion`` input shape, with an optional ``ask`` object
+            (``kind``, ``blocked_ref``, ``urgency``, ``done_check``).
         :returns: ``{"question_id": "question_<hex>", "status": "waiting"}``.
         :raises OmnigentError: 404 if no session exists; 400 if no question
             has a text and at least one labelled option.
@@ -346,6 +348,12 @@ def register_elicitations_routes(
                 "questions must hold at least one question with a text and labelled options",
                 code=ErrorCode.INVALID_INPUT,
             )
+        try:
+            ask_metadata = parse_ask_metadata(body.get("ask"))
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+        if ask_metadata is not None:
+            ask_payload["ask"] = ask_metadata
         question_id = f"{QUESTION_ID_PREFIX}{secrets.token_hex(16)}"
         await _post_question_card(question_id, session_id, ask_payload, conversation_store)
         return {"question_id": question_id, "status": "waiting"}

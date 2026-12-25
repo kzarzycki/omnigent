@@ -94,6 +94,7 @@ from omnigent.server import (
     idle_queue,
     managed_host_keepalive,
     open_questions,
+    open_questions_archive,
     orphaned_background_work,
     pr_watches,
     session_journal,
@@ -4947,6 +4948,7 @@ def create_app(
         app.state.post_server_message = post
         session_subscriptions.configure(conversation_store, permission_store, post_on_idle)
         pr_watches.configure(conversation_store, post_on_idle)
+        open_questions_archive.configure(permission_store)
         orphaned_background_work.configure(conversation_store, permission_store, post_on_idle)
 
     app.include_router(
