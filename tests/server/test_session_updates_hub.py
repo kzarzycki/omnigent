@@ -341,7 +341,8 @@ async def test_incremental_rows_follow_volatile_state_invalidation_and_read_sett
     async def _volatile(ids: list[str]) -> dict[str, str]:
         return {cid: live[cid] for cid in ids}
 
-    hub = SessionUpdatesHub(clock=lambda: 100.0)
+    # Younger than the row age limit, so invalidation alone forces a re-read.
+    hub = SessionUpdatesHub(clock=lambda: 10.0)
 
     async def _tick() -> None:
         await hub.get_watched_rows(
