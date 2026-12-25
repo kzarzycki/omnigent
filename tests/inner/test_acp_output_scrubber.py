@@ -45,24 +45,27 @@ def test_scrubs_sensitive_env_dump_and_preserves_normal_vars() -> None:
                 '"refresh_token": "secret_ref_456"}'
             ),
             "CLOUD_CREDENTIALS=raw_credential_blob_12345",
+            "MULTI_WORD_SECRET=unquoted secret with spaces",
             'export QUOTED_API_KEY="quoted_secret_value_123"',
             "export SINGLE_SECRET='single quoted secret value'",
         ]
     )
 
     scrubbed = scrub_secret_text(env_dump)
+    lines = scrubbed.splitlines()
 
-    assert "HOME=/home/developer" in scrubbed
-    assert "PATH=/usr/local/bin:/usr/bin:/bin" in scrubbed
-    assert "PWD=/home/developer/workspace" in scrubbed
-    assert f"APP_API_TOKEN={REDACTED}" in scrubbed
-    assert f"SERVICE_CLIENT_SECRET={REDACTED}" in scrubbed
-    assert f"CUSTOM_SIGNING_KEY={REDACTED}" in scrubbed
-    assert f"DB_PASSWORD={REDACTED}" in scrubbed
-    assert f"SERVICE_AUTH_JSON={REDACTED}" in scrubbed
-    assert f"CLOUD_CREDENTIALS={REDACTED}" in scrubbed
-    assert f'export QUOTED_API_KEY="{REDACTED}"' in scrubbed
-    assert f"export SINGLE_SECRET='{REDACTED}'" in scrubbed
+    assert "HOME=/home/developer" in lines
+    assert "PATH=/usr/local/bin:/usr/bin:/bin" in lines
+    assert "PWD=/home/developer/workspace" in lines
+    assert f"APP_API_TOKEN={REDACTED}" in lines
+    assert f"SERVICE_CLIENT_SECRET={REDACTED}" in lines
+    assert f"CUSTOM_SIGNING_KEY={REDACTED}" in lines
+    assert f"DB_PASSWORD={REDACTED}" in lines
+    assert f"SERVICE_AUTH_JSON={REDACTED}" in lines
+    assert f"CLOUD_CREDENTIALS={REDACTED}" in lines
+    assert f"MULTI_WORD_SECRET={REDACTED}" in lines
+    assert f'export QUOTED_API_KEY="{REDACTED}"' in lines
+    assert f"export SINGLE_SECRET='{REDACTED}'" in lines
     for leaked in (
         "tok_value_9876543210",
         "sec_value_abcdefghij",
@@ -71,6 +74,7 @@ def test_scrubs_sensitive_env_dump_and_preserves_normal_vars() -> None:
         "secret_access_123",
         "secret_ref_456",
         "raw_credential_blob_12345",
+        "unquoted secret with spaces",
         "quoted_secret_value_123",
         "single quoted secret value",
     ):
