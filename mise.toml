@@ -507,7 +507,8 @@ run = 'scripts/files-or-repo --text check-merge-conflict --assume-in-merge --'
 description = "Fails on a file over the size limit (1 MiB)."
 # --enforce-all: without it only staged files count, and CI has none.
 # openapi.json is a committed >1 MiB generated FastAPI schema verified by test_openapi_drift.py.
-run = 'scripts/files-or-repo --skip "^openapi\.json$" check-added-large-files --maxkb=1024 --enforce-all --'
+# uv.lock is generated too, past 1 MiB, and `uv sync --locked` verifies it.
+run = 'scripts/files-or-repo --skip "^(openapi\.json|uv\.lock)$" check-added-large-files --maxkb=1024 --enforce-all --'
 
 [tasks."lint:env"]
 description = "Fails when .env is tracked."

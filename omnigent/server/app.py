@@ -97,6 +97,7 @@ from omnigent.server import (
     open_questions,
     open_questions_archive,
     orphaned_background_work,
+    owner_notify,
     pr_watches,
     session_journal,
     session_live_state,
@@ -109,6 +110,7 @@ from omnigent.server import (
     workflows,
 )
 from omnigent.server._route_index import CompiledRouteIndex
+from omnigent.server.admin_list import resolve_data_dir
 from omnigent.server.approval_broker import ApprovalBroker
 from omnigent.server.approval_signing import (
     GrantSigner,
@@ -2852,6 +2854,19 @@ def create_app(
         # Retries notices left pending by a failed post or a restart.
         subscription_retry_task = asyncio.create_task(session_subscriptions.run_retry_loop())
         pr_watch_task = asyncio.create_task(pr_watches.run_loop(), name="pr-watch-loop")
+        notifier = owner_notify.notifier_from_config(
+            resolved_server_config,
+            data_dir=resolve_data_dir(),
+            # ponytail: the loop has no workspace context, so this reads the default one;
+            # a multi-tenant server would need the workspace kept on each waiting card.
+            session_exists=lambda sid: conversation_store.get_conversation(sid) is not None,
+        )
+        owner_notify.configure(notifier)
+        owner_notify_task = (
+            asyncio.create_task(notifier.run_loop(), name="owner-notify-loop")
+            if notifier is not None
+            else None
+        )
         turn_wedged_watchdog_task = asyncio.create_task(
             turn_wedged.run_watchdog_loop(conversation_store),
             name="turn-wedged-watchdog",
@@ -3182,6 +3197,11 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await pr_watch_task
             pr_watches.set_loop(None)
+            owner_notify.configure(None)
+            if owner_notify_task is not None:
+                owner_notify_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await owner_notify_task
             await idle_queue.shutdown()
             if harness_refresh_task is not None:
                 harness_refresh_task.cancel()

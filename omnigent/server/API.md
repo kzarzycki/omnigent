@@ -1325,6 +1325,27 @@ sessions of an admin or the local user; a card that can't be recorded stays.
 Pending questions live in the server's in-memory elicitation index, so a
 server restart drops them.
 
+#### Owner notifications
+
+The server can push waiting question cards to their owner through
+[Apprise](https://github.com/caronc/apprise) (install `omnigent[notify]`). Off
+unless the server config names an Apprise config file:
+
+```yaml
+owner_notify:
+  apprise_config: /path/to/apprise.conf   # mode 0600; holds the URLs and tokens
+  web_url: https://omnigent.example       # else OMNIGENT_ACCOUNTS_BASE_URL
+  timezone: Europe/Berlin                 # else the server's local zone
+  quiet_hours: "22:00-08:00"              # the default; "" turns quiet hours off
+```
+
+A card with `ask.urgency: "urgent"` is pushed at once, quiet hours included.
+Other cards are bundled into at most one digest per 30 minutes, held until quiet
+hours end, and pushed only when a card arrived that no earlier push covered. A
+push holds a count and a web UI link, never anything from the card. A failed
+push is logged without URLs, counted in the OpenTelemetry counter
+`owner_notify_failures_total`, and tried again; it never blocks the card.
+
 ### Read a Question's Answer (sys_read_answer)
 
 ```

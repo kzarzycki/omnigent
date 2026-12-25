@@ -18,6 +18,7 @@ from cachetools import LRUCache
 
 from omnigent.entities.conversation import Conversation
 from omnigent.runtime import pending_elicitations
+from omnigent.server import owner_notify
 from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ async def forget(
     :param ancestor_ids: Ancestors that hold a copy of the card.
     """
     _answered[question_id] = True
+    owner_notify.card_closed(question_id)
     for holder_id in (session_id, *ancestor_ids):
         try:
             await asyncio.to_thread(
