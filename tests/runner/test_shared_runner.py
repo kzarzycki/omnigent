@@ -93,6 +93,12 @@ def test_a_session_s_environment_is_rooted_in_its_own_workspace(tmp_path: Path) 
     assert str(registry._create_primary_env("a", None).cwd) == str(tmp_path / "one")
 
 
+@pytest.fixture(autouse=True)
+def no_sessions_from_other_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sessions a runner serves are kept per process, so other tests' would count here."""
+    monkeypatch.setattr("omnigent.runner.app._session_agent_ids_ref", {})
+
+
 class _Processes:
     """The process manager as the runner's idle check reads it: session -> worker released."""
 
