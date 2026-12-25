@@ -386,12 +386,20 @@ def send_message(session_id: str, text: str) -> tuple[int, bool]:
     )
 
 
+_STARTUP_LOG_CAPACITY_REFUSAL_RE = re.compile(
+    r"too many tasks at once"
+    r"|too many concurrent (?:tasks|sessions)"
+    r"|concurrent[-_ ]?(?:task|session)s? limit(?:ed|\s+(?:reached|exceeded))"
+    r"|concurrency limit\s+(?:reached|exceeded)",
+    re.IGNORECASE,
+)
+
 _CAPACITY_REFUSAL_RE = re.compile(
     r"too many tasks at once"
     r"|too many concurrent (?:tasks|sessions|requests)"
-    r"|concurrent[- ]?(?:task|session|request)s? limit"
+    r"|concurrent[-_ ]?(?:task|session|request)s? limit(?:ed|\s+(?:reached|exceeded))?"
     r"|concurrency limit"
-    r"|rate[- ]?limit(?:ed| exceeded|_error)?"
+    r"|rate[-_ ]?limit(?:ed|[-_ ]error|\s+(?:exceeded|reached))"
     r"|too many requests",
     re.IGNORECASE,
 )
@@ -471,7 +479,9 @@ def _capacity_refusal_from_payload(payload: dict) -> RemoteCapacityRefused | Non
     """
     kind = payload.get("type")
     text = ""
+    pattern = _CAPACITY_REFUSAL_RE
     if kind == "env_manager_log":
+        pattern = _STARTUP_LOG_CAPACITY_REFUSAL_RE
         data = payload.get("data")
         if isinstance(data, dict):
             text = str(data.get("content") or data.get("message") or data.get("error") or "")
@@ -484,6 +494,7 @@ def _capacity_refusal_from_payload(payload: dict) -> RemoteCapacityRefused | Non
         else:
             text = str(err or payload.get("message") or "")
     elif kind == "system":
+        pattern = _STARTUP_LOG_CAPACITY_REFUSAL_RE
         text = " ".join(str(payload[k]) for k in ("error", "message", "content") if payload.get(k))
     elif kind == "result" and payload.get("is_error"):
         errors = payload.get("errors")
@@ -494,7 +505,7 @@ def _capacity_refusal_from_payload(payload: dict) -> RemoteCapacityRefused | Non
     else:
         return None
     cleaned = " ".join(text.split())
-    if cleaned and _CAPACITY_REFUSAL_RE.search(cleaned):
+    if cleaned and pattern.search(cleaned):
         return RemoteCapacityRefused(cleaned[:300])
     return None
 
@@ -1705,6 +1716,8 @@ class Session:
         self.interrupted = False
         # A turn of this bridge that carried the marker has completed.
         self.marked = False
+        # The current turn has already written the session marker to the transcript.
+        self.marker_sent = False
         # The last ``result`` mirrored; recorded as seen once Omnigent has the turn.
         self.mirrored = 0
         # This bridge's last turn was mirrored to its end, so the cloud session is idle.
@@ -1736,6 +1749,7 @@ class Session:
         self.open_subagents.clear()
         self.answering.clear()
         self.marked = False
+        self.marker_sent = False
         self.mirrored = 0
         self.caught_up = False
         self.unsent_mode = ""
@@ -1806,16 +1820,10 @@ class Session:
         while True:
             self.check_attached()
             first_turn = self.created_here and not self.progressed
-            if first_turn and isinstance(self.stream_error, urllib.error.HTTPError):
-                if refusal := _capacity_refusal_from_http(self.stream_error):
-                    raise refusal from self.stream_error
             limit = min(FIRST_TURN_TIMEOUT_S, STALL_TIMEOUT_S) if first_turn else STALL_TIMEOUT_S
             try:
                 event = self.events.get(timeout=1)
             except queue.Empty:
-                if first_turn and isinstance(self.stream_error, urllib.error.HTTPError):
-                    if refusal := _capacity_refusal_from_http(self.stream_error):
-                        raise refusal from self.stream_error
                 now = time.monotonic()
                 quiet, last = quiet + min(now - last, STALL_STEP_S), now
                 if self.answering or self.offline:
@@ -2080,6 +2088,8 @@ def run_turn(acp_id: str, text: str) -> str:
         raise
     except Exception as exc:
         s.caught_up = False  # the cloud turn may still run; the next turn looks first
+        if s.cloud_id and not s.marker_sent:
+            _emit_marker(acp_id, s)
         if isinstance(exc, SessionStalled) and not exc.started:
             # Never started: another start of the same prompt must not adopt it.
             forget_unstarted(s)
@@ -2100,11 +2110,11 @@ def run_turn(acp_id: str, text: str) -> str:
         touch()
 
 
-def announce(acp_id: str, s: Session) -> None:
-    """Record the cloud session as soon as it exists, so a turn that fails still names it."""
-    remember(acp_id, s.cloud_id)
-    thought(acp_id, f"[cloud] https://claude.ai/code/{s.cloud_id}\n")
-    # Lands in the transcript, so a restarted bridge finds the session.
+def _emit_marker(acp_id: str, s: Session) -> None:
+    """Write the session marker (and any deferred mode notice) to the transcript once per turn."""
+    if s.marker_sent or not s.cloud_id:
+        return
+    s.marker_sent = True
     update(
         acp_id,
         {
@@ -2114,6 +2124,17 @@ def announce(acp_id: str, s: Session) -> None:
     )
     if s.unsent_mode:
         update(acp_id, mode_not_set(s.unsent_mode, "the bridge does not send this mode"))
+
+
+def announce(acp_id: str, s: Session) -> None:
+    """Record the cloud session as soon as it exists, so a turn that fails still names it."""
+    remember(acp_id, s.cloud_id)
+    thought(acp_id, f"[cloud] https://claude.ai/code/{s.cloud_id}\n")
+    # Defer the transcript marker on a newly created session until it starts
+    # producing output so a refused or cancelled attempt never leaves a stale marker.
+    if not s.created_here:
+        s.marker_sent = False
+        _emit_marker(acp_id, s)
 
 
 def _create(acp_id: str, s: Session, prompt: str) -> None:
@@ -2141,16 +2162,25 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
 
 
 def _sleep_retry(s: Session, delay: float) -> None:
-    """Wait *delay* seconds before a capacity retry, aborting if detached."""
+    """Wait *delay* seconds before a capacity retry, waking early on cancel or detach."""
     s.check_attached()
-    if delay > 0:
-        time.sleep(delay)
+    if delay > 0 and not s.cancelled.is_set():
+        deadline = time.monotonic() + delay
+        while True:
+            s.check_attached()
+            if s.cancelled.is_set():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if s.cancelled.wait(min(remaining, 0.1)):
+                return
     s.check_attached()
 
 
 def _create_and_mirror(acp_id: str, s: Session, text: str) -> str:
     """Create a cloud session and mirror its first turn, retrying remote capacity refusals."""
-    started_at = time.monotonic()
+    retry_started_at: float | None = None
     max_retries = max(0, CAPACITY_RETRY_MAX_ATTEMPTS)
     attempt = 0
     while True:
@@ -2161,12 +2191,26 @@ def _create_and_mirror(acp_id: str, s: Session, text: str) -> str:
             s.follow(0)
             return _continued(acp_id, s, _mirror(acp_id, s, 0))
         except RemoteCapacityRefused as exc:
-            if s.cloud_id:
+            abandoned = s.cloud_id
+            if abandoned:
                 forget_unstarted(s)
             s.reset_unstarted()
+            if abandoned:
+                try:
+                    archive(abandoned)
+                except Exception as arch_exc:  # noqa: BLE001 — best-effort cleanup before retry
+                    log(
+                        describe_api_error(
+                            arch_exc, f"archiving refused cloud session {abandoned}"
+                        )
+                    )
+                else:
+                    log(f"archived refused {abandoned}")
             if s.cancelled.is_set():
                 return "cancelled"
-            remaining = CAPACITY_RETRY_BUDGET_S - (time.monotonic() - started_at)
+            if retry_started_at is None:
+                retry_started_at = time.monotonic()
+            remaining = CAPACITY_RETRY_BUDGET_S - (time.monotonic() - retry_started_at)
             delay = (
                 _capacity_backoff_delay(attempt, remaining, exc.retry_after)
                 if attempt <= max_retries
@@ -2317,6 +2361,10 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
             s.usage.load(s.cloud_id)
         s.usage.note(payload)
         updates, done = to_updates(payload, s.open_subagents)
+        if not s.marker_sent and (
+            s.progressed or any(u.get("sessionUpdate") == "agent_message_chunk" for u in updates)
+        ):
+            _emit_marker(acp_id, s)
         for upd in updates:
             update(acp_id, upd)
         if not done and (live_usage := s.usage.take_live_update()) is not None:
@@ -2327,6 +2375,8 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
                 if refusal := _capacity_refusal_from_payload(payload):
                     raise refusal
                 _drop_failed_start(acp_id, s, payload)
+            if not s.marker_sent:
+                _emit_marker(acp_id, s)
             s.mirrored, s.caught_up = int(event["sequence_num"]), True
             return "cancelled" if s.interrupted else "end_turn"
     raise AssertionError("events_while_alive raises rather than ends")
