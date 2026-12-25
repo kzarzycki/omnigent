@@ -22,7 +22,7 @@ from dev.benchmarks.parity.canary import (
     TrialResult,
 )
 
-_SECRET = "PROMPT-SECRET-TEXT"
+_PANE_TEXT = "do-not-export-this-prompt"
 
 
 def _result(arm: str, **changes: object) -> TrialResult:
@@ -146,7 +146,7 @@ def test_one_auth_expired_trial_alerts_at_once(tmp_path: Path) -> None:
 def test_otel_carries_medians_heartbeat_and_no_exception_text(tmp_path: Path) -> None:
     def boom(harness: str, arm: str) -> TrialResult | None:
         if harness == "agy":
-            raise RuntimeError(_SECRET)
+            raise RuntimeError(_PANE_TEXT)
         return None
 
     reader = InMemoryMetricReader()
@@ -182,7 +182,7 @@ def test_otel_carries_medians_heartbeat_and_no_exception_text(tmp_path: Path) ->
     assert {s.name for s in spans} == {"omnigent.parity.run", "omnigent.parity.trial"}
     telemetry = data.to_json() + "".join(s.to_json() for s in spans) + str(report)
     assert "RuntimeError" in telemetry
-    assert _SECRET not in telemetry
+    assert _PANE_TEXT not in telemetry
 
 
 def test_damaged_state_is_an_error_not_an_empty_history(tmp_path: Path) -> None:
