@@ -1096,9 +1096,10 @@ async def test_sys_session_list_checks_runner_status_only_for_returned_rows() ->
         (httpx.Response(200, json={"data": [{"runner_id": "r1"}, {"runner_id": "other"}]}), 0),
         (httpx.Response(404), 1),
         (httpx.Response(200, json={"data": [{"id": "r1"}]}), 1),
+        (httpx.Response(200, json={"runners": []}), 1),
         (httpx.Response(200, text="not json"), 1),
     ],
-    ids=["listed", "no-route", "unknown-shape", "malformed"],
+    ids=["listed", "no-route", "unknown-row", "no-list", "malformed"],
 )
 @pytest.mark.asyncio
 async def test_runner_connectivity_costs_one_request_for_many_runners(

@@ -27,7 +27,9 @@ def test_host_live_status_index_serves_the_running_lookup_only() -> None:
 
         def plan(where: str) -> str:
             query = f"SELECT id, host_id, live_status FROM {_TABLE} WHERE workspace_id = 0"
-            return str(connection.execute(sa.text(f"EXPLAIN QUERY PLAN {query} AND {where}")).all())
+            return str(
+                connection.execute(sa.text(f"EXPLAIN QUERY PLAN {query} AND {where}")).all()
+            )
 
         assert f"INDEX {_INDEX} (workspace_id=? AND host_id=? AND live_status=?)" in plan(
             "host_id IN (X'02') AND live_status IN (2, 3)"

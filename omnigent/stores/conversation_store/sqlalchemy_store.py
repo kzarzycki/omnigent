@@ -4798,34 +4798,36 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Two bounded lookups: an OR across them reads every row bound to the hosts.
         with self._session("list_running_host_sessions") as meta_sess:
             rows = {
-                row.id: row
-                for row in meta_sess.execute(
+                row[0]: row
+                for row in fetch_rows(
+                    meta_sess,
                     candidates.where(
                         SqlConversationMetadata.host_id.in_(valid_host_ids),
                         SqlConversationMetadata.live_status.in_(running_codes),
-                    )
+                    ),
                 )
             }
             host_id_set = set(valid_host_ids)
             unseen_ids = [cid for cid in dict.fromkeys(valid_extra_ids) if cid not in rows]
             for batch in batched(unseen_ids, 500):
-                for row in meta_sess.execute(
-                    candidates.where(SqlConversationMetadata.id.in_(list(batch)))
+                for row in fetch_rows(
+                    meta_sess, candidates.where(SqlConversationMetadata.id.in_(list(batch)))
                 ):
-                    if row.host_id in host_id_set:
-                        rows[row.id] = row
+                    if row[1] in host_id_set:
+                        rows[row[0]] = row
         if not rows:
             return []
         candidate_ids = list(rows)
         roots: dict[str, str] = {}
         with self._conv_session("filter_unarchived_host_sessions") as conv_sess:
             for batch in batched(candidate_ids, 500):
-                for conv_id, root_id in conv_sess.execute(
+                for conv_id, root_id in fetch_rows(
+                    conv_sess,
                     select(SqlConversation.id, SqlConversation.root_conversation_id).where(
                         SqlConversation.workspace_id == current_workspace_id(),
                         SqlConversation.id.in_(list(batch)),
                         SqlConversation.archived.is_(False),
-                    )
+                    ),
                 ):
                     roots[conv_id] = root_id
         results: list[tuple[str, str, str, str | None]] = []

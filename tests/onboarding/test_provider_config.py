@@ -1155,10 +1155,11 @@ def test_load_config_parses_an_unchanged_file_once(
     """Every policy-engine build reads the config; only a changed file costs a parse."""
     now = time.time_ns()
     monkeypatch.setattr(provider_config.time, "time_ns", lambda: now + 10_000_000_000)
-    first = load_config()
-    # A caller's edits stay its own.
-    cast(dict[str, Any], first["providers"])["injected"] = {}
-    assert [load_config() for _ in range(4)] == [{"providers": {"one": {"kind": "key"}}}] * 4
+    # A caller's edits stay its own, whether it got the parse or a reused copy.
+    for _ in range(4):
+        config = load_config()
+        assert config == {"providers": {"one": {"kind": "key"}}}
+        cast(dict[str, Any], config["providers"])["injected"] = {}
     assert len(yaml_parses) == 1
 
     config_file.write_text("providers: {two: {kind: key}}\n")
