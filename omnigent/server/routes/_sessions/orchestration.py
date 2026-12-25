@@ -188,6 +188,7 @@ from omnigent.server import (
     idle_queue,
     open_questions,
     orphaned_background_work,
+    owner_notify,
     pr_watches,
     question_answers,
     scheduled_task_proposals,
@@ -4407,6 +4408,7 @@ async def _post_question_card(
             code=ErrorCode.INVALID_INPUT,
         ) from exc
     session_stream.publish(session_id, event_payload)
+    owner_notify.card_posted(session_id, question_id, ask_payload.get("ask"))
     await asyncio.to_thread(
         _publish_elicitation_request_to_ancestors,
         conversation_store,
