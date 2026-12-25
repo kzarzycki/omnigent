@@ -1,5 +1,6 @@
 """Remote concurrency and rate-limit refusals fail fast and retry with bounded jittered backoff."""
 
+import contextlib
 import importlib.util
 import io
 import sys
@@ -380,24 +381,20 @@ def test_retry_budget_caps_total_wait_and_stops_early(env, monkeypatch):
 def test_late_first_refusal_still_gets_retry_budget(env, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(bridge.time, "monotonic", lambda: now[0])
-    streams = [
-        [{"type": "env_manager_log", "data": {"content": TOO_MANY}}],
-        [ASSISTANT_OK, RESULT_OK],
-    ]
 
-    def slow_create(*_args, **_kwargs):
+    def create(*_args, **_kwargs):
         cid = f"session_0000000000{len(env['created'])}"
         env["created"].append(cid)
-        if len(env["created"]) == 1:
-            now[0] += 95.0  # first attempt took longer than the 90s retry budget
         return cid
 
-    monkeypatch.setattr(bridge, "create_cloud_session", slow_create)
-    monkeypatch.setattr(
-        bridge,
-        "stream_events",
-        lambda cid, _after: _stream_from(streams[int(cid[-1])]),
-    )
+    def slow_stream(cid, _after):
+        if cid.endswith("0"):
+            now[0] += 95.0  # refusal arrives 95s after _create_and_mirror started
+            return _stream_from([{"type": "env_manager_log", "data": {"content": TOO_MANY}}])
+        return _stream_from([ASSISTANT_OK, RESULT_OK])
+
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(bridge, "stream_events", slow_stream)
     _new_session()
     assert bridge.run_turn("acp-a", BRIEF) == "end_turn"
     assert len(env["created"]) == 2
@@ -600,3 +597,58 @@ def test_backoff_delay_uses_jitter_within_expected_bounds(monkeypatch):
     assert len(set(samples)) > 1, "expected jittered delays, got identical values"
     assert bridge._capacity_backoff_delay(1, 0.0) is None
     assert bridge._capacity_backoff_delay(3, 20.0) == 20.0
+
+
+def test_system_payload_uses_narrow_startup_capacity_pattern():
+    assert (
+        bridge._capacity_refusal_from_payload(
+            {"type": "system", "message": "HTTP 429 Too Many Requests from package mirror"}
+        )
+        is None
+    )
+    assert (
+        bridge._capacity_refusal_from_payload(
+            {"type": "system", "content": "upstream rate limit exceeded while fetching metadata"}
+        )
+        is None
+    )
+    refusal = bridge._capacity_refusal_from_payload({"type": "system", "message": TOO_MANY})
+    assert refusal is not None
+    assert "Too many tasks at once" in refusal.detail
+
+
+def test_capacity_retry_calls_create_inside_posting_lock(env, monkeypatch):
+    active_posting: list[str] = []
+    create_locks: list[list[str]] = []
+    real_posting = bridge.posting
+
+    @contextlib.contextmanager
+    def tracked_posting(item_id: str):
+        with real_posting(item_id):
+            active_posting.append(item_id)
+            try:
+                yield
+            finally:
+                active_posting.pop()
+
+    streams = [
+        [{"type": "env_manager_log", "data": {"content": TOO_MANY}}],
+        [ASSISTANT_OK, RESULT_OK],
+    ]
+
+    def create(*_args, **_kwargs):
+        create_locks.append(list(active_posting))
+        cid = f"session_0000000000{len(env['created'])}"
+        env["created"].append(cid)
+        return cid
+
+    monkeypatch.setattr(bridge, "posting", tracked_posting)
+    monkeypatch.setattr(bridge, "create_cloud_session", create)
+    monkeypatch.setattr(
+        bridge,
+        "stream_events",
+        lambda cid, _after: _stream_from(streams[int(cid[-1])]),
+    )
+    _new_session()
+    assert bridge.run_turn("acp-a", BRIEF, item_id="item-42") == "end_turn"
+    assert create_locks == [["item-42"], ["item-42"]]
