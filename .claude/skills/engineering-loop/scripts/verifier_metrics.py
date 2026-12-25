@@ -38,7 +38,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from loop_metrics import Gh, pages, parse_time, real_gh
 
-PASS = re.compile(r"Verifier \((.+?)\), pass (\d+)")
+# the functional passes: another angle's verdict (`Angle: <name> · Verifier (...)`, #5217) is no pass of theirs
+PASS = re.compile(r"(?<! · )Verifier \((.+?)\), pass (\d+)")
 SEVERITY = re.compile(
     r"Verifier \(.+?\), pass \d+[^\n]*?\(\s*(blocker|major|minor)\s*\)", re.IGNORECASE
 )

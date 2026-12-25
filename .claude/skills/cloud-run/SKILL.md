@@ -12,25 +12,34 @@ Run one command in a Claude cloud session and get its exit code back. It needs t
 
 | Command | Does |
 |---|---|
-| `python3 scripts/claude_cloud.py check [--checkout DIR]` | says whether `run` can run here: a pinned environment, a clean pushed HEAD; exits 0 when it can |
+| `python3 scripts/claude_cloud.py check [--checkout DIR]` | says whether `run` can run here: a cloud environment, a clean pushed HEAD; exits 0 when it can and changes nothing |
 | `python3 scripts/claude_cloud.py run [--checkout DIR] [--timeout S] -- <command...>` | runs the command in a cloud session on HEAD, prints the last 30 lines of its output and exits with its code; **125** when the cloud route itself failed or was refused (a command's own code is never 125 here) |
 | `python3 scripts/claude_cloud.py setup [--secret-as-variable] [--no-proof]` | makes or updates the project's cloud environment from the committed `.claude/claude-cloud-environment.json`, pins the checkout to it (the untracked `.claude/settings.local.json`) and proves it with one run |
 | `python3 scripts/claude_cloud.py start <task file> [--branch <b>]` | starts a cloud session on a task with no terminal; its results come back through the branch and its PR |
 
-`run` refuses before any session exists, naming the way out, and never pushes for you: a checkout with no pinned environment
-(an unpinned `claude --cloud` starts in another project's environment, without the project's tools), tracked changes, a
-detached HEAD, or a HEAD its branch's remote does not hold, since the session clones from the remote. Commit and `git push`,
-then run again. On a 125 run the command on this host and say why; `--timeout` stops only the local wait, so the session can
-still push its handoff branch later (`claude-cloud-run/<user>/...`, safe to delete).
+`start`, `run` and `check` find the environment in this order: the checkout's pin, its main checkout's pin (a new worktree
+has none of its own), then the account's environment with the `name` in the committed definition, or the repository's name
+when it gives none. `start` and `run` write the pin they found; the account's `Default` is never used.
+
+`run` refuses before any session exists, naming the way out, and never pushes for you: a project with no environment on the
+account (`setup` makes it; an unpinned `claude --cloud` would start in another project's), tracked changes, a detached HEAD, or a HEAD its branch's remote does not hold, since the session clones from the remote. Commit and `git push`,
+then run again. In a repository Claude Code does not trust (each new clone), `start` and `run` stop `claude` at its trust
+dialog and exit 125 naming the repository: the person runs `claude` there once and answers it, since the script writes no
+trust setting. A `claude --cloud` still running after 5 minutes is stopped with what it started, its last lines printed, and
+the run exits 125. `run` waits up to 3 hours for the result (`--timeout S`) and prints the result branch's name first,
+so a caller whose tool stops a command sooner (a 10-minute limit, say) runs it in the background. On a 125 run the
+command on this host and say why; `--timeout` stops only the local wait, so the session can still push its handoff branch later (`claude-cloud-run/<user>/...`): the message names the command that reads it, and
+the branch is safe to delete.
 
 ## The hook
 
 The `cloud-run-hooks` package (Claude Code only) ships `cloud_run_guard`, a PreToolUse hook on Bash that refuses a heavy test
 or check run on the host (`pytest` with no test file named, `mise run test*` or `check*`, `make test`, `npm test`, `cargo
 test`, `go test`, `tox`, and the like) and names the exact `claude_cloud.py run` call. A command prefixed
-`LOOP_HOST_RUN=<reason>` is the host fallback and always runs, and a cloud session is never refused. It acts only in a checkout
-whose environment is pinned; with no pin it lets the run through with one line naming `setup`. Its switch is this package's
-own setting, `.agents/cloud-run.yml` (a `cloud-run.local.yml` beside it for this checkout, then the same two files under
+`LOOP_HOST_RUN=<reason>` is the host fallback and always runs, and a cloud session is never refused. It acts in a checkout
+that holds the environment definition or is pinned, itself or through its main checkout; in any other it lets the run through
+with one line naming `setup`. Its switch is this package's
+own setting, `.agents/cloud-run.yml` (a `cloud-run.local.yml` beside it for this checkout, or in a linked worktree's main checkout, then the same two files under
 `~/.agents/`; the highest layer that sets a key wins):
 
 ```yaml

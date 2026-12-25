@@ -3,7 +3,7 @@
 Several agent trees (independent groups of agents) can work one repo and align only through GitHub, so the loop
 leaves records saying which session holds an issue and which leads a PR. They are bookkeeping, not proof: the
 gatekeeper reads none of them and gates on none (#4679). `scripts/loop.py` writes them, in the formats below, which
-the omnigent-agents supervisor reads.
+a dispatcher or a dashboard can read.
 
 ```
 uv run scripts/loop.py claim <issue> [--takeover|--release]  # an early claim: an `Assigned: @` record naming this session
@@ -21,6 +21,10 @@ A run names its session by the first of `LOOP_SESSION_URL`, `OMNIGENT_SESSION_UR
 holds a `<server>/c/<id>` link (an http(s) scheme, a host, a port that parses, no query, credentials or fragment);
 never `OMNIGENT_RUNNER_PRIMARY_SESSION_ID`, which names a manager when the lead runs under one. A run with no link
 writes and reads no session, and nothing refuses it, so a project that does not use sessions changes nothing.
+
+A claim is this run's when **any** of the three holds the claim's link, a trailing slash ignored on both sides, and the
+run then writes that link (#5118): a runner's own `OMNIGENT_SESSION_URL` would otherwise win over the
+`OMNIGENT_SESSION_LINK` a lead sets, and refuse the lead its own claim.
 
 ## Claims
 
@@ -52,17 +56,16 @@ An account may have a text issue field named `Session` (the owner creates it onc
 through the issue it closes, leads to its lead. The field is optional unless the loop config's `workflow.session_field_id`
 records it: without it a claim says so in one line after one lookup and claims as before. Where GitHub refuses
 GraphQL, REST sets it, with the field's id read off an issue already carrying a value or the loop config's
-`workflow.session_field_id`; with neither, the supervisor, which runs where GraphQL works, sets it from the record's
-`Session:` line. `session-field` prints one line and GitHub's steps where the account lacks the field, else records
+`workflow.session_field_id`; with neither, the claim says the field is not set, and the record's `Session:` line still
+names the lead. `session-field` prints one line and GitHub's steps where the account lacks the field, else records
 its id in the working tree's `.agents/loop.yml` as `workflow.session_field_id`, to commit.
 
 ## Waits
 
 A PR that waits on another agent tree (its go, a decision) carries a `Waiting on: <what>` record with a `Deadline:`
 line under it (the span given, default `24h` on) and nothing else: no session, host or name. `--clear` posts the same
-line with `Cleared:` in place of the deadline; the newest record decides. Past the deadline with no clearing record,
-the supervisor of the agent tree that owns the PR (its `Owner:` record) raises one event to the owner; the other
-tree's supervisor, which does not list that session, raises none.
+line with `Cleared:` in place of the deadline; the newest record decides. Nothing watches the deadline: the lead that wrote
+the record arms its own wake for it (lead.md, Waiting), and past it asks on the PR once, then its owner.
 
 ## The `Impl:` line
 

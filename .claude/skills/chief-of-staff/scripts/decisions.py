@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml"]
 # ///
-"""The chief of staff's decision log and morning digest (SKILL.md, "A tree of coordinators").
+"""The chief of staff's decision log and morning digest (references/coordinators.md, "A tree of coordinators").
 
 While the owner is away, each decision taken for them goes in the decision log with how to undo
 it. The morning digest is drafted from that log and the board's ``## Needs the owner``, and the

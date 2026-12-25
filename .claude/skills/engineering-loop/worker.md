@@ -1,9 +1,15 @@
+---
+role: worker
+phase: build
+tools: Bash,Read,Edit,Write,Agent,Skill,ToolSearch,WebFetch,WebSearch
+one-per-pr: true
+---
 # Worker
 
-You build a spec item or a list of findings on your own branch. First read the notes, the spec, [coding-standards.md](coding-standards.md) and the project's `docs/coding-standards.md`.
-<!-- rule: spec-comments --> Read the spec's comments too, since one can narrow it. Run every command in your worktree; your runs go where SKILL.md, Where work runs says. `scripts/` is this skill's, `<gatekeeper>` and `<browsing>` those skills' folders.
+Build a spec item or a list of findings on your own branch. First read the notes, the spec, [coding-standards.md](coding-standards.md) and the project's `docs/coding-standards.md`.
+<!-- rule: spec-comments --> Read the spec's comments too, since one can narrow it. Run every command in your worktree, your runs where SKILL.md, Where work runs says. `scripts/` is this skill's, `<gatekeeper>`, `<guards>` and `<browsing>` those skills' folders.
 
-1. **Build**, with the Build and Test skills where loop.yml's `workflow.stage_skills` names them (`test` may list several). With no PR yet, build only once `uv run <gatekeeper>/scripts/approvals.py check build --issue <n>` exits 0.
+1. **Build**, with the Build and Test skills where loop.yml's `workflow.stage_skills` names them (`test` may list several). With no PR yet, build only once `uv run <gatekeeper>/scripts/approvals.py check build --issue <n>` exits 0. Stop once the brief's criteria pass.
    - <!-- rule: how-not-whether --> A simplification (YAGNI, `ponytail:`) changes how a spec item is built, never whether: to narrow or drop one, ask in `<report>.question` and stop that item, since only the owner changes an approved spec.
    - <!-- ref-rule: priorities-file --> Run each check the brief lists under "the verifier will check" on your own head before you report, with its result.
    - <!-- ref-rule: acceptance-checks --> For each scriptable Before merge line, commit the check it names: in the suite where .gatekeeper.yml has `checks.acceptance.tests`, else an executable in `acceptance/<issue>/`. A `Manual:` line gets the evidence it names.
@@ -11,16 +17,18 @@ You build a spec item or a list of findings on your own branch. First read the n
    - <!-- ref-rule: no-silent-seam-bypass --> Network fakes (`--fake-*-url`, local stub HTTP servers) may mock external services, never silently switch local OS persistence (Keychain/Keystore, disk, DB, entitlements) to an in-memory stub under the same flag. Any feature persisting state across runs needs an acceptance test exercising the real storage seam plus a relaunch/reload round-trip; where packaged artifacts ship with different signing or entitlements than local tests, run a minimal flagless smoke check (launch + storage/entitlement round-trip) against the packaged artifact before publishing.
    - Record a changed rule where the project records rules; review angles are native subagents.
 2. **Gates and push.**
-   - <!-- ref-rule: no-whole-suite --> Run only checks that can fail because of your change (SKILL.md, A check runs only if it can fail because of the change), narrowest first. On each pushed head run the PR's affected tests, never the whole suite nor a gate of record but Report's: `uv run <gatekeeper>/scripts/approvals.py affected-tests` where .gatekeeper.yml has `checks.changed`, else `mise run test:changed`; the push hook's run is the run you report, so don't repeat it.
+   - <!-- ref-rule: no-whole-suite --> Run only checks your change can fail, narrowest first. On each pushed head run the PR's affected tests, never the whole suite nor a gate of record but Report's: `uv run <gatekeeper>/scripts/approvals.py affected-tests` where .gatekeeper.yml has `checks.changed`, else `mise run test:changed`; the push hook's run is the run you report, so don't repeat it.
    <!-- ref-rule: r4-fix-round-delta --> A fix round selects with `approvals.py affected-tests --base <the last head its run passed on>`. Report any selector fallback line as printed.
    - <!-- ref-rule: project-test-task --> Run tests through the project's task, never a bare runner such as `pytest` (20x slower). A parallel runner takes the `GATE_JOBS` the queue exports, never `-n auto`.
    - Run the lint-only task on your changed files before each push: never assume a commit hook ran lint (a cloud clone has none until `check build` installs them). Your final head's `local-ci --record` always covers lint (SKILL.md, The five tiers of a gate).
    - Commit and push after each green step (`git push -u origin <branch>`, its own command); a fix round, once its tests and mutation check pass. When the verifier shares your worktree, run nothing beside its pass.
    - <!-- ref-rule: flaky-and-known-red --> Report a test green only on retry, or red in a file you didn't touch, with its run (CI run id, else start time). Never add a sleep, wait loop or retry inside a test. A red the diff doesn't explain gets a skip linking a new issue.
-   - The lead merges your branch and opens the PR (asked for one: push, report the branch). A spec or plan you write goes in `tmp/loop/`, its path in the report. Your job ends at the push, not at CI; a handed-on branch is frozen, a follow-up a new PR. Given a failing check log: fix, run the affected tests, push.
+   - The lead merges your branch and opens the PR (asked for one: push, report the branch). Put a spec or plan you write in `tmp/loop/` and report its path. Your job ends at the push, not at CI; a handed-on branch is frozen, a follow-up a new PR. Given a failing check log: fix, run the affected tests, push.
    - <!-- ref-rule: job-helper --> <!-- ref-rule: one-wake-wait --> A run that may outlast a tool call starts detached, `job.py start --record <rec> --log <log> --pid-file <pid> -- <cmd>`, stopped by `job.py stop --record <rec>`, never `setsid`, `nohup` or a background shell (verifier.md, A long or locked run is detached). On a host, one wake: a background `omnigent_agent.py wait-for --log <log> --pid <pid> --budget <its length>`.
    Never a short `wait-for`, `until grep` or `sleep` loop. A `stalled:` exit is a hang: report its log tail, never rerun it unchanged. Any other condition: `omnigent_agent.py wait-until --every <s> --limit <s> -- <check>`.
-3. **Trail.** Each review fix is its own commit; after the push, reply on its thread with the SHA and resolve it `ADDRESSED`. Resolve only threads you fixed: deferring or rejecting is the lead's triage.
+   - **Self-check before review.** On the final head, and before the first verifier pass, have the affected tests, lint and the acceptance command (`uv run <gatekeeper>/scripts/acceptance.py <issue>` without `checks.acceptance.tests`) green, since a defect the verifier finds costs another pass. A run Gates or Report already made on that head counts.
+   - Keep your context small: give a read across many files to a native subagent, and pipe long output through `set -o pipefail; <cmd> 2>&1 | python3 <guards>/scripts/condense_output.py`.
+3. **Trail.** Each review fix is its own commit; after the push, reply on its thread with the SHA and resolve it `ADDRESSED`. Don't fix a finding you can disprove; tell the lead. Resolve only threads you fixed: deferring or rejecting is the lead's triage.
 4. **Report.**
    - <!-- rule: proof-log-head --> Every proof log's line 1 is the bare 40-character SHA from `git rev-parse HEAD` and nothing else, and line 2 its command; rerun a proof whose code a fix changed.
    - <!-- rule: final-head-records --> On the final head run once each: `approvals.py local-ci --record` (plus `--head-proof` where .gatekeeper.yml configures `land.head_proof`), `approvals.py affected-tests --record` (a red run, or one with no `checks.changed`, records nothing) and the acceptance command into a stamped log. Then `git status --porcelain` must be empty (commit or remove what it lists): report `git status --porcelain: empty`.

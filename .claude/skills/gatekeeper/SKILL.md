@@ -30,7 +30,7 @@ Exit codes, for every verb: `0` allowed or done; `1` refused, with one line per 
 proof; `3` waiting (pending checks, a forge state not computed yet): run it again; `4`, from
 `check merge` only, a PR outside the loop under `land.require_trail: false` that no risk rule holds:
 the project's `loop:approvals` status maps it to success, since its author merges it their way,
-and `land` still refuses it (verbs.md, `required: false`). The
+and `land` still refuses it (references/verbs-check.md, `required: false`). The
 script's docstring is the manual: every proof each verb checks and every record it writes.
 
 A PR carrying `needs-owner` or `loop:hold` is refused at merge, by `land` and `check merge` alike, with a line naming the
@@ -47,6 +47,9 @@ them, and the verbs that wrote them left this script (`claim` and `record waitin
 ## Files
 
 - `scripts/gatekeeper.py`: the CLI, the policy reader and the gate.
+- `scripts/ask.py`: `uv run <this skill's folder>/scripts/ask.py open|close|list|check`, the one record of live work
+  blocked on the owner, in one store per setup. Read [references/ask.md](references/ask.md) before opening or closing
+  an ask, or writing a store adapter.
 - `scripts/init.py`: `uv run init.py --rung <1|2|3|gatekeeper|solo|team> [--repo DIR] [--gate-cmd CMD] [--dry-run] [--check] [--allow-downgrade]` scaffolds `.gatekeeper.yml` for one rung of the adoption ladder (the merge check and `reviewed_by`; at rung 3 the risk levels and `verifier.cross_family`). It only adds keys the repo has not set, keeps comments, writes nothing on a rerun, and refuses a lower rung than the repo's or a file that is no YAML mapping (exit 1). Run it on a repo's first day or to move it up a rung; `--check` runs `check setup` on the result.
 - `scripts/github_adapter.py`: the GitHub adapter. The gatekeeper reaches the tracker, the
   forge and the evidence store only through ports, each served by the adapter the policy's
@@ -55,9 +58,10 @@ them, and the verbs that wrote them left this script (`claim` and `record waitin
 - `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, the loop's nightly run and the agent runner run on a text before posting it; a chat link is let through. Read it to change the rule.
 - `scripts/folding.py`: builds and reads the folded comments the gatekeeper and the loop post.
 - `scripts/verdict_otel.py`: the verifier-verdict OTLP/HTTP span `record verdict` sends when `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) is set: the pass number, whether it is satisfied, the blocker, major and minor counts, whether the PR is a revert, the verifier's family, the repo and the PR number. The span is named `verifier.verdict` unless `GATEKEEPER_VERDICT_SPAN_NAME` names it, and `GATEKEEPER_VERDICT_ATTRIBUTES` (a JSON object, attribute key to name) renames the attributes. Unset, it sends nothing; a collector that is down is one stderr warning, never a failed verdict. Read it to change the span.
+- `scripts/gatekeeper_otel.py`: the timing spans sent over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (with `OTEL_EXPORTER_OTLP_HEADERS`): `gatekeeper.command` for `check`, `land` and `record`, and `gatekeeper.step` for each check the gatekeeper runs, with `gatekeeper.command`, `.step`, `.exit_code` and `.outcome`, never a command line or its output. A span joins the trace `TRACEPARENT` names. Unset, it does nothing; a collector that fails is silent, costs at most a second once per process, and changes no result. Read it to change the spans.
 - `scripts/issue_lint.py`: the tracker-agnostic linter of an issue or its spec (rule ids `HYG`, `LBL`, `INT`, `SPEC` in
   its docstring), which `gatekeeper.py lint-issue` runs, and the Stage 2 spec verifier's seam (`--json`, the folded
-  `Spec Verdict` record). Read it to change a rule; verbs.md's `lint-issue` has the verb.
+  `Spec Verdict` record). Read it to change a rule; references/verbs-lint-issue.md's `lint-issue` has the verb.
 - `scripts/events.py` and [events.md](events.md): a step's state written as a small git ref
   (`emit`, `read`, `wait`, `clear`), which the gatekeeper reads and the loop and a runner write.
   events.md has the kinds, states, beat intervals and `event.json` fields; read it to write or
@@ -109,12 +113,12 @@ host:
 | Key | Meaning |
 |---|---|
 | `name` | this host's name (a non-empty string); `LOOP_HOST_NAME` wins over it |
-| `capabilities` | a list of capabilities (policy.md, Capability tags) this host offers beside its `os:` tag and `net:forge-direct`; `orchestration` marks a coordinating host that no automatic match picks |
+| `capabilities` | a list of capabilities (references/policy-land-needs.md, Capability tags) this host offers beside its `os:` tag and `net:forge-direct`; `orchestration` marks a coordinating host that no automatic match picks |
 | `placement` | `auto` (default) or `manual`: a manual host is never matched unasked |
 | `max_load` | a positive number: the 1-minute load ceiling the agent runner's start check reads; the gatekeeper reads none |
 
 How many checks a host runs at once is not the gatekeeper's: it runs each check behind the caller's
-`GATEKEEPER_RUN_PREFIX` (verbs.md, `local-ci`), which the resources package's optional queue sets.
+`GATEKEEPER_RUN_PREFIX` (references/verbs-records.md, `local-ci`), which the resources package's optional queue sets.
 
 ## Policy
 
@@ -123,8 +127,8 @@ The policy is the project's `.gatekeeper.yml`, pure YAML at the repo root, and o
 the key, a section or key it doesn't know and a value of the wrong type, so a mistyped
 setting is never read as a rule nobody wrote. [policy.md](policy.md) has every key, with an
 example file, and `SCHEMA` in `gatekeeper.py` is the same list as code. Label names come
-from its `tracker:` section (policy.md, `tracker`); the loop's operational settings are `.agents/loop.yml`'s
-(policy.md, Operational settings).
+from its `tracker:` section (references/policy-keys.md, `tracker`); the loop's operational settings are `.agents/loop.yml`'s
+(references/policy-land-needs.md, Operational settings).
 
 A `checks.steps` step marked `on_demand: true` is no part of the gate: `local-ci` and `local-ci --record` skip it,
 each saying so in one line, `land` reads only the other steps' records, and the gate's pass never needs it, since
@@ -171,13 +175,16 @@ shape (anything else in it is prose the review carries):
 - near the top, `Verifier: <family>, pass <n>`, such as `Verifier: codex/terra-6.1/med, pass
   5`.  Text after the pass
   number (`(merge of main)`) goes into the review's first line;
+- for a pass of one verifier angle, `Angle: <name>` on a line of its own, such as `Angle: security`, which records the
+  verdict under that angle ([references/verbs-records.md](references/verbs-records.md)); without it the verdict is the
+  functional one;
 - per finding, a heading `### <id> (<blocker|major|minor>) <path>:<line>: <title>`, its body
   up to the next heading outside a code fence. Any other `### ` heading is a sub-heading;
 - at the end, `Head: <sha>`, the full commit reviewed, then `VERDICT: <n> blocker, <n>
   major, <n> minor`, `SATISFIED: yes|no` and `Risk: low — <reason>` or `Risk: high —
   <reason>`;
 - where it started the independent rerun a high-risk head needs, after the `Head:` line, a line `Rerun: <commit>`, the
-  full commit of the record branch that rerun pushed ([policy.md](policy.md), Independent rerun), which the review
+  full commit of the record branch that rerun pushed ([references/policy-rerun.md](references/policy-rerun.md), Independent rerun), which the review
   carries;
 - where the verifier start wrote `<report>.harnesses` beside the report, `record
   verdict` carries that `Harnesses:` record (each candidate harness's availability) into the review's closing lines for
@@ -199,7 +206,7 @@ reason links no issue. A skip for the environment (a missing tool) needs no issu
 
 ## No pass budget
 
-The gatekeeper counts no verifier passes and reads no `.agents/loop.yml`: `check merge` asks only whether the head has a fresh `SATISFIED: yes` verdict with no blocker or major open that meets `verifier.cross_family`, with its review threads resolved, and `record verdict` takes any pass number. A `SATISFIED: no` fails the check at any pass; only an approver's go overrides it, or a narrowed change with a clean `SATISFIED: yes`. How many passes a lead may spend is the loop's `workflow.max_passes` (engineering-loop, The pass budget); `verifier.max_passes` and `loop.cap` in `.gatekeeper.yml` are refused, naming it (MIGRATING.md).
+The gatekeeper counts no verifier passes and reads no `.agents/loop.yml`: `check merge` asks only whether the head has a fresh `SATISFIED: yes` verdict with no blocker or major open that meets `verifier.cross_family`, with its review threads resolved, and `record verdict` takes any pass number. A `SATISFIED: no` fails the check at any pass; only an approver's go overrides it, or a narrowed change with a clean `SATISFIED: yes`. How many passes a lead may spend is the loop's `workflow.max_passes` (the loop skill's pass budget); `verifier.max_passes` and `loop.cap` in `.gatekeeper.yml` are refused, naming it (MIGRATING.md).
 
 ## A spec-only finding
 

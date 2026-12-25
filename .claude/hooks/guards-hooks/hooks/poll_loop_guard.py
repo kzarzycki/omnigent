@@ -85,8 +85,7 @@ from _guard_common import (  # noqa: F401  (secret_env_guard and the wrappers im
 def run_guard(name: str) -> int:
     """Run the guards skill's ``<name>.py`` guard (``SCRIPTS_DIR``) with this process's arguments and stdin, for
     the thin hook wrappers beside this file, so its rule is written once; exit 0 with one stderr line when it is
-    missing or fails to load, as a missing hook script does. It lives here because every APM copies this file (a
-    hook command names it), where a helper module no command names may not be copied."""
+    missing or fails to load, as a missing hook script does."""
     import importlib.util
 
     try:

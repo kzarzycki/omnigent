@@ -3,15 +3,16 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml"]
 # ///
-"""The chief of staff's nightly hygiene scan (SKILL.md, "Hygiene scan").
+"""The chief of staff's nightly hygiene scan (references/setup-tools.md, "Hygiene scan").
 
-Six checks and one list, printed as a report; the exit code is 0 only when there is nothing to
+Seven checks and one list, printed as a report; the exit code is 0 only when there is nothing to
 report and no host or repo went unreached.
 
     hygiene.py [--file <values>] [--home <dir>] [--today <date>] [--no-archive] [--json]
                [--pack <dir>] [--pack-repo <url>] [--installed-cmd <cmd>] [--checkouts <dir>]
                [--hosts-json <file>] [--wip | --wip-cmd <cmd> | --wip-json <file>]
-               [--stale-days <n>]
+               [--stale-days <n>] [--session-status-cmd <cmd>]
+               [--report-file <file>] [--require-task <name or id>]... [--tasks-json <file>]
 
 * ``board``: the board (``board``) is over 4 KB. It only reports: the board is the owner's, so the
   scan never rewrites it.
@@ -33,8 +34,16 @@ report and no host or repo went unreached.
   with a sentence copied from any Markdown file of a skill of the pack at ``--pack`` (role
   files included).
 * ``wip`` (opt-in via ``--wip``, ``--wip-cmd`` or ``--wip-json``): per repo in ``hygiene.repos``,
-  reports stalled draft PRs, orphaned claimed/started issues with no open PR or active lead, stale
-  or closed ``In progress`` project-board items, and open epics whose sub-issues are 100% closed.
+  reports stalled draft PRs (not a bot's, since no lead drives one), orphaned claimed/started issues with no open PR or active lead, stale
+  or closed ``In progress`` project-board items, open epics whose sub-issues are 100% closed, and
+  partly done epics whose every open sub-issue is stalled. Only a closing keyword (``Closes #n``)
+  links a PR to an issue. A claim whose session is archived or gone (looked up at the setup's
+  ``server``, or by ``--session-status-cmd``) is reported at once, whatever its age; a lookup that
+  fails leaves the claim to the age check and is named under ``not reached``.
+* ``watchdog`` (opt-in): ``--report-file``, an earlier scan's report, is missing or over 36 hours
+  old, and each ``--require-task`` (a standing scheduled task) that is paused or absent at the
+  setup's ``server`` or in ``--tasks-json``. Run it from another schedule than the one it watches,
+  since a paused scan reports nothing, not even itself.
 * ``not reached``: every host and repo the scan could not read, since a skipped one looks the same
   as a clean one.
 
@@ -52,15 +61,20 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cos_values
+import intake_dispatcher
 import omnigent_hosts
 
 RETENTION_DAYS = 14
 BOARD_MAX_KB = 4
 STALE_DAYS = 3
+WIP_MAX_PAGES = 10  # per connection, 100 nodes a page
+REPORT_MAX_HOURS = 36  # a nightly report plus half a day's grace
+LOOKUP_MAX_ERRORS = 3  # failed session lookups in a row before the server counts as down
 DEFAULT_PACK_REPO = "https://github.com/kzarzycki/agent-skills"
 MIN_WORDS = 10  # a sentence of fewer words is too short to be a copied rule
 SETUP_FILES = ("CLAUDE.md", "AGENTS.md")
@@ -69,52 +83,74 @@ REPO_DOCS = (".agents/loop.md", "docs/coding-standards.md")
 CLAIMED_LABELS = frozenset(
     {"in-progress", "in progress", "status:in-progress", "claimed", "loop:claimed", "started"}
 )
-ISSUE_REF_RE = re.compile(
-    r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)\s+#(\d+)", re.IGNORECASE
-)
-TASKLIST_ISSUE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+.*#\d+", re.MULTILINE)
+ISSUE_REF_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)", re.IGNORECASE)
+TASKLIST_ISSUE_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+.*?#(\d+)", re.MULTILINE)
 SESSION_LINK_RE = re.compile(r"/c/([A-Za-z0-9_-]+)")
-WIP_GRAPHQL = """
-query($owner: String!, $name: String!) {
+# a claim record's first line (the loop's `Assigned:`, `Handover:` and `Released:`, or a plain `Claim:`)
+CLAIM_RECORD_RE = re.compile(r"[\s*_>]*(assigned|handover|released|claim(?:ed)?):", re.IGNORECASE)
+SESSION_LINE_RE = re.compile(r"^\s*Session:[ \t]*(\S+)", re.MULTILINE)
+CLAIM_LINK_RE = re.compile(r"\S*/c/[A-Za-z0-9_-]+")
+BOARD_ITEMS_FRAGMENT = """
+fragment items on ProjectV2ItemConnection {
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    fieldValueByName(name: "Status") {
+      ... on ProjectV2ItemFieldSingleSelectValue { name }
+    }
+    session: fieldValueByName(name: "Session") {
+      ... on ProjectV2ItemFieldTextValue { text }
+    }
+    content {
+      __typename
+      ... on Issue { number title state updatedAt repository { nameWithOwner } }
+      ... on PullRequest { number title prState: state updatedAt repository { nameWithOwner } }
+    }
+  }
+}
+"""
+WIP_GRAPHQL = (
+    """
+query($owner: String!, $name: String!, $prAfter: String, $issueAfter: String,
+      $prs: Boolean = true, $issues: Boolean = true, $boards: Boolean = true) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 100) {
-      pageInfo { hasNextPage }
+    pullRequests(states: OPEN, first: 100, after: $prAfter) @include(if: $prs) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number title isDraft updatedAt headRefName body
+        author { __typename login }
         closingIssuesReferences(first: 20) { nodes { number } }
       }
     }
-    issues(states: OPEN, first: 100) {
-      pageInfo { hasNextPage }
+    issues(states: OPEN, first: 100, after: $issueAfter) @include(if: $issues) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number title updatedAt body
         labels(first: 20) { nodes { name } }
         assignees(first: 5) { nodes { login } }
         comments(last: 20) { nodes { body createdAt } }
         subIssuesSummary { total completed }
-      }
-    }
-    projectsV2(first: 5) {
-      pageInfo { hasNextPage }
-      nodes {
-        items(first: 100) {
-          pageInfo { hasNextPage }
-          nodes {
-            fieldValueByName(name: "Status") {
-              ... on ProjectV2ItemFieldSingleSelectValue { name }
-            }
-            content {
-              __typename
-              ... on Issue { number title state updatedAt }
-              ... on PullRequest { number title state updatedAt }
-            }
-          }
+        subIssues(first: 100) {
+          nodes { number state updatedAt repository { nameWithOwner } }
         }
       }
+    }
+    projectsV2(first: 5) @include(if: $boards) {
+      pageInfo { hasNextPage }
+      nodes { id items(first: 100) { ...items } }
     }
   }
 }
 """
+    + BOARD_ITEMS_FRAGMENT
+)
+BOARD_GRAPHQL = (
+    """
+query($id: ID!, $after: String) {
+  node(id: $id) { ... on ProjectV2 { items(first: 100, after: $after) { ...items } } }
+}
+"""
+    + BOARD_ITEMS_FRAGMENT
+)
 
 
 def _date(v) -> dt.date | None:
@@ -517,6 +553,7 @@ def _normalize_graphql_repo(repo_data: dict) -> dict:
                 "head_ref": node.get("headRefName") or "",
                 "closing_issues": closing,
                 "body": node.get("body") or "",
+                "author": node.get("author") or {},
             }
         )
     issue_conn = repo_data.get("issues") or {}
@@ -541,6 +578,17 @@ def _normalize_graphql_repo(repo_data: dict) -> dict:
             for c in ((node.get("comments") or {}).get("nodes") or [])
             if isinstance(c, dict)
         ]
+        sub_issues = dict(node.get("subIssuesSummary") or {})
+        sub_nodes = (node.get("subIssues") or {}).get("nodes") or []
+        sub_issues["open"] = [
+            {
+                "number": c.get("number"),
+                "updated_at": c.get("updatedAt"),
+                "repo": (c.get("repository") or {}).get("nameWithOwner"),
+            }
+            for c in sub_nodes
+            if isinstance(c, dict) and c.get("state") == "OPEN"
+        ]
         issues.append(
             {
                 "number": node.get("number"),
@@ -549,7 +597,7 @@ def _normalize_graphql_repo(repo_data: dict) -> dict:
                 "labels": labels,
                 "assignees": assignees,
                 "claim_comments": comments,
-                "sub_issues": node.get("subIssuesSummary") or {},
+                "sub_issues": sub_issues,
                 "body": node.get("body") or "",
             }
         )
@@ -576,8 +624,10 @@ def _normalize_graphql_repo(repo_data: dict) -> dict:
                     "kind": (content.get("__typename") or "issue").lower(),
                     "title": content.get("title") or "",
                     "status": status,
-                    "state": content.get("state") or "OPEN",
+                    "state": content.get("state") or content.get("prState") or "OPEN",
                     "updated_at": content.get("updatedAt"),
+                    "repo": (content.get("repository") or {}).get("nameWithOwner"),
+                    "session": (item.get("session") or {}).get("text") or "",
                 }
             )
     return {
@@ -588,34 +638,70 @@ def _normalize_graphql_repo(repo_data: dict) -> dict:
     }
 
 
+def _gh_graphql(query: str, **variables: str | bool) -> dict:
+    """``data`` of one ``gh api graphql`` call; a failure raises."""
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for name, value in variables.items():
+        # -F types a boolean; -f keeps a string that looks like a number a string
+        cmd += ["-F", f"{name}={str(value).lower()}"] if isinstance(value, bool) else []
+        cmd += ["-f", f"{name}={value}"] if isinstance(value, str) else []
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"gh api graphql exited {r.returncode}")
+    data = json.loads(r.stdout).get("data")
+    if not isinstance(data, dict):
+        raise TypeError("missing data in GraphQL response")
+    return data
+
+
+def _read_pages(conn: dict, fetch: Callable[[str], dict]) -> None:
+    """Append ``conn``'s later pages to its nodes, up to ``WIP_MAX_PAGES`` in all.
+
+    ``hasNextPage`` stays true when pages are left, so the connection reads as truncated."""
+    for _ in range(WIP_MAX_PAGES - 1):
+        info = conn.get("pageInfo") or {}
+        if not (info.get("hasNextPage") and info.get("endCursor")):
+            return
+        try:
+            page = fetch(info["endCursor"])
+        except (ValueError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            # the pages already read still count, and the connection is reported as truncated
+            print(f"warning: a later page could not be read: {e}", file=sys.stderr)
+            return
+        conn["nodes"] = [*(conn.get("nodes") or []), *(page.get("nodes") or [])]
+        conn["pageInfo"] = page.get("pageInfo") or {}
+
+
 def _fetch_wip_gh(repo: str) -> dict:
     if "/" not in repo:
         raise ValueError(f"invalid repo name {repo!r}")
     owner, name = repo.split("/", 1)
-    r = subprocess.run(
-        [
-            "gh",
-            "api",
-            "graphql",
-            "-f",
-            f"query={WIP_GRAPHQL}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"name={name}",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+
+    def read(**variables: str | bool) -> dict:
+        node = _gh_graphql(WIP_GRAPHQL, owner=owner, name=name, **variables).get("repository")
+        if not isinstance(node, dict):
+            raise TypeError("missing data.repository in GraphQL response")
+        return node
+
+    def board_page(project: str, after: str) -> dict:
+        node = _gh_graphql(BOARD_GRAPHQL, id=project, after=after).get("node")
+        if not isinstance(node, dict) or not isinstance(node.get("items"), dict):
+            raise TypeError("missing data.node.items in GraphQL response")
+        return node["items"]
+
+    data = read()
+    _read_pages(
+        data.get("pullRequests") or {},
+        lambda c: read(prAfter=c, issues=False, boards=False)["pullRequests"],
     )
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip() or f"gh api graphql exited {r.returncode}")
-    payload = json.loads(r.stdout)
-    repo_node = (payload.get("data") or {}).get("repository")
-    if not isinstance(repo_node, dict):
-        raise TypeError("missing data.repository in GraphQL response")
-    return _normalize_graphql_repo(repo_node)
+    _read_pages(
+        data.get("issues") or {},
+        lambda c: read(issueAfter=c, prs=False, boards=False)["issues"],
+    )
+    for proj in (data.get("projectsV2") or {}).get("nodes") or []:
+        if isinstance(proj, dict) and proj.get("id"):
+            _read_pages(proj.get("items") or {}, lambda c, pid=proj["id"]: board_page(pid, c))
+    return _normalize_graphql_repo(data)
 
 
 def _fetch_wip_cmd(repo: str, cmd: str) -> dict:
@@ -636,6 +722,99 @@ def _fetch_wip_cmd(repo: str, cmd: str) -> dict:
     return data
 
 
+class SessionLookup:
+    """Session id -> state, each asked once: ``archived``, ``missing``, ``running``, ..., ``unknown``.
+
+    ``unknown`` (no server, another server's link, a failed lookup) proves nothing, so callers fall
+    back to the age check. ``errors`` holds the failed lookups."""
+
+    def __init__(self, server: str | None, status_cmd: str | None = None) -> None:
+        self.cmd = status_cmd
+        self.base = (server or "").rstrip("/").split("://")[-1]
+        self.adapter = intake_dispatcher.OmnigentRuntimeAdapter(server) if server else None
+        self.seen: dict[str, str] = {}
+        self.errors: list[str] = []
+        self.failed_in_a_row = 0
+
+    def state(self, link: str) -> str:
+        m = SESSION_LINK_RE.search(link)
+        if not m:
+            return "unknown"
+        # a session of another server would read as missing here
+        if not self.cmd and not (self.base and link[: m.start()].endswith(self.base)):
+            return "unknown"
+        sid = m[1]
+        if sid not in self.seen:
+            if self.failed_in_a_row >= LOOKUP_MAX_ERRORS:
+                return "unknown"
+            try:
+                self.seen[sid] = self._ask(sid)
+                self.failed_in_a_row = 0
+            except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                self.seen[sid] = "unknown"
+                self.errors.append(f"session {sid} ({e})")
+                self.failed_in_a_row += 1
+        return self.seen[sid]
+
+    def _ask(self, sid: str) -> str:
+        if self.cmd:
+            r = subprocess.run(
+                shlex.split(self.cmd.replace("{session}", shlex.quote(sid))),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if r.returncode or not r.stdout.strip():
+                raise RuntimeError(r.stderr.strip() or f"session-status-cmd exited {r.returncode}")
+            return r.stdout.strip()
+        assert self.adapter
+        status = self.adapter.status(sid)
+        if status.error:
+            raise RuntimeError(status.error)
+        return status.state
+
+
+def _claim_links(comment_bodies: list[str]) -> list[str]:
+    """Links of the sessions holding the claim: the newest claim record's and each later ``Session:`` line's.
+
+    A newer claim record replaces what came before it, and ``Released:`` clears it, so a claim that
+    was handed over is never judged by the session that gave it up."""
+    links: list[str] = []
+    for body in comment_bodies:
+        record = CLAIM_RECORD_RE.match(body)
+        # a handover names the old session too (`From:`), so its `Session:` line comes first
+        named = SESSION_LINE_RE.findall(body) or (CLAIM_LINK_RE.findall(body) if record else [])
+        if record:
+            links = [] if record[1].lower() == "released" else named
+        else:
+            links += named
+    return [link for link in links if SESSION_LINK_RE.search(link)]
+
+
+def _dead_claim(links: list[str], lookup: SessionLookup) -> str:
+    """``session <id> archived, ...`` when every session holding the claim is archived or gone, else ""."""
+    states = {SESSION_LINK_RE.search(link)[1]: lookup.state(link) for link in links}
+    if not states or any(s not in ("archived", "missing") for s in states.values()):
+        return ""
+    return ", ".join(f"session {sid} {state}" for sid, state in states.items())
+
+
+def _is_bot_author(author: object) -> bool:
+    """Whether a PR's author is a bot, which no lead drives; an absent author is not one.
+
+    GraphQL types a bot ``Bot``; ``gh pr list --json author`` spells it ``app/<name>``."""
+    if not isinstance(author, dict):
+        return False
+    login = str(author.get("login") or "")
+    return (
+        author.get("__typename") == "Bot"
+        or login.startswith("app/")
+        or login.endswith("[bot]")
+        or login in ("renovate", "dependabot")
+    )
+
+
 def _eval_repo_wip(
     repo: str,
     snapshot: dict,
@@ -643,6 +822,7 @@ def _eval_repo_wip(
     stale_days: int,
     sessions: set[str],
     live_text: str,
+    lookup: SessionLookup,
 ) -> list[str]:
     found: list[str] = []
     prs = snapshot.get("pull_requests") or []
@@ -664,7 +844,7 @@ def _eval_repo_wip(
         if not isinstance(pr, dict):
             continue
         is_draft = bool(pr.get("is_draft", pr.get("isDraft", False)))
-        if not is_draft:
+        if not is_draft or _is_bot_author(pr.get("author")):
             continue
         num = pr.get("number")
         title = pr.get("title") or ""
@@ -676,7 +856,36 @@ def _eval_repo_wip(
             continue
         found.append(f"{repo} PR #{num} (draft, idle {age}d, no active lead): {title}")
 
-    # 2. Orphaned claims / started issues & 4. 100%-closed open epics
+    comments_of: dict[int | None, list[str]] = {}
+    updated_at: dict[int | None, str | None] = {}
+    for issue in issues:
+        if isinstance(issue, dict) and str(issue.get("state") or "OPEN").upper() == "OPEN":
+            updated_at[issue.get("number")] = issue.get("updated_at") or issue.get("updatedAt")
+            comments_of[issue.get("number")] = [
+                c.get("body") or "" if isinstance(c, dict) else str(c)
+                for c in issue.get("claim_comments") or []
+            ]
+
+    def stalled(sub: dict) -> bool:
+        """An open sub-issue idle for ``stale_days`` with no closing PR and no active lead."""
+        num, here = sub.get("number"), (sub.get("repo") or repo).lower() == repo.lower()
+        age = _iso_age_days(sub.get("updated_at"), today)
+        # ponytail: another repo's PRs are not in this snapshot, so its sub-issue is judged by age and lead
+        return (
+            age is not None
+            and age >= stale_days
+            and not (here and num in linked_issues)
+            and not _has_active_lead(
+                sessions,
+                live_text,
+                num,
+                comment_bodies=comments_of.get(num) if here else None,
+            )
+        )
+
+    dead_claims: set[int | None] = set()
+
+    # 2. Orphaned claims / started issues & 4. open epics, 100% closed or partly done and stalled
     for issue in issues:
         if not isinstance(issue, dict):
             continue
@@ -687,8 +896,7 @@ def _eval_repo_wip(
         title = issue.get("title") or ""
         labels = [str(lbl).lower() for lbl in (issue.get("labels") or [])]
         assignees = [a for a in (issue.get("assignees") or []) if a]
-        comments = issue.get("claim_comments") or []
-        comment_bodies = [c.get("body") or "" if isinstance(c, dict) else str(c) for c in comments]
+        comment_bodies = comments_of[num]
         has_claim_comment = any(
             re.search(r"(?i)\bclaim(?:ed)?:", b) or SESSION_LINK_RE.search(b)
             for b in comment_bodies
@@ -698,26 +906,51 @@ def _eval_repo_wip(
         if (
             is_claimed
             and num not in linked_issues
-            and age is not None
-            and age >= stale_days
             and not _has_active_lead(sessions, live_text, num, comment_bodies=comment_bodies)
         ):
-            found.append(
-                f"{repo} issue #{num} (orphaned claim, idle {age}d, no open PR or active lead): {title}"
-            )
+            links = _claim_links(comment_bodies)
+            if dead := _dead_claim(links, lookup):
+                dead_claims.add(num)
+                found.append(
+                    f"{repo} issue #{num} (dead-session claim: {dead}, no open PR or active lead): {title}"
+                )
+            elif (
+                age is not None
+                and age >= stale_days
+                and not any(lookup.state(link) == "running" for link in links)
+            ):
+                found.append(
+                    f"{repo} issue #{num} (orphaned claim, idle {age}d, no open PR or active lead): {title}"
+                )
 
-        # Open epic with 100% closed sub-issues
+        # Open epic: 100% closed, or partly done with every open sub-issue stalled
         sub = issue.get("sub_issues") or issue.get("subIssuesSummary") or {}
         total = int(sub.get("total") or 0) if isinstance(sub, dict) else 0
         completed = int(sub.get("completed") or 0) if isinstance(sub, dict) else 0
+        open_subs = (sub.get("open") or []) if isinstance(sub, dict) else []
         if total == 0:
             checks = TASKLIST_ISSUE_RE.findall(issue.get("body") or "")
             if checks:
                 total = len(checks)
-                completed = sum(1 for c in checks if c.lower() == "x")
+                completed = sum(1 for box, _ in checks if box.lower() == "x")
+                open_subs = [
+                    {"number": int(n), "updated_at": updated_at.get(int(n))}
+                    for box, n in checks
+                    if box == " "
+                ]
         if total > 0 and completed >= total:
             found.append(
                 f"{repo} epic #{num} (100% of {total} sub-issues closed, still open): {title}"
+            )
+        # fewer open sub-issues listed than counted: one of them may be moving, so nothing is claimed
+        elif 0 < completed < total <= completed + len(open_subs) and all(map(stalled, open_subs)):
+            names = ", ".join(
+                f"{'' if (o.get('repo') or repo).lower() == repo.lower() else o['repo']}#{o.get('number')}"
+                for o in open_subs
+            )
+            found.append(
+                f"{repo} epic #{num} ({completed} of {total} sub-issues closed, every open one idle"
+                f" {stale_days}d or more with no open PR or active lead: {names}): {title}"
             )
 
     # 3. Stale or closed In-Progress board items
@@ -740,10 +973,26 @@ def _eval_repo_wip(
                 f"{repo} board item #{num} (In progress on board, but {state.lower()}): {title}"
             )
             continue
+        here = (item.get("repo") or repo).lower() == repo.lower()
+        if here and num in dead_claims:
+            continue  # reported above, with the session
+        bodies = comments_of.get(num, []) if here and kind == "issue" else []
+        if _has_active_lead(sessions, live_text, num, comment_bodies=bodies):
+            continue
+        # the board's own Session field is what the claim last wrote, so it wins over the comments
+        links = CLAIM_LINK_RE.findall(item.get("session") or "") or _claim_links(bodies)
+        # ponytail: a PR is its own open work, and another repo's PRs are not in this snapshot
+        judged = here and kind == "issue" and num not in linked_issues
+        if judged and (dead := _dead_claim(links, lookup)):
+            found.append(
+                f"{repo} board item #{num} (In progress on board, dead-session claim: {dead},"
+                f" no open PR or active lead): {title}"
+            )
+            continue
         age = _iso_age_days(item.get("updated_at") or item.get("updatedAt"), today)
         if age is None or age < stale_days:
             continue
-        if _has_active_lead(sessions, live_text, num):
+        if any(lookup.state(link) == "running" for link in links):
             continue
         found.append(
             f"{repo} board item #{num} (In progress on board, idle {age}d, no active lead): {title}"
@@ -760,8 +1009,9 @@ def check_wip(
     wip_cmd: str | None,
     wip_json: str | None,
     stale_days: int,
+    session_status_cmd: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """(findings, repos not reached)."""
+    """(findings, repos and sessions not reached)."""
     if not (enabled or wip_cmd or wip_json):
         return [], []
     repos = values.get("hygiene.repos")
@@ -782,6 +1032,7 @@ def check_wip(
         except (OSError, ValueError, TypeError) as e:
             return [], [f"wip ({e})"]
 
+    lookup = SessionLookup(values.get("server"), session_status_cmd)
     found, missed = [], []
     for repo in repos:
         try:
@@ -796,16 +1047,73 @@ def check_wip(
                 snap = _fetch_wip_cmd(repo, wip_cmd)
             else:
                 snap = _fetch_wip_gh(repo)
-            found += _eval_repo_wip(repo, snap, today, stale_days, sessions, live_text)
+            found += _eval_repo_wip(repo, snap, today, stale_days, sessions, live_text, lookup)
             truncated = snap.get("truncated") or []
             if truncated:
                 missed.append(
-                    f"{repo} (truncated: {', '.join(str(t) for t in truncated)} has more than one page)"
+                    f"{repo} (truncated: {', '.join(str(t) for t in truncated)} has more pages)"
                 )
         except (ValueError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             missed.append(f"{repo} ({e})")
             continue
-    return found, missed
+    return found, missed + lookup.errors
+
+
+# watchdog --------------------------------------------------------------------------------------
+
+
+def _scheduled_tasks(server: str | None, tasks_json: str | None) -> list[dict]:
+    if tasks_json:
+        data = json.loads(Path(tasks_json).expanduser().read_text())
+    elif server:
+        adapter = intake_dispatcher.OmnigentRuntimeAdapter(server)
+        code, data = adapter._call("GET", "/v1/scheduled-tasks")
+        if code >= 400:
+            raise RuntimeError(f"HTTP {code}")
+    else:
+        raise ValueError("no server set and no --tasks-json")
+    if isinstance(data, dict):
+        data = data.get("scheduled_tasks", data.get("data"))
+    if not isinstance(data, list):
+        raise TypeError("no list of scheduled tasks")
+    return [t for t in data if isinstance(t, dict)]
+
+
+def check_watchdog(
+    server: str | None,
+    now: dt.datetime,
+    *,
+    report_file: str | None,
+    required: list[str],
+    tasks_json: str | None,
+) -> tuple[list[str], list[str]]:
+    """(findings, what was not reached). Nothing asked for is nothing checked."""
+    found: list[str] = []
+    if report_file:
+        f = Path(report_file).expanduser()
+        try:
+            written = dt.datetime.fromtimestamp(f.stat().st_mtime, dt.timezone.utc)
+        except OSError:
+            found.append(f"{f.name}: no hygiene report there, so the scan may not be running")
+        else:
+            hours = (now - written).total_seconds() / 3600
+            if hours > REPORT_MAX_HOURS:
+                found.append(
+                    f"{f.name}: the hygiene report is {hours:.0f}h old, over {REPORT_MAX_HOURS}h"
+                )
+    if not required:
+        return found, []
+    try:
+        tasks = _scheduled_tasks(server, tasks_json)
+    except (ValueError, TypeError, RuntimeError, OSError) as e:
+        return found, [f"scheduled tasks ({e})"]
+    for want in required:
+        states = [str(t.get("state")) for t in tasks if want in (t.get("name"), t.get("id"))]
+        if not states:
+            found.append(f"required task {want!r} is not among the scheduled tasks")
+        elif "active" not in states:
+            found.append(f"required task {want!r} is {states[0]}")
+    return found, []
 
 
 # main ------------------------------------------------------------------------------------------
@@ -831,6 +1139,14 @@ def scan(values: cos_values.Values, args: argparse.Namespace) -> dict:
         wip_cmd=getattr(args, "wip_cmd", None),
         wip_json=getattr(args, "wip_json", None),
         stale_days=getattr(args, "stale_days", STALE_DAYS),
+        session_status_cmd=getattr(args, "session_status_cmd", None),
+    )
+    watchdog, watchdog_miss = check_watchdog(
+        values.get("server"),
+        dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now(dt.timezone.utc),
+        report_file=args.report_file,
+        required=args.require_task,
+        tasks_json=args.tasks_json,
     )
     return {
         "board": check_board(values.path("board")),
@@ -840,7 +1156,8 @@ def scan(values: cos_values.Values, args: argparse.Namespace) -> dict:
         "pack lag": lag,
         "restate": restate,
         "wip": wip,
-        "not reached": host_miss + repo_miss + wip_miss,
+        "watchdog": watchdog,
+        "not reached": host_miss + repo_miss + wip_miss + watchdog_miss,
     }
 
 
@@ -860,6 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--file", help="the values file")
     ap.add_argument("--home", help="the setup's home folder")
     ap.add_argument("--today", help=argparse.SUPPRESS)
+    ap.add_argument("--now", help=argparse.SUPPRESS)
     ap.add_argument("--no-archive", action="store_true", help="report old reports, move none")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--pack", help="a clone of the pack (its skills' sentences are the rules)")
@@ -885,6 +1203,26 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=STALE_DAYS,
         help=f"days idle before a draft PR, claim or In progress board item is stale (default {STALE_DAYS})",
+    )
+    ap.add_argument(
+        "--session-status-cmd",
+        help="prints a session's state (archived, missing, running, idle, ...); {session};"
+        " default: read from the setup's server",
+    )
+    ap.add_argument(
+        "--report-file",
+        help=f"an earlier scan's report: missing or over {REPORT_MAX_HOURS}h old is reported",
+    )
+    ap.add_argument(
+        "--require-task",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="a standing scheduled task (name or id) that must be active; repeatable",
+    )
+    ap.add_argument(
+        "--tasks-json",
+        help='scheduled tasks ({"scheduled_tasks": [...]}); default: read from the setup\'s server',
     )
     a = ap.parse_args(argv)
     if a.stale_days < 0:

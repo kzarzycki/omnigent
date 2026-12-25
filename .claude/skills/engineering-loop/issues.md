@@ -2,14 +2,14 @@
 
 The loop's issue conventions, the same in every project and on every tracker. How each
 is done on a tracker is its realization file, read in place: the `github-tracker` skill's github.md for
-GitHub, with the issue-batch protocol `to-tickets` and `wayfinder` publish through. The
+GitHub, with the issue-batch protocol a split manifest and `wayfinder` publish through. The
 project's `.gatekeeper.yml` names the tracker in `adapters.tracker` (`github` by default) and adds only its own facts in
-its `tracker:` section (the `gatekeeper` skill's policy.md, `tracker`: components, extra categories and labels,
+its `tracker:` section (the `gatekeeper` skill's policy-keys.md, `tracker`: components, extra categories and labels,
 renames, board columns); what must never be posted there is `.agents/loop.md`'s `## Never on GitHub`.
 
 On GitHub an issue is filed, edited and specced with `github-tracker`'s `scripts/issue.py` (github.md), which lints
 what it writes, and `uv run <gatekeeper>/scripts/gatekeeper.py lint-issue <n>` checks an issue against the rules here: the
-labels below, and a spec's canonical headings by its size (the `gatekeeper` skill's verbs.md, `lint-issue`). The
+labels below, and a spec's canonical headings by its size (the `gatekeeper` skill's verbs-lint-issue.md, `lint-issue`). The
 linter is the format's check, so fix what it reports rather than police the format by reading.
 
 ## States

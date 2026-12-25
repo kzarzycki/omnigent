@@ -42,7 +42,7 @@ repo's `project_type` into a scratch directory with `copier copy` and copy the r
   (`rulesets.py snapshot` writes them from a repo set up by hand): GitHub sends no alert when
   a ruleset is deleted, disabled, narrowed or given a bypass actor, so a project runs the check
   on a schedule, for example from its hygiene job.
-  Which settings live on GitHub and which in `.gatekeeper.yml`, with what each does when off: the gatekeeper's policy.md, § Where each setting lives.
+  Which settings live on GitHub and which in `.gatekeeper.yml`, with what each does when off: the gatekeeper's policy-settings.md, § Where each setting lives.
 
 **Which token the agents use.** What the token can do bounds what a misbehaving agent can undo.
 
