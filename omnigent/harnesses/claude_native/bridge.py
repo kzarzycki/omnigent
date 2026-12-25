@@ -9858,6 +9858,13 @@ def _tool_relay_handler_factory(
     return _ToolRelayHandler
 
 
+def _mcp_response_from_tool_result(result: object) -> dict[str, Any]:
+    """Turn a dispatched tool's result into its MCP ``tools/call`` result."""
+    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
+
+    return mcp_response_from_tool_result(result)
+
+
 def _run_relay_tool(
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
@@ -9910,9 +9917,7 @@ def _run_relay_tool(
     finally:
         if not future.done():
             future.cancel()
-    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
-
-    return mcp_response_from_tool_result(result)
+    return _mcp_response_from_tool_result(result)
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:

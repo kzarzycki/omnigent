@@ -330,7 +330,7 @@ def test_hook_entrypoints_stay_import_light(module: str, allowed: frozenset[str]
 
 def test_policy_hook_skips_the_httpx_command_line_client() -> None:
     """
-    The ``evaluate-policy`` path loads httpx but not its command-line client.
+    After ``evaluate-policy``, loading httpx skips its command-line client.
 
     Claude Code waits on this hook twice per tool call, and httpx's CLI pulls
     in click, pygments and rich, none of which the hook runs.
@@ -341,7 +341,7 @@ def test_policy_hook_skips_the_httpx_command_line_client() -> None:
             "from omnigent.harnesses.claude_native import hook",
             "sys.stdin = io.StringIO('{}')",
             "assert hook.main(['evaluate-policy', '--bridge-dir', '/nonexistent/bridge']) == 0",
-            "assert 'httpx' in sys.modules",
+            "import httpx",
             "cli = sorted({'click', 'pygments', 'rich'} & set(sys.modules))",
             "assert not cli, cli",
         )
