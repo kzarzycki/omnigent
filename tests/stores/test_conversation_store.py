@@ -10490,7 +10490,7 @@ def test_get_conversation_costs_one_checkout(
 def test_get_conversation_keeps_distinct_query_names(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Sharing one checkout must not collapse the three reads' semantic names."""
+    """Sharing one checkout must not collapse the reads' semantic names."""
     from omnigent.db import current_query_name
 
     created = conversation_store.create_conversation(title="named")
@@ -10516,11 +10516,15 @@ def test_get_conversation_keeps_distinct_query_names(
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
 
-    assert names == [
+    expected = [
         "omnigent.conversation_store.select_conversation_by_id",
         "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
-    ], names
+    ]
+    # PostgreSQL reads all three in the first statement.
+    if engine.dialect.name == "postgresql":
+        expected = expected[:1]
+    assert names == expected, names
 
 
 @pytest.mark.parametrize("operation", ["clear", "replace"])

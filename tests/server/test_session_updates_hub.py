@@ -8,7 +8,13 @@ from typing import Any
 
 import pytest
 
-from omnigent.server.session_updates_hub import SessionUpdatesHub, serialize_ws_frame
+from omnigent.server import session_updates_hub
+from omnigent.server.session_updates_hub import (
+    IncrementalSource,
+    RowDeps,
+    SessionUpdatesHub,
+    serialize_ws_frame,
+)
 
 
 @pytest.mark.asyncio
@@ -311,3 +317,53 @@ async def test_hub_bounds_users_lru_and_preserves_watched_rows_under_eviction() 
     )
     assert len(rows) == 600
     assert "sess-0" in rows and "sess-599" in rows
+
+
+@pytest.mark.asyncio
+async def test_incremental_rows_follow_volatile_state_invalidation_and_read_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fetched: list[list[str]] = []
+    live = {"s1": "online", "s2": "online"}
+    settle_s: list[float] = []
+
+    def _settled(age: float) -> int:
+        settle_s.append(age)
+        return 10**12
+
+    monkeypatch.setattr(session_updates_hub, "settled_sequence", _settled)
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "1.5")
+
+    async def _fetch(ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, RowDeps]]:
+        fetched.append(ids)
+        return [{"id": cid} for cid in ids], {cid: RowDeps(volatile=live[cid]) for cid in ids}
+
+    async def _volatile(ids: list[str]) -> dict[str, str]:
+        return {cid: live[cid] for cid in ids}
+
+    hub = SessionUpdatesHub(clock=lambda: 100.0)
+
+    async def _tick() -> None:
+        await hub.get_watched_rows(
+            workspace_id=0,
+            user_id="u",
+            watched_ids=["s1", "s2"],
+            poll_interval_s=4.0,
+            fetcher=lambda _ids: pytest.fail("incremental rows use their own fetch"),
+            incremental=IncrementalSource(fetch=_fetch, volatile=_volatile),
+        )
+
+    await _tick()
+    await _tick()
+    assert fetched == [["s1", "s2"]]
+    # Rows are read against a sequence older than the stores' read-cache TTL.
+    assert settle_s == [1.5, 1.5]
+
+    live["s2"] = "offline"
+    await _tick()
+    assert fetched[-1] == ["s2"]
+
+    hub.invalidate_session(0, "s1")
+    await _tick()
+    assert fetched[-1] == ["s1"]
+    assert len(fetched) == 3
