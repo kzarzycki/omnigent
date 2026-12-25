@@ -42,6 +42,7 @@ from omnigent.entities import (
     NewConversationItem,
 )
 from omnigent.entities.conversation import (
+    SubscriptionNotice,
     parse_item_data,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
@@ -1070,6 +1071,7 @@ class _ServerEventContext:
     app: Any
     headers: Headers
     user_id: str | None
+    subscription_notice: SubscriptionNotice | None = None
 
     async def is_disconnected(self) -> bool:
         """No client connection to lose."""
@@ -1592,6 +1594,7 @@ def register_events_routes(
         text: str,
         delivery: Literal["queue_on_idle", "steer"] = "steer",
         stable_id: str | None = None,
+        notice: SubscriptionNotice | None = None,
     ) -> dict[str, bool | str]:
         """Post a ``[System: …]`` notice into a session as ``user_id``'s message.
 
@@ -1600,7 +1603,8 @@ def register_events_routes(
         session that is mid-turn holds the notice until the turn settles.
         When ``stable_id`` (a 32-hex id) is given and an item with that id is
         already persisted on the session, the call is a no-op so retries after
-        a lost settlement cannot deliver twice.
+        a lost settlement cannot deliver twice. ``notice`` says which subscription
+        notice this is, so a held one can be coalesced or dropped.
         """
         if stable_id is not None:
             existing = await asyncio.to_thread(conversation_store.get_item, session_id, stable_id)
@@ -1619,7 +1623,7 @@ def register_events_routes(
         )
         with contextlib.ExitStack() as in_flight:
             return await _post_event_impl(
-                _ServerEventContext(app, Headers(), user_id),
+                _ServerEventContext(app, Headers(), user_id, notice),
                 session_id,
                 body,
                 in_flight=in_flight,
@@ -2283,6 +2287,9 @@ def register_events_routes(
                     body,
                     user_id=user_id,
                     headers=request.headers,
+                    notice=request.subscription_notice
+                    if isinstance(request, _ServerEventContext)
+                    else None,
                 )
             )
             is not None
@@ -2711,6 +2718,7 @@ def register_events_routes(
                 _interrupt_fenced_sessions.discard(session_id)
             elif not codex_child:
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                await idle_queue.drop_handed_over(session_id, queued_pending_ids)
                 from omnigent.server import turn_wedged
 
                 turn_wedged.clear_pending_if_empty(session_id)

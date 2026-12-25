@@ -9,6 +9,10 @@ message path as the next turn, and the next one waits for that turn to settle in
 Everything that decides, saves or delivers for one session runs under that session's lock.
 A message handed over reserves the session until its turn ends, so no second message
 enters that turn, and a message sent while earlier ones wait is saved behind them.
+
+A native message handed over stays saved until its transcript echo replaces it. One whose
+echo never comes is settled into the transcript as unconfirmed after a bounded wait, which a
+restart starts again, so it cannot count as pending for good.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import json
 import logging
 import math
 import time
+import uuid
 from collections.abc import Callable, Coroutine, Iterable
 from typing import Any
 
@@ -29,14 +34,20 @@ from starlette.datastructures import Headers
 from omnigent.entities.conversation import (
     Conversation,
     ConversationItem,
+    ErrorData,
     MessageData,
+    NewConversationItem,
     StartupInputOptions,
+    SubscriptionNotice,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import pending_inputs
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.server.startup_inputs import (
+    RECEIPT_TIMEOUT_S,
+    UNCONFIRMED_INPUT_NOTE,
     StartupDispatch,
+    commit_unechoed_input,
     input_content,
     is_idle_queued,
     message_drop_reason,
@@ -58,6 +69,9 @@ QUEUE_LABEL = "omnigent.queue_on_idle"
 # The state a restart must not lose: a quiet native pane, a message handed over whose turn
 # has not shown as running, and the last turn end already acted on (JSON, no schema change).
 STATE_LABEL = "omnigent.queue_on_idle.state"
+# Marks a session with messages that could not be sent, so its snapshot still shows them once
+# nothing is waiting.
+FAILED_LABEL = "omnigent.queue_on_idle.failed"
 # How long a delivery that has not yet shown a running turn keeps followers behind it.
 _RESERVE_TTL_S = 60.0
 # How long a quiet native pane may stay idle before its turn counts as over. An interrupt or
@@ -399,12 +413,26 @@ def _spawn(coro: Coroutine[Any, Any, Any]) -> None:
     task.add_done_callback(_tasks.discard)
 
 
-async def has_waiting(store: ConversationStore, session_id: str) -> bool:
-    """Whether the session already holds a message that has not been handed over."""
-    return any(
-        is_idle_queued(item) and item.status == "in_progress"
+async def _held(
+    store: ConversationStore, session_id: str, *, status: str | None = None
+) -> list[ConversationItem]:
+    """
+    The session's saved queue_on_idle messages, oldest first.
+
+    :param status: Only those in this state: ``"in_progress"`` (waiting), ``"incomplete"``
+        (handed over, receipt pending) or ``"failed"``; ``None`` for all.
+    """
+    return [
+        item
         for item in await asyncio.to_thread(store.list_pending_inputs, session_id)
-    )
+        if is_idle_queued(item) and status in (None, item.status)
+    ]
+
+
+def _notice(item: ConversationItem) -> SubscriptionNotice | None:
+    """What subscription notice *item* is, if it is one."""
+    options = item.data.startup_options if isinstance(item.data, MessageData) else None
+    return options.subscription_notice if options is not None else None
 
 
 async def hold_or_admit(
@@ -415,6 +443,7 @@ async def hold_or_admit(
     *,
     user_id: str | None,
     headers: Headers,
+    notice: SubscriptionNotice | None = None,
 ) -> ConversationItem | None:
     """
     Order a new message behind the ones already waiting, or let it through.
@@ -424,11 +453,22 @@ async def hold_or_admit(
     is reserved for the message, ``None`` is returned and the caller delivers it now; the
     caller calls :func:`release_admission` if that fails before reaching the runner.
 
+    :param notice: Set when the message is a subscription notice. A turn-end one joins a
+        waiting one about the same target and outcome instead of being saved again: it is a
+        wake to read the target's history, so one covers every turn that ended meanwhile.
     :returns: The saved held message, or ``None`` to deliver immediately.
     """
     async with session_lock(session_id):
-        if await has_waiting(store, session_id) or await is_busy(session_id, conv):
-            saved = await enqueue(store, session_id, event, user_id=user_id, headers=headers)
+        waiting = await _held(store, session_id, status="in_progress")
+        if waiting or await is_busy(session_id, conv):
+            same = (
+                next((item for item in waiting if _notice(item) == notice), None)
+                if notice is not None and notice.turn_outcome is not None
+                else None
+            )
+            saved = same or await enqueue(
+                store, session_id, event, user_id=user_id, headers=headers, notice=notice
+            )
         else:
             # Delivered now, so the session is spoken for until that turn ends: a message
             # sent before it reports running waits for it instead of joining it.
@@ -460,6 +500,7 @@ async def enqueue(
     *,
     user_id: str | None,
     headers: Headers,
+    notice: SubscriptionNotice | None = None,
 ) -> ConversationItem:
     """Save *event* as a held message behind the ones already waiting for this session."""
     from omnigent.server.background_session_titles import background_session_titles_enabled
@@ -485,6 +526,7 @@ async def enqueue(
                 expires_at=event.expires_at,
                 sender_session_id=event.sender_session_id,
                 queue_on_idle=True,
+                subscription_notice=notice,
             )
         }
     )
@@ -497,6 +539,34 @@ async def enqueue(
     return saved[0]
 
 
+async def drop_subscription_notices(
+    store: ConversationStore, subscriber_id: str, target_id: str
+) -> None:
+    """Drop the notices about *target_id* still waiting for a session that stopped watching it."""
+    # No lock: a hand-over in progress holds it for long, and it and this both claim the row
+    # by its state, so only one of them gets it.
+    for item in await _held(store, subscriber_id, status="in_progress"):
+        notice = _notice(item)
+        if notice is not None and notice.target_id == target_id:
+            await _transition(store, subscriber_id, item.id, expected="in_progress", status=None)
+    notify_idle(subscriber_id)
+
+
+async def drop_handed_over(session_id: str, pending_ids: Iterable[str]) -> None:
+    """
+    Drop the saved copies of handed-over messages that need no receipt any more.
+
+    For ones cancelled by an interrupt, or settled by a mirror that could not be told apart:
+    the in-memory queue drains those without a record, so the saved row must not outlive them.
+    """
+    store, dropped = _store, set(pending_ids)
+    if store is None or not dropped:
+        return
+    for item in await _held(store, session_id, status="incomplete"):
+        if pending_inputs.make_pending_id(session_id, item.id) in dropped:
+            await _transition(store, session_id, item.id, expected="incomplete", status=None)
+
+
 async def snapshot(
     store: ConversationStore, session_id: str
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -507,9 +577,7 @@ async def snapshot(
     """
     queued: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
-    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
-        if not is_idle_queued(item):
-            continue
+    for item in await _held(store, session_id):
         entry = {
             "pending_id": pending_inputs.make_pending_id(session_id, item.id),
             "content": input_content(item),
@@ -574,14 +642,123 @@ def _retry_later(session_id: str) -> None:
     _later(min(2.0 ** (attempt - 1), _MAX_RETRY_DELAY_S), lambda: notify_idle(session_id))
 
 
-async def _fail(store: ConversationStore, session_id: str, item_id: str) -> None:
-    await asyncio.to_thread(
-        store.transition_pending_input,
-        session_id,
-        item_id,
-        expected="in_progress",
-        status="failed",
+async def _transition(
+    store: ConversationStore, session_id: str, item_id: str, *, expected: str, status: str | None
+) -> bool:
+    """Move a saved message from *expected* to *status* (``None`` deletes it), if still there."""
+    return await asyncio.to_thread(
+        store.transition_pending_input, session_id, item_id, expected=expected, status=status
     )
+
+
+async def _fail(store: ConversationStore, session_id: str, item_id: str) -> None:
+    await _transition(store, session_id, item_id, expected="in_progress", status="failed")
+
+
+async def _await_receipt(
+    store: ConversationStore,
+    session_id: str,
+    item: ConversationItem,
+    response: dict[str, bool | str] | None = None,
+) -> None:
+    """
+    Settle a message just handed over, or bound the wait for its transcript echo.
+
+    :param response: What the dispatch answered; ``None`` when it failed after the hand-over.
+    """
+    if response is not None and not response.get("pending_id") and not response.get("item_id"):
+        await commit_unechoed_input(store, session_id, item)
+        return
+    _expire_later(session_id, [item.id])
+
+
+def _expire_later(session_id: str, item_ids: list[str]) -> None:
+    _later(RECEIPT_TIMEOUT_S, lambda: _spawn(_expire_unconfirmed(session_id, item_ids)))
+
+
+async def _expire_unconfirmed(session_id: str, item_ids: list[str]) -> None:
+    """Settle those of *item_ids* whose transcript echo never came, so they stop counting."""
+    store = _store
+    if store is None:
+        return
+    async with session_lock(session_id):
+        try:
+            await _settle_unconfirmed(store, session_id, item_ids)
+        except Exception:
+            _logger.warning(
+                "Could not settle unconfirmed messages of %s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            _expire_later(session_id, item_ids)
+        await _drain_guarded(session_id)
+
+
+async def _settle_unconfirmed(
+    store: ConversationStore, session_id: str, item_ids: list[str]
+) -> None:
+    """Move unconfirmed messages into the transcript, followed by a note that says so."""
+    from omnigent.server import turn_wedged
+    from omnigent.server.routes.sessions import (
+        _publish_external_conversation_item,
+        _publish_input_consumed,
+    )
+
+    expired = [
+        item
+        for item in await _held(store, session_id, status="incomplete")
+        if item.id in item_ids and isinstance(item.data, MessageData)
+    ]
+    if not expired:
+        return
+    turn_id = f"unconfirmed_{expired[0].id}"
+    # ponytail: an echo that lands between that read and this append shows the message twice.
+    *messages, note = await asyncio.to_thread(
+        store.append,
+        session_id,
+        [
+            *(
+                NewConversationItem(
+                    type=item.type,
+                    response_id=turn_id,
+                    data=item.data.model_copy(update={"startup_options": None}),
+                    created_by=item.created_by,
+                    stable_id=item.id,
+                    replaces_pending_id=item.id,
+                )
+                for item in expired
+            ),
+            NewConversationItem(
+                type="error",
+                response_id=turn_id,
+                stable_id=uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"unconfirmed-held-message:{session_id}:{expired[0].id}"
+                ).hex,
+                data=ErrorData(
+                    source="execution",
+                    code="native_prompt_not_recorded",
+                    message=UNCONFIRMED_INPUT_NOTE,
+                ),
+            ),
+        ],
+    )
+    for message in messages:
+        pending_id = pending_inputs.make_pending_id(session_id, message.id)
+        pending_inputs.resolve(session_id, pending_id)
+        _publish_input_consumed(session_id, message, cleared_pending_id=pending_id)
+    turn_wedged.clear_pending_if_empty(session_id)
+    _publish_external_conversation_item(session_id, note)
+
+
+async def _stop_holding(store: ConversationStore, session_id: str, *, failed: bool) -> None:
+    """Clear the session's queue labels: nothing waits or awaits a receipt any more."""
+    _may_hold.discard(session_id)
+    with _suppress_missing():
+        if failed:
+            await asyncio.to_thread(store.set_labels, session_id, {FAILED_LABEL: "1"})
+        await asyncio.to_thread(store.delete_label, session_id, QUEUE_LABEL)
+        await asyncio.to_thread(store.delete_label, session_id, STATE_LABEL)
 
 
 async def _drain_locked(
@@ -592,20 +769,14 @@ async def _drain_locked(
         if conv is None:
             _may_hold.discard(session_id)
             return False
-        held = [
-            item
-            for item in await asyncio.to_thread(store.list_pending_inputs, session_id)
-            if is_idle_queued(item)
-        ]
+        held = await _held(store, session_id)
         waiting = [item for item in held if item.status == "in_progress"]
         if not waiting:
-            if not held and not (
-                session_id in _quiet or session_id in _reserved or session_id in _consumed
-            ):
-                _may_hold.discard(session_id)
-                with _suppress_missing():
-                    await asyncio.to_thread(store.delete_label, session_id, QUEUE_LABEL)
-                    await asyncio.to_thread(store.delete_label, session_id, STATE_LABEL)
+            if not any(item.status == "incomplete" for item in held):
+                # Forgets a reservation or a quiet pane that has run out.
+                await is_busy(session_id, conv)
+                if session_id not in _quiet and session_id not in _reserved:
+                    await _stop_holding(store, session_id, failed=bool(held))
             return False
         _may_hold.add(session_id)
         if conv.archived or await is_busy(session_id, conv):
@@ -614,6 +785,13 @@ async def _drain_locked(
         data = item.data
         assert isinstance(data, MessageData)
         options = data.startup_options
+        notice = _notice(item)
+        if notice is not None and not await asyncio.to_thread(
+            store.has_session_subscription, session_id, notice.target_id
+        ):
+            # Unsubscribed as the notice was being saved, or the target is gone.
+            await _transition(store, session_id, item.id, expected="in_progress", status=None)
+            continue
         reason = await message_drop_reason(
             store,
             options.expires_at if options else None,
@@ -621,13 +799,7 @@ async def _drain_locked(
         )
         if reason is not None:
             if (
-                await asyncio.to_thread(
-                    store.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status=None,
-                )
+                await _transition(store, session_id, item.id, expected="in_progress", status=None)
                 and options
                 and options.sender_session_id
             ):
@@ -658,7 +830,9 @@ async def _drain_locked(
                 extra={"session_id": session_id},
             )
             if context.submitted:
-                return True  # handed over: never sent again, its receipt settles the row
+                # Handed over: never sent again, its receipt settles the row.
+                await _await_receipt(store, session_id, item)
+                return True
             _reserved.pop(session_id, None)
             await _persist(session_id)
             if _recoverable(exc):
@@ -673,6 +847,7 @@ async def _drain_locked(
             await _persist(session_id)
             await _fail(store, session_id, item.id)
             continue
+        await _await_receipt(store, session_id, item, response)
         return True
 
 
@@ -735,6 +910,9 @@ async def _resume(session_id: str) -> None:
             status = _session_status_cache.get(session_id, conv.live_status)
             if _restore(session_id, conv.labels, status):
                 await _persist(session_id)
+            unconfirmed = await _held(store, session_id, status="incomplete")
+            if unconfirmed:
+                _expire_later(session_id, [item.id for item in unconfirmed])
     notify_idle(session_id)
 
 

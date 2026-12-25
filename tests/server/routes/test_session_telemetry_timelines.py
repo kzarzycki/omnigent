@@ -752,7 +752,9 @@ async def test_real_events_and_subscription_delivery_set_wake_triggers(
 
     delivered: list[tuple[str, str]] = []
 
-    async def _post_notice(target_session_id: str, _owner: str | None, text: str) -> None:
+    async def _post_notice(
+        target_session_id: str, _owner: str | None, text: str, **_kwargs: Any
+    ) -> None:
         delivered.append((target_session_id, text))
 
     session_subscriptions.configure(conv_store, None, _post_notice)

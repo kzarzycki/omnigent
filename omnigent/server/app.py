@@ -52,6 +52,7 @@ from omnigent.debug_logging import (
     set_current_session_id,
     set_current_user_id,
 )
+from omnigent.entities.conversation import SubscriptionNotice
 from omnigent.errors import (
     ErrorCategory,
     ErrorCode,
@@ -4931,6 +4932,7 @@ def create_app(
             text: str,
             *,
             stable_id: str | None = None,
+            notice: SubscriptionNotice | None = None,
         ) -> Awaitable[object]:
             # A wake must not land mid-turn: a busy session holds it until the turn settles.
             kwargs: dict[str, Any] = {
@@ -4942,6 +4944,8 @@ def create_app(
             }
             if stable_id is not None:
                 kwargs["stable_id"] = stable_id
+            if notice is not None:
+                kwargs["notice"] = notice
             return handler(**kwargs)
 
         app.state.post_server_message = post

@@ -308,7 +308,7 @@ async def test_the_relay_turn_end_of_an_sdk_session_reaches_subscribers(
     store.add_session_subscription(watcher.id, worker.id)
     posted: list[tuple[str, str]] = []
 
-    async def post(session_id: str, _user_id: str | None, text: str) -> None:
+    async def post(session_id: str, _user_id: str | None, text: str, **_kwargs: Any) -> None:
         posted.append((session_id, text))
 
     session_subscriptions.configure(store, None, post)
@@ -555,7 +555,9 @@ class _Poster:
         self.attempts = 0
         self.posted: list[tuple[str, str]] = []
 
-    async def __call__(self, session_id: str, _user_id: str | None, text: str) -> None:
+    async def __call__(
+        self, session_id: str, _user_id: str | None, text: str, **_kwargs: Any
+    ) -> None:
         self.attempts += 1
         if self.failures:
             self.failures -= 1
@@ -1225,7 +1227,7 @@ async def test_a_retry_queued_past_its_lease_does_not_post_a_row_another_sweep_s
     calls: list[str] = []
     release = asyncio.Event()
 
-    async def post(session_id: str, _user_id: str | None, _text: str) -> None:
+    async def post(session_id: str, _user_id: str | None, _text: str, **_kwargs: Any) -> None:
         calls.append(session_id)
         if len(calls) == 1:
             await release.wait()
@@ -1740,6 +1742,104 @@ async def test_a_subscription_notice_waits_for_a_busy_subscriber_to_settle(
     await asyncio.gather(*list(idle_queue._tasks), return_exceptions=True)
     assert runner.notices(watcher) == ["[System: session worker ended its turn (completed).]"]
     assert worker
+
+
+async def _busy_watcher(client: httpx.AsyncClient, *targets: str) -> str:
+    watcher = (await create_test_session(client, title="watcher", executor=_NATIVE))["id"]
+    for target in targets:
+        await _subscribe(client, watcher, target)
+    await _status(client, watcher, status="running", response_id="turn_1")
+    return watcher
+
+
+async def _held_texts(client: httpx.AsyncClient, session_id: str) -> list[str]:
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["pending_inputs_count"] == len(snapshot["pending_inputs"])
+    return [item["content"][0]["text"] for item in snapshot["pending_inputs"]]
+
+
+async def test_repeated_turn_ends_wait_for_a_busy_subscriber_as_one_notice_per_target(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    workers = [(await create_test_session(client, title=name))["id"] for name in ("one", "two")]
+    watcher = await _busy_watcher(client, *workers)
+
+    for turn in range(4):
+        for worker in workers:
+            await _turn_end(worker, "completed", f"resp_{turn}")
+    await _turn_end(workers[0], "failed", "resp_failed")
+    await _prompt_edge(workers[0], "prompt_1")
+    await _prompt_edge(workers[0], "prompt_2")
+
+    held = await _held_texts(client, watcher)
+    assert held == [
+        session_subscriptions.turn_notice("one", workers[0], "completed"),
+        session_subscriptions.turn_notice("two", workers[1], "completed"),
+        session_subscriptions.turn_notice("one", workers[0], "failed"),
+        _waiting("one", workers[0]),
+        _waiting("one", workers[0]),  # every prompt is its own event
+    ]
+    for _ in held:
+        await _finish_turns(client, watcher)
+    assert runner.notices(watcher) == held
+    # A turn that ends once the earlier notice went out is news again.
+    await _finish_turns(client, watcher)
+    await _turn_end(workers[0], "completed", "resp_later")
+    assert runner.notices(watcher) == [*held, held[0]]
+
+
+async def test_identical_messages_from_people_are_never_coalesced(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = (await create_test_session(client, title="worker"))["id"]
+    watcher = await _busy_watcher(client, worker)
+    text = session_subscriptions.turn_notice("worker", worker, "completed")
+    await _turn_end(worker, "completed", "resp_1")
+    for _ in range(2):
+        response = await client.post(
+            f"/v1/sessions/{watcher}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "delivery": "queue_on_idle",
+            },
+        )
+        assert response.json()["held"] is True
+
+    assert await _held_texts(client, watcher) == [text] * 3
+
+
+async def test_unsubscribing_drops_the_notices_still_waiting_from_that_target_only(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    workers = [(await create_test_session(client, title=name))["id"] for name in ("one", "two")]
+    watcher = await _busy_watcher(client, *workers)
+    for worker in workers:
+        await _turn_end(worker, "completed", "resp_1")
+    await _prompt_edge(workers[0], "prompt_1")
+
+    response = await client.delete(f"/v1/sessions/{watcher}/subscriptions/{workers[0]}")
+
+    assert response.status_code == 204, response.text
+    kept = [session_subscriptions.turn_notice("two", workers[1], "completed")]
+    assert await _held_texts(client, watcher) == kept
+    await _finish_turns(client, watcher)
+    await _finish_turns(client, watcher)
+    assert runner.notices(watcher) == kept
+
+
+async def test_a_notice_saved_as_its_subscriber_unsubscribes_is_not_delivered(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str
+) -> None:
+    worker = (await create_test_session(client, title="worker"))["id"]
+    watcher = await _busy_watcher(client, worker)
+    await _turn_end(worker, "completed", "resp_1")
+    # The post was past its subscription check, so the unsubscribe found nothing held.
+    SqlAlchemyConversationStore(db_uri).delete_session_subscription(watcher, worker)
+
+    await _finish_turns(client, watcher)
+
+    assert runner.notices(watcher) == []
 
 
 # --- atomic subscribe on create, and claude-cloud turn ends ---------------------------

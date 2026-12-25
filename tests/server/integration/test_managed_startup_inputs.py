@@ -1550,7 +1550,7 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
 ) -> None:
     """A submitted input the CLI never echoes is failed, so later messages are not held."""
     env = startup_env
-    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+    monkeypatch.setattr("omnigent.server.startup_inputs.RECEIPT_TIMEOUT_S", 0)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     entry = _bind(env, session_id)
     startup = env.app.state.startup_inputs
@@ -1596,7 +1596,7 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
 
-    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
+    monkeypatch.setattr("omnigent.server.startup_inputs.RECEIPT_TIMEOUT_S", 0)
     await startup._expire_unconfirmed(session_id, entry.id, "pending")
     assert not [
         item

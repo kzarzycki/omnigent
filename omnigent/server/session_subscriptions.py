@@ -23,6 +23,8 @@ completed row (see below) whose target is archived by delivery is settled
 unposted instead.
 Delivery is at-least-once: a notice is a wake, so a rare duplicate costs the
 reader one history read while a lost one stalls it.
+A turn-end notice held for a busy subscriber absorbs later ones about the same
+target and outcome, and unsubscribing drops the pair's held notices.
 Settled rows are pruned after a retention window, except a prompt's, which is
 kept while its target may still have it pending.
 
@@ -48,6 +50,7 @@ from typing import Any, Literal, cast
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation, MessageData
+from omnigent.entities.conversation import SubscriptionNotice
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import is_native_harness
 from omnigent.runtime import pending_elicitations
@@ -66,8 +69,9 @@ _logger = logging.getLogger(__name__)
 
 TurnOutcome = Literal["completed", "cancelled", "failed"]
 
-# Posts ``text`` into a session as a user message, acting as ``user_id``.
-PostMessage = Callable[[str, str | None, str], Awaitable[object]]
+# Posts ``text`` into a session as a user message, acting as ``user_id``; the ``notice``
+# keyword says which event it is about, so one still held can be coalesced or dropped.
+PostMessage = Callable[..., Awaitable[object]]
 
 _store: ConversationStore | None = None
 _permission_store: PermissionStore | None = None
@@ -637,7 +641,17 @@ async def _attempt(
             from omnigent.server import session_wait_telemetry
 
             session_wait_telemetry.note_wake_trigger(subscriber_id, "subscription_delivery")
-            await post(subscriber_id, owner, notice)
+            await post(
+                subscriber_id,
+                owner,
+                notice,
+                notice=SubscriptionNotice(
+                    target_id=target_id,
+                    turn_outcome="completed"
+                    if outcome == _HELD_COMPLETED
+                    else _TURN_OUTCOMES.get(outcome),
+                ),
+            )
     except Exception:
         _logger.warning(
             "Could not deliver a notice from %s to %s (attempt %d)",
