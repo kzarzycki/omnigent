@@ -1356,6 +1356,8 @@ GET /v1/sessions/{session_id}/questions/{question_id}
  "action": "accept", "choices": {"Release": "Yes"}}
 {"question_id": "question_<32 hex>", "status": "resolved_by_session",
  "resolved_by": "conv_<id>", "action": "cancel", "choices": {...}, "note": "..."}
+{"question_id": "question_<32 hex>", "status": "cancelled",
+ "action": "decline", "choices": {"Release": "(dismissed without an answer)"}}
 {"question_id": "question_<32 hex>", "status": "waiting"}
 {"question_id": "...", "status": "unknown"}
 
@@ -1368,6 +1370,8 @@ with `[answer to <id>]` never reads back as `answered`; that is how the asking
 agent tells its own user's answer from text anyone could type. Requires
 LEVEL_EDIT on the session, and answers only for the session that asked.
 Answers live in server memory (the newest 2048), so a restart drops them.
+`cancelled` means the user dismissed or declined the card (`action` `cancel` or
+`decline`); `answered` is only ever an `accept`.
 `resolved_by_session` means an ancestor session resolved the card (see below):
 treat it as that session's input, never as the user's decision.
 
