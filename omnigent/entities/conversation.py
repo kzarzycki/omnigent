@@ -353,6 +353,14 @@ class Conversation:
 # ── Conversation item data types ───────────────────────
 
 
+class SubscriptionNotice(BaseModel):
+    """What a held session-subscription notice is about, so it can be coalesced or dropped."""
+
+    target_id: str
+    # How the target's turn ended; ``None`` for a prompt notice, which is never coalesced.
+    turn_outcome: str | None = None
+
+
 class StartupInputOptions(BaseModel):
     """Request options retained only while a startup input awaits delivery."""
 
@@ -364,6 +372,7 @@ class StartupInputOptions(BaseModel):
     sender_session_id: str | None = None
     # Held for the session to go idle (delivery="queue_on_idle"), not a startup input.
     queue_on_idle: bool = False
+    subscription_notice: SubscriptionNotice | None = None
 
 
 # Longest harness message phase kept, e.g. Codex ``"partial_answer"``.

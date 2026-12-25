@@ -1714,6 +1714,7 @@ class ServerBreakerActions:
     async def interrupt(self, session_id: str) -> bool:
         """Cancel the session's active turn the way the interrupt event does."""
         from omnigent.runtime import pending_inputs
+        from omnigent.server import idle_queue
         from omnigent.server.routes.sessions import (
             _get_runner_client,
             _interrupt_fenced_sessions,
@@ -1735,6 +1736,7 @@ class ServerBreakerActions:
                 logger.warning("breaker interrupt failed for %s", session_id, exc_info=True)
         if delivered:
             pending_inputs.mark_interrupted(session_id, queued)
+            await idle_queue.drop_handed_over(session_id, queued)
         else:
             _interrupt_fenced_sessions.discard(session_id)
         return delivered

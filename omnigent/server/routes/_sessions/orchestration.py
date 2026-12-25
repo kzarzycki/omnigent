@@ -5415,7 +5415,9 @@ async def _persist_external_conversation_item_unlocked(
         existing = await asyncio.to_thread(conversation_store.get_item, session_id, item.stable_id)
         if existing is not None:
             return existing.id
-    if drains_pending_inputs and STARTUP_LABEL in conv.labels:
+    if drains_pending_inputs and (
+        STARTUP_LABEL in conv.labels or idle_queue.QUEUE_LABEL in conv.labels
+    ):
         await restore_pending_inputs(conversation_store, session_id)
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
@@ -5588,6 +5590,12 @@ async def _persist_external_conversation_item_unlocked(
     # go back into play.
     _release_drained_inputs(session_id, [*skipped_pending, *uncertain_pending, drained])
     _restore_drained_inputs(session_id, held_older, None)
+    if idle_queue.QUEUE_LABEL in conv.labels:
+        await idle_queue.drop_handed_over(
+            session_id, [entry.pending_id for entry in uncertain_pending]
+        )
+        # The last receipt may come after the turn's end: clear the queue's labels then too.
+        idle_queue.notify_idle(session_id)
     # Typed in the terminal: no queued message, not even by position, matched it.
     if (
         on_direct_input is not None
@@ -18879,7 +18887,7 @@ async def _get_session_snapshot(
                 publish=True,
             )
     # Held messages are shown but not counted towards a wedged turn: waiting is their job.
-    if idle_queue.QUEUE_LABEL in conv.labels:
+    if idle_queue.QUEUE_LABEL in conv.labels or idle_queue.FAILED_LABEL in conv.labels:
         queued, failed = await idle_queue.snapshot(conv_store, session_id)
         known = {item["pending_id"] for item in response.pending_inputs}
         response.pending_inputs.extend(item for item in queued if item["pending_id"] not in known)

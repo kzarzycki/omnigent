@@ -100,6 +100,24 @@ async def _send(
     )
 
 
+async def _echo(client: httpx.AsyncClient, session_id: str, text: str, source: str) -> None:
+    """The transcript forwarder mirrors *text* back as a recorded user message."""
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": source,
+                "source_id": source,
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+    await _settle()
+
+
 async def _worker(client: httpx.AsyncClient) -> str:
     return (await create_test_session(client, title="worker", executor=_NATIVE))["id"]
 
@@ -350,7 +368,7 @@ async def test_held_messages_stay_apart_from_a_startup_input_on_the_same_session
     queued, failed = await startup.snapshot(session_id)
     assert len(queued) == 1 and failed == []
     assert await startup.has_undelivered(session_id) is True
-    assert await idle_queue.has_waiting(store, session_id) is True
+    assert await idle_queue._held(store, session_id, status="in_progress")
 
     await startup.cancel(session_id)  # clears the startup input only
 
@@ -824,3 +842,134 @@ async def test_a_message_that_is_refused_before_the_runner_releases_its_reservat
 
     assert "held" not in accepted.json()
     assert runner.texts(worker) == ["accepted"]
+
+
+async def _submitted(client: httpx.AsyncClient, runner: _Runner, *texts: str) -> str:
+    """A native session that was handed *texts*, one turn each, with no transcript echo."""
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t0")
+    for text in texts:
+        await _send(client, worker, text, delivery="queue_on_idle")
+    for turn, _ in enumerate(texts):
+        await _status(client, worker, "idle", f"t{turn}")
+        await _status(client, worker, "running", f"t{turn + 1}")
+    await _status(client, worker, "idle", f"t{len(texts)}")
+    assert runner.texts(worker) == list(texts)
+    return worker
+
+
+async def _snapshot(client: httpx.AsyncClient, session_id: str) -> dict[str, Any]:
+    response = await client.get(f"/v1/sessions/{session_id}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _assert_queue_is_clear(snapshot: dict[str, Any]) -> None:
+    assert snapshot["pending_inputs_count"] == 0
+    assert snapshot["pending_inputs"] == []
+    assert idle_queue.QUEUE_LABEL not in snapshot["labels"]
+    assert idle_queue.STATE_LABEL not in snapshot["labels"]
+
+
+async def test_an_echoed_message_leaves_no_pending_count_or_label(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _submitted(client, runner, "wake")
+    assert (await _snapshot(client, worker))["pending_inputs_count"] == 1
+
+    await _echo(client, worker, "wake", "echo-1")  # after the turn's end, with no later edge
+
+    _assert_queue_is_clear(await _snapshot(client, worker))
+
+
+async def test_a_restart_restores_receipt_matching_for_a_handed_over_message(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str
+) -> None:
+    worker = await _submitted(client, runner, "first", "second")
+    _restart()
+    pending_inputs.reset_for_tests()
+    await idle_queue.resume_after_restart()
+    await _settle()
+
+    await _echo(client, worker, "first", "echo-1")
+    [left] = SqlAlchemyConversationStore(db_uri).list_pending_inputs(worker)
+    assert left.data.content[0]["text"] == "second"
+    await _echo(client, worker, "second", "echo-2")
+
+    _assert_queue_is_clear(await _snapshot(client, worker))
+    assert runner.texts(worker) == ["first", "second"]  # restored, never sent again
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_a_message_whose_echo_never_comes_is_settled_into_the_transcript(
+    client: httpx.AsyncClient,
+    runner: _Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    restarted: bool,
+) -> None:
+    timers: list[tuple[float, Any]] = []
+    monkeypatch.setattr(idle_queue, "_later", lambda delay, call: timers.append((delay, call)))
+    worker = await _submitted(client, runner, "first", "second")
+    if restarted:
+        timers.clear()  # they died with the old server
+        _restart()
+        pending_inputs.reset_for_tests()
+        await idle_queue.resume_after_restart()
+        await _settle()
+    assert (await _snapshot(client, worker))["pending_inputs_count"] == 2
+
+    for delay, call in list(timers):
+        if delay == idle_queue.RECEIPT_TIMEOUT_S:
+            call()
+    await _settle()
+
+    snapshot = await _snapshot(client, worker)
+    _assert_queue_is_clear(snapshot)
+    texts = [
+        item["data"]["content"][0]["text"]
+        for item in snapshot["items"]
+        if item["type"] == "message"
+    ]
+    assert texts == ["first", "second"]  # kept where the person can see and resend them
+    errors = [item for item in snapshot["items"] if item["type"] == "error"]
+    assert {error["data"]["code"] for error in errors} == {"native_prompt_not_recorded"}
+    assert len(errors) == (1 if restarted else 2)
+    assert runner.texts(worker) == ["first", "second"]
+
+
+async def test_an_overlay_command_that_is_never_echoed_settles_at_once(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _submitted(client, runner, "/btw what is this?")
+
+    _assert_queue_is_clear(await _snapshot(client, worker))
+
+
+async def test_a_message_cancelled_by_an_interrupt_stops_counting(
+    client: httpx.AsyncClient, runner: _Runner
+) -> None:
+    worker = await _submitted(client, runner, "wake")
+
+    response = await client.post(f"/v1/sessions/{worker}/events", json={"type": "interrupt"})
+    assert response.status_code == 202, response.text
+    await _status(client, worker, "idle", "t9")
+
+    _assert_queue_is_clear(await _snapshot(client, worker))
+
+
+async def test_a_message_that_could_not_be_sent_still_shows_once_the_queue_label_clears(
+    client: httpx.AsyncClient, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = await _worker(client)
+    await _status(client, worker, "running", "t1")
+    held = (await _send(client, worker, "refused", delivery="queue_on_idle")).json()
+
+    async def refuse(*_args: Any) -> dict[str, bool | str]:
+        return {"denied": True, "reason": "policy"}
+
+    monkeypatch.setattr(idle_queue, "_dispatch", refuse)
+    await _status(client, worker, "idle", "t1")
+
+    snapshot = await _snapshot(client, worker)
+    _assert_queue_is_clear(snapshot)
+    assert [item["pending_id"] for item in snapshot["failed_inputs"]] == [held["pending_id"]]

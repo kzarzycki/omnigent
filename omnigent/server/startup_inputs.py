@@ -93,8 +93,8 @@ _FAILED_INPUT_NOTE = (
 # holding back the messages behind it. The CLI can take a message without ever
 # recording it (e.g. a slash command Claude Code answers only in its TUI), and then
 # no echo comes. Matches the in-memory pending-input TTL.
-_RECEIPT_TIMEOUT_S = 600.0
-_UNCONFIRMED_INPUT_NOTE = (
+RECEIPT_TIMEOUT_S = 600.0
+UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
 )
@@ -133,8 +133,12 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
 
 
 async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
-    """Restore native receipt matching after an AP restart, without submitting again."""
-    for item in await _list_startup(store, session_id):
+    """
+    Restore native receipt matching after an AP restart, without submitting again.
+
+    Covers messages held for idle delivery too: once handed over they await the same receipt.
+    """
+    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
         if (
             item.status == "incomplete"
             and pending_inputs.pending_id_for_stable_id(session_id, item.id) is None
@@ -163,6 +167,23 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 turn_wedged.clear_pending_if_empty(session_id)
             else:
                 turn_wedged.record_pending_input(session_id)
+
+
+async def commit_unechoed_input(
+    store: ConversationStore, session_id: str, item: ConversationItem
+) -> None:
+    """Settle a submitted input no transcript will echo, e.g. a native overlay such as /btw."""
+    from omnigent.server.routes.sessions import _build_new_item, _publish_input_consumed
+
+    receipt = _build_new_item(
+        startup_input_event(item), "startup_command", created_by=item.created_by
+    ).model_copy(update={"stable_id": item.id, "replaces_pending_id": item.id})
+    [saved] = await asyncio.to_thread(store.append, session_id, [receipt])
+    _publish_input_consumed(
+        session_id,
+        saved,
+        cleared_pending_id=pending_inputs.make_pending_id(session_id, item.id),
+    )
 
 
 @dataclass
@@ -733,23 +754,7 @@ class ManagedStartupInputs:
                 log_prompt_sent(session_id, input_id=item.id, dispatch_id=dispatch_id)
                 start_fire_stage("post_delivery", session_id=session_id)
                 if not response.get("pending_id") and not response.get("item_id"):
-                    # Native overlays such as /btw have no transcript echo.
-                    from omnigent.server.routes.sessions import (
-                        _build_new_item,
-                        _publish_input_consumed,
-                    )
-
-                    receipt = _build_new_item(
-                        event, "startup_command", created_by=item.created_by
-                    ).model_copy(update={"stable_id": item.id, "replaces_pending_id": item.id})
-                    [saved] = await asyncio.to_thread(
-                        self.conversations.append, session_id, [receipt]
-                    )
-                    _publish_input_consumed(
-                        session_id,
-                        saved,
-                        cleared_pending_id=pending_inputs.make_pending_id(session_id, item.id),
-                    )
+                    await commit_unechoed_input(self.conversations, session_id, item)
                 elif pending_id := response.get("pending_id"):
                     watch = asyncio.create_task(
                         self._expire_unconfirmed(session_id, item.id, str(pending_id)),
@@ -886,7 +891,7 @@ class ManagedStartupInputs:
 
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
-        await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        await asyncio.sleep(RECEIPT_TIMEOUT_S)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or conv.labels.get(STARTUP_LABEL) == "cancelled":
             return
@@ -905,7 +910,7 @@ class ManagedStartupInputs:
 
         turn_wedged.clear_pending_if_empty(session_id)
         await self._report_failure(
-            session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
+            session_id, f"unconfirmed_{item_id}", UNCONFIRMED_INPUT_NOTE, publish_status=False
         )
         if conv.host_id is not None:
             wake_startup_worker(conv.host_id)

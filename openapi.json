@@ -18747,6 +18747,16 @@
             ],
             "title": "Sender Session Id"
           },
+          "subscription_notice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionNotice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tools": {
             "anyOf": [
               {
@@ -18839,6 +18849,31 @@
           "kind"
         ],
         "title": "StoreHarnessCredentialRequest",
+        "type": "object"
+      },
+      "SubscriptionNotice": {
+        "description": "What a held session-subscription notice is about, so it can be coalesced or dropped.",
+        "properties": {
+          "target_id": {
+            "title": "Target Id",
+            "type": "string"
+          },
+          "turn_outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Outcome"
+          }
+        },
+        "required": [
+          "target_id"
+        ],
+        "title": "SubscriptionNotice",
         "type": "object"
       },
       "TelemetryModelUsage": {

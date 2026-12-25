@@ -9,7 +9,12 @@ from fastapi.responses import Response
 
 from omnigent.db.utils import shared_read_scope
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server import session_live_state, session_subscriptions, session_wait_telemetry
+from omnigent.server import (
+    idle_queue,
+    session_live_state,
+    session_subscriptions,
+    session_wait_telemetry,
+)
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.permissions import (
     conversation_parent_id,
@@ -151,6 +156,7 @@ def register_subscriptions_routes(
         await asyncio.to_thread(
             conversation_store.delete_session_subscription, session_id, target_id
         )
+        await idle_queue.drop_subscription_notices(conversation_store, session_id, target_id)
         return Response(status_code=204)
 
     @router.get("/sessions/{session_id}/subscriptions")
