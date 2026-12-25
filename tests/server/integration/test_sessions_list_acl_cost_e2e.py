@@ -45,6 +45,10 @@ from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.routes._sessions.helpers import (
+    _pending_elicitation_snapshot_for_session,
+    _pending_elicitation_snapshots,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -539,3 +543,54 @@ async def test_pending_elicitations_batch_hides_unreadable_sessions(
     assert answers[_VIEWER] == {shared}
     assert not answers["stranger@example.com"]
     assert anonymous.status_code == 401
+
+
+async def test_pending_elicitation_batch_agrees_with_one_snapshot_per_session(db_uri: str) -> None:
+    """Nested sessions asked about together each get the prompts their own snapshot lists."""
+    store = SqlAlchemyConversationStore(db_uri)
+
+    def create(parent_id: str | None = None) -> str:
+        kind = "default" if parent_id is None else "sub_agent"
+        return store.create_conversation(kind=kind, parent_conversation_id=parent_id).id
+
+    root, other_root = create(), create()
+    child = create(root)
+    grandchild = create(child)
+    archived = create(root)
+    under_archived = create(archived)
+    store.update_conversation(archived, archived=True)
+    session_ids = [root, child, grandchild, archived, under_archived, other_root]
+
+    pending_elicitations.reset_for_tests()
+    try:
+        for session_id, name in (
+            (root, "root"),
+            (child, "child"),
+            (child, "root"),  # The same prompt mirrored: listed once on the root.
+            (grandchild, "grandchild"),
+            (under_archived, "under-archived"),
+        ):
+            pending_elicitations.record_publish(
+                session_id,
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": name,
+                    "params": {"message": name},
+                },
+            )
+        conversations = list(store.get_conversations(session_ids).values())
+        batch = _pending_elicitation_snapshots(store, conversations)
+        assert batch == {
+            conv.id: _pending_elicitation_snapshot_for_session(store, conv)
+            for conv in conversations
+        }
+    finally:
+        pending_elicitations.reset_for_tests()
+    assert {sid: [prompt["elicitation_id"] for prompt in batch[sid]] for sid in session_ids} == {
+        root: ["root", "child", "grandchild"],
+        child: ["child", "root", "grandchild"],
+        grandchild: ["grandchild"],
+        archived: ["under-archived"],
+        under_archived: ["under-archived"],
+        other_root: [],
+    }

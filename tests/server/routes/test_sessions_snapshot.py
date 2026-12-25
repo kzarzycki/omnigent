@@ -4054,7 +4054,6 @@ def test_pending_elicitation_snapshot_uses_lightweight_lineage_without_decompres
     from omnigent.server.routes._sessions.helpers import (
         _pending_descendant_session_ids,
         _pending_elicitation_snapshot_for_session,
-        _pending_elicitation_snapshots,
     )
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -4140,23 +4139,6 @@ def test_pending_elicitation_snapshot_uses_lightweight_lineage_without_decompres
         assert "target_session_id" not in by_id["elicit_root"]["params"]
         assert by_id["elicit_child"]["params"]["target_session_id"] == child.id
         assert by_id["elicit_grandchild"]["params"]["target_session_id"] == grandchild.id
-
-        # The batch form agrees with one snapshot per session, nested sessions included.
-        sessions = [root, child, grandchild, archived_mid, under_archived, other_root, other_child]
-        convs = [conv for s in sessions if (conv := store.get_conversation(s.id)) is not None]
-        assert len(convs) == len(sessions)
-        batch = _pending_elicitation_snapshots(store, convs)
-        assert batch == {
-            conv.id: _pending_elicitation_snapshot_for_session(store, conv) for conv in convs
-        }
-        assert [ev["elicitation_id"] for ev in batch[child.id]] == [
-            "elicit_child",
-            "elicit_root",
-            "elicit_grandchild",
-        ]
-        assert [ev["elicitation_id"] for ev in batch[other_root.id]] == ["elicit_other"]
-        assert [ev["elicitation_id"] for ev in batch[archived_mid.id]] == ["elicit_archived"]
-        decode_calls.clear()
 
         # Positive control: full get_conversations DOES decompress inference_snapshot,
         # proving the spy detects CompressedText reads when they happen.
