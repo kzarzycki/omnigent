@@ -1599,7 +1599,11 @@ class SqlScheduledTask(OmnigentBase):
         turns it into the runner's ``--permission-mode`` launch arg. ``None``
         means use the agent default.
     :param archive_when_done: Archive a run's session when its turn ends
-        ``succeeded`` and it has no ``omnigent.keep`` label.
+        ``succeeded``, once any findings it kept are stored.
+    :param finding_mode: ``event`` or ``state``: whether a run that succeeds with
+        nothing to report closes the task's open findings. Stored as a stable int
+        code (see omnigent.db.enum_codecs SCHEDULED_TASK_FINDING_MODE). Defaults
+        to ``event``, which closes none.
     :param workspace: Absolute path on disk where a fired session's runner
         should start (the source repo / working dir). ``None`` when unset.
     :param base_branch: Git base ref a firing branches FROM when it creates a
@@ -1693,10 +1697,13 @@ class SqlScheduledTask(OmnigentBase):
     # (Claude Code). The fire path converts it to the runner's
     # ``--permission-mode`` launch arg. NULL = use the agent default.
     permission_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    # Archive a run's session when it ends succeeded without the keep label.
+    # Archive a run's session when it ends succeeded, once its findings are stored.
     archive_when_done: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=false()
     )
+    # Stable int code: event=1, state=2. Defaults to event so existing tasks never
+    # have a finding closed for them.
+    finding_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     # JSON list of MCP service names every fired session starts with. NULL = none.
     mcp_services: Mapped[str | None] = mapped_column(String(4096), nullable=True)
     # Per-firing cost budget in USD. When set, the fire path attaches a
@@ -2372,7 +2379,8 @@ class SqlInboxItem(OmnigentBase):
     status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     # What the agent posted, which a deployment may encrypt, as one storage
     # envelope: {"kind", "title", "body_md", "links", "actions", "topic",
-    # "primary_link", "media"}. Always read and written together.
+    # "primary_link", "media"}, plus "finding" on a scheduled task's finding. Always
+    # read and written together.
     content: Mapped[dict[str, Any]] = mapped_column(
         EnvelopedJSON(max_stored_bytes=_INBOX_MAX_STORED_BYTES), nullable=False
     )

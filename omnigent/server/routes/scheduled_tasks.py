@@ -145,6 +145,8 @@ _VALID_EXECUTION_TARGETS = frozenset({"connected_host", "managed_sandbox"})
 _MANAGED_SANDBOX_WITH_HOST_MSG = (
     "a managed_sandbox task runs in a fresh sandbox each fire; do not set host_id"
 )
+# A continued run is recorded as succeeded once its prompt is sent, before it checks anything.
+_STATE_FINDINGS_CONTINUE_MSG = "finding_mode 'state' requires session_mode 'new'"
 _SESSION_ID_WITHOUT_CONTINUE_MSG = "session_id requires session_mode 'continue'"
 _SOURCE_SESSION_CONTINUE_MSG = (
     "an automation with source_session_id starts each run in a new session; "
@@ -206,8 +208,10 @@ class CreateScheduledTaskRequest(BaseModel):
     reasoning_effort: str | None = None
     # Native-harness permission or execution mode; validated against the agent.
     permission_mode: str | None = None
-    # Archive a run that ends succeeded unless it set the omnigent.keep label.
+    # Archive a run that ends succeeded, once any findings it kept are stored.
     archive_when_done: bool = False
+    # "state" closes the task's open findings when a run succeeds without any.
+    finding_mode: Literal["event", "state"] = "event"
     # MCP services every session the task creates starts with, as the
     # deployment's service names; validated against the owner's connections.
     mcp_services: list[str] = Field(default_factory=list, max_length=MAX_SESSION_MCP_SERVICES)
@@ -257,6 +261,8 @@ class CreateScheduledTaskRequest(BaseModel):
             raise ValueError(_SESSION_ID_WITHOUT_CONTINUE_MSG)
         if self.source_session_id is not None and self.session_mode != "new":
             raise ValueError(_SOURCE_SESSION_CONTINUE_MSG)
+        if self.finding_mode == "state" and self.session_mode != "new":
+            raise ValueError(_STATE_FINDINGS_CONTINUE_MSG)
         if self.kind == "reminder" and (
             self.session_id is None or not is_one_time_rule(self.rrule)
         ):
@@ -294,6 +300,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     reasoning_effort: str | None = None
     permission_mode: str | None = None
     archive_when_done: bool | None = None
+    finding_mode: Literal["event", "state"] | None = None
     # Replaces the task's MCP services; [] clears them.
     mcp_services: list[str] | None = Field(default=None, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
@@ -414,6 +421,7 @@ def _to_response(
         "reasoning_effort": task.reasoning_effort,
         "permission_mode": task.permission_mode,
         "archive_when_done": task.archive_when_done,
+        "finding_mode": task.finding_mode,
         "mcp_services": list(task.mcp_services),
         "max_cost_usd": task.max_cost_usd,
         "session_mode": task.session_mode,
@@ -654,6 +662,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         model_override=task.model_override,
         reasoning_effort=task.reasoning_effort,
         permission_mode=task.permission_mode,
+        finding_mode="state" if task.finding_mode == "state" else "event",
         mcp_services=list(task.mcp_services),
         max_cost_usd=task.max_cost_usd,
         session_mode="continue" if task.session_mode == "continue" else "new",
@@ -1611,6 +1620,7 @@ def create_scheduled_tasks_router(
                     reasoning_effort=reasoning_effort,
                     permission_mode=permission_mode,
                     archive_when_done=body.archive_when_done,
+                    finding_mode=body.finding_mode,
                     mcp_services=mcp_services,
                     max_cost_usd=body.max_cost_usd,
                     session_mode=body.session_mode,
@@ -2255,6 +2265,9 @@ def create_scheduled_tasks_router(
         agent_changed = target_agent_id != existing.agent_id
         if existing.source_session_id is not None and target_session_mode != "new":
             raise OmnigentError(_SOURCE_SESSION_CONTINUE_MSG, code=ErrorCode.INVALID_INPUT)
+        target_finding_mode = fields.get("finding_mode") or existing.finding_mode
+        if target_finding_mode == "state" and target_session_mode != "new":
+            raise OmnigentError(_STATE_FINDINGS_CONTINUE_MSG, code=ErrorCode.INVALID_INPUT)
         new_copy: Agent | None = None
         if agent_changed:
             # A harness switch invalidates the per-agent settings stored beside

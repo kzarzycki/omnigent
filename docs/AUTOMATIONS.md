@@ -77,7 +77,18 @@ When first firings overlap, the first session recorded on the automation wins. E
 | A first run could not record its new session on the automation | `failed` | `session_record_failed` |
 | The session runs a different agent, on a different host or workspace than the task pins, in a sandbox when the task targets a connected host (or the reverse), or, for a `managed_sandbox` task, outside the sandbox the task started | `failed` | `continued_session_incompatible` |
 
-With `archive_when_done` the archived case is not an error: a quiet run archives the session it continues, so the next run unarchives it, drops its `sys_session_keep` reason and carries on. A session a run kept is still visible, so it keeps its reason and stays visible until you archive it.
+With `archive_when_done` the archived case is not an error: a quiet run archives the session it continues, so the next run unarchives it, drops its `sys_session_keep` reason and carries on.
+
+**Findings.** When a run calls `sys_session_keep` with a reason, that finding becomes a card in the owner's Inbox, linked to the run's session. Pass a stable `key` for each finding, such as `bill-2026-12-24`: later runs that report the same key update that card (how many runs reported it, when it was last seen, the newest reason and session) instead of adding another. Without a key, each run's finding gets its own card. A run that finds the problem solved closes the card by passing `close: true` with its key. Cards are stored as the run's turn ends, and with `archive_when_done` the run is archived only after that; if storing a card fails, or the run also has an open question, the session stays visible. Findings stay in this server's database.
+
+`finding_mode` decides what a run that succeeds with nothing to report means:
+
+- `event` (default): nothing closes. A card stays open until you, or a run that passes `close`, close it. Use it for tasks that report things as they happen, such as an inbox check.
+- `state`: the task's open cards close. Use it for tasks that check whether something is still wrong. It needs `session_mode: "new"`, since a continued run counts as succeeded once its prompt is sent.
+
+`omnigent automations` lists every automation you own with its `finding_mode` (`--json` for scripts).
+
+A run that fails before its agent does anything leaves an empty session, which is archived so it doesn't fill the sidebar. The automation still shows its last run as failed, and unarchiving brings the session back with its worktree. The session stays visible if later runs continue it or it has an open question.
 
 Send `session_id: null` in a `PATCH` (**Start a new session on the next run** in the edit dialog) so the next firing creates a new session that later firings continue. A `PATCH` that changes `agent_id`, `host_id`, `workspace`, or `execution_target` without sending `session_id` does the same, since the old session cannot follow the change, and switching to `session_mode: "new"` clears `session_id`.
 

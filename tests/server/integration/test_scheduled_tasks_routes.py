@@ -55,6 +55,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
@@ -135,6 +136,7 @@ def _build_app(
         # ``app.state.host_store`` is None and the route skips the check.
         host_store=HostStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri) if projects else None,
+        inbox_item_store=SqlAlchemyInboxItemStore(db_uri),
         automations=automations,
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         feature_flags=resolve_feature_flags(
@@ -3670,7 +3672,6 @@ async def test_failed_run_posts_one_inbox_card_to_the_owner(
 ) -> None:
     """The server's scheduled-task store tells the owner's Inbox about a failed run."""
     from omnigent.server.scheduled.failure_inbox import CARD_TOPIC
-    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
     from tests._helpers.polling import poll_until_async
 
     created = await auth_client.post(
@@ -5869,6 +5870,88 @@ async def test_project_and_archive_when_done_are_set_cleared_and_owner_checked(
     )
     assert cleared.status_code == 200, cleared.text
     assert (cleared.json()["project_id"], cleared.json()["archive_when_done"]) == (None, False)
+
+
+async def test_finding_mode_round_trips_and_state_needs_a_new_session_each_run(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """A continued run succeeds before it checks anything, so it can't close findings."""
+    refused = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(finding_mode="state", session_mode="continue"),
+        headers=_headers(),
+    )
+    assert refused.status_code == 422, refused.text
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.json()["finding_mode"] == "event"
+    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    for body, status, mode in (
+        ({"finding_mode": "state"}, 200, "state"),
+        ({"finding_mode": None}, 200, "state"),
+        ({"session_mode": "continue"}, 400, "state"),
+        ({"session_mode": "continue", "finding_mode": "event"}, 200, "event"),
+        ({"finding_mode": "state"}, 400, "event"),
+        ({"finding_mode": "sometimes"}, 422, "event"),
+    ):
+        updated = await auth_client.patch(url, json=body, headers=_headers())
+        assert updated.status_code == status, updated.text
+        got = (await auth_client.get(url, headers=_headers())).json()
+        assert got["finding_mode"] == mode
+
+
+async def test_the_server_stores_findings_and_hides_runs_that_never_started(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The running server wires both to the run's end; the owner reads the card."""
+    from omnigent.server import session_live_state
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+        SCHEDULED_TASK_RUN_LABEL_KEY,
+    )
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(archive_when_done=True), headers=_headers()
+    )
+    task_id = created.json()["id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    # The server's own store: its listener is what a failed run reaches.
+    tasks = session_live_state._scheduled_task_store
+    assert tasks is not None
+
+    def start(**labels: str) -> str:
+        run_id = uuid.uuid4().hex
+        labels = {key: value or run_id for key, value in labels.items()}
+        conv = conversations.create_conversation(
+            labels={
+                SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: run_id,
+                SCHEDULED_TASK_RUN_LABEL_KEY: run_id,
+                **labels,
+            }
+        )
+        now = int(time.time())
+        tasks.create_run(
+            run_id, task_id, "running", scheduled_at=now, fired_at=now, conversation_id=conv.id
+        )
+        return conv.id
+
+    kept = start(
+        **{SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "", "omnigent.finding.bill": "keep:Unpaid bill"}
+    )
+    never_started = start()
+    session_live_state.persist_scheduled_run_completion(kept, "succeeded", turn_completed=True)
+    session_live_state.persist_scheduled_run_completion(never_started, "failed")
+    await asyncio.to_thread(session_live_state.submit("drain", lambda: None).result, 10)
+
+    items = (await auth_client.get("/v1/inbox/items", headers=_headers())).json()["data"]
+    [card] = [item for item in items if item["finding"] is not None]
+    assert (card["finding"]["key"], card["finding"]["count"]) == ("bill", 1)
+    assert card["links"][0]["ref"] == kept
+    for session_id in (kept, never_started):
+        conv = conversations.get_conversation(session_id)
+        assert conv is not None and conv.archived
 
 
 # ── Sharing an automation ──────────────────────────────────────────────────

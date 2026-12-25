@@ -3656,6 +3656,15 @@
             "title": "Execution Target",
             "type": "string"
           },
+          "finding_mode": {
+            "default": "event",
+            "enum": [
+              "event",
+              "state"
+            ],
+            "title": "Finding Mode",
+            "type": "string"
+          },
           "first_run_at": {
             "anyOf": [
               {
@@ -10405,6 +10414,11 @@
           "scheduled_task_default_timezone": {
             "default": true,
             "title": "Scheduled Task Default Timezone",
+            "type": "boolean"
+          },
+          "scheduled_task_finding_mode": {
+            "default": true,
+            "title": "Scheduled Task Finding Mode",
             "type": "boolean"
           },
           "scheduled_task_harness_settings": {
@@ -20116,6 +20130,21 @@
               }
             ],
             "title": "Execution Target"
+          },
+          "finding_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "event",
+                  "state"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finding Mode"
           },
           "host_id": {
             "anyOf": [
