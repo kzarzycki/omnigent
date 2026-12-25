@@ -2225,7 +2225,12 @@ class AcpExecutor(Executor):
         # let stale data accidentally reach the session/prompt path (#4917).
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
         try:
-            if self._proc is None or self._proc.returncode is not None:
+            if (
+                self._proc is None
+                or self._proc.returncode is not None
+                # A shared process that closed its output is gone before its status is known.
+                or (isinstance(self._proc, AgentProcessHandle) and self._proc.agent.ended)
+            ):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()

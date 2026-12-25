@@ -424,6 +424,31 @@ async def _turn(executor: AcpExecutor, session_id: str) -> list[Any]:
         return [event async for event in executor.run_turn(messages, [], "")]
 
 
+async def test_a_message_right_after_the_agent_died_goes_to_a_new_process(tmp_path: Path) -> None:
+    script = tmp_path / "agent.py"
+    script.write_text(_LEAVING_AGENT)
+    processes = SharedAgentProcesses()
+    executor = AcpExecutor(
+        AcpAgentConfig(command=f"{sys.executable} {script} never unused", omnigent_mcp=False),
+        cwd=str(tmp_path),
+        open_shared_process=processes.open,
+    )
+    try:
+        await _turn(executor, "conv_a")
+        assert isinstance(executor._proc, AgentProcessHandle)
+        dead = executor._proc.agent
+        dead.ended = True  # its output closed, and its exit status is not in yet
+
+        events = await _turn(executor, "conv_a")
+
+        assert isinstance(events[-1], TurnComplete), events
+        assert executor._proc.agent is not dead
+    finally:
+        await executor.close()
+        dead.process.kill()
+        await dead.process.wait()
+
+
 @pytest.mark.parametrize("leave_on", ["session/new", "session/set_model", "session/prompt"])
 async def test_a_conversation_that_joins_a_leaving_agent_is_served_by_the_next(
     tmp_path: Path, leave_on: str

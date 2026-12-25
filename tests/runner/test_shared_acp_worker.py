@@ -481,7 +481,7 @@ async def test_a_killed_process_fails_every_turn_and_the_next_messages_recover(
             assert "ACP subprocess closed stdout" in turn.error, turn.events
     assert len(stack.cloud.created) == 3
     # A broken stream can be seen a moment before the exit itself, for any worker.
-    await poll_until_async(lambda: pid not in stack.workers() + stack.bridges())
+    await _reaped(pid)
     entries = stack.manager._entries.values()
     if victim == "worker":
         await poll_until_async(lambda: all(e.process.returncode is not None for e in entries))
@@ -493,6 +493,11 @@ async def test_a_killed_process_fails_every_turn_and_the_next_messages_recover(
         assert f"{stack.cloud.session_of(turn.conversation)} said" in turn.output
     assert len(stack.cloud.created) == 3  # nobody lost its cloud session
     assert len(stack.workers()) == 1 and len(stack.bridges()) == 1
+
+
+async def _reaped(pid: int) -> None:
+    """Wait until its parent has collected the killed process, so it knows of the death."""
+    await poll_until_async(lambda: not Path(f"/proc/{pid}").exists())
 
 
 async def _released(stack: Stack, *conversations: str) -> None:
@@ -603,8 +608,9 @@ async def test_a_deleted_workspace_breaks_only_its_own_conversation(stack: Stack
     shutil.rmtree(stack.root / "workspace-first")
 
     await stack.say("second")
-    os.kill(stack.bridges()[0], signal.SIGKILL)
-    await poll_until_async(lambda: stack.bridges() == [])
+    (bridge,) = stack.bridges()
+    os.kill(bridge, signal.SIGKILL)
+    await _reaped(bridge)
 
     await stack.say("second")
     assert len(stack.workers()) == 1
