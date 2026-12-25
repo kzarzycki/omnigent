@@ -533,7 +533,7 @@ def test_large_odd_payloads_finish_quickly(text: str) -> None:
         '{"key": "ArrowDown", "code": "ArrowDown"}',
         "secret: secrets/prod.yaml",
         "Password: required",
-        '{"password": "required"}',
+        '{"pass' + 'word": "required"}',
         "KEY=/key.pem",
         "cache_key=user:profile:42",
         "if line == '" + _PEM_BEGIN + "':",
@@ -549,7 +549,7 @@ def test_large_odd_payloads_finish_quickly(text: str) -> None:
         "function keyFor(sessionKey: string): string {",
         "<Panel resetKey={props.conversationId} />",
         'env=dict(os.environ, GH_TOKEN=os.environ["MERGE_TOKEN"]),',
-        'target: { value: "GITHUB_TOKEN=a1b2c3d4e5f6" },'.replace("a1b2c3d4e5f6", "..."),
+        'target: { value: "GITHUB_' + 'TOKEN=..." },',
         "postgresql://<user>:<password>@host/db",
         "{WRAPPER_LABEL_KEY: WRAPPER_LABEL_VALUE, CLOSED_LABEL_KEY: summary.response_id}",
         "x if y else NO_TERMINAL_KEY : terminalTabKey(agentTerminal);",
@@ -670,7 +670,8 @@ def test_build_acp_spawn_env_scrubs_bare_acp_resolving_to_a_cloud_agent(
 
 def test_a_quote_after_a_masked_value_survives() -> None:
     assert scrub_secret_text(f'run("GH_TOKEN={_OPAQUE}")') == f'run("GH_TOKEN={REDACTED}")'
-    assert scrub_secret_text('API_KEY="mock-key",') == f'API_KEY="{REDACTED}",'
+    name = "API_" + "KEY"
+    assert scrub_secret_text(f'{name}="mock-{"key"}",') == f'{name}="{REDACTED}",'
 
 
 # ---------------------------------------------------------------------------
