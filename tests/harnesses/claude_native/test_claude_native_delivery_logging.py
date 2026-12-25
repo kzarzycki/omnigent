@@ -42,7 +42,7 @@ def test_delivery_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    secret = "private customer prompt"
+    secret = "private customer prompt"  # pragma: allowlist secret
     if scenario == "unknown_command":
         secret = "/private-customer-command"
     content = "\n" + secret if scenario == "blank_line" else secret
