@@ -97,6 +97,11 @@ def _log_session(path: str) -> re.Match[str] | None:
     return re.search(r"/runner-([0-9a-f]{32})-[^/]*\.log$", path)
 
 
+def _runs_many_sessions(pid: int) -> bool:
+    """Whether a runner's log is named for its agent, as one that sessions share is."""
+    return any(re.search(r"/runner-shared-[^/]*\.log$", path) for path in _open_files(pid))
+
+
 def classify(procs: list[dict]) -> list[dict]:
     """Add each Omnigent process's ``role`` and ``session``; drop the others."""
     by_pid = {p["pid"]: p for p in procs}
@@ -131,10 +136,16 @@ def classify(procs: list[dict]) -> list[dict]:
                 terminals[socket[1]] = match and match[1]
         if proc.get("fork") == "runner":  # its log file is named for its session
             match = next(filter(None, map(_log_session, _open_files(proc["pid"]))), None)
+            proc["shared"] = match is None and _runs_many_sessions(proc["pid"])
         proc["session"] = match[1] if match else None
     for proc in procs:
         node = by_pid.get(proc["ppid"])
-        while proc["session"] and node and "fork" in node and not node["session"]:
+        while (
+            proc["session"]
+            and node
+            and "fork" in node
+            and not (node["session"] or node.get("shared"))
+        ):
             node["session"] = proc["session"]
             node = by_pid.get(node["ppid"])
     for proc in procs:
@@ -143,7 +154,7 @@ def classify(procs: list[dict]) -> list[dict]:
                 (s for sock, s in terminals.items() if sock in proc["cmdline"]), None
             )
         node = by_pid.get(proc["ppid"])
-        while not proc["session"] and node:
+        while not proc["session"] and node and not proc.get("shared"):
             proc["session"], node = node["session"], by_pid.get(node["ppid"])
     return [p for p in procs if p["role"]]
 
@@ -275,7 +286,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({})
 
 
-def bench(counts: list[int], settle: float, out: Path) -> None:
+def bench(counts: list[int], settle: float, out: Path, shared: bool = False) -> None:
     """Measure *counts* sessions, working and idle, each on a fresh stack."""
     repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo))
@@ -302,6 +313,7 @@ def bench(counts: list[int], settle: float, out: Path) -> None:
         "command": f"{sys.executable} {bridge}",
         "inject_system_prompt": False,
         "cancel_on_abandon": False,
+        "shared_worker": shared,
         "env_passthrough": passed,
     }
     env = {
@@ -377,6 +389,9 @@ def main() -> None:
     run = sub.add_parser("bench", help="measure N sessions on a local stack")
     run.add_argument("--sessions", default="1,5,10")
     run.add_argument("--settle", type=float, default=45, help="seconds before measuring")
+    run.add_argument(
+        "--shared", action="store_true", help="the agent entry sets shared_worker: true"
+    )
     run.add_argument("--out", type=Path, help="kept logs (default: a temporary directory)")
     args = parser.parse_args()
     if args.mode == "report":
@@ -385,7 +400,7 @@ def main() -> None:
     import tempfile
 
     out = args.out or Path(tempfile.mkdtemp(prefix="cloud-mem-"))
-    bench([int(n) for n in args.sessions.split(",")], args.settle, out)
+    bench([int(n) for n in args.sessions.split(",")], args.settle, out, args.shared)
 
 
 if __name__ == "__main__":
