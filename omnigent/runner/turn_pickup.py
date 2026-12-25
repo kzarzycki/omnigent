@@ -419,7 +419,9 @@ class TurnPickups:
             on_lost=on_lost,
         )
         async with contextlib.AsyncExitStack() as contexts:
-            response, client = await contexts.enter_async_context(self.open(request, client))
+            response, client = await contexts.enter_async_context(
+                self.open(request, client, body=json)
+            )
             yield TurnStream(
                 self,
                 response,
@@ -438,9 +440,16 @@ class TurnPickups:
 
     @contextlib.asynccontextmanager
     async def open(
-        self, request: _TurnRequest, client: httpx.AsyncClient | None = None
+        self,
+        request: _TurnRequest,
+        client: httpx.AsyncClient | None = None,
+        *,
+        body: _JsonObject | None = None,
     ) -> AsyncIterator[tuple[httpx.Response, httpx.AsyncClient]]:
-        """Send *request*; its response, and the client of the worker that took it."""
+        """Send *request*; its response, and the client of the worker that took it.
+
+        :param body: What to send for the first time; its copy in *request* is for later.
+        """
         conversation_id = request.conversation_id
         if client is None:
             client = await self.manager.get_client(
@@ -448,7 +457,9 @@ class TurnPickups:
             )
         async with contextlib.AsyncExitStack() as contexts:
             try:
-                response = await contexts.enter_async_context(self._send(request, client))
+                response = await contexts.enter_async_context(
+                    self._send(request, client, body or request.body)
+                )
             except httpx.ConnectError:
                 # Nothing was sent: the worker died before this turn, a moment ago.
                 if not self._is_shared(conversation_id) or not await self.worker_died(
@@ -458,14 +469,16 @@ class TurnPickups:
                 client = await self.manager.get_client(
                     conversation_id, request.harness, env=request.env
                 )
-                response = await contexts.enter_async_context(self._send(request, client))
+                response = await contexts.enter_async_context(
+                    self._send(request, client, body or request.body)
+                )
             if self._is_shared(conversation_id):
                 # A worker that left before it took the turn was replaced on the way.
                 client = self.manager.registered_client(conversation_id) or client
             yield response, client
 
     def _send(
-        self, request: _TurnRequest, client: httpx.AsyncClient
+        self, request: _TurnRequest, client: httpx.AsyncClient, body: _JsonObject
     ) -> contextlib.AbstractAsyncContextManager[httpx.Response]:
         return stream_event(
             self.manager,
@@ -473,7 +486,7 @@ class TurnPickups:
             request.harness,
             client,
             request.url,
-            json=request.body,
+            json=body,
             env=request.env,
         )
 
