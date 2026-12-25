@@ -415,7 +415,7 @@ def _translate_missing_driver_error(db_uri: str, exc: ModuleNotFoundError) -> Mo
     the message is safe to log.
 
     :param db_uri: The connection string being opened, e.g.
-        ``"postgresql+psycopg://user:pass@host/db"``.
+        ``"postgresql+psycopg://user:pass@host/db"``.  # pragma: allowlist secret
     :param exc: The original ``ModuleNotFoundError`` from ``create_engine``.
     :returns: A new ``ModuleNotFoundError`` with an actionable message when the
         backend is Postgres and the driver is the missing module; otherwise the
@@ -706,7 +706,7 @@ def _get_current_db_revision(engine: Engine) -> str | None:
     that revision string.
 
     :param engine: SQLAlchemy engine bound to the target database.
-    :returns: The current revision hash (e.g. ``"c9d3a1f2e4b5"``) or
+    :returns: The current revision hash (e.g. ``"c9d3a1f2e4b5"``) or  # pragma: allowlist secret
         ``None`` if the ``alembic_version`` table is absent.
     """
     from alembic.runtime.migration import MigrationContext
@@ -731,7 +731,7 @@ def _get_head_db_revision(db_uri: str) -> str:
     :param db_uri: Database URL — only used to build an Alembic
         ``Config`` pointing at our scripts directory; the database
         itself is not contacted.
-    :returns: The head revision hash, e.g. ``"c9d3a1f2e4b5"``.
+    :returns: The head revision hash, e.g. ``"c9d3a1f2e4b5"``.  # pragma: allowlist secret
     :raises RuntimeError: If no head revision is defined.
     """
     from alembic.script import ScriptDirectory
@@ -1399,7 +1399,7 @@ def generate_agent_id() -> str:
     Generate a unique agent identifier.
 
     :returns: A bare 32-char hex uuid,
-        e.g. ``"0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c"``.
+        e.g. ``"0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c"``.  # pragma: allowlist secret
     """
     return uuid.uuid4().hex
 
@@ -1461,7 +1461,7 @@ def generate_file_id() -> str:
     Generate a unique file identifier.
 
     :returns: A bare 32-char hex uuid,
-        e.g. ``"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"``.
+        e.g. ``"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"``.  # pragma: allowlist secret
     """
     return uuid.uuid4().hex
 
@@ -1471,7 +1471,7 @@ def generate_conversation_id() -> str:
     Generate a unique conversation identifier.
 
     :returns: A bare 32-char hex uuid,
-        e.g. ``"e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9"``.
+        e.g. ``"e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9"``.  # pragma: allowlist secret
     """
     return uuid.uuid4().hex
 
@@ -1494,7 +1494,8 @@ def generate_item_id(item_type: str) -> str:
     into the id — the type lives in the ``conversation_items.type`` column.
 
     :param item_type: One of the members of :data:`_ITEM_TYPES`.
-    :returns: A bare 32-char hex uuid, e.g. ``"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"``.
+    :returns: A bare 32-char hex uuid,
+        e.g. ``"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"``.  # pragma: allowlist secret
     :raises ValueError: If *item_type* is not a recognised type.
     """
     if item_type not in _ITEM_TYPES:

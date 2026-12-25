@@ -710,7 +710,7 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
         (for error messages).
     :param family_name: Family key being parsed, e.g. ``"openai"``.
     :param raw: The raw family mapping, e.g.
-        ``{"base_url": "...", "api_key_ref": "keychain:openrouter",
+        ``{"base_url": "...", "api_key_ref": "keychain:openrouter",  # pragma: allowlist secret
         "models": {...}}``.
     :returns: A populated :class:`FamilyConfig` whose ``base_url`` /
         ``api_key`` may still contain raw ``$VAR`` references and whose
@@ -1812,7 +1812,7 @@ def provider_entry_settings(
         ``"openrouter"``.
     :param entry: The provider entry body (already in config shape, without
         the ``default`` key), e.g. ``{"kind": "gateway", "openai":
-        {"base_url": "...", "api_key_ref": "keychain:openrouter"}}``.
+        {"base_url": "...", "api_key_ref": "keychain:openrouter"}}``.  # pragma: allowlist secret
     :param make_default: Whether to mark this entry ``default: true``.
     :returns: A settings dict with a single ``providers`` key, e.g.
         ``{"providers": {"openrouter": {"kind": "gateway", "default": true,
