@@ -5783,10 +5783,13 @@ def register_core_routes(
                 )
             if archive_conv is not None and not archive_conv.archived:
                 from omnigent.server.machine_access import CLOUD_SESSION_HARNESS
-                from omnigent.server.session_ended import stop_remote_session_or_raise
+                from omnigent.server.session_ended import (
+                    resolve_ended_harness,
+                    stop_remote_session_or_raise,
+                )
 
                 try:
-                    archive_harness = _resolve_harness(archive_conv, agent_store=agent_store)
+                    archive_harness = resolve_ended_harness(archive_conv, agent_store=agent_store)
                 except Exception:
                     # An unreadable spec bundle must not block archiving the session.
                     _logger.warning(
@@ -5801,6 +5804,7 @@ def register_core_routes(
                         runner_router=runner_router,
                         agent_store=agent_store,
                         conversation_store=conversation_store,
+                        app_state=request.app.state,
                     )
         has_conversation_field_update = (
             body.title is not None

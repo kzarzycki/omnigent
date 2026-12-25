@@ -30,6 +30,7 @@ from collections.abc import AsyncIterator, Mapping
 import httpx
 
 from omnigent.runner.transports.ws_tunnel.frames import (
+    RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     RequestCancelFrame,
     RequestFrame,
     ResponseBodyFrame,
@@ -49,6 +50,31 @@ _SESSION_EVENTS_PATH = re.compile(r"^/v1/sessions/[^/]+/events$")
 # Upper bound for best-effort request.cancel delivery during cleanup so a
 # stalled session loop never blocks caller cancellation or timeout handling.
 _CANCEL_SEND_TIMEOUT_S = 1.0
+
+
+class RunnerClosedIdleError(httpx.ConnectError, ConnectionError):
+    """The runner exited idle without taking the request, so it may be sent again.
+
+    A runner takes no request once it has decided to exit, and its close frame
+    follows every response it will send: a request without one was never run.
+    """
+
+
+# Runners whose tunnel ended with their own idle exit, for requests made once it is gone.
+# ponytail: one id per idle exit for the life of the process; cap it if it shows.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique runner ids
+_exited_idle: set[str] = set()
+
+
+def note_idle_exit(runner_id: str) -> None:
+    """Record that *runner_id* closed its tunnel because it was idle."""
+    _exited_idle.add(runner_id)
+
+
+def _offline_error(runner_id: str, message: str) -> httpx.ConnectError:
+    if runner_id in _exited_idle:
+        return RunnerClosedIdleError(f"runner {runner_id!r} exited idle")
+    return httpx.ConnectError(message)
 
 
 def _timeout_seconds(request: httpx.Request, key: str) -> float | None:
@@ -194,7 +220,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             # what httpx would emit for a TCP connect failure, so
             # the call site's exception handling for "runner went
             # away" is identical to "TCP connect refused."
-            raise httpx.ConnectError(f"runner {self._runner_id!r} is offline")
+            raise _offline_error(self._runner_id, f"runner {self._runner_id!r} is offline")
 
         req_id = uuid.uuid4().hex
         # Read the request body up front. Streaming request bodies
@@ -212,7 +238,9 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                 generation=request.extensions.get("runner_tunnel_generation"),
             )
         except KeyError as exc:
-            raise httpx.ConnectError(f"runner {self._runner_id!r} is offline") from exc
+            raise _offline_error(
+                self._runner_id, f"runner {self._runner_id!r} is offline"
+            ) from exc
         write_timeout = _timeout_seconds(request, "write")
         read_timeout = _timeout_seconds(request, "read")
         request_sent = False
@@ -277,6 +305,14 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
                     )
             finally:
                 self._registry.close_request(self._runner_id, req_id, session=state.session)
+            # No response head before the runner's idle close: it never took the request.
+            if (
+                isinstance(exc, ConnectionError)
+                and state.session.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
+            ):
+                raise RunnerClosedIdleError(
+                    "runner exited idle before taking the request"
+                ) from exc
             raise
 
         # Wrap the body queue as an httpx AsyncByteStream. The stream
