@@ -71,7 +71,7 @@ async def read_workspace_from_host(
     :param host_registry: Registry used to enqueue the outbound frame.
     :param host_conn: Live host connection for the session's host.
     :param op: Operation name — ``"list_or_read"`` / ``"changes"`` /
-        ``"diff"`` / ``"search"`` / ``"github_info"`` / ``"github_changes"`` /
+        ``"diff"`` / ``"search"`` / ``"saved_state"`` / ``"github_info"`` / ``"github_changes"`` /
         ``"github_diff"`` / ``"github_pr_diff"`` / ``"github_labels"`` /
         ``"github_merge_options"`` / ``"github_reviewers"`` /
         ``"github_review_threads"`` / ``"github_review_thread_comments"`` /

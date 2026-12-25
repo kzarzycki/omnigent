@@ -4590,6 +4590,7 @@ class HostProcess:
         """
         from pathlib import Path
 
+        from omnigent.host.workspace_git.runner import GitError
         from omnigent.workspace_fs import WorkspaceReaderError, read_repository_branches
 
         if frame.op == "read_text_file":
@@ -4652,6 +4653,11 @@ class HostProcess:
                 payload = read_repository_branches(
                     Path(expanded), cast("list[dict[str, str]]", params["repositories"])
                 )
+            elif frame.op == "saved_state":
+                from omnigent.host.workspace_git.saved_state import read_saved_state
+
+                # Called in a worker thread, which has no event loop of its own.
+                payload = asyncio.run(read_saved_state(Path(expanded)))
             else:
                 reader = self._workspace_reader(expanded)
                 with pr_resource.server_tracking(
@@ -4665,6 +4671,14 @@ class HostProcess:
                 error_status=exc.status,
                 error_code=exc.code,
                 error=exc.message,
+            )
+        except GitError as exc:
+            return HostFsResultFrame(
+                request_id=frame.request_id,
+                status="error",
+                error_status=409,
+                error_code="git_failed",
+                error=str(exc),
             )
         except ValueError as exc:
             return HostFsResultFrame(
@@ -7314,7 +7328,13 @@ class HostProcess:
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.
-            fs_result = await asyncio.to_thread(self._handle_fs_request, frame)
+            if frame.op == "saved_state":
+                # Git's exit status decides the answer, so the orphan reaper must not take it.
+                fs_result = await self._run_host_subprocess_in_thread(
+                    lambda: self._handle_fs_request(frame)
+                )
+            else:
+                fs_result = await asyncio.to_thread(self._handle_fs_request, frame)
             await self._send_text(ws, self._encode_frame(fs_result))
         elif isinstance(frame, HostFsWriteFrame):
             # gh/git writes can block; run off the event loop and reply back.

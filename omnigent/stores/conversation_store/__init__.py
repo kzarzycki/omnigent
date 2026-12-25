@@ -224,6 +224,9 @@ def muted_label_key(user_id: str | None) -> str:
 # ``updated_at`` when it is absent. Seconds, not the pin key's epoch-ms, to
 # match that fallback's unit.
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
+# When the server archived a helper session by itself. It outlives an unarchive, so a
+# session someone brought back is never archived automatically again.
+AUTO_ARCHIVED_AT_LABEL_KEY = "omnigent.auto_archived_at"
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
@@ -330,6 +333,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # What the source session found is not the fork's finding.
     KEEP_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    AUTO_ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
