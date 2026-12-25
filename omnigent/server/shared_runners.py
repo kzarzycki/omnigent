@@ -32,7 +32,10 @@ from omnigent.db.workspace_context import current_workspace_id
 from omnigent.entities.conversation import Conversation
 from omnigent.server import session_live_state
 from omnigent.server.harness_telemetry import harness_telemetry_launch
-from omnigent.server.session_revival import is_session_intentionally_stopped
+from omnigent.server.session_revival import (
+    is_session_intentionally_stopped,
+    mark_session_intentionally_stopped,
+)
 
 if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostLaunchResult, HostRegistry
@@ -456,15 +459,50 @@ async def claim_end(
             return True
 
 
-async def release_session(client: httpx.AsyncClient, session_id: str) -> None:
-    """End what *session_id* holds on a runner that stays up for other sessions."""
-    response = await client.delete(f"/v1/sessions/{session_id}", timeout=_RELEASE_TIMEOUT_S)
-    response.raise_for_status()
-
-
-async def release_session_quietly(client: httpx.AsyncClient | None, session_id: str) -> None:
-    """:func:`release_session`, for a caller that goes on when it fails."""
+async def release_session(client: httpx.AsyncClient | None, session_id: str) -> None:
+    """End what *session_id* holds on a runner that stays up; best effort."""
     if client is None:
         return
-    with contextlib.suppress(httpx.HTTPError, ConnectionError):
-        await release_session(client, session_id)
+    try:
+        response = await client.delete(f"/v1/sessions/{session_id}", timeout=_RELEASE_TIMEOUT_S)
+        response.raise_for_status()
+    except (httpx.HTTPError, ConnectionError):
+        _logger.warning(
+            "Shared runner did not release session %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
+async def release_descendants(
+    conv: Conversation, store: ConversationStore, runner_router: Any, *, stopped: bool = False
+) -> None:
+    """End *conv*'s sub-agents on a runner that stays up for other sessions; best effort.
+
+    They end with the runner when it isn't shared.
+
+    :param stopped: A person stopped *conv*, so nothing revives its running sub-agents.
+    """
+    if not await kept_by_others(conv, store):
+        return
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes._sessions.orchestration import (
+        _collect_descendant_conversation_ids,
+    )
+    from omnigent.server.routes.sessions import _get_runner_client, _stop_session_via_runner
+
+    descendants = await asyncio.to_thread(
+        store.get_conversations, await _collect_descendant_conversation_ids(store, conv.id)
+    )
+    for child in descendants.values():
+        if child.runner_id != conv.runner_id:
+            continue
+        if stopped and child.live_status in ("running", "waiting"):
+            await asyncio.to_thread(
+                mark_session_intentionally_stopped, child.id, child.runner_id, store
+            )
+        with contextlib.suppress(OmnigentError):
+            await _stop_session_via_runner(child.id, runner_router)
+        client = await _get_runner_client(child.id, runner_router, for_control=True)
+        await release_session(client, child.id)

@@ -1305,6 +1305,8 @@ async def _archive_stop(
                     reason="archive",
                     host_session_recoverer=host_session_recoverer,
                 )
+            else:
+                await shared_runners.release_descendants(conv, conversation_store, runner_router)
         except Exception:  # noqa: BLE001
             _logger.debug(
                 "Archive host-runner teardown failed for %s",

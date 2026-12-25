@@ -1,0 +1,200 @@
+"""A runner that several top-level sessions use keeps each one's workspace and leaves in time."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.runner.app import create_runner_app
+from omnigent.runner.resource_registry import SessionResourceRegistry
+from omnigent.runner.shared_runner import (
+    SessionFilesystemRegistries,
+    SharedMcpManager,
+    session_mcp_manager,
+)
+
+
+class _Pool:
+    def __init__(self, cwd: Path | None) -> None:
+        self.cwd = cwd
+        self.shut_down = False
+
+    async def shutdown(self) -> None:
+        self.shut_down = True
+
+
+async def test_each_workspace_has_one_mcp_pool_until_its_last_session_leaves() -> None:
+    workspaces = {"a": Path("/one"), "b": Path("/one"), "c": Path("/two")}
+    manager = SharedMcpManager(_Pool)
+    manager.workspace_of = workspaces.get
+    one, two = manager.for_session("a"), manager.for_session("c")
+    assert session_mcp_manager(manager, "b") is one
+    assert (one.cwd, two.cwd) == (Path("/one"), Path("/two"))
+
+    await manager.forget_session("a")
+    assert not one.shut_down
+    await manager.forget_session("b")
+    assert one.shut_down and not two.shut_down
+    await manager.forget_session("b")
+    assert manager.for_session("a") is not one
+    await manager.shutdown()
+    assert two.shut_down
+    plain = _Pool(None)
+    assert session_mcp_manager(plain, "a") is plain
+
+
+async def test_file_changes_go_to_the_registry_of_their_session() -> None:
+    calls: list[tuple[Any, ...]] = []
+
+    class _Registry:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def forget_original(self, path: str, *, session_id: str) -> None:
+            calls.append((self.name, "forget", path, session_id))
+
+        def seed_snapshot(self, path: str, original: str, *, session_id: str) -> None:
+            calls.append((self.name, "seed", path, original, session_id))
+
+        def record_change(self, path: str, operation: str, session_id: str) -> None:
+            calls.append((self.name, "record", path, operation, session_id))
+
+        async def record_tracked_change(self, *args: Any) -> None:
+            calls.append((self.name, "tracked", *args))
+
+    registries = SessionFilesystemRegistries(_Registry)
+    registries.forget_original("f", session_id="a")
+    registries.seed_snapshot("f", "old", session_id="b")
+    registries.record_change("f", "deleted", "a")
+    await registries.record_tracked_change("f", "modified", "b", "reader")
+    registries.unregister_conversation("a")
+    assert calls == [
+        ("a", "forget", "f", "a"),
+        ("b", "seed", "f", "old", "b"),
+        ("a", "record", "f", "deleted", "a"),
+        ("b", "tracked", "f", "modified", "b", "reader"),
+    ]
+
+
+def test_a_session_s_environment_is_rooted_in_its_own_workspace(tmp_path: Path) -> None:
+    for name in ("runner", "one"):
+        (tmp_path / name).mkdir()
+    registry = SessionResourceRegistry(runner_workspace=tmp_path / "runner")
+    assert registry.compute_default_env_root("a", None) == str(tmp_path / "runner")
+    registry.session_workspace_of = {"a": tmp_path / "one"}.get
+    assert registry.compute_default_env_root("a", None) == str(tmp_path / "one")
+    assert registry.compute_default_env_root("b", None) == str(tmp_path / "runner")
+    assert str(registry._create_primary_env("a", None).cwd) == str(tmp_path / "one")
+
+
+class _Processes:
+    """The process manager as the runner's idle check reads it: session -> worker released."""
+
+    def __init__(self) -> None:
+        self.workers: dict[str, bool] = {}
+
+    def has_session(self, session_id: str) -> bool:
+        return session_id in self.workers
+
+    def worker_released(self, session_id: str) -> bool:
+        return self.workers.get(session_id, False)
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        async def done(*_: Any, **__: Any) -> None:
+            return None
+
+        return done
+
+
+def _runner(tmp_path: Path, *, shared: bool, rows: dict[str, dict[str, Any]]) -> SimpleNamespace:
+    """A runner app over a server that answers each session's row from *rows*."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        row = rows.get(request.url.path.removeprefix("/v1/sessions/"))
+        return httpx.Response(200, json=row) if row else httpx.Response(404, json={})
+
+    processes = _Processes()
+    directory = tmp_path / "runner"
+    directory.mkdir()
+    server = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://server")
+    app = create_runner_app(
+        process_manager=processes,
+        server_client=server,
+        runner_workspace=directory,
+        per_session_workspace=False,
+        shared_runner=shared,
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runner")
+    return SimpleNamespace(app=app, client=client, processes=processes, directory=directory)
+
+
+def _row(session_id: str, **fields: Any) -> dict[str, Any]:
+    return {"id": session_id, "created_at": 1, "agent_id": "agent", "labels": {}, **fields}
+
+
+async def _first_use(runner: SimpleNamespace, session_id: str) -> None:
+    """Read the session's row into the runner, as its init does."""
+    path = f"/v1/sessions/{session_id}/resources/environments/default/changes"
+    await runner.client.get(path)
+
+
+async def _files(runner: SimpleNamespace, session_id: str) -> set[str]:
+    path = f"/v1/sessions/{session_id}/resources/environments/default/filesystem"
+    response = await runner.client.get(path)
+    assert response.status_code == 200, response.text
+    return {Path(entry["path"]).name for entry in response.json()["data"]}
+
+
+async def test_a_sub_agent_without_a_workspace_works_in_its_parent_s(tmp_path: Path) -> None:
+    rows = {}
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{name}.txt").write_text(name)
+        rows[name] = _row(name, workspace=str(tmp_path / name))
+    rows["child"] = _row("child", workspace=None, parent_session_id="two")
+    runner = _runner(tmp_path, shared=True, rows=rows)
+    for session_id in rows:
+        await runner.client.get(
+            f"/v1/sessions/{session_id}/resources/environments/default/changes"
+        )
+    assert await _files(runner, "one") == {"one.txt"}
+    assert await _files(runner, "two") == {"two.txt"}
+    assert await _files(runner, "child") == {"two.txt"}
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_a_runner_leaves_once_nobody_on_it_holds_a_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    if not shared:
+        monkeypatch.setenv("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "first")
+    rows = {name: _row(name, workspace=str(tmp_path)) for name in ("first", "second")}
+    runner = _runner(tmp_path, shared=shared, rows=rows)
+    released = runner.app.state.released_by_agents
+    # Its first session may still be on its way.
+    assert not released()
+
+    for session_id in rows:
+        await runner.client.get(
+            f"/v1/sessions/{session_id}/resources/environments/default/changes"
+        )
+    assert runner.app.state.served_session_ids() == set(rows)
+    # A session that never ran holds nothing, but an unshared runner waits for its own.
+    assert released() is shared
+
+    runner.processes.workers = {"first": True, "second": False}
+    assert not released()
+    runner.processes.workers["second"] = True
+    assert released()
+
+    # The first session leaves for good; only an unshared runner is still its.
+    await runner.client.delete("/v1/sessions/first")
+    del runner.processes.workers["first"]
+    assert released() is shared
+    runner.processes.workers["second"] = False
+    assert not released()

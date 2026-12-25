@@ -1778,7 +1778,8 @@ class ServerBreakerActions:
         )
         if await shared_runners.kept_by_others(conv, self._store):
             client = await _get_runner_client(session_id, self._runner_router, for_control=True)
-            await shared_runners.release_session_quietly(client, session_id)
+            await shared_runners.release_session(client, session_id)
+            await shared_runners.release_descendants(conv, self._store, self._runner_router)
         return delivered
 
 

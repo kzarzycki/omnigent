@@ -2804,6 +2804,10 @@ def register_events_routes(
                         "Couldn't release the session's resources. Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     ) from exc
+                if on_shared_runner and stop_conv is not None:
+                    await shared_runners.release_descendants(
+                        stop_conv, conversation_store, runner_router, stopped=True
+                    )
             # Only the runner's owner stops it: the process serves every chat
             # bound to it, so a sub-agent riding an ancestor's runner leaves it up.
             if stop_conv is not None and stop_conv.host_id and stop_conv.runner_id and owns_runner:
@@ -5101,6 +5105,7 @@ def register_events_routes(
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(session_id)
+        await shared_runners.release_descendants(conv, conversation_store, runner_router)
         # Ending the cloud session may have started a runner; stop it, as archive does.
         if stops_cloud_runner:
             bound = await asyncio.to_thread(conversation_store.get_conversation, session_id)
