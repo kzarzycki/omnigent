@@ -254,7 +254,7 @@ def test_fork_drops_the_automation_run_label(
         source.id,
         {
             # pragma: allowlist nextline secret
-            SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",  # gitleaks:allow
             SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
             SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1",
@@ -315,7 +315,7 @@ def test_fork_drops_sandbox_repo_label(
         source.id,
         {
             MANAGED_REPO_LABEL_KEY: "https://github.com/org/repo#main",
-            REQUESTED_HOST_ID_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            REQUESTED_HOST_ID_LABEL_KEY: "0123456789abcdef0123456789abcdef",  # gitleaks:allow
             "kept": "yes",
         },
     )
@@ -4115,11 +4115,15 @@ def test_create_same_title_under_different_parents_succeeds(
     p1 = conversation_store.create_conversation()
     p2 = conversation_store.create_conversation()
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=p1.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=p1.id,  # gitleaks:allow
     )
     # Same title, different parent — no conflict.
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=p2.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=p2.id,  # gitleaks:allow
     )
     # Both children must exist; the app-level check scopes to a single parent,
     # so a same-title child under a different parent is never a collision.
@@ -4158,7 +4162,9 @@ def test_list_conversations_filtered_by_parent_returns_children_only(
     parent_a = conversation_store.create_conversation()
     parent_b = conversation_store.create_conversation()
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent_a.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent_a.id,  # gitleaks:allow
     )
     conversation_store.create_conversation(
         kind="sub_agent", title="coder:payments", parent_conversation_id=parent_a.id
@@ -4184,7 +4190,9 @@ def test_list_conversations_filtered_by_title(
     """``title`` filter returns only children with an exact title match."""
     parent = conversation_store.create_conversation()
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent.id,  # gitleaks:allow
     )
     conversation_store.create_conversation(
         kind="sub_agent", title="coder:payments", parent_conversation_id=parent.id
@@ -4223,7 +4231,9 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     parent_a = conversation_store.create_conversation()
     parent_b = conversation_store.create_conversation()
     child_a1 = conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent_a.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent_a.id,  # gitleaks:allow
     )
     child_a2 = conversation_store.create_conversation(
         kind="sub_agent", title="coder:payments", parent_conversation_id=parent_a.id
@@ -4523,7 +4533,9 @@ def test_cascade_delete_removes_descendants(
 
     parent = conversation_store.create_conversation()
     child = conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent.id,  # gitleaks:allow
     )
     grandchild = conversation_store.create_conversation(
         kind="sub_agent", title="reviewer:nested", parent_conversation_id=child.id
