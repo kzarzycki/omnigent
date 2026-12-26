@@ -35,10 +35,12 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes._sessions import orchestration
+from omnigent.session_import import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store import sqlalchemy_store as conversation_store_module
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -206,7 +208,7 @@ _BUDGET = {
     # The live-status write runs on a background thread, so it lands in or out
     # of the measured window.
     "POST events (status)": (3.0, 3.0),
-    "GET session": (7.0, 1.0),
+    "GET session": (6.0, 1.0),
     "POST mcp": (9.0, 5.0),
     "POST policies/evaluate": (7.0, 4.0),
     "GET sessions": (8.0, 1.0),
@@ -279,6 +281,26 @@ def test_one_statement_read_matches_the_orm_and_sqlite(
     sqlite = SqlAlchemyConversationStore(f"sqlite:///{tmp_path}/parity.db")
     _seed(sqlite)
     assert _read(sqlite) == joined
+
+
+def test_one_statement_connectivity_matches_the_two_statement_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    forked, imported, plain = (store.create_conversation().id for _ in range(3))
+    store.set_labels(forked, {FORK_SOURCE_LABEL_KEY: "x", "team": "core"})
+    store.set_labels(imported, {IMPORT_SOURCE_LABEL_KEY: "y"})
+    ids = [forked, imported, plain, uuid.UUID(int=4).hex]
+
+    joined = store.get_session_connectivity(ids, use_cache=False)
+    assert [(c.needs_workspace, c.imported) for c in (joined[i] for i in ids[:3])] == [
+        (True, False),
+        (False, True),
+        (False, False),
+    ]
+    assert ids[3] not in joined
+    monkeypatch.setattr(conversation_store_module, "reads_in_one_statement", lambda _s: False)
+    assert store.get_session_connectivity(ids, use_cache=False) == joined
 
 
 def test_a_shared_read_scope_sees_what_other_writers_commit(db_uri: str) -> None:

@@ -2553,40 +2553,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             miss_ids = unique_ids
         gen = self._connectivity_cache.generation()
-        # runner_id and host_id are in the Omnigent DB (metadata).
-        with self._session("get_session_connectivity") as session:
-            meta_rows = session.execute(
-                select(
-                    SqlConversationMetadata.id,
-                    SqlConversationMetadata.runner_id,
-                    SqlConversationMetadata.host_id,
-                    SqlConversationMetadata.runner_last_seen,
-                ).where(
-                    SqlConversationMetadata.workspace_id == ws,
-                    SqlConversationMetadata.id.in_(miss_ids),
-                )
-            ).all()
-        # Connectivity markers are in the AP DB. Both signal on presence:
-        # the fork-source label forces an unbound clone to pick a workspace;
-        # the import-source label marks a transcript with no live executor.
-        with self._conv_session("get_session_connectivity") as ap_sess:
-            label_rows = ap_sess.execute(
-                select(
-                    SqlConversationLabel.conversation_id,
-                    SqlConversationLabel.key,
-                    SqlConversationLabel.value,
-                ).where(
-                    SqlConversationLabel.workspace_id == ws,
-                    SqlConversationLabel.conversation_id.in_(miss_ids),
-                    SqlConversationLabel.key.in_([FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]),
-                )
-            ).all()
-        needs_workspace_ids = {
-            row.conversation_id for row in label_rows if row.key == FORK_SOURCE_LABEL_KEY
-        }
-        imported_ids = {
-            row.conversation_id for row in label_rows if row.key == IMPORT_SOURCE_LABEL_KEY
-        }
+        meta_rows, needs_workspace_ids, imported_ids = self._read_connectivity(miss_ids)
         fetched = {
             row.id: SessionConnectivity(
                 runner_id=row.runner_id,
@@ -2608,6 +2575,62 @@ class SqlAlchemyConversationStore(ConversationStore):
                 result[cid] = conn
         self._connectivity_cache.put_many(to_cache, generation=gen)
         return result
+
+    def _read_connectivity(
+        self, conversation_ids: list[str]
+    ) -> tuple[Sequence[Any], set[str], set[str]]:
+        """Read bindings and the ids carrying the fork-source and import-source labels.
+
+        One statement when both tables are on one PostgreSQL engine, else two.
+        """
+        ws = current_workspace_id()
+        # Both markers signal on presence: the fork-source label forces an unbound
+        # clone to pick a workspace; the import-source label marks a transcript
+        # with no live executor.
+        markers = [FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]
+        bindings = select(
+            SqlConversationMetadata.id,
+            SqlConversationMetadata.runner_id,
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.runner_last_seen,
+        ).where(
+            SqlConversationMetadata.workspace_id == ws,
+            SqlConversationMetadata.id.in_(conversation_ids),
+        )
+        # runner_id and host_id are in the Omnigent DB (metadata).
+        with self._session("get_session_connectivity") as session:
+            if self._engine is self._conv_engine and reads_in_one_statement(session):
+                marked = (
+                    select(func.json_agg(SqlConversationLabel.key))
+                    .where(
+                        SqlConversationLabel.workspace_id == ws,
+                        SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                        SqlConversationLabel.key.in_(markers),
+                    )
+                    .correlate(SqlConversationMetadata)
+                    .scalar_subquery()
+                )
+                rows = session.execute(bindings.add_columns(marked.label("markers"))).all()
+                return (
+                    rows,
+                    {r.id for r in rows if FORK_SOURCE_LABEL_KEY in (r.markers or ())},
+                    {r.id for r in rows if IMPORT_SOURCE_LABEL_KEY in (r.markers or ())},
+                )
+            rows = session.execute(bindings).all()
+        # Connectivity markers are in the AP DB.
+        with self._conv_session("get_session_connectivity") as ap_sess:
+            label_rows = ap_sess.execute(
+                select(SqlConversationLabel.conversation_id, SqlConversationLabel.key).where(
+                    SqlConversationLabel.workspace_id == ws,
+                    SqlConversationLabel.conversation_id.in_(conversation_ids),
+                    SqlConversationLabel.key.in_(markers),
+                )
+            ).all()
+        return (
+            rows,
+            {r.conversation_id for r in label_rows if r.key == FORK_SOURCE_LABEL_KEY},
+            {r.conversation_id for r in label_rows if r.key == IMPORT_SOURCE_LABEL_KEY},
+        )
 
     def get_session_activity(self, conversation_ids: list[str]) -> dict[str, SessionActivity]:
         """One ``SELECT`` per database for the ids' activity and usage."""
