@@ -512,6 +512,8 @@ Every ACP `session/prompt`, including Goose and Qwen prompts, carries
 ID, already readable via `GET /v1/sessions/{id}/items` when the prompt arrives.
 A `null` value means a synthetic or tool-recovery prompt without an initiating
 persisted user item. A missing key indicates an older Omnigent version.
+An agent that shares its worker, or declares that it recognises prompts, also gets
+the Omnigent session ID in `params._meta["ai.omnigent/sessionId"]`.
 
 OpenClaw's Gateway ACP bridge is one such server. It rejects per-session
 `mcpServers`, so disable Omnigent's MCP relay for that entry and let OpenClaw
