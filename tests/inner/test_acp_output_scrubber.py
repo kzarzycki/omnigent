@@ -682,6 +682,9 @@ def test_a_quote_after_a_masked_value_survives() -> None:
 _SYMBOLS = "p!" + "Q$w;e(R)t<Y>u|9z#Kd"
 _LETTERS = "qWeRtY" + "uIoPaSdFgHjK"
 _DIGITS = "4815" + "16234299"
+# Secrets whose first part ends like a sentence.
+_SENTENCE_VALUE = "Summer!" + "2026xyzAB"
+_DOTTED_VALUE = "abcdefgh." + _OPAQUE
 
 
 @pytest.mark.parametrize("value", [_SYMBOLS, _LETTERS, _DIGITS])
@@ -775,10 +778,76 @@ def test_quiet_stream_releases_a_sentence_but_not_a_half_token() -> None:
     assert stream.flush_if_sentence() == "Waiting for the build."
 
 
-@pytest.mark.parametrize("stop", ["turn_end", "permission", "quiet"])
+def test_quiet_stream_releases_whole_words_and_holds_the_last_one() -> None:
+    stream = StreamScrubber()
+    assert stream.feed("one ") + stream.flush_quiet() == "one "
+    assert stream.feed("two thr") + stream.flush_quiet() == "two "
+    assert stream.feed("ee.") + stream.flush_quiet() == "three."
+    assert stream.flush() == ""
+
+
+@pytest.mark.parametrize("kind", ["agent_message_chunk", "agent_thought_chunk"])
+def test_executor_shows_whole_words_of_a_quiet_answer_or_thought(kind: str) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
+    assert ex._handle_session_update(_chunk(kind, "one tw")) == []
+    (event,) = ex._flush_quiet_text()
+    assert (event.text if isinstance(event, TextChunk) else event.delta) == "one "
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        f"DB_PASSWORD={_SYMBOLS}",
+        f"export DB_PASSWORD=two {_LETTERS} words",
+        f"DB_PASSWORD: {_SYMBOLS}",
+        json.dumps({"a": "b", "DB_PASSWORD": f"two {_LETTERS}"}),
+        repr({"DB_PASSWORD": _SYMBOLS}),
+        json.dumps({"env": json.dumps({"DB_PASSWORD": _SYMBOLS})}),
+        json.dumps({"tokens": [_LETTERS, _LETTERS]}),
+        f"| DB_PASSWORD | {_LETTERS} |",
+        f"tool --password {_SYMBOLS}",
+        f"GITHUB_PAT={_LETTERS}",
+        f"GITHUB_PAT=two {_LETTERS}",
+        f"DB_PASSWORD: {_SENTENCE_VALUE}",
+        f"Authorization: Bearer {_DOTTED_VALUE}",
+        f"Authorization: Bearer {_LETTERS}",
+        f"API_KEY=two {_LETTERS}",
+        f"CLIENT_SECRET=two {_LETTERS}",
+        f"SSH_PASSPHRASE=two {_LETTERS}",
+        f"send Bearer {_OPAQUE}",
+        f"Cookie: a={_OPAQUE}; b={_OPAQUE}",
+        f"MY_CREDENTIALS: {_SYMBOLS}",
+        f"redis://:{_LETTERS}@host:6379",
+        f"the value is {_PREFIXED} here",
+        f"{_PEM_BEGIN}\n{_LETTERS * 3}\n{_LETTERS * 3}\n{_PEM_END}",
+    ],
+)
+def test_a_stream_quiet_at_any_point_never_shows_part_of_a_secret(secret: str) -> None:
+    full = f"{secret}\n"
+    values = (_SYMBOLS, _LETTERS, _PREFIXED, _OPAQUE, _SENTENCE_VALUE, _DOTTED_VALUE)
+    pieces = {v[i : i + 6] for v in values for i in range(len(v) - 5)}
+    assert not [p for p in pieces if p in scrub_secret_text(full)]
+    for cut in range(len(full) + 1):
+        stream = StreamScrubber()
+        out = stream.feed(full[:cut]) + stream.flush_quiet()
+        out += stream.feed(full[cut:]) + stream.flush_quiet() + stream.flush()
+        assert not [p for p in pieces if p in out], (cut, out)
+
+
+def test_quiet_release_of_a_long_line_does_not_backtrack() -> None:
+    for text in ("a_" * 32_000, "word " * 13_000, "pat" * 21_000, "-- " * 21_000):
+        stream = StreamScrubber()
+        stream.feed(text)
+        started = time.monotonic()
+        stream.flush_quiet()
+        assert time.monotonic() - started < 0.5
+
+
+@pytest.mark.parametrize("stop", ["turn_end", "permission", "quiet", "quiet_words"])
 async def test_run_turn_releases_held_text(stop: str, monkeypatch: pytest.MonkeyPatch) -> None:
     ex = AcpExecutor(AcpAgentConfig(command="fake-acp", scrub_output=True))
     order: list[str] = []
+    text = {"quiet": "Finished.", "quiet_words": "one "}.get(stop, "no line break")
 
     async def _noop(*args: Any, **kwargs: Any) -> None:
         return None
@@ -791,7 +860,6 @@ async def test_run_turn_releases_held_text(stop: str, monkeypatch: pytest.Monkey
         ex._pending[ex._rpc_id].set_result({"result": {"stopReason": "end_turn"}})
 
     async def _send(message: dict[str, Any]) -> None:
-        text = "Finished." if stop == "quiet" else "no line break"
         update = _chunk("agent_message_chunk", text)
         ex._queue.put_nowait({"method": "session/update", "params": {"update": update}})
         if stop == "permission":
@@ -813,12 +881,11 @@ async def test_run_turn_releases_held_text(stop: str, monkeypatch: pytest.Monkey
     async for event in ex.run_turn([{"role": "user", "content": "hi"}], [], ""):
         if isinstance(event, TextChunk):
             order.append(event.text)
-            if stop == "quiet":
+            if stop.startswith("quiet"):
                 ex._pending[ex._rpc_id].set_result({"result": {"stopReason": "end_turn"}})
         elif isinstance(event, TurnComplete):
             order.append(f"done: {event.response}")
 
-    text = "Finished." if stop == "quiet" else "no line break"
     asked = ["permission asked"] if stop == "permission" else []
     assert order == [text, *asked, f"done: {text}"]
 

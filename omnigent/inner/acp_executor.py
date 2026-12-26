@@ -1825,10 +1825,10 @@ class AcpExecutor(Executor):
         )
 
     def _flush_quiet_text(self) -> list[ExecutorEvent]:
-        """Release held text that reads as a finished sentence."""
+        """Release held text that cannot be the first part of a secret."""
         return self._held_text_events(
-            self._thought_scrubber.flush_if_sentence(),
-            self._message_scrubber.flush_if_sentence(),
+            self._thought_scrubber.flush_quiet(),
+            self._message_scrubber.flush_quiet(),
         )
 
     @staticmethod
@@ -2581,7 +2581,7 @@ class AcpExecutor(Executor):
                     self._queue.get(), timeout=min(remaining, 2.0)
                 )
             except TimeoutError:
-                # A quiet stream: show a finished sentence that has no line break yet.
+                # A quiet stream: show finished words that have no line break yet.
                 for event in self._flush_quiet_text():
                     if isinstance(event, TextChunk):
                         accumulated_text.append(event.text)

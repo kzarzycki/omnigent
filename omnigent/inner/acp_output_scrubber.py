@@ -573,7 +573,14 @@ _OPEN_VALUE_RE = re.compile(
     r"""(?i)(?:token|secret|password|passwd|key|authorization)[A-Za-z0-9_]{0,40}["']?"""
     r"""[ \t]{0,8}[:=][ \t]{0,8}["']?[^\s"']{0,4000}$"""
 )
-_SENTENCE_END_RE = re.compile(r"(?:^|\s)[A-Za-z]{2,30}[.!?…:)]{1,3}$")
+# Not a colon: ``Authorization:`` and ``redis:`` are the start of a secret, not a sentence.
+_SENTENCE_END_RE = re.compile(r"(?:^|\s)[A-Za-z]{2,30}[.!?…)]{1,3}$")
+
+# What a secret that contains spaces needs earlier on its line: a credential name, a table
+# cell or a PEM marker. Without one, no pattern above spans a space, so words are complete.
+_SECRET_CONTEXT_RE = re.compile(
+    r"(?i)token|secret|key|passw|passphrase|auth|bearer|cookie|credential|pat(?![a-z])|\||-----"
+)
 
 # Held text past this size is emitted anyway, so a stream with no line break stays bounded.
 _STREAM_HOLD_LIMIT = 64 * 1024
@@ -643,6 +650,21 @@ class StreamScrubber:
         A token cut in two does not end in a word followed by punctuation.
         """
         return self.flush() if _SENTENCE_END_RE.search(self._held) else ""
+
+    def flush_quiet(self) -> str:
+        """Release what a stream that went quiet can show without cutting a secret in two.
+
+        Nothing, if the held line names a credential: ``Summer!`` of a password ends like
+        a sentence. Else a finished sentence, else the complete words. The last word stays
+        held: it may be the first half of a token.
+        """
+        if self._in_key or _SECRET_CONTEXT_RE.search(self._held):
+            return ""
+        if ready := self.flush_if_sentence():
+            return ready
+        cut = max(self._held.rfind(" "), self._held.rfind("\t")) + 1
+        ready, self._held = self._held[:cut], self._held[cut:]
+        return scrub_secret_text(ready)
 
 
 def scrub_acp_payload(value: Any) -> Any:
