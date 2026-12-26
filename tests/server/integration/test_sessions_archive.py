@@ -718,6 +718,8 @@ async def test_archive_stop_skips_when_row_unarchived(
     # Archive, then unarchive so the persisted flag reads false.
     await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
     await client.patch(f"/v1/sessions/{session_id}", json={"archived": False})
+    # Finish setup's detached stop before patching mock_stop.
+    await _drain_detached_stops()
 
     conv_store = SqlAlchemyConversationStore(db_uri)
     mock_stop = AsyncMock(return_value=True)
@@ -750,6 +752,8 @@ async def test_archive_stop_retries_transient_read_then_honors_undo(
     await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
     # Persist the Undo, as another replica would.
     await client.patch(f"/v1/sessions/{session_id}", json={"archived": False})
+    # Finish setup's detached stop before patching mock_stop.
+    await _drain_detached_stops()
 
     conv_store = SqlAlchemyConversationStore(db_uri)
     real_get = conv_store.get_conversation

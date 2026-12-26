@@ -1287,6 +1287,7 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
 async def test_replacement_registration_timeout_preserves_provider_guidance(
     store, db_uri, monkeypatch
 ) -> None:
+    from omnigent.server import managed_hosts
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions.helpers import _provision_managed_sandbox
     from omnigent.stores.host_store import HostStore
@@ -1316,6 +1317,34 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
         fake, "host_online_failure_hint", lambda sandbox_id: f"Inspect logs for {sandbox_id}"
     )
     states = []
+    waiting_for_online = asyncio.Event()
+    real_wait_for_host_online = managed_hosts._wait_for_host_online
+    real_wait = fire_mod._wait_for_managed_binding
+
+    async def signal_waiting_for_online(*args: Any, **kwargs: Any) -> Any:
+        waiting_for_online.set()
+        return await real_wait_for_host_online(*args, **kwargs)
+
+    async def wait_until_waiting_for_online(
+        deps: FireDeps, session_id: str, launch_task: asyncio.Task[None]
+    ) -> str | None:
+        # Fire the registration timeout only after provisioning installs the hint
+        # and starts the host, so slow worker threads cannot race the assertion.
+        online_wait = asyncio.create_task(waiting_for_online.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {online_wait, launch_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if launch_task in done:
+                return await real_wait(deps, session_id, launch_task)
+        finally:
+            online_wait.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await online_wait
+        raise TimeoutError
+
+    monkeypatch.setattr(managed_hosts, "_wait_for_host_online", signal_waiting_for_online)
+    monkeypatch.setattr(fire_mod, "_wait_for_managed_binding", wait_until_waiting_for_online)
 
     async def launch(**kwargs: Any) -> None:
         states.append(kwargs["tracker"].get(kwargs["session_id"]))
