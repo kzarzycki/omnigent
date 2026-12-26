@@ -10598,7 +10598,10 @@ def host(
             cfg=cfg,
         )
         run_host_process(
-            server_url=server, daemon_target=target, server_still_ours=server_still_ours
+            server_url=server,
+            daemon_target=target,
+            server_still_ours=server_still_ours,
+            runs_as_service=bool(ctx.obj.get("runs_as_service")),
         )
         stopped_cleanly = True
     except KeyboardInterrupt:
@@ -11780,7 +11783,7 @@ def host_enable(
     try:
         # Keep a running host if its replacement service cannot be defined.
         service_spec = validate_user_host_service(resolved_server, environment=environment)
-        keep_runners = load_keep_runners_on_restart(host_config_path())
+        configured_keep = load_keep_runners_on_restart(host_config_path())
     except (HostServiceError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -11798,6 +11801,9 @@ def host_enable(
         record = _find_daemon_record(stop_target)
         if record is None:
             continue
+        keep_runners = (
+            _daemon_keeps_runners(record) if configured_keep is None else configured_keep
+        )
         if keep_runners:
             _record_daemon_stop_requested(record, reason="host_enable", force=False)
             # On macOS, let launchd's bootout stop an installed service so KeepAlive
@@ -12134,6 +12140,21 @@ def _runner_sessions(record: _HostDaemonRecord) -> tuple[set[int], float]:
     from omnigent.host.runner_registry import live_runner_pids, runner_registry_path
 
     return live_runner_pids(runner_registry_path(record.target)), time.time()
+
+
+def _daemon_keeps_runners(record: _HostDaemonRecord) -> bool:
+    """Whether the running daemon said it leaves its runners to the next one on ``SIGTERM``.
+
+    A daemon started by hand or on an older build does not, whatever this build's default is.
+    """
+    from omnigent.host.runner_registry import read_registry, runner_registry_path
+
+    snapshot = read_registry(runner_registry_path(record.target))
+    return (
+        snapshot is not None
+        and snapshot.owner.pid == record.pid
+        and snapshot.owner.keeps_runners is True
+    )
 
 
 def _stop_daemon_runners(
