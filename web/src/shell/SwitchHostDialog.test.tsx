@@ -1384,7 +1384,10 @@ describe("SwitchHostDialog", () => {
     });
 
     it("hides the agent selector when session_agent_move is disabled", () => {
-      renderDialog(FALLBACK_SERVER_INFO);
+      renderDialog({
+        ...FALLBACK_SERVER_INFO,
+        features: { ...FALLBACK_SERVER_INFO.features, session_agent_move: false },
+      });
       expect(screen.queryByTestId("mock-agent-select")).toBeNull();
     });
 

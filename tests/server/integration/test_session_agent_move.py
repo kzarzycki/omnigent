@@ -234,8 +234,14 @@ def _build_move_app(
     }
 
 
-async def test_session_agent_move_feature_flag_off_by_default(db_uri: str, tmp_path: Path) -> None:
-    env = _build_move_app(db_uri, tmp_path, features="")
+async def test_session_agent_move_feature_flag_on_by_default_and_disableable(
+    db_uri: str, tmp_path: Path
+) -> None:
+    default_env = _build_move_app(db_uri, tmp_path, features="")
+    assert default_env["flags"].enabled(Feature.SESSION_AGENT_MOVE)
+    assert default_env["flags"].frontend_dict()["session_agent_move"] is True
+
+    env = _build_move_app(db_uri, tmp_path, features="-session_agent_move")
     assert not env["flags"].enabled(Feature.SESSION_AGENT_MOVE)
     assert env["flags"].frontend_dict()["session_agent_move"] is False
 
