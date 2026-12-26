@@ -129,6 +129,58 @@ def test_a_turn_outlives_a_stopped_runner_or_host(
         assert text.index("two ") < text.index("three") < text.index("next")
 
 
+@pytest.mark.parametrize("restartable", [True], ids=["shared"], indirect=True)
+def test_a_session_cut_off_twice_keeps_the_text_of_both_turns_once(
+    restartable: _Restartable,
+) -> None:
+    """The runner dies under the first turn, then runner and host under the second."""
+    cloud = restartable.cloud
+    with restartable.host("first") as host:
+        stack = restartable.stack(host)
+        (session,) = stack.start(1)
+        cloud_id = stack.cloud_of[session]
+        cloud.say(cloud_id, "one ")
+        cloud.run_tool(cloud_id)  # what came before it is stored, though the turn fails
+        cloud.say(cloud_id, "two ")
+        stack.wait("not streamed", lambda: "two " in stack.live_text(session))
+        bridges = stack.processes("bridge")
+        stack.kill("runner")
+        # A bridge that outlives its runner for a moment would take the turn's end for delivered.
+        stack.wait("the bridge stayed", lambda: not bridges & stack.processes("bridge"))
+        cloud.say(cloud_id, "three ")
+        cloud.end(cloud_id)
+        stack.send(session, "and then")
+        stack.wait("no second message", lambda: cloud.prompts(cloud_id) == 2)
+        stack.wait("not caught up", lambda: "three " in stack.live_text(session))
+        bridges = stack.processes("bridge")
+        for pid in {host.proc.pid, *stack.processes("runner")}:
+            os.kill(pid, signal.SIGKILL)
+        stack.wait("the bridge stayed", lambda: not any(map(_alive, bridges)))
+        host_id = host.host_id
+    assert "three " not in stack.stored_text(session)
+
+    with restartable.host("second", host_id) as host:
+        stack = restartable.stack(host)
+        cloud.say(cloud_id, "next ")
+        cloud.end(cloud_id)
+
+        def stored() -> bool:
+            # The server asks for the session to continue, unless that was the second message.
+            if cloud.prompts(cloud_id) == 3 and cloud.events[cloud_id][-1]["source"] == "worker":
+                if cloud.events[cloud_id][-1]["payload"]["type"] != "result":
+                    cloud.end(cloud_id)
+            return "next " in stack.stored_text(session)
+
+        # It does so by itself, once it has given the first host up.
+        stack.wait("the turn never ended", stored, timeout_s=150)
+        said = stack.stored_text(session).replace(f"{recovery._MARKER}{cloud_id}\n\n", "")
+        assert said == "one two three next "
+
+
+def _alive(pid: int) -> bool:
+    return Path(f"/proc/{pid}").exists()
+
+
 def test_stop_still_ends_the_cloud_turn(restartable: _Restartable) -> None:
     with restartable.host("first") as host:
         stack = restartable.stack(host)
