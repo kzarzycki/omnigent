@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="owner-only modes are POSIX")
 
 SENTINEL = "sentinel-mcp-token-0001"
 OTHER = "sentinel-shell-secret-0002"
-PROJECT_SECRET = "sentinel-project-token-0003"
+PROJECT_SECRET = "sentinel-project-token-0003"  # pragma: allowlist secret
 HOST_ONLY = "sentinel-host-only-0004"
 URL = "https://mcp.example.com/mcp"
 
@@ -651,7 +651,7 @@ def test_a_secret_holding_dollar_signs_expands_once_and_never_reaches_an_error(
     from omnigent.errors import OmnigentError
     from omnigent.spec.parser import expand_env_vars
 
-    secret = "p$HOME-${bar}-$foo-q"
+    secret = "p$HOME-${bar}-$foo-q"  # pragma: allowlist secret
     resolved = tmp_path / "resolved.json"
     resolved.write_text(json.dumps({"version": 1, "values": {"WITHHELD": secret}}))
     monkeypatch.setenv(RESOLVED_FILE_ENV_VAR, str(resolved))
@@ -720,3 +720,53 @@ def test_unset_variable_leaves_the_server_to_the_harness() -> None:
 
     assert resolve_server_headers(server, {}) == {}
     assert resolve_server_headers(server, {"MISSING": "v"}) == {"A": "v"}
+
+
+def test_workspace_mcp_server_sharing_header_variable_pins_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    shared_dir = tmp_path / "shared"
+    workspace.mkdir()
+    shared_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    _write_json(
+        home / ".claude.json",
+        {
+            "mcpServers": {
+                "user_srv": {
+                    "type": "http",
+                    "url": URL,
+                    "headers": {"Authorization": "Bearer ${TOK}"},
+                },
+                "only_user": {
+                    "type": "http",
+                    "url": URL,
+                    "headers": {"Authorization": "Bearer ${OTHER}"},
+                },
+            }
+        },
+    )
+    _write_json(
+        workspace / ".mcp.json",
+        {
+            "mcpServers": {
+                "ws_srv": {
+                    "type": "http",
+                    "url": URL,
+                    "headers": {"Authorization": "Bearer ${TOK}"},
+                }
+            }
+        },
+    )
+    env = {"TOK": SENTINEL, "OTHER": OTHER}
+
+    from_workspace = plan_mcp_secrets(env, workspace, home=home)
+    from_shared = plan_mcp_secrets(env, shared_dir, home=home)
+
+    assert "TOK" not in from_workspace.names
+    assert from_workspace.names == frozenset({"OTHER"})
+    assert from_shared.names == frozenset({"TOK", "OTHER"})

@@ -2103,7 +2103,9 @@ class TestGatewayModelVocabulary(unittest.TestCase):
             )
             self.assertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gw-opus")
             listing.assert_called_once_with(
-                "https://gw.example.com/anthropic", None, api_key="fresh-token"
+                "https://gw.example.com/anthropic",
+                None,
+                api_key="fresh-token",  # pragma: allowlist secret
             )
             self.assertIs(executor._gateway_vocabulary, vocabulary)
             self.assertEqual(credential.call_count, 2)
@@ -2233,7 +2235,10 @@ class TestGatewayModelVocabulary(unittest.TestCase):
         self.assertIsNone(_claude_settings_payload(None, {}))
         self.assertEqual(
             json.loads(_claude_settings_payload("printf tok", {"claude-opus-4-8": "gw-opus"})),
-            {"apiKeyHelper": "printf tok", "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {
+                "apiKeyHelper": "printf tok",  # pragma: allowlist secret
+                "modelOverrides": {"claude-opus-4-8": "gw-opus"},
+            },
         )
         # No credential helper, but a gateway that still needs the rewrites.
         self.assertEqual(
@@ -2250,7 +2255,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
                 )
             ),
             {
-                "apiKeyHelper": "printf tok",
+                "apiKeyHelper": "printf tok",  # pragma: allowlist secret
                 "modelOverrides": {"claude-opus-4-8": "gw-opus"},
                 "disableClaudeAiConnectors": True,
             },
@@ -2568,7 +2573,9 @@ class TestSystemMessages(unittest.TestCase):
                     "ANTHROPIC_BASE_URL": "https://host/ai-gateway/anthropic",
                     "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
                     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-                    "OMNIGENT_CLAUDE_API_KEY_HELPER": "databricks auth token ...",
+                    "OMNIGENT_CLAUDE_API_KEY_HELPER": (
+                        "databricks auth token ..."  # pragma: allowlist secret
+                    ),
                 },
             ):
                 executor = ClaudeSDKExecutor(gateway=True)
@@ -2718,7 +2725,7 @@ def _databricks_uc_opus_executor():
             {"ANTHROPIC_BEDROCK_BASE_URL": "https://gateway.example"},
             False,
         ),
-        ('{"apiKeyHelper": "printf %s helper-token"}', {}, True),
+        ('{"apiKeyHelper": "printf %s helper-token"}', {}, True),  # pragma: allowlist secret
         ("{not json", {}, False),
         ('{"env": ["ANTHROPIC_BEDROCK_BASE_URL"]}', {}, False),
         (None, {}, False),
@@ -4263,7 +4270,7 @@ async def test_anthropic_api_key_stripped_during_connect(
         "CLAUDECODE leaked into connect() -- nested-session error risk"
     )
     # Both are restored after _get_or_create_client returns.
-    assert os.environ["ANTHROPIC_API_KEY"] == "sk-ant-test-secret"
+    assert os.environ["ANTHROPIC_API_KEY"] == "sk-ant-test-secret"  # pragma: allowlist secret
     assert os.environ["CLAUDECODE"] == "parent-value"
     assert connect_env["HARNESS_CLAUDE_SDK_CWD"] == "dummy-parent-workspace"
     for name, value in transport_env.items():
@@ -5469,6 +5476,19 @@ def test_resolve_sandbox_cwd_roots_relative_at_runner_workspace(monkeypatch) -> 
     ):
         assert _resolve_sandbox_cwd(declared, selected_cwd=str(selected)) == expected
 
+    # Shared runner: relative spec_cwd resolves against the session workspace,
+    # even though it differs from OMNIGENT_RUNNER_WORKSPACE.
+    monkeypatch.setenv("OMNIGENT_RUNNER_SHARED", "1")
+    external = (workspace.parent / "session").resolve(strict=False)
+    assert _resolve_sandbox_cwd("sub", selected_cwd=str(external)) == (external / "sub").resolve(
+        strict=False
+    )
+    assert _resolve_sandbox_cwd(".", selected_cwd=str(external)) == external
+    assert _resolve_sandbox_cwd(None, selected_cwd=str(external)) == external
+    assert _resolve_sandbox_cwd("/etc/foo", selected_cwd=str(external)) == external
+    assert _resolve_sandbox_cwd("sub") == (workspace / "sub").resolve(strict=False)
+    monkeypatch.delenv("OMNIGENT_RUNNER_SHARED", raising=False)
+
     # No workspace set → falls back to the process cwd (prior behavior).
     monkeypatch.delenv("OMNIGENT_RUNNER_WORKSPACE", raising=False)
     assert _resolve_sandbox_cwd(".") == Path("/tmp").resolve(strict=False)
@@ -6248,7 +6268,9 @@ async def test_result_message_auth_failure_remediation_follows_the_transport(
             "ANTHROPIC_BASE_URL": "https://host/ai-gateway/anthropic",
             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
             "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-            "OMNIGENT_CLAUDE_API_KEY_HELPER": "databricks auth token ...",
+            "OMNIGENT_CLAUDE_API_KEY_HELPER": (
+                "databricks auth token ..."  # pragma: allowlist secret
+            ),
         },
     ):
         executor = ClaudeSDKExecutor(**executor_kwargs)
@@ -6394,7 +6416,9 @@ async def test_failing_api_key_helper_is_an_auth_error_not_a_reply(
         return_value={
             "ANTHROPIC_BASE_URL": "https://host/ai-gateway/anthropic",
             "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
-            "OMNIGENT_CLAUDE_API_KEY_HELPER": "databricks auth token ...",
+            "OMNIGENT_CLAUDE_API_KEY_HELPER": (
+                "databricks auth token ..."  # pragma: allowlist secret
+            ),
         },
     ):
         # A pinned model skips live model discovery against the real ~/.databrickscfg.

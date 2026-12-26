@@ -1151,7 +1151,7 @@ def _best_effort_close(resource: _Stream | _Process) -> None:
 # Default model for the Databricks-profile gateway path (no gateway base URL
 # supplied directly), used when no spec/cfg model is set. On the ucode-cached
 # path the Omnigent producer resolves the model instead (see workflow.py).
-_CLAUDE_API_KEY_HELPER_ENV_KEY = "OMNIGENT_CLAUDE_API_KEY_HELPER"
+_CLAUDE_API_KEY_HELPER_ENV_KEY = "OMNIGENT_CLAUDE_API_KEY_HELPER"  # pragma: allowlist secret
 
 
 class _ManagedMcpRelay:
@@ -2201,9 +2201,12 @@ def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = Non
         spec_cwd
         and pathlib.Path(spec_cwd) != pathlib.Path(".")
         and not pathlib.Path(spec_cwd).is_absolute()
-        and resolved == base
+        and (
+            resolved == base
+            or (selected_cwd is not None and os.environ.get("OMNIGENT_RUNNER_SHARED") == "1")
+        )
     ):
-        return (base / spec_cwd).resolve(strict=False)
+        return (resolved / spec_cwd).resolve(strict=False)
     return resolved
 
 

@@ -133,6 +133,7 @@ def _runner(
     rows: dict[str, dict[str, Any]],
     processes: Any = None,
     spec_resolver: Any = None,
+    mcp_manager: Any = None,
 ) -> SimpleNamespace:
     """A runner app over a server that answers each session's row from *rows*."""
 
@@ -147,6 +148,7 @@ def _runner(
     app = create_runner_app(
         process_manager=processes,
         spec_resolver=spec_resolver,
+        mcp_manager=mcp_manager,
         server_client=server,
         runner_workspace=directory,
         per_session_workspace=False,
@@ -424,3 +426,41 @@ async def test_a_runner_leaves_once_nobody_on_it_holds_a_worker(
     assert released() is shared
     runner.processes.workers["second"] = False
     assert not released()
+
+
+async def test_a_request_whose_parent_row_cannot_be_read_is_refused(tmp_path: Path) -> None:
+    rows = {"orphan": _row("orphan", workspace=None, parent_session_id="gone")}
+    runner = _runner(tmp_path, shared=True, rows=rows)
+    response = await runner.client.post(
+        "/v1/sessions/orphan/background-title",
+        json={"prompt": "hi", "agent_id": "agent"},
+    )
+    assert response.status_code == 410
+    assert response.json()["error"]["code"] == ErrorCode.WORKSPACE_MISSING
+
+
+async def test_a_sub_agent_s_mcp_pool_uses_its_parent_s_workspace(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rows = {
+        "parent": _row("parent", workspace=str(repo)),
+        "child": _row("child", workspace=None, parent_session_id="parent"),
+    }
+    manager = SharedMcpManager(_Pool)
+    runner = _runner(tmp_path, shared=True, rows=rows, mcp_manager=manager)
+    await _first_use(runner, "child")
+    assert manager.for_session("child").cwd == repo.resolve()
+
+
+async def test_a_request_to_a_runner_that_never_saw_the_parent_finds_its_files(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "repo.txt").write_text("repo")
+    rows = {
+        "parent": _row("parent", workspace=str(repo)),
+        "child": _row("child", workspace=None, parent_session_id="parent"),
+    }
+    runner = _runner(tmp_path, shared=True, rows=rows)
+    assert await _files(runner, "child") == {"repo.txt"}

@@ -209,3 +209,26 @@ async def test_a_runner_that_cannot_take_the_session_is_replaced_by_a_new_one(
 def test_a_log_that_cannot_be_named_does_not_fail_the_launch(tmp_path: Path) -> None:
     shared_runner.link_session_log(tmp_path / "runner-gone.log", _SESSION)
     assert not list(tmp_path.iterdir())
+
+
+async def test_a_shared_runner_plans_mcp_secrets_from_the_session_workspace(
+    host: HostProcess,
+    spawned: list[SimpleNamespace],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    planned_workspaces: list[Path] = []
+    original = connect._plan_mcp_secrets
+
+    def record(base_env: Any, planned_dir: Path, **kwargs: Any) -> Any:
+        planned_workspaces.append(planned_dir)
+        return original(base_env, planned_dir, **kwargs)
+
+    monkeypatch.setattr(connect, "_plan_mcp_secrets", record)
+    result = await host._handle_launch(_frame(workspace, session_id=_SESSION))
+
+    assert result.status == "launched"
+    assert planned_workspaces == [workspace]
+    assert spawned[0].cwd == tmp_path / "data" / "shared-runner"
