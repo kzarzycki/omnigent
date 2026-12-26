@@ -116,6 +116,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
     relay is listening, producing a successful CLI run with empty
     stdout.
     """
+    session_id = "a7f039e9f1311474878eb7d4699c1013"
     from omnigent.server.routes import sessions as sessions_module
 
     sessions_module._runner_relay_tasks.clear()
@@ -152,7 +153,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
             try:
                 with scheduled_run_scope(occurrence), fire_stage("runner_start"):
                     handle = await sessions_module._ensure_runner_relay_ready(
-                        "a7f039e9f1311474878eb7d4699c1013",
+                        session_id,
                         "runner_ready",
                         runner,
                         conversation_store=None,
@@ -165,15 +166,13 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
                 assert handle.ready.is_set()
             finally:
                 release.set()
-                handle = sessions_module._runner_relay_tasks.get(
-                    "a7f039e9f1311474878eb7d4699c1013"
-                )
+                handle = sessions_module._runner_relay_tasks.get(session_id)
                 if handle is not None:
                     await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
                 sessions_module._runner_relay_tasks.clear()
 
     ready_row = next(row for row in rows if row["event_name"] == "runner_stream_ready")
-    assert ready_row["session_id"] == "a7f039e9f1311474878eb7d4699c1013"
+    assert ready_row["session_id"] == session_id
     assert ready_row["attributes"]["runner_id"] == "runner_ready"
     assert ready_row["attributes"]["telemetry_schema"] == "runner_stream_recovery.v1"
     connected_row = next(row for row in rows if row["event_name"] == "runner_stream_connected")
