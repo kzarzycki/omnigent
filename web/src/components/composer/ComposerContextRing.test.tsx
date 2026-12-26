@@ -4,11 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { writeContextFillBasis } from "@/lib/contextFillBasisPreference";
-import {
-  ComposerContextRing,
-  computeContextFill,
-  contextUsedPercent,
-} from "./ComposerContextRing";
+import { ComposerContextRing, computeContextFill, contextUsedPercent } from "./ComposerContextRing";
 
 function renderRing(contextWindow: number | null, tokensUsed: number | null) {
   return render(

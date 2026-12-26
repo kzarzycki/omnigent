@@ -198,7 +198,11 @@ export function ToolCard({
     collapsible.onOpenChange(next);
   };
   return (
-    <Collapsible {...collapsible} onOpenChange={handleOpenChange} className="group not-prose w-full">
+    <Collapsible
+      {...collapsible}
+      onOpenChange={handleOpenChange}
+      className="group not-prose w-full"
+    >
       <ToolTriggerRow
         title={title}
         displayPath={linkPath}

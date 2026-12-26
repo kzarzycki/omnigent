@@ -167,9 +167,6 @@ type ReplyStatus =
 // An answer saved in the reply's own `updated_at` second leaves the row
 // unchanged, so the preview is refetched once after that second has passed.
 const SAME_SECOND_RECHECK_MS = 2000;
-// Re-read a session whose prompt is native-delivered or briefly out of step with
-// its count, until the snapshot settles.
-const INBOX_SNAPSHOT_POLL_MS = 2000;
 
 // The server's hold message promises a resend the Inbox doesn't do.
 const HOST_OFFLINE_REPLY_MESSAGE =

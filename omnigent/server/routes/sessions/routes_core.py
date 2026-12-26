@@ -4115,7 +4115,7 @@ def register_core_routes(
                     if not conv_ids:
                         continue
                     perms_by_conv = (
-                        permission_store.list_for_sessions(conv_ids)
+                        {conv_id: grants_by_session.get(conv_id, []) for conv_id in conv_ids}
                         if permission_store is not None
                         else {}
                     )

@@ -474,7 +474,11 @@ function WorkspaceFileLink({
             props.onClick?.(event);
             followLinkWithPopupFallback(event, blankHref, conversationId);
           };
-    const label = github ? <GithubLinkLabel kind={github.kind}>{labelText}</GithubLinkLabel> : labelText;
+    const label = github ? (
+      <GithubLinkLabel kind={github.kind}>{labelText}</GithubLinkLabel>
+    ) : (
+      labelText
+    );
     const link = (
       <a
         href={rebased}
