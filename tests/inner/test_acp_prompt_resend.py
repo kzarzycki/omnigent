@@ -109,11 +109,17 @@ async def test_a_prompt_may_go_again_until_the_agent_has_it_or_if_it_would_know_
 
 
 async def test_an_agent_of_one_conversation_is_told_and_says_nothing_new(tmp_path: Path) -> None:
-    async with _executor(tmp_path, "knows", shared=False) as executor:
+    async with _executor(tmp_path, shared=False) as executor:
         events = await _turn(executor)
         assert _allowed(events) == []
         assert '{"ai.omnigent/inputItemId": "item-1"}' in events[0].text
-    async with _executor(tmp_path, "knows") as executor:
+
+
+@pytest.mark.parametrize(("does", "shared"), [(["knows"], False), (["knows"], True), ([], True)])
+async def test_an_agent_that_is_shared_or_knows_prompts_is_told_whose_they_are(
+    tmp_path: Path, does: list[str], shared: bool
+) -> None:
+    async with _executor(tmp_path, *does, shared=shared) as executor:
         texts = [event.text for event in await _turn(executor) if isinstance(event, TextChunk)]
         assert '"ai.omnigent/sessionId": "conv_a"' in texts[0]
 
