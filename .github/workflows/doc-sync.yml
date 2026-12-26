@@ -847,8 +847,10 @@ jobs:
           if [ -n "$OPEN_BASE" ] && [ "$OPEN_BASE" != "$DOCS_BRANCH" ]; then
             echo "::warning::The open site PR for $BRANCH targets '$OPEN_BASE', not $DOCS_BRANCH — skipping the redraft."
             SITE_PR="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
-            [ -n "$SITE_PR" ] && gh pr comment "$SITE_PR" --repo "$SITE_REPO_SLUG" \
-              --body "doc-sync skipped the redraft for ${CODE_REPO}#${PR_NUMBER}: this PR targets \`${OPEN_BASE}\`, not \`${DOCS_BRANCH}\`. Close this PR to let doc-sync open a new one against \`${DOCS_BRANCH}\`." || true
+            if [ -n "$SITE_PR" ]; then
+              gh pr comment "$SITE_PR" --repo "$SITE_REPO_SLUG" \
+                --body "doc-sync skipped the redraft for ${CODE_REPO}#${PR_NUMBER}: this PR targets \`${OPEN_BASE}\`, not \`${DOCS_BRANCH}\`. Close this PR to let doc-sync open a new one against \`${DOCS_BRANCH}\`." || true
+            fi
             exit 0
           fi
 

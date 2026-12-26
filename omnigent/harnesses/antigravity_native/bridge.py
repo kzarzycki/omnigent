@@ -3884,6 +3884,8 @@ def _submit_and_verify(
             )
         seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
+        steps = pane_poll_steps(_TMUX_POLL_INTERVAL_S)
+        boxless_captures = 0
         while time.monotonic() < deadline:
             alive = _session_alive(socket_path, tmux_target)
             _raise_if_stopped(stop, submitted=True)
@@ -3899,8 +3901,16 @@ def _submit_and_verify(
                 if not _draft_in_input_region(
                     pane, needle, baseline_region, extra_needles=extra_needles
                 ):
-                    return
-            time.sleep(_TMUX_POLL_INTERVAL_S)
+                    # A frame caught mid-repaint can lack the composer, and so the draft in
+                    # it. Only a second such capture shows the draft is really gone.
+                    if _agy_input_box_showing(pane, pasted=pasted) or boxless_captures:
+                        return
+                    boxless_captures += 1
+                else:
+                    boxless_captures = 0
+            else:
+                boxless_captures = 0
+            time.sleep(next(steps))
     if seen_after_enter is None:
         raise RuntimeError(_UNREADABLE_AFTER_SUBMIT)
     # agy may still read an Enter it was sent, so a draft on screen does not prove it unsent.
@@ -4311,7 +4321,8 @@ def _paste_draft(
             )
     finally:
         pasting.end()
-    time.sleep(_PASTE_SETTLE_S)
+    if not draft_seen:
+        time.sleep(_PASTE_SETTLE_S)
     return _PastedDraft(needle, baseline_region, draft_seen, extra_needles, pasted)
 
 

@@ -38,8 +38,10 @@ rules:
     ignore:
       - bump-version.yml
       - doc-sync.yml
+      - docs-leftovers.yml
       - draft-release-notes.yml
       - feature-blog.yml
+      - finalize-release.yml
       - homebrew-tap-pr.yml
       - nightly-release.yml
       - polly-review.yml

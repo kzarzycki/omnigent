@@ -59,7 +59,7 @@ class _ClaudePane:
     def tmux(self, _socket: str, *args: str, **_kwargs: object) -> None:
         if args[0] == "paste-buffer":
             self._pending = [self.pane] * self.lag + [_claude_pane(_PROMPT)]
-        elif args[-1] == "Enter":
+        elif args[-1] in ("Enter", "M-m"):
             self.enters += 1
             if self.enters > self.swallow_enters:
                 echoed = _claude_pane(above=f"\u276f {_PROMPT}")
@@ -192,7 +192,7 @@ class _AgyPane:
         if args[0] == "paste-buffer" and self.renders:
             footer = "esc to cancel" if "esc to cancel" in self.pane else "? for shortcuts"
             self._pending = [self.pane] * self.lag + [_agy_pane(_PROMPT, footer)]
-        elif args[-1] == "Enter":
+        elif args[-1] in ("Enter", "M-m"):
             self.enters += 1
             self._pending = [self.pane] * self.lag + [_agy_pane(footer="esc to cancel")]
 
@@ -259,7 +259,7 @@ def test_an_agy_draft_that_never_renders_is_still_refused(
 
 @pytest.mark.parametrize("draft_returns", [True, False])
 def test_one_composerless_agy_frame_does_not_prove_the_submit(
-    monkeypatch: pytest.MonkeyPatch, draft_returns: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft_returns: bool
 ) -> None:
     clock = _Clock()
     drafted = _agy_pane(_PROMPT)
@@ -273,9 +273,9 @@ def test_one_composerless_agy_frame_does_not_prove_the_submit(
     submit = SimpleNamespace(needle=_PROMPT, baseline_region="> ", draft_seen=True)
     if draft_returns:
         with pytest.raises(RuntimeError, match="did not accept"):
-            agy_bridge._submit_and_verify("socket", "main", **vars(submit))
+            agy_bridge._submit_and_verify(tmp_path, "socket", "main", **vars(submit))
     else:
-        agy_bridge._submit_and_verify("socket", "main", **vars(submit))
+        agy_bridge._submit_and_verify(tmp_path, "socket", "main", **vars(submit))
 
 
 def test_poll_steps_start_short_and_stop_at_the_cap() -> None:
