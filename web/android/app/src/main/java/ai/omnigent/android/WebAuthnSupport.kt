@@ -12,8 +12,9 @@ import androidx.webkit.WebViewFeature
  * Android only honours it when the server's `/.well-known/assetlinks.json`
  * lists this app's package and signing-cert SHA-256 (see the server's
  * OMNIGENT_ANDROID_ASSET_LINKS_SHA256). If the WebView is too old to support
- * the setting, or the server serves no statement, the ceremony fails as before
- * and the user can finish enrolment in Chrome, where passkeys always work.
+ * the setting, or the server serves no statement, the ceremony fails here. So the
+ * page runs passkey enrolment in a browser tab instead (see [BrowserTabReturns]),
+ * where passkeys work on any origin.
  */
 object WebAuthnSupport {
     /** Enable WebAuthn for the app on [settings]; returns whether the WebView supports it. */

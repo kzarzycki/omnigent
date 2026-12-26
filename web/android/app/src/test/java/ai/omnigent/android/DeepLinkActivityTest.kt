@@ -36,6 +36,7 @@ class DeepLinkActivityTest {
 
     @After
     fun restoreSignInCheck() {
+        BrowserTabReturns.forget()
         DeepLinkActivity.expectsSignIn = expectsSignIn
     }
 
@@ -187,6 +188,37 @@ class DeepLinkActivityTest {
             assertNull(ShadowAlertDialog.getLatestAlertDialog())
         }
         assertEquals("https://example.test", store.currentServerUrl())
+    }
+
+    @Test
+    fun `the link of the browser tab the page waits for answers it and closes the tab`() {
+        store.connect("https://example.test")
+        val link = "omnigent://auth/passkey?state=s1&credential=abc"
+        val answers = mutableListOf<String?>()
+        BrowserTabReturns.begin("s1") { answers += it }
+
+        val opened = follow(link)
+
+        assertEquals(listOf<String?>(link), answers)
+        assertEquals(MainActivity::class.java.name, opened?.component?.className)
+        // Back to the page as it is: CLEAR_TOP closes the Custom Tab above it, and nothing navigates.
+        assertTrue(opened!!.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP != 0)
+        assertTrue(opened.flags and Intent.FLAG_ACTIVITY_SINGLE_TOP != 0)
+        assertNull(opened.extras)
+        assertEquals("https://example.test", store.currentServerUrl())
+    }
+
+    @Test
+    fun `a passkey link nobody is waiting for shows the app and changes nothing`() {
+        store.connect("https://example.test")
+        val answers = mutableListOf<String?>()
+        BrowserTabReturns.begin("s1") { answers += it }
+
+        val opened = follow("omnigent://auth/passkey?state=forged&credential=abc")
+
+        assertEquals(Intent.ACTION_MAIN, opened?.action)
+        assertEquals(emptyList<String?>(), answers)
+        assertNull(ShadowAlertDialog.getLatestAlertDialog())
     }
 
     // Only the sign-in link's own path is reserved: a server may be called "auth".

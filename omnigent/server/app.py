@@ -727,6 +727,7 @@ _WEB_UI_ROUTE_PREFIXES = frozenset(
         "approve",
         "c",
         "canvas",
+        "create-passkey",
         "extensions",
         "inbox",
         "login",

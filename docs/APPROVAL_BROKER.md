@@ -68,6 +68,10 @@ through a system browser tab (Android Auth Tab, iOS `ASWebAuthenticationSession`
    `code_verifier` to `POST /auth/reauth/exchange`, in the same user's session, and gets the
    `proof`. The code works for one attempt, and the detour adds no time to the proof's minute.
 
+The Android app confirms a new passkey this way when the account password isn't used, and creates
+the passkey in a tab too (`/create-passkey`). That page returns the browser's credential, not a
+code, and the app's page posts it to `/v1/passkeys/enrol/finish` in its own session.
+
 Whichever proof is used, the broker mints the same Ed25519 grant. A grant's
 `passkey_id` names the passkey, or `step_up:oidc` / `step_up:password`, and
 the `approved` audit event records `step_up_method`.

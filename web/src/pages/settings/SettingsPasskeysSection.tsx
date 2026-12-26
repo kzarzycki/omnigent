@@ -19,6 +19,8 @@ import {
   returnedReauth,
   startSignIn,
 } from "@/lib/reauth";
+import { canOpenBrowserTab } from "@/lib/nativeBridge";
+import { createPasskeyInTab, proveInTab } from "@/lib/passkeyTab";
 import { Link } from "@/lib/routing";
 import {
   createPasskeyCredential,
@@ -65,6 +67,9 @@ export function SettingsPasskeysSection() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // In the Android app the browser runs the passkey, since its WebView may refuse to.
+  const inTab = canOpenBrowserTab();
+
   const refresh = useCallback(async () => {
     setError(null);
     try {
@@ -103,7 +108,9 @@ export function SettingsPasskeysSection() {
     beginResp: Awaited<ReturnType<typeof beginPasskeyEnrolment>>,
     label: string,
   ) => {
-    const regCredential = await runStep("create", () => createPasskeyCredential(beginResp.options));
+    const regCredential = await runStep("create", () =>
+      inTab ? createPasskeyInTab(beginResp.options) : createPasskeyCredential(beginResp.options),
+    );
     const finished = await runStep("finish", () =>
       finishPasskeyEnrolment({
         challenge_id: beginResp.challenge_id,
@@ -152,19 +159,25 @@ export function SettingsPasskeysSection() {
         (passkeys.length === 0
           ? firstMethod === "enrolment_code" && firstViaOidc
           : effectiveAddMethod === "oidc");
-      if (viaOidc) {
+      if (viaOidc && !inTab) {
         goToSignIn(await runStep("begin", () => startSignIn({ ...ENROL, name: label })));
         return;
       }
       let approvedBy: { reauth_proof: string } | { enrolment_code: string };
-      if (passkeys.length === 0 && firstMethod === "enrolment_code") {
+      if (viaOidc) {
+        approvedBy = { reauth_proof: await runStep("proof", () => proveInTab(ENROL)) };
+      } else if (passkeys.length === 0 && firstMethod === "enrolment_code") {
         approvedBy = { enrolment_code: enrolmentCode.trim() };
       } else if (passkeys.length === 0 || effectiveAddMethod === "password") {
         approvedBy = {
           reauth_proof: await runStep("begin", () => proveWithPassword(ENROL, password)),
         };
       } else {
-        approvedBy = { reauth_proof: await runStep("proof", () => proveWithPasskey(ENROL)) };
+        approvedBy = {
+          reauth_proof: await runStep("proof", () =>
+            inTab ? proveInTab(ENROL) : proveWithPasskey(ENROL),
+          ),
+        };
       }
       const beginResp = await runStep("begin", () =>
         beginPasskeyEnrolment({ name: label, ...approvedBy }),
@@ -191,7 +204,7 @@ export function SettingsPasskeysSection() {
     }
   };
 
-  const webauthnSupported = isWebAuthnSupported();
+  const webauthnSupported = inTab || isWebAuthnSupported();
   const isFirst = passkeys.length === 0;
   const addOptions = [
     ...(passwordStepUp ? (["password"] as const) : []),

@@ -198,6 +198,23 @@ class OmnigentBridgeListenerTest {
     }
 
     @Test
+    fun `openBrowserTab forwards the page and its state, and drops a message missing either`() {
+        val tabs = mutableListOf<Pair<String, String>>()
+        val wired =
+            OmnigentBridgeListener(
+                notifications = NativeNotificationManager(context),
+                blobSaver = BlobSaver(context),
+                onOpenBrowserTab = { url, state -> tabs += url to state },
+            )
+
+        wired.handle("""{"method":"openBrowserTab","url":"https://example.com/p","state":"s1"}""")
+        wired.handle("""{"method":"openBrowserTab","url":"https://example.com/p"}""")
+        wired.handle("""{"method":"openBrowserTab","state":"s1"}""")
+
+        assertEquals(listOf("https://example.com/p" to "s1"), tabs)
+    }
+
+    @Test
     fun `switchServer forwards the URL and drops an empty or missing one`() {
         val switchCalls = mutableListOf<String>()
         val wired = serverSelectionListener(switchCalls = switchCalls)
