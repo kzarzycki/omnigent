@@ -3603,6 +3603,8 @@ def _foreground_daemon_record(
     :param host_id: Local host id, e.g. ``"host_abc123"``.
     :returns: Daemon registry record for ``os.getpid()``.
     """
+    from omnigent.version import VERSION
+
     mode = "local" if target == _LOCAL_DAEMON_MARKER else "server"
     return _HostDaemonRecord(
         pid=os.getpid(),
@@ -3615,6 +3617,7 @@ def _foreground_daemon_record(
         resolved_server_url=server_url.rstrip("/") if mode == "local" else None,
         config_sig=server_config_signature(include_features=mode == "local"),
         org_pin=_host_databricks_org_pin(server_url) if mode == "server" else None,
+        version=VERSION,
     )
 
 
@@ -3630,6 +3633,15 @@ def _describe_pid(pid: int) -> str:
         return f"pid={pid} ({name}, user {user})"
     except Exception:  # noqa: BLE001 — diagnostics must never raise
         return f"pid={pid}"
+
+
+def _describe_daemon_holder(record: _HostDaemonRecord) -> str:
+    """Describe an existing daemon lock holder with PID, start time, and version."""
+    from omnigent.host.daemon_lifecycle import format_daemon_started_at
+
+    started = format_daemon_started_at(record.started_at) or "unknown"
+    version = record.version or "unknown"
+    return f"{_describe_pid(record.pid)}, started={started}, version={version}"
 
 
 def _pid_is_foreign(pid: int) -> bool:
@@ -3703,21 +3715,57 @@ def _live_daemon_conflict(record: _HostDaemonRecord) -> _HostDaemonRecord | None
     return None
 
 
+def _replace_live_daemon_holder(conflict: _HostDaemonRecord) -> None:
+    """Gracefully signal an existing lock holder with SIGTERM while preserving runners.
+
+    :param conflict: Live daemon record to hand off from.
+    :raises click.ClickException: If the holder is foreign or does not exit in time.
+    """
+    click.echo(
+        f"Replacing existing host daemon ({_describe_daemon_holder(conflict)}, "
+        f"target={conflict.target}); sending SIGTERM while preserving runners.",
+        err=True,
+    )
+    _record_daemon_stop_requested(conflict, reason="host_replace", force=False)
+    outcome = _terminate_daemon_process(conflict, force=False)
+    if outcome == _STOP_DROPPED_FOREIGN:
+        raise click.ClickException(
+            f"Existing host daemon ({_describe_daemon_holder(conflict)}, "
+            f"target={conflict.target}) is owned by another user and could not be replaced."
+        )
+
+
+def _resolve_live_daemon_conflict(
+    record: _HostDaemonRecord, conflict: _HostDaemonRecord, *, replace: bool
+) -> None:
+    """Replace *conflict* when opted in and owned by this user, else raise."""
+    if not replace or _pid_is_foreign(conflict.pid):
+        _raise_live_daemon_conflict(record, conflict)
+    _replace_live_daemon_holder(conflict)
+
+
 def _claim_foreground_daemon_record(
     record: _HostDaemonRecord,
+    *,
+    replace: bool = False,
 ) -> _HostDaemonRecord | None:
     """
     Persist a foreground daemon record unless a live duplicate exists.
 
     :param record: Foreground process record, e.g. one with
         ``pid == os.getpid()``.
+    :param replace: When ``True``, gracefully signal an existing same-user
+        lock holder (``SIGTERM``, preserving runners) before claiming.
     :returns: Previous record for the same target, or ``None``.
     :raises click.ClickException: If a live daemon already serves the
-        same target.
+        same target and cannot be replaced.
     """
-    conflict = _live_daemon_conflict(record)
-    if conflict is not None:
-        _raise_live_daemon_conflict(record, conflict)
+    replaced_pids: set[int] = set()
+    while (conflict := _live_daemon_conflict(record)) is not None:
+        if conflict.pid in replaced_pids:
+            _raise_live_daemon_conflict(record, conflict)
+        _resolve_live_daemon_conflict(record, conflict, replace=replace)
+        replaced_pids.add(conflict.pid)
     previous = _find_daemon_record(record.target)
     if (
         previous is not None
@@ -3755,16 +3803,17 @@ def _raise_live_daemon_conflict(
         and record.mode == "server"
         and _normalize_daemon_target(conflict.target) != record.target
     )
+    holder_details = _describe_daemon_holder(conflict)
     if same_workspace:
         detail = (
             "A host daemon is already running for this workspace under another URL "
-            f"({_describe_pid(conflict.pid)}, target={conflict.target}). A second one "
+            f"({holder_details}, target={conflict.target}). A second one "
             "would take over its connection and back again. "
         )
     else:
         detail = (
             "A host daemon is already running for this server "
-            f"({_describe_pid(conflict.pid)}, target={conflict.target}). "
+            f"({holder_details}, target={conflict.target}). "
         )
     if same_workspace and not _pid_is_foreign(conflict.pid):
         reason = _same_workspace_daemon_offline_reason(conflict, record.server_url)
@@ -3792,8 +3841,8 @@ def _raise_live_daemon_conflict(
             "own host."
         )
     raise click.ClickException(
-        detail + f"Run `{cli_invocation()} host status` to inspect it or `{stop_command}` "
-        "to stop it first."
+        detail + f"Run `{cli_invocation()} host status` to inspect it, `{stop_command}` "
+        "to stop it first, or re-run with `--replace` to take over cleanly."
     )
 
 
@@ -3803,7 +3852,11 @@ _FOREGROUND_WORKSPACE_LOCK_WAIT_S = WORKSPACE_DISCOVERY_BUDGET_S + 1.0
 
 
 def _claim_foreground_workspace(
-    record: _HostDaemonRecord, server_url: str, *, workspace_id: str | None
+    record: _HostDaemonRecord,
+    server_url: str,
+    *,
+    workspace_id: str | None,
+    replace: bool = False,
 ) -> DaemonLifecycleLock | None:
     """
     Hold the one-daemon-per-workspace lock for a foreground host.
@@ -3812,6 +3865,8 @@ def _claim_foreground_workspace(
     :param server_url: Server URL the host connects to.
     :param workspace_id: Workspace *server_url* reaches, e.g. ``"123"``, or
         ``None`` when unknown.
+    :param replace: When ``True``, gracefully replace a same-user workspace
+        lock holder before retrying.
     :returns: The held lock, or ``None`` when the workspace is unknown.
     :raises click.ClickException: If another daemon holds the workspace.
     """
@@ -3823,6 +3878,7 @@ def _claim_foreground_workspace(
         record.host_id, workspace_id, base_dir=_HOST_PID_PATH.parent
     )
     deadline = time.monotonic() + _FOREGROUND_WORKSPACE_LOCK_WAIT_S
+    replaced_pids: set[int] = set()
     while lock.try_acquire() is False:
         holder = find_same_workspace_daemon(
             _list_daemon_records(),
@@ -3832,6 +3888,10 @@ def _claim_foreground_workspace(
             workspace_id=workspace_id,
         )
         if holder is not None:
+            if replace and not _pid_is_foreign(holder.pid) and holder.pid not in replaced_pids:
+                replaced_pids.add(holder.pid)
+                _replace_live_daemon_holder(holder)
+                continue
             _raise_live_daemon_conflict(record, holder)
         if time.monotonic() >= deadline:
             raise click.ClickException(
@@ -10337,6 +10397,7 @@ def _run_background_host(
     non_interactive: bool,
     no_open: bool,
     open_in_desktop: bool,
+    replace: bool = False,
 ) -> None:
     """Spawn (or reuse) the detached host daemon and report it.
 
@@ -10361,6 +10422,8 @@ def _run_background_host(
     :param no_open: When ``True``, skip automatically opening the host web UI.
     :param open_in_desktop: When ``True``, open the host web UI in the desktop
         app instead of a browser.
+    :param replace: When ``True``, gracefully signal an existing live daemon
+        for this target (``SIGTERM``, preserving runners) before spawning.
     :raises click.ClickException: If the daemon cannot be spawned, exits
         immediately, fails to register, or (local mode) never serves its local
         Omnigent server. A daemon that is still retrying registration when the
@@ -10370,6 +10433,11 @@ def _run_background_host(
         _ensure_databricks_server_auth(server, non_interactive=non_interactive)
     target = _normalize_daemon_target(server)
     previous = _find_daemon_record(target)
+    if replace and previous is not None and _daemon_owner_is_live(previous):
+        if _pid_is_foreign(previous.pid):
+            _raise_live_daemon_conflict(previous, previous)
+        _replace_live_daemon_holder(previous)
+        previous = None
     _ensure_host_daemon(server or None)
     record = _find_daemon_record(target)
     same_workspace = None if record is not None else _same_workspace_daemon(server or None)
@@ -10507,6 +10575,16 @@ def _host_stop_command(explicit_server: str | None) -> str:
         "launching the browser login flow. Use this in scripts and CI."
     ),
 )
+@click.option(
+    "--replace",
+    "replace",
+    is_flag=True,
+    default=False,
+    help=(
+        "Gracefully signal an existing host daemon holding this target's lock "
+        "(SIGTERM, preserving runners) before taking over."
+    ),
+)
 @click.pass_context
 def host(
     ctx: click.Context,
@@ -10515,6 +10593,7 @@ def host(
     no_open: bool,
     open_in_desktop: bool,
     non_interactive: bool,
+    replace: bool,
 ) -> None:
     """
     Register this machine as a host with a server.
@@ -10555,6 +10634,8 @@ def host(
     :param non_interactive: When ``True``, never launch the browser login
         for an un-authed remote server — fail with the ``omnigent login``
         hint instead.
+    :param replace: When ``True``, gracefully signal an existing same-user
+        lock holder (``SIGTERM``, preserving runners) before taking over.
     """
     ctx.ensure_object(dict)
     ctx.obj["server"] = server
@@ -10581,6 +10662,7 @@ def host(
             non_interactive=non_interactive,
             no_open=no_open,
             open_in_desktop=open_in_desktop,
+            replace=replace,
         )
         return
 
@@ -10607,7 +10689,7 @@ def host(
         server_url=server,
         host_id=_load_or_create_host_id(),
     )
-    previous = _claim_foreground_daemon_record(record)
+    previous = _claim_foreground_daemon_record(record, replace=replace)
     # Only offer to stop the local server after a clean stop (Ctrl-C / normal
     # exit). A connection failure (SystemExit) leaves this False so we don't
     # prompt over an error.
@@ -10639,8 +10721,10 @@ def host(
                 server, host_id=record.host_id, workspace_id=workspace_id
             )
             if sibling is not None:
-                _raise_live_daemon_conflict(record, sibling)
-            workspace_lock = _claim_foreground_workspace(record, server, workspace_id=workspace_id)
+                _resolve_live_daemon_conflict(record, sibling, replace=replace)
+            workspace_lock = _claim_foreground_workspace(
+                record, server, workspace_id=workspace_id, replace=replace
+            )
         _maybe_open_host_web_ui(
             server,
             non_interactive=non_interactive,
@@ -11288,6 +11372,8 @@ def _base_daemon_status_payload(record: _HostDaemonRecord) -> _HostPayload:
     :param record: Daemon registry record to inspect.
     :returns: JSON-serializable daemon metadata.
     """
+    from omnigent.host.daemon_lifecycle import format_daemon_started_at
+
     base_url = _daemon_base_url(record)
     host_id = record.host_id or _load_existing_host_id()
     return {
@@ -11295,6 +11381,8 @@ def _base_daemon_status_payload(record: _HostDaemonRecord) -> _HostPayload:
         "mode": record.mode,
         "server_url": base_url,
         "pid": record.pid,
+        "started_at": format_daemon_started_at(record.started_at),
+        "version": record.version,
         "process": "online" if _pid_is_recorded_daemon(record) else "offline",
         "log_path": record.log_path,
         "host_id": host_id,
@@ -11746,6 +11834,11 @@ def _echo_daemon_payloads(payloads: list[_HostPayload]) -> None:
             f"pid={_host_markup(payload.get('pid'))}  "
             f"process=[{_host_status_style(process)}]{process}[/]  "
             f"host=[{_host_status_style(host_status)}]{host_status}[/]"
+        )
+        console.print(
+            "  "
+            f"started={_host_markup(payload.get('started_at'), missing='unknown')}  "
+            f"version={_host_markup(payload.get('version'), missing='unknown')}"
         )
         server_text = _host_shorten(
             _host_display_url(payload.get("server_url")),

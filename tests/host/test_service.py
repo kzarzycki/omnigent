@@ -803,7 +803,9 @@ def test_service_entry_waits_while_another_daemon_serves_the_workspace(
     assert service_entry.main() == 0
 
     assert sleeps == [service_entry._STANDBY_POLL_S] * 2
-    assert hosts == [["host", "--server", "https://ws.example.com", "--non-interactive"]]
+    assert hosts == [
+        ["host", "--server", "https://ws.example.com", "--non-interactive", "--replace"]
+    ]
     assert capsys.readouterr().err.count("waiting until it stops") == 1
 
 
@@ -821,4 +823,4 @@ def test_service_entry_local_mode_does_not_wait(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(cli_module.cli, "main", lambda **kwargs: hosts.append(kwargs["args"]))
 
     assert service_entry.main() == 0
-    assert hosts == [["host", "--server", "", "--non-interactive"]]
+    assert hosts == [["host", "--server", "", "--non-interactive", "--replace"]]

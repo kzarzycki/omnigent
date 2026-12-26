@@ -1243,3 +1243,31 @@ def test_daemon_entry_keys_by_workspace_but_connects_to_the_bare_url(
     assert record.server_url == server
     assert seen["daemon_target"] == record.target
     assert seen["server_url"] == server
+
+
+def test_daemon_record_version_and_format_started_at(tmp_path: Path) -> None:
+    """Daemon records round-trip ``version`` and format UTC start timestamps."""
+    from omnigent.host.daemon_lifecycle import (
+        HostDaemonRecord,
+        daemon_record_path,
+        format_daemon_started_at,
+        read_daemon_record,
+        write_daemon_record,
+    )
+
+    record = HostDaemonRecord(
+        pid=12345,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=None,
+        started_at=1_767_323_045,
+        version="0.25.0-test",
+    )
+    write_daemon_record(record, base_dir=tmp_path)
+
+    loaded = read_daemon_record(daemon_record_path("local", base_dir=tmp_path))
+    assert loaded == record
+    assert format_daemon_started_at(1_767_323_045) == "2026-01-02T03:04:05Z"
+    assert format_daemon_started_at(0) is None
+    assert format_daemon_started_at(-1) is None
