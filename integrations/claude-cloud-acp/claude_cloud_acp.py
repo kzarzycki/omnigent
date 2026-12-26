@@ -2155,27 +2155,47 @@ def first_prompt_key(cwd: str, text: str, conversation: str = "") -> str:
     return "first:" + hashlib.sha256(start.encode()).hexdigest()
 
 
-def replayed_first_prompt(replay: str) -> str | None:
-    """The fresh prompt that started *replay*'s transcript, as :func:`prompt_text` gave it.
+def replayed_first_prompts(replay: str) -> list[str]:
+    """Each fresh prompt that can have started the cloud session of *replay*'s transcript.
 
-    That is any injected system prompt and the first user message. Each bridge
-    marks its turns until one completes, so a replay without a marker holds no
-    bridge turn and the first message ends at the next ``user: `` line. Lines of
-    other roles come from another harness, and then the replay matches nothing.
+    That is any injected system prompt and the first user message, as :func:`prompt_text`
+    gave it. After messages the cloud session did not get, such as a model picked before the
+    first turn, it is instead a replay of those with a later user message. Each bridge marks
+    its turns until one completes, so a replay without a marker holds no bridge turn and each
+    message ends at the next ``user: `` line. Lines of other roles come from another harness,
+    and then the replay matches nothing.
     ponytail: a first message with a ``user: `` line of its own is ambiguous; one
     that is cut there matches only a session whose whole first message was the cut part.
     """
     head, found, history = replay.partition(REPLAY_HEAD)
     history = history.rsplit(REPLAY_TAIL, 1)[0]
     if not found or re.search(r"\n(?:assistant|system|developer|tool): ", history):
-        return None
-    return (head + history.split("\nuser: ", 1)[0]).strip()
+        return []
+    next_message = "\nuser: "
+    said = history.removesuffix("\n\n").split(next_message)
+    later = [
+        f"{REPLAY_HEAD}{next_message.join(said[:n])}\n\n{REPLAY_TAIL}{said[n]}"
+        for n in range(1, len(said))
+    ]
+    return [(head + prompt).strip() for prompt in (said[0], *later)]
 
 
 def recall_first_prompt(cwd: str, replay: str, conversation: str = "") -> str | None:
-    """The cloud session this bridge created for the Omnigent session *replay* comes from."""
-    first = replayed_first_prompt(replay)
-    return None if first is None else recall().get(first_prompt_key(cwd, first, conversation))
+    """The cloud session this bridge created for the Omnigent session *replay* comes from.
+
+    An older Omnigent did not always name the session. A key without it can be another
+    session's, so it counts only while Omnigent has no turn of its cloud session: after one,
+    the replay has the marker.
+    """
+    known, prompts = recall(), replayed_first_prompts(replay)
+    for prompt in prompts:
+        if found := known.get(first_prompt_key(cwd, prompt, conversation)):
+            return found
+    for prompt in prompts if conversation else []:
+        found = known.get(first_prompt_key(cwd, prompt))
+        if found and known.get(f"seen:{found}") == "0":
+            return found
+    return None
 
 
 def split_replay(text: str, cwd: str, conversation: str = "") -> tuple[str | None, str]:
@@ -2203,7 +2223,7 @@ def same_message(posted: str, text: str, prompt: str) -> bool:
 
     *prompt* is what Omnigent sent this bridge. The first message of an Omnigent
     session was posted with what Omnigent put before it, and
-    :func:`replayed_first_prompt` restores that from a replayed *prompt*.
+    :func:`replayed_first_prompts` restores that from a replayed *prompt*.
     ponytail: a first message that was itself a replayed transcript (a session
     moved here from another harness) is not recognized, and is sent again.
     """
@@ -2212,7 +2232,7 @@ def same_message(posted: str, text: str, prompt: str) -> bool:
         return bool(text)
     history = prompt.partition(REPLAY_HEAD)[2].rsplit(REPLAY_TAIL, 1)[0]
     is_first = history.split("\nuser: ", 1)[0].strip() == text
-    return is_first and posted == replayed_first_prompt(prompt)
+    return is_first and [posted] == replayed_first_prompts(prompt)[:1]
 
 
 def stored_through(events: list[dict], first: int, prompt: str, own: str) -> int:
@@ -2561,11 +2581,9 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         if new:
             return _create_and_mirror(acp_id, s, text, initial_refusal=initial_refusal)
         log(f"re-attaching to {s.cloud_id}")
-        first = replayed_first_prompt(prompt)
-        if first is None and record and record.get("after") == 0:
-            first = prompt  # the first turn itself, picked up
-        if first:
-            s.first_key = first_prompt_key(s.cwd, first, s.conversation)
+        s.first_key = next(
+            (k for k, v in recall().items() if k.startswith("first:") and v == s.cloud_id), None
+        )
     else:
         record = recall_prompt(item_id)
     if s.caught_up:
@@ -4087,7 +4105,10 @@ def self_check() -> None:
     for other in ("the brief", "the brief\nstep 2\nstep 3"):  # another first message
         assert split_replay(f"{REPLAY_HEAD}{other}\n\n{REPLAY_TAIL}hi", "/repo")[0] is None
     injected = f"rules\n\n{REPLAY_HEAD}the brief\nuser: ok\n\n{REPLAY_TAIL}hi"
-    assert replayed_first_prompt(injected) == "rules\n\nthe brief"
+    assert replayed_first_prompts(injected) == [
+        "rules\n\nthe brief",
+        f"rules\n\n{REPLAY_HEAD}the brief\n\n{REPLAY_TAIL}ok",
+    ]
     real_remember(first_prompt_key("/repo", "the brief"), "session_01ShortBrief")
     # Another harness's reply before the failure: no match, whatever was recorded.
     real_remember(first_prompt_key("/repo", "the brief\nassistant: B"), "session_01OtherBrief")

@@ -191,6 +191,57 @@ def test_a_first_turn_is_picked_up_from_its_start_by_the_next_bridge(cloud: Clou
     assert cloud.created == ["go"] and cloud.posts(cloud_id) == ["go"]
 
 
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_first_turn_recorded_without_its_session_is_picked_up(
+    cloud: Cloud, delivered: bool
+) -> None:
+    """An older Omnigent named no session, and a prompt of the server's own has no item id."""
+    Turn(cloud, "a", "go", None).shows("\n\n")
+    (cloud_id,) = cloud.logs
+    _dies("a")
+    cloud.say(cloud_id, "one ")
+    cloud.end(cloud_id)
+    if delivered:
+        bridge.remember(f"seen:{cloud_id}", str(len(cloud.logs[cloud_id])))
+    replay = f"{bridge.REPLAY_HEAD}go\n\n{bridge.REPLAY_TAIL}continue"
+
+    again = Turn(cloud, "b", replay, None, "conv_a")
+
+    if delivered:  # its transcript would name it, so this is another session that starts alike
+        _until(lambda: len(cloud.created) == 2)
+        assert cloud.posts(cloud_id) == ["go"]
+    else:
+        _until(lambda: len(cloud.posts(cloud_id)) == 2)
+        assert cloud.created == ["go"] and cloud.posts(cloud_id) == ["go", "continue"]
+        again.shows("one ")
+    cloud.end(list(cloud.logs)[-1])
+    assert "result" in again.answer()
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_first_turn_that_came_after_other_messages_is_picked_up(
+    cloud: Cloud, named: bool
+) -> None:
+    """A model picked before the first message is a message too, the same in each session."""
+    picked = f"{bridge.REPLAY_HEAD}[System: model changed to opus]"
+    for conversation, text in (("conv_a", "go"), ("conv_b", "go elsewhere")):
+        prompt = f"{picked}\n\n{bridge.REPLAY_TAIL}{text}"
+        Turn(cloud, conversation, prompt, None, conversation if named else "").shows("\n\n")
+    first, second = cloud.logs
+    _dies("conv_a", "conv_b")
+
+    replay = f"{picked}\nuser: go\nuser: a lost one\n\n{bridge.REPLAY_TAIL}continue"
+    again = Turn(cloud, "a-again", replay, None, "conv_a")
+
+    cloud.say(first, "one ")
+    again.shows("one ")
+    cloud.end(first)
+    _until(lambda: len(cloud.posts(first)) == 2)
+    cloud.end(first)
+    assert "result" in again.answer()
+    assert list(cloud.logs) == [first, second] and len(cloud.posts(second)) == 1
+
+
 def _finished_first_turn(cloud: Cloud, acp_id: str = "a") -> str:
     turn = Turn(cloud, acp_id, "go", "item-1")
     turn.shows("\n\n")

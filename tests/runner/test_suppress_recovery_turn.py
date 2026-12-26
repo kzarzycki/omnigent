@@ -384,6 +384,50 @@ async def test_catch_up_turn_hides_browser_tools_without_renderer_evidence() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("started_by", ["history", "history-no-envelope", "server", "catch-up"])
+async def test_a_turn_the_runner_starts_carries_the_sessions_model_and_effort(
+    started_by: str,
+) -> None:
+    """An agent that has to start over in such a turn does so as the user picked."""
+    from omnigent.runner.app import _session_histories_ref
+
+    class _Server(_CatchUpServerClient):
+        async def get(self, url: str, **kwargs: Any) -> _HistoryServerClient._Resp:
+            if url.rstrip("/").endswith(f"/sessions/{SESSION_ID}"):
+                return self._Resp({"model_override": "opus"})
+            return await super().get(url, **kwargs)
+
+    server_client = _Server()
+    server_client.expose_item = started_by != "catch-up"
+    app, _pm, harness = _build_sdk_app(server_client)
+    payload = _session_init_payload(suppress_recovery_turn=started_by == "catch-up")
+    payload["session_init"]["snapshot"].update(model_override="opus", reasoning_effort="high")
+    if started_by == "server":
+        payload["session_init"].update(resume_interrupted_turn=True, recovery_id="cut-off")
+    if started_by == "history-no-envelope":
+        del payload["session_init"]
+
+    async with _runner_client(app) as client:
+        response = await client.post("/v1/sessions", json=payload)
+        assert response.status_code == 201, response.text
+        try:
+            if started_by == "catch-up":
+                _session_histories_ref[SESSION_ID] = []
+                server_client.expose_item = True
+                await app.state.catch_up_scan()
+            async with asyncio.timeout(5):
+                while not harness.posted_bodies:
+                    await asyncio.sleep(0.01)
+        finally:
+            _session_histories_ref.pop(SESSION_ID, None)
+
+    (posted,) = harness.posted_bodies
+    assert posted["model_override"] == "opus"
+    if started_by != "history-no-envelope":  # such a server names no effort at init
+        assert posted["reasoning"] == {"effort": "high"}
+
+
+@pytest.mark.asyncio
 async def test_catch_up_skips_a_message_the_server_already_forwarded() -> None:
     """A reconnect after a server restart must not run a forwarded message again.
 
