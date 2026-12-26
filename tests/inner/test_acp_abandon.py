@@ -16,6 +16,7 @@ from omnigent.inner.acp_shared_process import SharedAgentProcesses
 from omnigent.onboarding.acp_auth import acp_agents, acp_agents_settings
 from omnigent.runtime.workflow import _build_acp_spawn_env
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests._helpers.polling import poll_until_async
 
 # Answers one prompt; what it declares about itself comes as its argument.
 _AGENT = """
@@ -160,11 +161,7 @@ async def test_a_shared_process_cancels_on_release_only_when_interrupt_on_abando
     try:
         # Start the first turn so session s1 has an in-flight session/prompt.
         turn_task = asyncio.create_task(run_first())
-        for _ in range(200):
-            if prompted_marker.exists():
-                break
-            await asyncio.sleep(0.01)
-        assert prompted_marker.exists()
+        await poll_until_async(prompted_marker.exists, timeout_s=5)
 
         # Keep a second handle open so closing the first releases s1 without killing the process.
         async for _ in second.run_turn([{"role": "user", "content": "other"}], [], ""):
@@ -174,8 +171,9 @@ async def test_a_shared_process_cancels_on_release_only_when_interrupt_on_abando
         turn_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await turn_task
-        # Give the subprocess a moment to flush any session/cancel notification to disk.
-        await asyncio.sleep(0.05)
+        # A follow-up turn on the same stdin forces the agent to process any prior session/cancel.
+        async for _ in second.run_turn([{"role": "user", "content": "flush"}], [], ""):
+            pass
 
         seen = cancelled_log.read_text().splitlines() if cancelled_log.exists() else []
         assert seen == (["s1"] if cancelled else [])
