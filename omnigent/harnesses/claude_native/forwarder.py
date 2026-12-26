@@ -841,11 +841,14 @@ class _SubagentBacklog:
     :param more_available: Whether the child's transcript has more to read now.
     :param response_id: Response the next record continues, if any.
     :param compact_declined: Whether an earlier read met a declined ``/compact``.
+    :param compact_refusal_scanned_offset: Byte offset already searched ahead
+        for a declined ``/compact`` refusal.
     """
 
     more_available: bool = False
     response_id: str | None = None
     compact_declined: bool = False
+    compact_refusal_scanned_offset: int = 0
 
 
 class _SubagentStateCheckpoint:
@@ -2683,6 +2686,7 @@ async def _forward_one_subagent(
         include_sidechains=True,
         max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
         compact_declined=backlog.compact_declined,
+        compact_refusal_scanned_offset=backlog.compact_refusal_scanned_offset,
     )
     seen_source_ids = list(entry.seen_source_ids)
     seen = set(seen_source_ids)
@@ -2917,6 +2921,7 @@ async def _forward_one_subagent(
     backlog.more_available = result.more_available and not delivery_pending
     backlog.response_id = result.current_response_id
     backlog.compact_declined = result.compact_declined
+    backlog.compact_refusal_scanned_offset = result.compact_refusal_scanned_offset
     idle_threshold_s = (
         _SUBAGENT_MID_TURN_IDLE_THRESHOLD_S if new_entry.mid_turn else _SUBAGENT_IDLE_THRESHOLD_S
     )
@@ -6076,6 +6081,7 @@ async def _forward_available_items(
     # follows must not end a turn whose items are still unread.
     may_promote_settle = True
     compact_declined = False
+    compact_refusal_scanned_offset = 0
     while True:
         result = await asyncio.to_thread(
             _read_transcript_items_for_state,
@@ -6085,6 +6091,7 @@ async def _forward_available_items(
             dedupe.pending_settled_response_id,
             dedupe.pending_settled_at,
             compact_declined,
+            compact_refusal_scanned_offset,
         )
         state = await _forward_transcript_batch(
             client=client,
@@ -6103,6 +6110,7 @@ async def _forward_available_items(
         # An earlier batch may hold the settling turn's output; a later poll decides.
         may_promote_settle = False
         compact_declined = result.compact_declined
+        compact_refusal_scanned_offset = result.compact_refusal_scanned_offset
 
 
 async def _forward_transcript_batch(
@@ -6662,6 +6670,7 @@ def _read_transcript_items_for_state(
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
     compact_declined: bool = False,
+    compact_refusal_scanned_offset: int = 0,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6675,6 +6684,8 @@ def _read_transcript_items_for_state(
     :param pending_settled_at: Timestamp of the pending Stop edge.
     :param compact_declined: Whether an earlier part of this backlog met a
         declined ``/compact``.
+    :param compact_refusal_scanned_offset: Byte offset already searched ahead
+        for a declined ``/compact`` refusal.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6689,6 +6700,7 @@ def _read_transcript_items_for_state(
             pending_settled_at=pending_settled_at,
             max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
             compact_declined=compact_declined,
+            compact_refusal_scanned_offset=compact_refusal_scanned_offset,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6701,6 +6713,7 @@ def _read_transcript_items_for_state(
         pending_settled_at=pending_settled_at,
         max_bytes=_TRANSCRIPT_BACKLOG_BATCH_BYTES,
         compact_declined=compact_declined,
+        compact_refusal_scanned_offset=compact_refusal_scanned_offset,
     )
 
 
