@@ -2,6 +2,7 @@ import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/Cha
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
 import {
   EditSentMessageContext,
@@ -32,6 +33,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
+import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -315,6 +317,10 @@ import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatal
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
+import {
+  ComposerContextTray,
+  useComposerContextTray,
+} from "@/components/composer/ComposerContextTray";
 import { harnessSupportsAutocompact } from "@/lib/autocompactSupport";
 import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatusSource";
 import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
@@ -1923,6 +1929,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
+  const canAnswerApprovals = isEditorLevel(permissionLevel);
   // A space filling the screen over this session can show this composer next to its Reply; the
   // composer then renders there, so the draft, sending and its controls stay this one's.
   const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
@@ -1966,21 +1973,23 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           subscription and the bubble pipeline, so an SSE frame re-renders it
           alone — this surface's composer and chrome below bail out. */}
           <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
-            <Transcript
-              hostId={hostId}
-              setConversationEl={setConversationEl}
-              containerEl={containerEl}
-              scroller={scroller}
-              setScroller={setScroller}
-              sendScrollNonce={sendScrollNonce}
-              hasMoreHistory={hasMoreHistory}
-              loadingMoreHistory={loadingMoreHistory}
-              isMobileViewport={isMobileViewport}
-              showsWorking={showsWorking}
-              agentsError={agentsError}
-              sandboxLaunching={sandboxLaunching}
-              spacerMeasureRef={spacerMeasureRef}
-            />
+            <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
+              <Transcript
+                hostId={hostId}
+                setConversationEl={setConversationEl}
+                containerEl={containerEl}
+                scroller={scroller}
+                setScroller={setScroller}
+                sendScrollNonce={sendScrollNonce}
+                hasMoreHistory={hasMoreHistory}
+                loadingMoreHistory={loadingMoreHistory}
+                isMobileViewport={isMobileViewport}
+                showsWorking={showsWorking}
+                agentsError={agentsError}
+                sandboxLaunching={sandboxLaunching}
+                spacerMeasureRef={spacerMeasureRef}
+              />
+            </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
           {/* Floating reply button — scoped to the conversation container.
           Withheld when the composer refuses quotes (read-only grant or a
@@ -2004,6 +2013,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             key={sessionUiKey}
             ref={composerRef}
             disabled={disabled}
+            agentsFailed={agentsError !== null}
             status={status}
             isWorking={isWorking}
             onSend={dockTarget ? sendFromDock : handleSend}
@@ -2179,6 +2189,8 @@ interface ComposerProps {
   /** Local stream OR cross-client `session.status: running`. */
   isWorking: boolean;
   disabled: boolean;
+  /** The agent list failed to load, so `disabled` won't clear without a reload. */
+  agentsFailed?: boolean;
   onSend: (
     text: string,
     files?: File[],
@@ -2599,6 +2611,7 @@ function ComposerImpl(
     showPollyCodexGoalControl = false,
     isNativeWrapper = false,
     unreachable = false,
+    agentsFailed = false,
     sendReconnectsArca = false,
     sandboxStarting = false,
     onShowReconnectHelp,
@@ -3176,6 +3189,11 @@ function ComposerImpl(
   // lists.
   const attachmentsRef = useRef({ restoreFiles, replaceFiles });
   attachmentsRef.current = { restoreFiles, replaceFiles };
+  // Opening a session focuses the composer once its agent resolves (below), so a
+  // panel the user opens while the session loads keeps focus.
+  const focusDeferred = disabled || isReadOnly || composerLockedByBtw;
+  const focusDeferredRef = useRef(focusDeferred);
+  focusDeferredRef.current = focusDeferred;
 
   useEffect(() => {
     const previousConversationId = draftConversationIdRef.current;
@@ -3199,7 +3217,9 @@ function ComposerImpl(
     setSettledConversationId(conversationId ?? null);
     draftConversationIdRef.current = conversationId ?? null;
     // The store binds a clicked session a moment later; keep focus in a rename started meanwhile.
-    if (!isMobileRef.current && !isInlineRenameFocused()) textareaRef.current?.focus();
+    if (!isMobileRef.current && !isInlineRenameFocused() && !focusDeferredRef.current) {
+      textareaRef.current?.focus();
+    }
 
     return () => {
       if (!conversationId || !dirtyRef.current) return;
@@ -3226,26 +3246,28 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // Locked for typing or for sending. An unreachable session only blocks sending, so
-  // its draft stays editable; a host that reconnects on send takes both.
+  // Locked for typing or for sending. A session that is unreachable or still resolving its
+  // agent only blocks sending, so its draft stays editable; a host that reconnects on send takes both.
   const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
-  const inputDisabled =
-    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
-  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const inputDisabled = isReadOnly || composerLockedByBtw;
+  const waitingForAgent = disabled && sendDisabledReason === null && !inputDisabled;
+  const sendBlockedOffline = composerLocked && !inputDisabled && !waitingForAgent;
   const offlineSendReason = "The session is offline. Reconnect it to send.";
-  // A disabled textarea can't take focus, so the focus above is lost while the
-  // session starts. Focus it once it enables, unless the user focused something else.
-  const inputDisabledRef = useRef(inputDisabled);
+  let sendBlockedReason: string | null = null;
+  if (waitingForAgent && agentsFailed)
+    sendBlockedReason = "Agents failed to load. Reload the page to send.";
+  else if (waitingForAgent)
+    sendBlockedReason = "Waiting for the session's agent. Try sending again in a moment.";
+  else if (sendBlockedOffline) sendBlockedReason = offlineSendReason;
+  // Take the focus deferred above once the session is ready, unless the user focused something else.
   useEffect(() => {
-    const wasDisabled = inputDisabledRef.current;
-    inputDisabledRef.current = inputDisabled;
-    if (!wasDisabled || inputDisabled || isMobileRef.current) return;
+    if (focusDeferred || isMobileRef.current) return;
     if (document.activeElement !== null && document.activeElement !== document.body) return;
     textareaRef.current?.focus();
-  }, [inputDisabled]);
+  }, [focusDeferred]);
 
   // Publish edits as they happen so the open sidebar updates immediately,
   // rather than only learning about a draft when this composer unmounts.
@@ -4074,9 +4096,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
-    } else if (sendBlockedOffline) {
+    } else if (sendBlockedReason !== null) {
       completeMenuSelection(cmd);
-      toast.error(offlineSendReason);
+      toast.error(sendBlockedReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -4231,6 +4253,20 @@ function ComposerImpl(
     clearText: () => setValue(""),
   });
   const showMcpServers = mcpPanelRequested && !slashCompletion.inline;
+  // The context tray and the slash menu share the slot above the card: one opening closes the other.
+  const contextTray = useComposerContextTray(conversationId ?? null);
+  const composerContextTrayOpen =
+    contextTray.open &&
+    !slashCompletion.open &&
+    !isMobile &&
+    conversationId != null &&
+    composerContextWindow != null &&
+    composerContextWindow > 0 &&
+    composerTokensUsed != null;
+  const { setOpen: setContextTrayOpen } = contextTray;
+  useEffect(() => {
+    if (slashCompletion.open) setContextTrayOpen(false);
+  }, [slashCompletion.open, setContextTrayOpen]);
   // Clear on both edges: a popup that rejects after the panel closes would
   // otherwise greet the next open with a stale message.
   const { clearError: clearLiveMcpReconnectError } = liveMcpReconnect;
@@ -4355,8 +4391,7 @@ function ComposerImpl(
       return settledConversationId === conversationId && !composerLockedByBtw;
     },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly;
-      if (blocked || composerLockedByBtw || !text.trim()) return false;
+      if (inputDisabled || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
       dirtyRef.current = true;
@@ -4447,16 +4482,17 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
-      disabled ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
       return;
-    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
-    if (sendBlockedOffline) {
-      toast.error(offlineSendReason);
+    // Drafting while blocked: Enter and Mod+Enter land here too, so nothing sends until unblocked.
+    if (sendBlockedReason !== null) {
+      toast.error(sendBlockedReason);
       return;
     }
+    // Never send without an agent, even when no reason above applies (a read-only composer).
+    if (disabled) return;
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -4767,8 +4803,8 @@ function ComposerImpl(
         return;
       }
       if (!mentionListingPending) submit();
-      // While unreachable the queue waits for the host, so nothing is steered.
-      if (!unreachable) steerAllQueuedMessages(conversationId);
+      // While unreachable or blocked from sending, the queue waits, so nothing is steered.
+      if (!unreachable && sendBlockedReason === null) steerAllQueuedMessages(conversationId);
       return;
     }
     // "@"-mention menu navigation (shared useMentionBrowser) — mutually
@@ -4808,6 +4844,15 @@ function ComposerImpl(
     if (e.key === "Escape" && btwSidechat) {
       e.preventDefault();
       dismissBtwSidechat();
+      return;
+    }
+    if (
+      e.key === "Escape" &&
+      composerContextTrayOpen &&
+      !isKeyOwningOverlayOpen(composerFormRef.current)
+    ) {
+      e.preventDefault();
+      contextTray.close(true);
       return;
     }
     // Over a full screen space, Esc closes the composer's popover; the draft stays.
@@ -5006,7 +5051,7 @@ function ComposerImpl(
         formComposingRef.current = false;
       }}
       onKeyDown={
-        onEscape
+        onEscape || composerContextTrayOpen
           ? (event) => {
               if (event.key !== "Escape" || event.defaultPrevented) return;
               // An Escape that cancels IME composition stays with the input method.
@@ -5016,8 +5061,13 @@ function ComposerImpl(
                 !composerFormRef.current?.contains(event.target)
               )
                 return;
-              event.preventDefault();
-              onEscape();
+              if (composerContextTrayOpen && !isKeyOwningOverlayOpen(composerFormRef.current)) {
+                event.preventDefault();
+                contextTray.close(true);
+              } else if (onEscape) {
+                event.preventDefault();
+                onEscape();
+              }
             }
           : undefined
       }
@@ -5126,6 +5176,9 @@ function ComposerImpl(
                       harnessSupportsAutocompact(sessionHarness) ? composerCompactionWindow : null
                     }
                     tokensUsed={composerTokensUsed}
+                    onToggleBreakdown={conversationId ? contextTray.toggle : undefined}
+                    breakdownOpen={contextTray.open}
+                    triggerRef={contextTray.ringRef}
                   />
                 </div>
               </ComposerWorkspaceBar>
@@ -5214,7 +5267,7 @@ function ComposerImpl(
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={disabled || isReadOnly || composerLockedByBtw}
+                disabled={inputDisabled}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -5278,6 +5331,17 @@ function ComposerImpl(
                   onMcpReconnect={isReadOnly ? undefined : liveMcpReconnect.reconnect}
                   mcpReconnectingName={liveMcpReconnect.reconnectingName}
                   mcpReconnectError={liveMcpReconnect.error}
+                />
+              )}
+              {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}
+              {composerContextTrayOpen && (
+                <ComposerContextTray
+                  sessionId={conversationId}
+                  turnActive={computeIsTurnActive(sessionStatus, isStreaming)}
+                  contextWindow={composerContextWindow}
+                  tokensUsed={composerTokensUsed}
+                  anchorRef={contextTray.ringRef}
+                  onClose={contextTray.close}
                 />
               )}
               {/* "@"-file-mention browser - sessions gated by ``mentionEnabled``.
@@ -5491,8 +5555,7 @@ function ComposerImpl(
                       title={
                         showInterruptButton
                           ? undefined
-                          : (sendDisabledReason ??
-                            (sendBlockedOffline ? offlineSendReason : undefined))
+                          : (sendDisabledReason ?? sendBlockedReason ?? undefined)
                       }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />

@@ -19,11 +19,15 @@
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
 import type { HandoffLoginFields } from "./mobileHandoff";
+import { observeServerResponse } from "./serverRestart";
 import type { SerializedAuthenticationCredential, ServerAuthenticationOptions } from "./webauthn";
 
 // Standalone accounts endpoints skip the embed transport, so they add the routing key here.
 function accountsFetch(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(withBasePath(path), withRoutingKey(init, { hostless: true }));
+  return observeServerResponse(
+    () => fetch(withBasePath(path), withRoutingKey(init, { hostless: true })),
+    init?.signal,
+  );
 }
 
 /** Body of POST /auth/login. */

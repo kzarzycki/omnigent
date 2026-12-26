@@ -98,7 +98,10 @@ def test_two_pr_reads_in_a_row_make_one_gh_auth_call(fake_gh: FakeGh) -> None:
     assert fake_gh.calls["pr view"] == 2
 
 
-def test_enterprise_pr_reads_list_no_accounts(fake_gh: FakeGh) -> None:
+def test_enterprise_pr_reads_list_no_accounts(
+    fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_HOST", "ghe.example.com")
     assert _read(ENTERPRISE_URL) is not None
     assert _read(ENTERPRISE_URL) is not None
     assert github._host_args("/work", PullRequestRef.from_url(ENTERPRISE_URL))
@@ -113,7 +116,7 @@ def test_an_enterprise_host_without_a_gh_login_is_not_read(
     fake_gh.tokens = {}
     fake_gh.accounts = [a for a in fake_gh.accounts if a["host"] == "github.com"]
     assert _read(ENTERPRISE_URL) is None
-    with pytest.raises(ValueError, match="Sign in"):
+    with pytest.raises(ValueError, match=r"(?i)sign in"):
         github._host_args("/work", PullRequestRef.from_url(ENTERPRISE_URL))
     assert fake_gh.calls["pr view"] == 0
 
@@ -157,13 +160,12 @@ def _read_as_workspace(fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> Call
 
 @pytest.mark.parametrize(
     "call_name",
-    ["active_login", "read_identity", "workspace_info", "created_prs"],
+    ["read_identity", "workspace_info", "created_prs"],
 )
 def test_two_calls_through_each_account_lookup_make_one_auth_status(
     fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch, call_name: str
 ) -> None:
     calls: dict[str, Callable[[], object]] = {
-        "active_login": lambda: github._active_login("/work", "github.com"),
         "read_identity": lambda: github._read_identity("/work", "acme", "widgets"),
         "workspace_info": _read_as_workspace(fake_gh, monkeypatch),
         "created_prs": lambda: github_created.created_prs(PR_URL),
@@ -181,7 +183,7 @@ def test_concurrent_account_list_readers_make_one_auth_status_per_window(
 
     def read() -> None:
         start.wait()
-        assert github._cached_accounts("/work")[0] is True
+        assert github._cached_accounts_for_root("/work")[0] is True
 
     for window in range(2):
         threads = [threading.Thread(target=read) for _ in range(6)]
@@ -218,12 +220,12 @@ def test_gh_auth_status_is_cached_longer_on_success_than_on_failure(
     clock = [1_000_000.0]
     monkeypatch.setattr(github.time, "time", lambda: clock[0])
     monkeypatch.setattr(github.time, "monotonic", lambda: clock[0])
-    first = github._cached_accounts("/work")
+    first = github._cached_accounts_for_root("/work")
     clock[0] += kept_seconds - 1
-    assert github._cached_accounts("/work") == first
+    assert github._cached_accounts_for_root("/work") == first
     assert fake_gh.calls["auth status"] == 1
     clock[0] += 2
-    github._cached_accounts("/work")
+    github._cached_accounts_for_root("/work")
     assert fake_gh.calls["auth status"] == 2
 
 
@@ -240,7 +242,7 @@ def _read_accounts_in_a_runner(start: Any, log: str) -> None:
     github._run = run  # type: ignore[assignment]  # this process only
     github._preview_cache.clear()
     start.wait()
-    github._cached_accounts("/work")
+    github._cached_accounts_for_root("/work")
 
 
 def test_runner_processes_reading_the_account_list_at_once_make_one_auth_status(

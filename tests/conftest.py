@@ -344,6 +344,12 @@ def pytest_addoption(parser):
     :param parser: the pytest option parser.
     """
     parser.addoption(
+        "--two-process-server",
+        action="store_true",
+        default=False,
+        help="Start the E2E server with the explicit --two-process option.",
+    )
+    parser.addoption(
         "--integration",
         action="store_true",
         default=False,
@@ -522,6 +528,21 @@ def _isolated_global_config(monkeypatch: pytest.MonkeyPatch) -> None:
     stays under the suite's data dir, which ``test_suite_isolation`` checks."""
     home = tempfile.mkdtemp(prefix="config-home-", dir=_TEST_OMNIGENT_DATA_DIR)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", home)
+
+
+@pytest.fixture(autouse=True)
+def _forget_cached_gh_accounts() -> Generator[None, None, None]:
+    """Start and end each test without the PR panel's cached ``gh`` accounts and sign-ins."""
+    _forget_gh_accounts_if_loaded()
+    yield
+    _forget_gh_accounts_if_loaded()
+
+
+def _forget_gh_accounts_if_loaded() -> None:
+    # Only once a test has loaded it: importing the PR panel here would slow every test.
+    github_resource = sys.modules.get("omnigent.runner.github_resource")
+    if github_resource is not None:
+        github_resource._forget_gh_accounts()
 
 
 @pytest.fixture(autouse=True)

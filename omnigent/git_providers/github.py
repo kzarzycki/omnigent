@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -90,16 +91,16 @@ def cached_gh_token(host: str, login: str | None, fetch: Callable[[], str | None
     """
     config_dir = gh_config_dir()
     key = (config_dir, host, login)
-    stat = hosts_file_stat(config_dir)
-    if stat is not None:
+    file_stat = hosts_file_stat(config_dir)
+    if file_stat is not None:
         with _gh_tokens_lock:
             entry = _gh_tokens.get(key)
-        if entry is not None and entry[0] == stat:
+        if entry is not None and entry[0] == file_stat:
             return entry[1]
     token = fetch()
-    if token and stat is not None:
+    if token and file_stat is not None:
         with _gh_tokens_lock:
-            _gh_tokens[key] = (stat, token)
+            _gh_tokens[key] = (file_stat, token)
     return token
 
 
@@ -110,13 +111,23 @@ def forget_gh_tokens(token: str | None = None) -> None:
             del _gh_tokens[key]
 
 
+def _open_without_blocking(path: str, flags: int) -> int:
+    """Open *path* so a FIFO's open returns at once; Windows has no ``O_NONBLOCK``."""
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0))
+
+
 def _read_gh_hosts(hosts_path: str) -> frozenset[str]:
     """Return the lower-cased top-level host keys of the ``hosts.yml`` at *hosts_path*.
 
     An unreadable file names no hosts.
     """
     try:
-        with open(hosts_path, encoding="utf-8", errors="replace") as hosts_file:
+        with open(
+            hosts_path, encoding="utf-8", errors="replace", opener=_open_without_blocking
+        ) as hosts_file:
+            # A FIFO or device in its place would block the read or never end.
+            if not stat.S_ISREG(os.fstat(hosts_file.fileno()).st_mode):
+                return frozenset()
             text = hosts_file.read()
     except OSError:
         return frozenset()

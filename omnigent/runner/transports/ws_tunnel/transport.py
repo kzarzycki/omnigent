@@ -183,6 +183,11 @@ class _TunneledByteStream(httpx.AsyncByteStream):
         )
 
 
+# A request extension: a caller that gives up before the head wants the request dropped
+# if still queued, and stopped on the runner otherwise. Others keep being delivered.
+CANCEL_ON_ABANDON = "runner_tunnel_cancel_on_abandon"
+
+
 class WSTunnelTransport(httpx.AsyncBaseTransport):
     """httpx transport that tunnels each request through a runner WebSocket.
 
@@ -223,6 +228,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             raise _offline_error(self._runner_id, f"runner {self._runner_id!r} is offline")
 
         req_id = uuid.uuid4().hex
+        cancel_on_abandon = request.extensions.get(CANCEL_ON_ABANDON) is True
         # Read the request body up front. Streaming request bodies
         # would need a multi-frame send; v1 sends the whole body in
         # the request frame because all our request bodies are
@@ -263,17 +269,22 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             # schedules enqueueing on the owner loop before awaiting the ack,
             # so a write timeout or cancellation can still deliver the request.
             request_sent = True
+            send_request_id = req_id if cancel_on_abandon else None
             if write_timeout is not None:
                 try:
                     async with asyncio.timeout(write_timeout):
-                        await self._registry.send_text(state.session, frame_text)
+                        await self._registry.send_text(
+                            state.session, frame_text, request_id=send_request_id
+                        )
                 except TimeoutError as exc:
                     raise httpx.WriteTimeout(
                         f"runner {self._runner_id!r} timed out sending request",
                         request=request,
                     ) from exc
             else:
-                await self._registry.send_text(state.session, frame_text)
+                await self._registry.send_text(
+                    state.session, frame_text, request_id=send_request_id
+                )
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
             # Block until the response head arrives (or the tunnel
@@ -293,18 +304,21 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             # Notify the runner to cancel an already-sent request before dropping
             # the local slot so a timed-out or disconnected caller does not leave
             # runner work (or its ingest gate) wedged.
-            try:
-                if request_sent:
-                    reason = (
-                        "request_timeout"
-                        if isinstance(exc, httpx.TimeoutException)
-                        else "client_disconnected"
-                    )
-                    await _send_cancel_best_effort(
-                        self._registry, state.session, req_id, reason=reason
-                    )
-            finally:
-                self._registry.close_request(self._runner_id, req_id, session=state.session)
+            if cancel_on_abandon:
+                self._registry.cancel_request(self._runner_id, req_id, state.session)
+            else:
+                try:
+                    if request_sent:
+                        reason = (
+                            "request_timeout"
+                            if isinstance(exc, httpx.TimeoutException)
+                            else "client_disconnected"
+                        )
+                        await _send_cancel_best_effort(
+                            self._registry, state.session, req_id, reason=reason
+                        )
+                finally:
+                    self._registry.close_request(self._runner_id, req_id, session=state.session)
             # No response head before the runner's idle close: it never took the request.
             if (
                 isinstance(exc, ConnectionError)

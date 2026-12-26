@@ -93,6 +93,7 @@ from omnigent.models.model_override import validate_model_override
 from omnigent.native._native_supersession import supersession_notice_text
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.planes.api import RoleSessionRequest
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -232,6 +233,7 @@ from omnigent.server.routes._sessions.common import (
     _DEVIN_NATIVE_WRAPPER_LABEL_VALUE,
     _EXTERNAL_CONVERSATION_ITEM_TYPE,
     _FORK_HISTORY_NATIVE_HARNESSES,
+    _TURN_LEVEL_CAP_LABEL,
     _logger,
     get_server_runner_router,
     set_server_runner_router,
@@ -370,6 +372,7 @@ from omnigent.server.schemas import (
 from omnigent.server.session_families import try_project_families_cached
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_journal import titled_for_workflow_run
+from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
     require_archive_no_running_children,
     require_archive_outside_source_lineage,
@@ -377,6 +380,7 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
     require_owned_session,
 )
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_recaps import STATUS_BY_KEY, STATUS_LINE_KEY
 from omnigent.server.session_updates_hub import (
     IncrementalSource,
@@ -452,8 +456,10 @@ ClearSessionIntoFreshSession = Callable[
     [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
 ]
 # Creates a top-level session from a server-built body, as ``POST /v1/sessions`` does
-# for a person's request: ``(request, user_id, body, *, identity_source=None)``.
+# for a person's request: ``(request, user_id, body, *, identity_source=None,
+# level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
+PersonSessionArchive = Callable[..., Awaitable[bool]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -561,14 +567,14 @@ def _list_page_without_side_chats(
     for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
         if not page.has_more or len(visible) >= limit:
             break
+        # The store returned fewer rows than it was asked for while reporting more,
+        # so it stopped at a bound of its own (a budgeted search). A wider read from
+        # the same cursor would only repeat it.
+        if len(page.data) < read_limit:
+            break
         # Room for exactly the side chats seen so far, so the wider read holds at
         # most ``limit`` visible rows unless rows changed in between.
         wider_limit = limit + len(page.data) - len(visible)
-        if wider_limit <= read_limit:
-            # A short page with ``has_more`` is not always side chats — a budgeted
-            # search can stop early — and a read at the same range only repeats
-            # the last one.
-            break
         wider = read_page(wider_limit)
         read_limit = wider_limit
         wider_visible = _without_side_chats(wider.data)
@@ -918,14 +924,18 @@ class _UnreturnedCreate:
     remove_worktree: Callable[[], Awaitable[None]] | None = None
     # Whether the create set the session's terminal spin-up flag.
     terminal_pending: bool = False
+    run_delete_hooks: bool = True
 
     def persisted(
         self,
-        session_id: str,
+        session_id: str | None,
         runner_routing: Conversation | None,
         remove_worktree: Callable[[], Awaitable[None]] | None,
     ) -> None:
-        """Record the new session; from here on a failing create undoes it."""
+        """Record the new session, or only its worktree before the insert.
+
+        From here on a failing create undoes what is recorded.
+        """
         self.session_id = session_id
         self.runner_routing = (
             runner_routing
@@ -955,11 +965,14 @@ def register_core_routes(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
+    register_session_archive: Callable[[PersonSessionArchive], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
+    :param register_session_archive: Receives the owner archive operation used by
+        internal session-plane callers.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
     install_change_tracking()
@@ -1156,7 +1169,9 @@ def register_core_routes(
                 exc_info=True,
             )
 
-    async def _delete_unreturned_session(session_id: str) -> None:
+    async def _delete_unreturned_session(
+        session_id: str, *, run_delete_hooks: bool = True
+    ) -> None:
         """Delete a session whose creating request failed, with its unshared files."""
         if file_store is not None:
             try:
@@ -1172,7 +1187,10 @@ def register_core_routes(
                 for blob_key in blob_keys:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(artifact_store.delete, blob_key)
-        await conversation_store.delete_conversation(session_id)
+        if run_delete_hooks:
+            await conversation_store.delete_conversation(session_id)
+        else:
+            await conversation_store.delete_conversation(session_id, run_delete_hooks=False)
 
     async def _undo_unreturned_create(unreturned: _UnreturnedCreate) -> None:
         """Undo what a failed create made: its runner session, session and worktree.
@@ -1194,7 +1212,14 @@ def register_core_routes(
                         lambda: _release_unreturned_runner_session(session_id, routing),
                     )
                 )
-            steps.append(("delete it", lambda: _delete_unreturned_session(session_id)))
+            steps.append(
+                (
+                    "delete it",
+                    lambda: _delete_unreturned_session(
+                        session_id, run_delete_hooks=unreturned.run_delete_hooks
+                    ),
+                )
+            )
         if unreturned.remove_worktree is not None:
             steps.append(("remove its worktree", unreturned.remove_worktree))
         for description, step in steps:
@@ -1213,6 +1238,10 @@ def register_core_routes(
         if unreturned.session_id is None and unreturned.remove_worktree is None:
             return
         await await_cleanup_task(asyncio.create_task(_undo_unreturned_create(unreturned)))
+        if not unreturned.run_delete_hooks:
+            # The internal error can cross two undo scopes; only its creator owns cleanup.
+            unreturned.session_id = None
+            unreturned.remove_worktree = None
 
     @contextlib.asynccontextmanager
     async def _create_undone_on_failure(
@@ -2139,7 +2168,18 @@ def register_core_routes(
             )
             await require_machine_agent_allowed(machine_access, machine_agent, agent_cache)
 
-        await scope_session_create(request, body)
+        from omnigent.server.routes._session_create_validation import authorize_role_continuation
+
+        continuation = await authorize_role_continuation(
+            request,
+            body,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+        # A verified native replacement retains its source, including an unfiled source.
+        if continuation is None or not has_level_cap(continuation.labels):
+            await scope_session_create(request, body)
         reject_proactive_agent_id(body.agent_id)
         explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
         if explicit_host and (
@@ -2326,6 +2366,18 @@ def register_core_routes(
                 if not explicit_project:
                     body.project_id = inherited_project
                     body.model_fields_set.discard("project_id")
+        running_task = None
+        if source is not None and "project_id" not in body.model_fields_set:
+            from omnigent.server.scheduled.harness_settings import automation_running_in
+
+            # A worker an automation's run starts goes in the automation's current
+            # project, which may differ from the one its kept session was filed in.
+            running_task = await automation_running_in(
+                getattr(request.app.state, "scheduled_task_store", None),
+                source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY),
+                source_session_id=source.id,
+                user_id=user_id,
+            )
         agent_sibling = False
         # An environment's pinned placement puts the worker in its project, outside the
         # source's family.
@@ -2365,6 +2417,8 @@ def register_core_routes(
                     )
                 # An agent that names another project gets a standalone session there;
                 # the source and destination checks above still apply.
+                body.sibling_source_id = None
+            elif running_task is not None and running_task.project_id != sibling_source.project_id:
                 body.sibling_source_id = None
             else:
                 body.sibling_source_id = sibling_source.id
@@ -2433,6 +2487,8 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            running_task=running_task,
+            continuation=continuation,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -2495,6 +2551,26 @@ def register_core_routes(
         return lambda host: check_host_allows_agent(marks, host, agent, agent_cache)
 
     async def _create_validated_session(
+        request: Request, user_id: str | None, body: SessionCreateInput, **options: Any
+    ) -> SessionResponse:
+        """Create a session as :func:`_create_validated_session_inner` does.
+
+        A native continuation closes its source's queue to capped inputs while it is
+        created (see ``close_request_for_continuation``). Unless the create returns,
+        whether it was refused, failed or cancelled, the queue is reopened here.
+        """
+        from omnigent.server.factory_turn_cap import release_request_closure
+
+        created = False
+        try:
+            resp = await _create_validated_session_inner(request, user_id, body, **options)
+            created = True
+            return resp
+        finally:
+            if not created:
+                await release_request_closure(request, conversation_store)
+
+    async def _create_validated_session_inner(
         request: Request,
         user_id: str | None,
         body: SessionCreateInput,
@@ -2502,8 +2578,12 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        running_task: ScheduledTask | None = None,
         identity_source: str | None = None,
+        continuation: Conversation | None = None,
         propagate_identity_race: bool = False,
+        level_cap: int | None = None,
+        role_session: RoleSessionRequest | None = None,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2511,8 +2591,12 @@ def register_core_routes(
         new one is retired unstarted, its input goes to that session, and that
         session is returned.
 
+        :param running_task: The automation whose run *source* is. A worker that names
+            no project is filed in its current project.
         :param identity_source: The verified agent session a server route starts a
             project identity's session for.
+        :param level_cap: The most the session may ever do in its project, set only by
+            the server.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         launcher = None
@@ -2552,8 +2636,9 @@ def register_core_routes(
         # create stops with its request; a cancelled top-level create runs to its end.
         try:
             async with _create_undone_on_failure(
-                undo_cancelled=body.parent_session_id is not None
+                undo_cancelled=body.parent_session_id is not None or role_session is not None
             ) as unreturned:
+                unreturned.run_delete_hooks = role_session is None
                 resp, conv, resolved_body = await _create_session_from_existing_agent(
                     conversation_store,
                     agent_store,
@@ -2571,7 +2656,13 @@ def register_core_routes(
                     project_store=project_store,
                     created_by_session_id=source.id if source is not None else None,
                     launcher_session_id=launcher.id if launcher is not None else None,
-                    created_by_project_id=source.project_id if source is not None else None,
+                    created_by_project_id=(
+                        running_task.project_id
+                        if running_task is not None
+                        else source.project_id
+                        if source is not None
+                        else None
+                    ),
                     created_by_scheduled_task_id=(
                         source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
                         if source is not None
@@ -2587,6 +2678,9 @@ def register_core_routes(
                     and not launching_task.notifications,
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
+                    continuation=continuation,
+                    level_cap=level_cap,
+                    role_session=role_session,
                 )
                 if subscriber_id is not None:
                     session_wait_telemetry.on_subscription_added(
@@ -2643,11 +2737,18 @@ def register_core_routes(
                     # envelope builder requires an agent_id. ``initial_items`` are
                     # already persisted and forwarded by now, so suppress the runner's
                     # recovery turn or they run twice.
+                    async def _post_created_init(body: dict[str, object]) -> httpx.Response:
+                        enriched = await with_execution_source(
+                            await with_session_instructions(body, conv),
+                            conv,
+                        )
+                        return await _rc.post("/v1/sessions", json=enriched, timeout=10.0)
+
                     try:
                         await post_runner_session_init(
                             conv,
                             conversation_store,
-                            lambda body: _rc.post("/v1/sessions", json=body, timeout=10.0),
+                            _post_created_init,
                             payload_options=lambda: {"suppress_recovery_turn": True},
                             ids_only_on_build_error=True,
                             autocompact_tokens=getattr(
@@ -2692,7 +2793,11 @@ def register_core_routes(
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
-                if conv is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels:
+                if (
+                    role_session is None
+                    and conv is not None
+                    and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels
+                ):
                     await to_thread_joined(
                         request.app.state.factory.finish_identity_session_start, resp.id
                     )
@@ -2743,61 +2848,84 @@ def register_core_routes(
                 request=request,
             )
 
-        # Host launch: if a host is targeted (caller-supplied or
-        # managed) and no runner is bound yet, authorize (caller must
-        # own the host AND the session), atomically bind, then launch.
-        # Same authorization path as POST /v1/hosts/{host_id}/runners.
-        if launch_host_id is not None and resp.runner_id is None:
-            with creation_stage("create_host_launch_ms"):
-                launched = await _bind_and_launch_on_caller_host(
-                    request,
-                    user_id=user_id,
-                    session_id=resp.id,
+        try:
+            # Host launch: if a host is targeted (caller-supplied or
+            # managed) and no runner is bound yet, authorize (caller must
+            # own the host AND the session), atomically bind, then launch.
+            # Same authorization path as POST /v1/hosts/{host_id}/runners.
+            if launch_host_id is not None and resp.runner_id is None:
+                with creation_stage("create_host_launch_ms"):
+                    launched = await _bind_and_launch_on_caller_host(
+                        request,
+                        user_id=user_id,
+                        session_id=resp.id,
+                        host_id=launch_host_id,
+                        # Already written by _create_session_from_existing_agent;
+                        # only runner_id still needs the atomic set inside.
+                        workspace=resp.workspace,
+                        # Already canonical (see _resolve_harness).
+                        harness=resp.harness,
+                        conversation=conv,
+                    )
+                if launched is not None:
+                    runner_id, launch_failed = launched
+                    if launch_failed and _terminal_first_create:
+                        # The runner never booted, so its pending=False clear
+                        # will never fire. Clear the spin-up flag here so a
+                        # failed launch doesn't strand the Terminal-pill
+                        # spinner. No-op when we never set it.
+                        _publish_terminal_pending(resp.id, False)
+                    resp.runner_id = runner_id
+                    resp.host_id = launch_host_id
+                    if role_session is not None and conv is not None:
+                        unreturned.runner_routing = dataclasses.replace(
+                            conv, runner_id=runner_id, host_id=launch_host_id
+                        )
+
+            # Default-public grant only once every launch step has been accepted, so a
+            # rejected request never leaves a public session behind. Sub-agent
+            # children follow their parent's grants instead.
+            if (
+                user_id is not None
+                and body.parent_session_id is None
+                and orchestration_source is None
+                and body.sibling_source_id is None
+            ):
+                await _grant_default_public(
+                    request.app.state,
+                    permission_store,
+                    resp.id,
+                    managed=body.host_type == "managed",
+                    workspace=conv.workspace if conv is not None else None,
                     host_id=launch_host_id,
-                    # Already written by _create_session_from_existing_agent;
-                    # only runner_id still needs the atomic set inside.
-                    workspace=resp.workspace,
-                    # Already canonical (see _resolve_harness).
-                    harness=resp.harness,
-                    conversation=conv,
                 )
-            if launched is not None:
-                runner_id, launch_failed = launched
-                if launch_failed and _terminal_first_create:
-                    # The runner never booted, so its pending=False clear
-                    # will never fire. Clear the spin-up flag here so a
-                    # failed launch doesn't strand the Terminal-pill
-                    # spinner. No-op when we never set it.
-                    _publish_terminal_pending(resp.id, False)
-                resp.runner_id = runner_id
-                resp.host_id = launch_host_id
+            if body.sibling_source_id is not None and conv is not None:
+                from omnigent.server.session_families import project_families
 
-        # Default-public grant only once every launch step has been accepted, so a
-        # rejected request never leaves a public session behind. Sub-agent
-        # children follow their parent's grants instead.
-        if (
-            user_id is not None
-            and body.parent_session_id is None
-            and orchestration_source is None
-            and body.sibling_source_id is None
-        ):
-            await _grant_default_public(
-                request.app.state,
-                permission_store,
-                resp.id,
-                managed=body.host_type == "managed",
-                workspace=conv.workspace if conv is not None else None,
-                host_id=launch_host_id,
-            )
-        if body.sibling_source_id is not None and conv is not None:
-            from omnigent.server.session_families import project_families
-
-            _, families = await asyncio.to_thread(
-                project_families, conversation_store, permission_store, [conv], user_id
-            )
-            resp.family = families.get(conv.id)
-        add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
-        return resp
+                _, families = await asyncio.to_thread(
+                    project_families, conversation_store, permission_store, [conv], user_id
+                )
+                resp.family = families.get(conv.id)
+            add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
+            if role_session is not None:
+                ready = await to_thread_joined(
+                    conversation_store.replace_label_if,
+                    resp.id,
+                    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                    expected="1",
+                    value=None,
+                )
+                if not ready:
+                    raise OmnigentError(
+                        "The role start changed; retry the request", code=ErrorCode.CONFLICT
+                    )
+                resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
+            return resp
+        except (Exception, asyncio.CancelledError):
+            if role_session is not None:
+                # Undo failed internal creates before a retry can make another session.
+                await _finish_undo(unreturned)
+            raise
 
     async def create_session_for_person(
         request: Request,
@@ -2805,31 +2933,41 @@ def register_core_routes(
         body: SessionCreateInput,
         *,
         identity_source: str | None = None,
+        level_cap: int | None = None,
+        role_session: RoleSessionRequest | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
         It takes no creator's placement or mode. A runner's request is refused unless
         the caller verified its source session and passes it as *identity_source*,
         to start a project identity's session with only that identity's settings.
+
+        :param level_cap: The most the session may ever do in its project, below
+            *user_id*'s own level, such as ``LEVEL_EDIT`` for a session that works for
+            people outside the project. Only server code passes it: no request field
+            sets it, and nothing changes it once the session exists.
         """
         if request_from_agent(request) and identity_source is None:
             raise OmnigentError(
                 "Only a person's request can start this session", code=ErrorCode.FORBIDDEN
             )
         reject_proactive_agent_id(body.agent_id)
-        return await _finish_despite_cancellation(
-            _create_validated_session(
-                request,
-                user_id,
-                body,
-                source=None,
-                orchestration_source=None,
-                launching_task=None,
-                identity_source=identity_source,
-                propagate_identity_race=True,
-            ),
-            name="create-session",
+        work = _create_validated_session(
+            request,
+            user_id,
+            body,
+            source=None,
+            orchestration_source=None,
+            launching_task=None,
+            identity_source=identity_source,
+            propagate_identity_race=True,
+            level_cap=level_cap,
+            role_session=role_session,
         )
+        if role_session is not None:
+            # The receiver shields request cancellation and owns cancellation at shutdown.
+            return await work
+        return await _finish_despite_cancellation(work, name="create-session")
 
     if register_session_create is not None:
         register_session_create(create_session_for_person)
@@ -3006,6 +3144,7 @@ def register_core_routes(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         _require_bundle_names_harness(spec)
 
@@ -3720,7 +3859,7 @@ def register_core_routes(
             role_requires_approval,
         )
 
-        if role_requires_approval(conv.labels):
+        if role_requires_approval(conv.labels) or has_level_cap(conv.labels):
             # Installed native clients copy snapshot labels when rotating on /clear.
             snapshot.labels[ROLE_CONTINUATION_SOURCE_LABEL_KEY] = conv.id
         # The session list also reads the stored pending count, which stays stale
@@ -4970,11 +5109,6 @@ def register_core_routes(
           may be unchanged, so list membership must be re-read), and
           ``{"type": "heartbeat"}`` when idle.
 
-        Optional feature extensions accept additional watch fields. Factory accepts
-        ``tickets: [{project_id, ticket_id}]`` (at most ten); omitted preserves it,
-        an empty list clears it. It emits ``ticket_activity`` with a position or
-        ``ticket_removed`` without one, rechecking access on every scan.
-
         Watched-row freshness is pull-based — each interval the server
         re-reads the watched ids (the same read ``GET /v1/sessions`` does)
         and emits only what changed. *Discovery* of sessions the client
@@ -5599,6 +5733,101 @@ def register_core_routes(
         snapshot = await _update_session(request, session_id, body, include_usage)
         return _fast_json_response(snapshot)
 
+    async def _set_session_archived(
+        request: Request,
+        session_id: str,
+        archived: bool,
+        *,
+        delete_worktree: bool = False,
+        expected_runner: Conversation | None = None,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+        skip_session_ended: bool = False,
+    ) -> bool:
+        """Persist archive state and schedule teardown only after a successful write."""
+        if expected_runner is not None:
+            archive_options: dict[str, Any] = (
+                {"expected_identity": expected_identity, "stopped_by": stopped_by}
+                if expected_identity is not None
+                else {}
+            )
+            updated = await asyncio.to_thread(
+                conversation_store.archive_conversation_if_runner,
+                session_id,
+                expected_runner=expected_runner,
+                **archive_options,
+            )
+            if updated is None:
+                return False
+        else:
+            updated = await asyncio.to_thread(
+                conversation_store.update_conversation, session_id, archived=archived
+            )
+        # Archiving hides the session from the default view (and its unread
+        # dot), so drop its per-user read-state to bound in-memory growth.
+        # Only on archive→true; unarchiving leaves it pruned (reads as seen).
+        if archived is True:
+            from omnigent.server.startup_inputs import forget_factory_idle
+
+            forget_factory_idle(normalize_uuid(session_id) or session_id)
+            _prune_session_read_state(session_id)
+            # Stop asynchronously after the archive commits and Undo grace elapses.
+            # The deferred archived-flag check keeps an undone session's runner alive.
+            # A session that archives itself is still mid-turn, so its teardown also
+            # waits for that turn to end. The canonical id keys the pending stop and
+            # the store and status reads, whatever spelling the path used.
+            lifecycle_id = normalize_uuid(session_id) or session_id
+            _spawn_archive_stop(
+                lifecycle_id,
+                conversation_store,
+                runner_router,
+                getattr(request.app.state, "host_registry", None),
+                delete_worktree=delete_worktree,
+                host_store=getattr(request.app.state, "host_store", None),
+                sandbox_config=getattr(request.app.state, "sandbox_config", None),
+                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
+                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+                == lifecycle_id,
+                skip_session_ended=skip_session_ended,
+            )
+        elif archived is False:
+            # Cancel local teardown immediately; the deferred flag check handles
+            # Undo arriving on another replica.
+            _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
+
+        return True
+
+    async def archive_session_for_person(
+        request: Request,
+        user_id: str,
+        session_id: str,
+        *,
+        expected_runner: Conversation | None = None,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> bool:
+        """Archive a session for a verified owner through the normal lifecycle path."""
+        await _require_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        await _require_archive_teardown_replica(request, session_id, conversation_store)
+        if not await _set_session_archived(
+            request,
+            session_id,
+            True,
+            expected_runner=expected_runner,
+            expected_identity=expected_identity,
+            stopped_by=stopped_by,
+        ):
+            return False
+        await asyncio.to_thread(
+            conversation_store.delete_label, session_id, pinned_label_key(user_id)
+        )
+        return True
+
+    if register_session_archive is not None:
+        register_session_archive(archive_session_for_person)
+
     async def _update_session(
         request: Request,
         session_id: str,
@@ -5711,8 +5940,13 @@ def register_core_routes(
             await _require_archive_spares_source_runner(request, session_id, conversation_store)
             await _require_archive_teardown_replica(request, session_id, conversation_store)
         if body.runner_id is not None and permission_store is not None:
-            if not check_session_access(
-                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            if not await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                session_id,
+                LEVEL_OWNER,
+                permission_store,
+                conversation_store,
             ):
                 raise OmnigentError(
                     f"Only the session owner can attach a runner to session {session_id!r}. "
@@ -6023,6 +6257,33 @@ def register_core_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        confirmation = request.scope.get("agent_runner_confirmation")
+        if confirmation is not None:
+            if confirmation != (session_id, conv.runner_id):
+                raise OmnigentError(
+                    "The session's runner changed. Reload and try again.", code=ErrorCode.CONFLICT
+                )
+            # A runner confirms inherited placement; it never writes or initializes it.
+            access = await _require_access_and_level(
+                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            )
+            snapshot = await _get_session_snapshot(
+                conversation_store,
+                session_id,
+                access.level,
+                agent_store,
+                agent_cache,
+                conversation=access.conversation,
+                liveness_lookup=liveness_lookup,
+                include_items=False,
+                include_live_status=False,
+                include_usage=include_usage,
+                runner_exit_reports=runner_exit_reports,
+                viewer_id=user_id,
+                request=request,
+            )
+            snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
+            return snapshot
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -6204,12 +6465,22 @@ def register_core_routes(
                         side_chat = (
                             suppress_recovery_turn or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
                         )
+
+                        rebind_conv = conv
+
+                        async def _post_rebind_init(body: dict[str, object]) -> httpx.Response:
+                            enriched = await with_execution_source(
+                                await with_session_instructions(body, rebind_conv),
+                                rebind_conv,
+                            )
+                            return await _runner_client.post(
+                                "/v1/sessions", json=enriched, timeout=10.0
+                            )
+
                         runner_init_resp = await post_runner_session_init(
                             conv,
                             conversation_store,
-                            lambda body: _runner_client.post(
-                                "/v1/sessions", json=body, timeout=10.0
-                            ),
+                            _post_rebind_init,
                             payload_options=lambda: {"suppress_recovery_turn": side_chat},
                             autocompact_tokens=getattr(
                                 request.app.state, "autocompact_tokens", None
@@ -6792,14 +7063,14 @@ def register_core_routes(
                 raise _session_not_found()
             activity_metrics.invalidate_session_context(session_id)
         if body.archived is not None:
-            await asyncio.to_thread(
-                conversation_store.update_conversation, session_id, archived=body.archived
+            await _set_session_archived(
+                request,
+                session_id,
+                body.archived,
+                delete_worktree=body.delete_worktree,
+                skip_session_ended=remote_session_ended,
             )
-        # Archiving hides the session from the default view (and its unread
-        # dot), so drop its per-user read-state to bound in-memory growth.
-        # Only on archive→true; unarchiving leaves it pruned (reads as seen).
-        if body.archived is True:
-            if body.force and running_children_on_archive:
+            if body.archived is True and body.force and running_children_on_archive:
                 running_child_ids = [child.id for child in running_children_on_archive]
                 warning_message = (
                     f"Session {session_id} was force-archived while "
@@ -6824,29 +7095,6 @@ def register_core_routes(
                         "running_child_ids": running_child_ids,
                     },
                 )
-            _prune_session_read_state(session_id)
-            # Stop asynchronously after the archive commits and Undo grace elapses.
-            # The deferred archived-flag check keeps an undone session's runner alive.
-            # A session that archives itself is still mid-turn, so its teardown also
-            # waits for that turn to end. The canonical id keys the pending stop and
-            # the store and status reads, whatever spelling the path used.
-            lifecycle_id = normalize_uuid(session_id) or session_id
-            _spawn_archive_stop(
-                lifecycle_id,
-                conversation_store,
-                runner_router,
-                getattr(request.app.state, "host_registry", None),
-                delete_worktree=body.delete_worktree,
-                host_store=getattr(request.app.state, "host_store", None),
-                sandbox_config=getattr(request.app.state, "sandbox_config", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                after_turn=self_archive,
-                skip_session_ended=remote_session_ended,
-            )
-        elif body.archived is False:
-            # Cancel local teardown immediately; the deferred flag check handles
-            # Undo arriving on another replica.
-            _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned
         # flag (empty = "unpin"). Split any empty-valued clear keys out before
@@ -7236,6 +7484,7 @@ def register_core_routes(
                 "Source session has no agent binding — cannot fork.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        continuation_cap = continuation_level_cap(source) if continue_source else None
 
         sandbox_profile = await prepare_profile(
             request, body, user_id=user_id, inherited_session_id=source_id
@@ -7505,6 +7754,12 @@ def register_core_routes(
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
         dropped_label_keys_set: set[str] = set()
+        from omnigent.stores.conversation_store import (
+            FACTORY_STARTED_BY_LABEL_KEY,
+            FACTORY_STOPPED_BY_LABEL_KEY,
+        )
+
+        dropped_label_keys_set |= {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -7614,6 +7869,10 @@ def register_core_routes(
             if continue_source and continuation_identity_id is not None:
                 extra_labels[PROJECT_IDENTITY_LABEL_KEY] = continuation_identity_id
                 extra_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
+
+        # Written after the drop rules, so the continuation keeps its cap whatever they drop.
+        if continuation_cap is not None:
+            extra_labels[_TURN_LEVEL_CAP_LABEL] = str(continuation_cap)
 
         # Side chats use the source for shared-runner routing and stay hidden
         # from the sidebar while appearing in the Workspace rail.

@@ -317,11 +317,11 @@ from omnigent.server.routes._sessions.orchestration import (
     _evaluate_tool_call_policy,
     _heal_subagent_runner_binding_via_parent,
     _host_launch_failure_message,
-    _is_native_terminal_session,
     _mark_dispatch_in_flight,
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
     _native_pane_harness,
+    _NativeTerminalCheck,
     _opens_codex_side_chat,
     _persist_external_antigravity_subagent_start,
     _persist_external_codex_subagent_start,
@@ -432,6 +432,13 @@ _retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str,
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
 # already on the SSE-event logger), so the envelope is suppressed for them.
+_STREAM_DELTA_EVENT_TYPES = frozenset(
+    {
+        _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
+        _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
+        _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
+    }
+)
 _TRANSIENT_AUDIT_EVENT_TYPES = frozenset(
     {
         _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
@@ -1000,7 +1007,7 @@ async def _recover_retry_session(
         trigger="retry_session",
     )
 
-    if _is_native_terminal_session(conv):
+    if await _NativeTerminalCheck()(conv):
         # A cached init response cannot prove that a connected runner's pane still exists.
         if was_connected or not terminal_ready_from_init:
             terminal_outcome = await _ensure_native_terminal_ready(
@@ -1317,6 +1324,7 @@ def register_events_routes(
         session_id: str,
         *,
         external_transcript: bool = False,
+        label_keys: tuple[str, ...] | None = None,
     ) -> tuple[str | None, Any]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
         user_id = (
@@ -1351,10 +1359,15 @@ def register_events_routes(
                     permission_store,
                     conversation_store,
                     load_conversation=existing is None,
+                    label_keys=label_keys,
                 )
                 loaded = access.conversation or existing
                 if loaded is None:
-                    loaded = conversation_store.get_conversation(session_id)
+                    loaded = (
+                        conversation_store.get_conversation(session_id)
+                        if label_keys is None
+                        else conversation_store.get_conversation(session_id, label_keys=label_keys)
+                    )
                 if loaded is None:
                     raise _session_not_found()
                 return loaded
@@ -1365,6 +1378,19 @@ def register_events_routes(
                 "session is not bound to this runner", code=ErrorCode.FORBIDDEN
             )
         return user_id, conv
+
+    async def _delta_run_authorization(
+        request: Request | _RunnerEventContext,
+        session_id: str,
+        event: SessionEventInput,
+        previous: tuple[str | None, Any] | None,
+    ) -> tuple[str | None, Any] | None:
+        """Reuse access only within one consecutive run of transient deltas."""
+        if event.type not in _STREAM_DELTA_EVENT_TYPES:
+            return None
+        if previous is not None:
+            return previous
+        return await _authorized_conversation(request, session_id, label_keys=())
 
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
     async def admit_recovery_turn(
@@ -1449,7 +1475,11 @@ def register_events_routes(
                 acks: list[dict[str, bool | str]] = []
                 for batchable, run in itertools.groupby(body, key=_is_batchable_external_item):
                     if not batchable:
+                        delta_authorization = None
                         for event in run:
+                            delta_authorization = await _delta_run_authorization(
+                                request, session_id, event, delta_authorization
+                            )
                             acks.append(
                                 await _post_event_impl(
                                     request,
@@ -1459,6 +1489,7 @@ def register_events_routes(
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
                                     scope_checked=True,
+                                    delta_authorization=delta_authorization,
                                 )
                             )
                         continue
@@ -1526,6 +1557,7 @@ def register_events_routes(
         if len(batch.events) > 32 or payload_bytes > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
+        delta_authorization = None
         for index, payload in enumerate(batch.events):
             event_type = payload.get("type")
             if event_type not in _RUNNER_EVENT_TYPES:
@@ -1536,7 +1568,12 @@ def register_events_routes(
                     return EventAckFrame(batch.id, index, "source_id required for tunnel replay")
             try:
                 body = SessionEventInput.model_validate(payload)
-                await _post_event_impl(request, batch.session_id, body)
+                delta_authorization = await _delta_run_authorization(
+                    request, batch.session_id, body, delta_authorization
+                )
+                await _post_event_impl(
+                    request, batch.session_id, body, delta_authorization=delta_authorization
+                )
             except _RunnerNotBoundError:
                 # The session moved to another runner, which mirrors its own
                 # transcript. Acknowledge this runner's late events as handled:
@@ -1738,6 +1775,7 @@ def register_events_routes(
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
+        delta_authorization: tuple[str | None, Any] | None = None,
     ) -> dict[str, bool | str]:
         """Submit a session event, undoing a ``queue_on_idle`` reservation if it fails.
 
@@ -1758,6 +1796,7 @@ def register_events_routes(
                         in_flight,
                         scope_checked=scope_checked,
                         manager_alias=manager_alias,
+                        delta_authorization=delta_authorization,
                     )
             except BaseException:
                 await idle_queue.release_admission()
@@ -1776,6 +1815,7 @@ def register_events_routes(
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
+        delta_authorization: tuple[str | None, Any] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1872,20 +1912,30 @@ def register_events_routes(
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
-        user_id, conv = await _authorized_conversation(
-            request,
-            session_id,
-            external_transcript=body.type
-            in (
-                _EXTERNAL_CONVERSATION_ITEM_TYPE,
-                _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
-            ),
-        )
+        if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
+            user_id, conv = delta_authorization
+            if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
+                raise _RunnerNotBoundError(
+                    "session is not bound to this runner", code=ErrorCode.FORBIDDEN
+                )
+        else:
+            user_id, conv = await _authorized_conversation(
+                request,
+                session_id,
+                external_transcript=body.type
+                in (
+                    _EXTERNAL_CONVERSATION_ITEM_TYPE,
+                    _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
+                ),
+                label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
+            )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        # Resolved at most once per request, off the loop, for every check below.
+        native_terminal = _NativeTerminalCheck()
         native_harness = (
             await asyncio.to_thread(
                 _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
@@ -1937,7 +1987,9 @@ def register_events_routes(
         peer_message = body.type == "session_message"
         # Peer messages are rebuilt below, so read what the sender asked for first.
         requested_delivery = body.delivery
+        factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
+        forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -1973,6 +2025,15 @@ def register_events_routes(
                 allow_archived_target=unarchive_target,
                 manager_alias=manager_alias,
             )
+            factory_message_actor = getattr(request.state, "factory_message_actor", None)
+            if factory_message_actor is not None:
+                await _require_access_and_level(
+                    factory_message_actor,
+                    session_id,
+                    LEVEL_EDIT,
+                    permission_store,
+                    conversation_store,
+                )
             from omnigent.server.session_orchestration import (
                 orchestration_message,
             )
@@ -1982,6 +2043,10 @@ def register_events_routes(
             )
             if context is not None:
                 forwarding_source_id = source.id
+                from omnigent.server.factory_turn_cap import enabled
+
+                if enabled(request.app, user_id):
+                    forwarding_cap = LEVEL_EDIT
             expires_at = body.data.get("expires_at")
             body = orchestration_message(
                 source.id, body.data.get("message"), context=context
@@ -2039,7 +2104,7 @@ def register_events_routes(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
             native_shell_authorized = True
-        if body.type == "message" and _is_native_terminal_session(conv):
+        if body.type == "message" and await native_terminal(conv):
             _logger.info(
                 "Native input received before runner initialization",
                 extra=debug_event(
@@ -2091,7 +2156,7 @@ def register_events_routes(
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
-        created_by = _attribution_user(user_id)
+        created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
         if body_created_by is not None:
             if not _has_runner_created_by_authority(request, conv):
@@ -2388,6 +2453,10 @@ def register_events_routes(
             """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
             if not may_wait_for_startup or startup is None:
                 return None
+            # A hardened forward may join an already-ready queue. Runner liveness
+            # and native initialization are still checked before it is saved.
+            if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
+                return None
             if not await startup.accepts(current, request.app):
                 return None
             await refuse_forwarding_unavailable()
@@ -2417,9 +2486,10 @@ def register_events_routes(
             saved = await startup.enqueue(
                 session_id,
                 body,
-                user_id=user_id,
+                user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
+                factory_level_cap=forwarding_cap,
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)
@@ -3187,7 +3257,7 @@ def register_events_routes(
             # session (runner_asleep / host_asleep) should wake and compact
             # just like sending a message does, so relaunch the runner the same
             # way the message-dispatch path does, then retry the forward once.
-            if runner_result is None and _is_native_terminal_session(conv):
+            if runner_result is None and await native_terminal(conv):
                 conv, woke_client = await _wake_bound_runner_for_control(conv)
                 if woke_client is not None:
                     # Same TUI-inject budget as the initial forward: a
@@ -3283,7 +3353,7 @@ def register_events_routes(
                 {"type": _CLEAR_TYPE},
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
-            if clear_result is None and _is_native_terminal_session(conv):
+            if clear_result is None and await native_terminal(conv):
                 conv, woke_client = await _wake_bound_runner_for_control(conv)
                 if woke_client is None:
                     raise OmnigentError(
@@ -3331,6 +3401,30 @@ def register_events_routes(
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+            from omnigent.server.factory_turn_cap import enabled as forwarded_caps_enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            receipt_enabled = forwarded_caps_enabled(request.app, user_id) and bool(
+                conv is not None and conv.labels.get(FORWARDED_INPUT_CAP_LABEL)
+            )
+
+            async def _input_receipt(input_id: str) -> None:
+                from omnigent.server.factory_turn_cap import enabled
+
+                if not enabled(request.app, user_id):
+                    return
+                source_id = body.data.get("source_id")
+                if not isinstance(source_id, str):
+                    return
+                await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "factory_input_receipt",
+                        "input_stable_id": input_id,
+                        "source_id": source_id,
+                    },
+                )
 
             async def _direct_input() -> None:
                 # Typed in a native terminal; read the label as the item lands.
@@ -3347,6 +3441,7 @@ def register_events_routes(
                 background_title_coordinator=background_title_coordinator,
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
+                on_input_receipt=_input_receipt if receipt_enabled else None,
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -4116,7 +4211,7 @@ def register_events_routes(
                 await refuse_forwarding_unavailable()
             forwarding_initializer = getattr(request.app.state, "runner_session_initializer", None)
             if (
-                _is_native_terminal_session(conv)
+                await native_terminal(conv)
                 and forwarding_initializer is not None
                 and not forwarding_initializer.is_initialized(conv, forwarding_client)
             ):
@@ -4204,7 +4299,7 @@ def register_events_routes(
                 # the runner must initialize the child's terminal session.
                 # For SDK/non-native sub-agents the parent runner already
                 # holds the child's state — no re-initialization needed.
-                _runner_needs_session_init = _is_native_terminal_session(conv)
+                _runner_needs_session_init = await native_terminal(conv)
         if runner_client is None:
             # Side chats share the source's runner and have no host. A categorical
             # source relaunch refusal consumes the message with its actionable
@@ -4320,6 +4415,9 @@ def register_events_routes(
                         host_conn=_grace_host_conn,
                         host_registry=_grace_host_reg,
                         conversation_store=conversation_store,
+                        # A live runner gets a replacement's budget: relaunching one
+                        # whose tunnel is throttled stops it and fails waiting messages.
+                        alive_timeout_s=_relaunch_connect_timeout_s(acknowledged=True),
                     )
                 else:
                     # Host tunnel absent: no one to query, so this is the
@@ -4552,7 +4650,7 @@ def register_events_routes(
                 )
             conv = fresh_conv
             _runner_needs_session_init = runner_client is not None and (
-                conv.kind != "sub_agent" or _is_native_terminal_session(conv)
+                conv.kind != "sub_agent" or await native_terminal(conv)
             )
         if runner_client is None:
             # A native terminal-session message must NOT be silently dropped
@@ -4560,7 +4658,7 @@ def register_events_routes(
             # with the input so it survives reload. A confirmed-offline host is
             # different: no launch verdict exists, so refuse without recording
             # the input and let the caller retry it after reconnect.
-            if body.type == "message" and _is_native_terminal_session(conv):
+            if body.type == "message" and await native_terminal(conv):
                 exit_cause = (
                     runner_exit_reports.get(conv.runner_id)
                     if runner_exit_reports is not None and conv.runner_id is not None
@@ -4809,7 +4907,7 @@ def register_events_routes(
             conv.labels.pop(SCHEDULED_TASK_RUN_LABEL_KEY, None)
         # Recheck the bound runtime: forks and host restarts can change it
         # after upload, while retained history still needs these files.
-        if body.type in ("message", _SLASH_COMMAND_TYPE) and _is_native_terminal_session(conv):
+        if body.type in ("message", _SLASH_COMMAND_TYPE) and await native_terminal(conv):
             content = body.data.get("content")
             attachment = await asyncio.to_thread(
                 _filesystem_attachment_in_history,
@@ -4844,7 +4942,7 @@ def register_events_routes(
             _runner_needs_session_init
             or (
                 conv.runner_id is not None
-                and _is_native_terminal_session(conv)
+                and await native_terminal(conv)
                 and initializer is not None
                 and not initializer.is_initialized(conv, runner_client)
             )
@@ -4868,7 +4966,7 @@ def register_events_routes(
             conversation_store,
             conversation=conv,
         )
-        _agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+        _agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
         # Determine whether the agent has MCP servers so the runner's
         # proxy_stream handler knows to initialise ProxyMcpManager.
         # agent_cache.load() is O(1) on a warm in-memory cache; the
@@ -4966,6 +5064,24 @@ def register_events_routes(
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             return {"queued": True, "item_id": item_id}
+        if forwarding_cap is not None:
+            if startup is None:
+                raise OmnigentError(
+                    "The forwarded input's cap cannot be saved", code=ErrorCode.FORBIDDEN
+                )
+            saved = await startup.enqueue(
+                session_id,
+                body,
+                user_id=factory_message_actor if factory_message_actor is not None else user_id,
+                headers=request.headers,
+                first=False,
+                factory_level_cap=forwarding_cap,
+            )
+            await startup.deliver_pending(request.app, session_id, conv)
+            return {
+                "queued": True,
+                "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+            }
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -4992,6 +5108,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             refuse_failure=isinstance(request, _ServerEventContext),
+            native_terminal=native_terminal,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
