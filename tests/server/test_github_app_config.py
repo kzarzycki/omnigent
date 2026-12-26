@@ -7,6 +7,7 @@ the httpx sink there) mirrors the module split in the source.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 
 import jwt
@@ -179,6 +180,17 @@ def test_token_set_from_payload_full() -> None:
     assert tokens.refresh_token == "ghr_new"
     assert tokens.expires_at is not None
     assert tokens.refresh_token_expires_at is not None
+
+
+def test_a_token_set_and_app_config_never_show_their_secrets() -> None:
+    tokens = token_set_from_payload({"access_token": "ghu_secret", "refresh_token": "ghr_secret"})
+    config = dataclasses.replace(make_config(), private_key="private-key-pem")
+
+    for secret in ("ghu_secret", "ghr_secret"):
+        assert secret not in repr(tokens)
+    for secret in ("shh", "private-key-pem"):
+        assert secret not in repr(config)
+    assert "Iv1abc" in repr(config)
 
 
 def test_token_set_from_payload_non_expiring() -> None:

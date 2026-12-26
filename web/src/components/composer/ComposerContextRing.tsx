@@ -58,6 +58,18 @@ export function computeContextFill(
 }
 
 /**
+ * Whole-number percentage of the context window used, clamped to 100, or
+ * ``null`` when either figure is unknown or the window is not positive.
+ */
+export function contextUsedPercent(
+  contextWindow: number | null,
+  tokensUsed: number | null,
+): number | null {
+  if (contextWindow == null || contextWindow <= 0 || tokensUsed == null) return null;
+  return Math.round(Math.min(tokensUsed / contextWindow, 1) * 100);
+}
+
+/**
  * Compact context-usage ring for the composer workspace bar.
  *
  * Grayscale by design — a near-full context window is a neutral fact, not an

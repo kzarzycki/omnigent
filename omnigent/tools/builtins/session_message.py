@@ -10,6 +10,8 @@ from omnigent.tools.base import Tool
 SESSION_MESSAGE_MAX_CHARS = 32_000
 # Servers that don't advertise session_message_max_chars deliver at most this.
 LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
+SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})
+INVALID_SESSION_MESSAGE_TARGET = "Provide a valid session_id (UUID or numeric managed ID)"
 
 # The first line a relayed message opens with; the web's sessionMessageOrigin.ts reads the same.
 _SESSION_LABEL_RE = re.compile(r"\[Message from session ([A-Za-z0-9_-]+)\]\r?\n")
@@ -49,7 +51,8 @@ class SysSessionMessageTool(Tool):
             "use sys_session_send. The receiver sees it as a user message from your "
             "session ID, so make it self-contained. Replies are not forwarded; read them "
             "with sys_session_get_history. `queued` means accepted, not run. Never resend "
-            "an uncertain delivery automatically."
+            "an uncertain delivery automatically. An associated Slack automation manager "
+            "may use lead (or orchestrator) to message its project's live router."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -61,7 +64,13 @@ class SysSessionMessageTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "session_id": {"type": "string", "description": "Destination session ID."},
+                        "session_id": {
+                            "type": "string",
+                            "description": (
+                                "Destination session ID; an associated Slack manager may use "
+                                "lead or orchestrator."
+                            ),
+                        },
                         "message": {
                             "type": "string",
                             "minLength": 1,

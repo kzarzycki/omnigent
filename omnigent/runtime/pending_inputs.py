@@ -118,6 +118,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
 
@@ -230,6 +231,8 @@ class DrainedInput:
         so ``session.input.consumed`` carries the correct author on
         all clients (including collaborators who never saw the
         optimistic bubble).
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run; ``None`` for typed input.
     :param interrupted: Whether the person interrupted the turn while this
         entry was queued. Preserved when the entry is restored so it remains
         hidden and settles quietly as an uncertain entry.
@@ -241,6 +244,7 @@ class DrainedInput:
     content: list[dict[str, Any]]
     created_by: str | None = None
     sender_session_id: str | None = None
+    origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     interrupted: bool = False
@@ -301,6 +305,8 @@ class _Entry:
     :param sender_session_id: Verified source session id for orchestrated
         ``session_message`` inputs. Preserved onto the persisted native item so
         history provenance classifies peer messages as ``origin="session"``.
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run. Restored onto the committed item like ``created_by``.
     :param created_at: ``time.monotonic()`` timestamp at record time,
         used only for TTL eviction.
     :param held: ``True`` while a persist in progress has drained this entry
@@ -321,6 +327,7 @@ class _Entry:
     content: list[dict[str, Any]]
     created_by: str | None = None
     sender_session_id: str | None = None
+    origin: str | None = None
     stable_id: str | None = None
     background_titles_enabled: bool = True
     # Lambda (not ``_now`` directly) so a monkeypatched ``_now`` is
@@ -417,6 +424,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     sender_session_id: str | None = None,
+    origin: str | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -442,6 +450,9 @@ def record(
         send one.
     :param sender_session_id: Verified source session id for orchestrated
         ``session_message`` inputs, preserved onto the persisted native item.
+    :param origin: What sent the message when no human typed it, e.g. ``"loop"``
+        for a ``/loop`` run, kept so the committed item carries it. A malformed
+        one is dropped, as on a stored message.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -464,6 +475,8 @@ def record(
             content=copy.deepcopy(content),
             created_by=created_by,
             sender_session_id=sender_session_id,
+            # The mirror copies this onto the stored message past its validator.
+            origin=message_label(origin),
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
         )
@@ -840,6 +853,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         content=copy.deepcopy(drained.content),
         created_by=drained.created_by,
         sender_session_id=drained.sender_session_id,
+        origin=drained.origin,
         stable_id=drained.stable_id,
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
@@ -1115,6 +1129,7 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 "pending_id": entry.pending_id,
                 "content": copy.deepcopy(entry.content),
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
+                **({"origin": entry.origin} if entry.origin is not None else {}),
             }
             for _pending_id, entry in _active_entries(entries, now)
             if not entry.interrupted
@@ -1128,6 +1143,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         content=copy.deepcopy(entry.content),
         created_by=entry.created_by,
         sender_session_id=entry.sender_session_id,
+        origin=entry.origin,
         stable_id=entry.stable_id,
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,

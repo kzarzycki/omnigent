@@ -29,6 +29,7 @@ from omnigent.entities import Conversation
 from omnigent.entities.agent import Agent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
+    LEVEL_MANAGE,
     LEVEL_OWNER,
     RESERVED_USER_LOCAL,
     AuthProvider,
@@ -39,6 +40,7 @@ from omnigent.server.auth import (
 from omnigent.server.permissions import (
     check_session_access,
     conversation_parent_id,
+    project_level,
     resolved_allows,
     resolved_level,
 )
@@ -336,6 +338,7 @@ def require_access_and_level_sync(
     conversation_store: ConversationStore,
     *,
     load_conversation: bool = True,
+    label_keys: tuple[str, ...] | None = None,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
 
@@ -403,7 +406,11 @@ def require_access_and_level_sync(
 
         conv: Conversation | None = None
         if load_conversation:
-            conv = conversation_store.get_conversation(conversation_id)
+            conv = (
+                conversation_store.get_conversation(conversation_id)
+                if label_keys is None
+                else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+            )
             if conv is None:
                 raise OmnigentError(
                     "Conversation not found",
@@ -418,10 +425,26 @@ def require_access_and_level_sync(
                     code=ErrorCode.NOT_FOUND,
                 )
 
+        via_project: int | None = None
         if parent_id is None:
             # Top-level session: the access-governing grant lives on this same
-            # conversation, so reuse the rows already fetched — no extra reads.
-            allowed = resolved_allows(access, required_level)
+            # conversation, so reuse the rows already fetched, then add its project's.
+            conv_for_project = conv
+            if conv_for_project is None and (level is None or level < LEVEL_MANAGE):
+                conv_for_project = (
+                    conversation_store.get_conversation(conversation_id)
+                    if label_keys is None
+                    else conversation_store.get_conversation(
+                        conversation_id, label_keys=label_keys
+                    )
+                )
+            if conv_for_project is not None:
+                via_project = project_level(user_id, conv_for_project, level)
+            if via_project is not None:
+                level = via_project if level is None else max(level, via_project)
+            allowed = resolved_allows(access, required_level) or (
+                via_project is not None and via_project >= required_level
+            )
         else:
             # Sub-agent: access delegates to the parent chain. Defer to the
             # canonical recursive checker (its own reads); sub-agents are rare
@@ -432,6 +455,7 @@ def require_access_and_level_sync(
                 required_level,
                 permission_store,
                 conversation_store,
+                label_keys=label_keys,
             )
         if allowed:
             return SessionAccess(
@@ -444,10 +468,15 @@ def require_access_and_level_sync(
         # Denied — distinguish "has some access but not enough" (403) from
         # "no access at all" (404, to avoid leaking session existence).
         if parent_id is None:
-            has_any = resolved_allows(access, 1)
+            has_any = resolved_allows(access, 1) or via_project is not None
         else:
             has_any = check_session_access(
-                user_id, parent_id, 1, permission_store, conversation_store
+                user_id,
+                parent_id,
+                1,
+                permission_store,
+                conversation_store,
+                label_keys=label_keys,
             )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))
@@ -524,6 +553,8 @@ async def require_access_and_level(
     required_level: int,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
 ) -> SessionAccess:
     """Authorize a caller and resolve their display level in one threaded pass.
 
@@ -551,6 +582,7 @@ async def require_access_and_level(
         required_level,
         permission_store,
         conversation_store,
+        label_keys=label_keys,
     )
 
 

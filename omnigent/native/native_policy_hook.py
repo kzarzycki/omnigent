@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     import httpx
 
 
-# How long to keep retrying transient 429 / 5xx / connect errors on the
+# How long to keep retrying transient 429 / 499 / 5xx / connect errors on the
 # policy evaluate POST before failing closed. Keeps the pre-execution
 # gate from blocking long on a sick server while still absorbing brief
 # hosted-deployment failures. A gateway-severed held poll resets
@@ -797,8 +797,8 @@ def post_evaluate_with_retry(
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
 
-    Retries on explicit 429 and 5xx HTTP responses and connection-level errors
-    (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`, and a
+    Retries on explicit 429, 499, and 5xx HTTP responses and connection-level
+    errors (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`, and a
     connection torn down before the held-poll floor, e.g. a restarting
     server resetting it) within
     :data:`_EVALUATE_POLICY_RETRY_BUDGET_S`. Returns the successful response,
@@ -824,7 +824,9 @@ def post_evaluate_with_retry(
     second approval card from appearing when the first was already
     published before the error.
 
-    Other 4xx responses are final — a bad request won't succeed on retry. A
+    A 499 is the server's retryable ``upstream_cancelled`` (a backing call
+    cancelled mid-flight) and is handled like a 5xx. Other 4xx responses are
+    final — a bad request won't succeed on retry. A
     :class:`httpx.ReadTimeout` is final too: it fires only after the server
     held the poll for the whole read budget, i.e. the ask itself timed out.
     The caller is responsible for fail-closed handling on ``None``.
@@ -941,7 +943,7 @@ def post_evaluate_with_retry(
                     f"omnigent {hook_label}: Omnigent returned 429; retrying",
                     file=sys.stderr,
                 )
-            elif status < 500:
+            elif status < 500 and status != 499:
                 print(
                     f"omnigent {hook_label}: Omnigent returned {status}"
                     + (f": {body_preview}" if body_preview else ""),

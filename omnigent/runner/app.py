@@ -76,6 +76,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
+from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
@@ -182,6 +183,10 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
 )
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_instructions,
+)
 from omnigent.runner.shared_runner import (
     SessionDirectories,
     SessionDirectoryMiddleware,
@@ -223,13 +228,13 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
-    is_codex_native_subagent_wrapper,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
     wrapper_label_from_labels,
@@ -358,8 +363,9 @@ _SPEC_FETCH_HTTP_STATUS = re.compile(r"failed with HTTP (\d{3})$")
 def _spec_resolve_error_detail(exc: BaseException) -> str:
     """Name a failed agent-spec load's structured cause in the client detail.
 
-    Only the exception type, its direct cause's type, and the server's HTTP
-    status appear; the free-form text stays in the runner log.
+    Only the exception type, its direct cause's type, the server's HTTP status
+    and a credential failure's user-facing remedy appear; other free-form text
+    stays in the runner log.
 
     :param exc: The spec resolver failure, e.g. ``httpx.ConnectError(...)`` or
         ``RuntimeError("spec_resolver: GET /v1/... failed with HTTP 503")``.
@@ -371,7 +377,22 @@ def _spec_resolve_error_detail(exc: BaseException) -> str:
     if status is not None:
         cause = f"{cause} HTTP {status.group(1)}"
     detail = _client_safe_error_detail(exc, context="spec resolve")
+    auth_error = next(
+        (error for error in (exc, exc.__cause__) if isinstance(error, DatabricksAuthError)), None
+    )
+    if auth_error is not None:
+        detail = _with_credential_remedy(auth_error, detail)
     return f"Could not load the agent spec ({cause}). {detail}"
+
+
+def _with_credential_remedy(error: DatabricksAuthError, detail: str) -> str:
+    """Prefix a client detail with a credential failure's message, written for the user.
+
+    :param error: e.g. ``DatabricksAuthError("... Run: databricks auth login -p dev")``.
+    :param detail: Client-safe detail from :func:`_client_safe_error_detail`.
+    :returns: e.g. ``"... Run: databricks auth login -p dev. Request failed on the runner; ..."``.
+    """
+    return f"{str(error).rstrip('.')}. {detail}"
 
 
 def _warn_unresolved_sub_agent(session_id: str | None, sub_agent_name: str) -> None:
@@ -3268,6 +3289,9 @@ def create_runner_app(
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
+        # Save the session's instructions so that every launch after this one adds them.
+        # An empty string clears the saved text; a message without the field keeps it.
+        remember_session_instructions(session_id, envelope.session_instructions)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -4498,7 +4522,8 @@ def create_runner_app(
         agent_id = body.get("agent_id")
         if not isinstance(session_id, str) or not isinstance(agent_id, str):
             return await _initialize_session(body)
-        sub_agent_name = body.get("sub_agent_name")
+        raw_sub_agent_name = body.get("sub_agent_name")
+        sub_agent_name = raw_sub_agent_name if isinstance(raw_sub_agent_name, str) else None
         try:
             envelope = parse_runner_session_init_envelope(body)
         except ValueError:
@@ -4506,10 +4531,11 @@ def create_runner_app(
         key = (
             session_id,
             agent_id,
-            sub_agent_name if isinstance(sub_agent_name, str) else None,
+            sub_agent_name,
             envelope.recovery_id if envelope is not None else None,
         )
         task = _session_init_tasks.get(key)
+        joined_in_flight_init = task is not None
         if task is None:
             task = asyncio.create_task(
                 _initialize_session(body),
@@ -4523,6 +4549,18 @@ def create_runner_app(
 
             task.add_done_callback(_drop_completed_init)
         response = await asyncio.shield(task)
+        if (
+            joined_in_flight_init
+            and response.status_code == 201
+            and envelope is not None
+            and envelope.session_id == session_id
+            and envelope.agent_id == agent_id
+            and envelope.sub_agent_name == sub_agent_name
+        ):
+            # The shared init saved only the first request's instructions. Save this
+            # request's value as well, so that its newer text or clear is not lost, but
+            # only when its envelope names the same session, as init itself requires.
+            remember_session_instructions(session_id, envelope.session_instructions)
         return JSONResponse(
             status_code=response.status_code,
             content=json.loads(bytes(response.body)),
@@ -4824,6 +4862,7 @@ def create_runner_app(
         from omnigent.runner.tool_dispatch import forget_spawn_family
 
         forget_spawn_family(session_id)
+        forget_session_instructions(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead
@@ -6494,9 +6533,7 @@ def create_runner_app(
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
-        # Codex owns its internal threads and /side chats. Independent Omnigent
-        # workers still owe an inbox wake, even when their parent runs Codex.
-        if is_codex_native_subagent_wrapper(entry.wrapper_label):
+        if not subagent_needs_inbox_wake(entry):
             return
         _schedule_inbox_wake(
             entry.parent_session_id,
@@ -9236,188 +9273,209 @@ def create_runner_app(
                             "detail": "The session was deleted.",
                         },
                     )
-                if _message_already_taken(conversation_id, message_body):
-                    _logger.info(
-                        "post_session_events: dropping repeated forward conv=%s pending_id=%s",
-                        conversation_id,
-                        message_body.get("pending_id"),
-                        extra={"session_id": conversation_id},
-                    )
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "status": "duplicate",
-                            "detail": "Message already queued or running.",
-                        },
-                    )
-                _raw_content = message_body.get("content")
-                if isinstance(_raw_content, list):
-                    message_body["content"] = await _resolve_forwarded_message_content(
-                        _raw_content,
-                        session_id=conversation_id,
-                        server_client=server_client,
-                    )
-
-                if conversation_id in _active_turns:
-                    _native = _is_native_harness(conversation_id)
-                    _awaiting_approval = pending_approvals.has_pending(conversation_id)
-                    _can_forward = (
-                        not _native
-                        and not _awaiting_approval
-                        and conversation_id in _live_response_id
-                    )
-                    if _can_forward:
-                        message_body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
-                    _logger.info(
-                        "post_session_events: buffering message for active turn conv=%s "
-                        "native=%s awaiting_approval=%s",
-                        conversation_id,
-                        _native,
-                        _awaiting_approval,
-                        extra={"session_id": conversation_id},
-                    )
-                    _session_message_buffers.setdefault(
-                        conversation_id,
-                        [],
-                    ).append(message_body)
-                    if _can_forward and process_manager is not None:
-                        try:
-                            _hc = await process_manager.get_client(conversation_id, "any")
-                            _injection_resp = await _hc.post(
-                                f"/v1/sessions/{conversation_id}/events",
-                                json=message_body,
-                                timeout=5.0,
-                            )
-                            if _injection_resp.status_code >= 400:
-                                _logger.warning(
-                                    "post_session_events: mid-turn injection forward rejected "
-                                    "conv=%s status=%s body=%s",
-                                    conversation_id,
-                                    _injection_resp.status_code,
-                                    _response_body_preview(_injection_resp),
-                                    extra={"session_id": conversation_id},
-                                )
-                            else:
-                                _logger.debug(
-                                    "post_session_events: mid-turn injection forward accepted "
-                                    "conv=%s status=%s",
-                                    conversation_id,
-                                    _injection_resp.status_code,
-                                    extra={"session_id": conversation_id},
-                                )
-                        except (TimeoutError, httpx.HTTPError, RuntimeError):
-                            _logger.debug(
-                                "mid-turn injection forward failed for %s; "
-                                "LLM will see message on next turn",
-                                conversation_id,
-                                exc_info=True,
-                                extra={"session_id": conversation_id},
-                            )
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "status": "buffered",
-                            "detail": ("Message buffered; active turn will process it."),
-                        },
-                    )
-
-                if _session_harness_name(conversation_id) == "claude-native":
-                    pending_bridge_dir = None
-                    has_queued_messages = bool(_session_message_buffers.get(conversation_id))
-                    if not has_queued_messages:
-                        try:
-                            pending_bridge_dir = await _pending_claude_prompt_bridge_dir(
-                                conversation_id
-                            )
-                        except TimeoutError:
-                            _logger.warning(
-                                "Timed out inspecting pending Claude prompt for %s; "
-                                "proceeding without pre-check",
-                                conversation_id,
-                                extra={"session_id": conversation_id},
-                            )
-                    if has_queued_messages or pending_bridge_dir is not None:
-                        # Native harnesses keep their own transcript; the queue
-                        # sends each message as it drains.
-                        _session_histories.setdefault(conversation_id, [])
-                        _session_message_buffers.setdefault(conversation_id, []).append(
-                            message_body
-                        )
-                        _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
+                turn_started = False
+                try:
+                    if _message_already_taken(conversation_id, message_body):
                         _logger.info(
-                            "post_session_events: buffering message for pending Claude prompt "
-                            "conv=%s",
+                            "post_session_events: dropping repeated forward conv=%s pending_id=%s",
                             conversation_id,
+                            message_body.get("pending_id"),
                             extra={"session_id": conversation_id},
                         )
                         return JSONResponse(
                             status_code=202,
                             content={
+                                "status": "duplicate",
+                                "detail": "Message already queued or running.",
+                            },
+                        )
+                    _raw_content = message_body.get("content")
+                    if isinstance(_raw_content, list):
+                        message_body["content"] = await _resolve_forwarded_message_content(
+                            _raw_content,
+                            session_id=conversation_id,
+                            server_client=server_client,
+                        )
+
+                    if conversation_id in _active_turns:
+                        _native = _is_native_harness(conversation_id)
+                        _awaiting_approval = pending_approvals.has_pending(conversation_id)
+                        _can_forward = (
+                            not _native
+                            and not _awaiting_approval
+                            and conversation_id in _live_response_id
+                        )
+                        if _can_forward:
+                            message_body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
+                        _logger.info(
+                            "post_session_events: buffering message for active turn conv=%s "
+                            "native=%s awaiting_approval=%s",
+                            conversation_id,
+                            _native,
+                            _awaiting_approval,
+                            extra={"session_id": conversation_id},
+                        )
+                        _session_message_buffers.setdefault(
+                            conversation_id,
+                            [],
+                        ).append(message_body)
+                        if _can_forward and process_manager is not None:
+                            try:
+                                _hc = await process_manager.get_client(conversation_id, "any")
+                                _injection_resp = await _hc.post(
+                                    f"/v1/sessions/{conversation_id}/events",
+                                    json=message_body,
+                                    timeout=5.0,
+                                )
+                                if _injection_resp.status_code >= 400:
+                                    _logger.warning(
+                                        "post_session_events: mid-turn injection forward rejected "
+                                        "conv=%s status=%s body=%s",
+                                        conversation_id,
+                                        _injection_resp.status_code,
+                                        _response_body_preview(_injection_resp),
+                                        extra={"session_id": conversation_id},
+                                    )
+                                else:
+                                    _logger.debug(
+                                        "post_session_events: mid-turn injection forward accepted "
+                                        "conv=%s status=%s",
+                                        conversation_id,
+                                        _injection_resp.status_code,
+                                        extra={"session_id": conversation_id},
+                                    )
+                            except (TimeoutError, httpx.HTTPError, RuntimeError):
+                                _logger.debug(
+                                    "mid-turn injection forward failed for %s; "
+                                    "LLM will see message on next turn",
+                                    conversation_id,
+                                    exc_info=True,
+                                    extra={"session_id": conversation_id},
+                                )
+                        return JSONResponse(
+                            status_code=202,
+                            content={
                                 "status": "buffered",
-                                "detail": (
-                                    "Message buffered until the Databricks sign-in completes."
-                                    if _message_held_for_sign_in(conversation_id)
-                                    else "Message buffered until Claude Code accepts input."
-                                    if _message_held_for_resubmit(conversation_id)
-                                    else "Message buffered until the pending prompt is resolved."
-                                ),
+                                "detail": ("Message buffered; active turn will process it."),
                             },
                         )
 
-                new_item = _history_message_from_body(message_body)
-                if conversation_id in _session_histories:
-                    _session_histories[conversation_id].append(new_item)
-                elif _is_native_harness(conversation_id) or is_native_harness(
-                    cast(str | None, message_body.get("harness_override"))
-                ):
-                    # A native harness keeps its own transcript and reads only the
-                    # newest user message, so it needs no server history replay.
-                    # The in-band override covers a runner whose cache is cold.
-                    _session_histories[conversation_id] = [new_item]
-                else:
-                    persisted_item_id = message_body.get("persisted_item_id")
-                    loaded = await _load_history_as_input(
-                        conversation_id,
-                        drop_item_id=persisted_item_id,
-                    )
-                    loaded.append(new_item)
-                    _session_histories[conversation_id] = loaded
+                    if _session_harness_name(conversation_id) == "claude-native":
+                        pending_bridge_dir = None
+                        has_queued_messages = bool(_session_message_buffers.get(conversation_id))
+                        if not has_queued_messages:
+                            try:
+                                pending_bridge_dir = await _pending_claude_prompt_bridge_dir(
+                                    conversation_id
+                                )
+                            except TimeoutError:
+                                _logger.warning(
+                                    "Timed out inspecting pending Claude prompt for %s; "
+                                    "proceeding without pre-check",
+                                    conversation_id,
+                                    extra={"session_id": conversation_id},
+                                )
+                        if has_queued_messages or pending_bridge_dir is not None:
+                            # Native harnesses keep their own transcript; the queue
+                            # sends each message as it drains.
+                            _session_histories.setdefault(conversation_id, [])
+                            _session_message_buffers.setdefault(conversation_id, []).append(
+                                message_body
+                            )
+                            _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
+                            _logger.info(
+                                "post_session_events: buffering message for pending Claude prompt "
+                                "conv=%s",
+                                conversation_id,
+                                extra={"session_id": conversation_id},
+                            )
+                            return JSONResponse(
+                                status_code=202,
+                                content={
+                                    "status": "buffered",
+                                    "detail": (
+                                        "Message buffered until the Databricks sign-in completes."
+                                        if _message_held_for_sign_in(conversation_id)
+                                        else "Message buffered until Claude Code accepts input."
+                                        if _message_held_for_resubmit(conversation_id)
+                                        else (
+                                            "Message buffered until the pending "
+                                            "prompt is resolved."
+                                        )
+                                    ),
+                                },
+                            )
 
-                _begin_turn_slot(conversation_id, message_body)
-                _logger.info(
-                    "post_session_events: starting background turn conv=%s",
-                    conversation_id,
-                    extra={"session_id": conversation_id},
-                )
-
-                _publish_turn_status(conversation_id, "running")
-
-                if stream:
-                    response = await _stream_message_to_harness(message_body, conversation_id)
-                    if not isinstance(response, StreamingResponse):
-                        _on_proxy_stream_end(
+                    new_item = _history_message_from_body(message_body)
+                    if conversation_id in _session_histories:
+                        _session_histories[conversation_id].append(new_item)
+                    elif _is_native_harness(conversation_id) or is_native_harness(
+                        cast(str | None, message_body.get("harness_override"))
+                    ):
+                        # A native harness keeps its own transcript and reads only the
+                        # newest user message, so it needs no server history replay.
+                        # The in-band override covers a runner whose cache is cold.
+                        _session_histories[conversation_id] = [new_item]
+                    else:
+                        persisted_item_id = message_body.get("persisted_item_id")
+                        loaded = await _load_history_as_input(
                             conversation_id,
-                            error=_harness_error_response_error(response),
+                            drop_item_id=persisted_item_id,
                         )
-                    return response
+                        loaded.append(new_item)
+                        _session_histories[conversation_id] = loaded
 
-                _turn_task = asyncio.create_task(
-                    _run_turn_bg(message_body, conversation_id),
-                    name=f"turn-{conversation_id}",
-                )
-                _active_turns[conversation_id] = _turn_task
-                _turn_task.add_done_callback(
-                    _background_tasks.discard,
-                )
-                _background_tasks.add(_turn_task)
+                    _begin_turn_slot(conversation_id, message_body)
+                    turn_started = True
+                    _logger.info(
+                        "post_session_events: starting background turn conv=%s",
+                        conversation_id,
+                        extra={"session_id": conversation_id},
+                    )
 
-                return JSONResponse(
-                    status_code=202,
-                    content={
-                        "status": "accepted",
-                        "detail": "Turn started.",
-                    },
-                )
+                    _publish_turn_status(conversation_id, "running")
+
+                    if stream:
+                        response = await _stream_message_to_harness(message_body, conversation_id)
+                        if not isinstance(response, StreamingResponse):
+                            _on_proxy_stream_end(
+                                conversation_id,
+                                error=_harness_error_response_error(response),
+                            )
+                        return response
+
+                    _turn_task = asyncio.create_task(
+                        _run_turn_bg(message_body, conversation_id),
+                        name=f"turn-{conversation_id}",
+                    )
+                    _active_turns[conversation_id] = _turn_task
+                    _turn_task.add_done_callback(
+                        _background_tasks.discard,
+                    )
+                    _background_tasks.add(_turn_task)
+
+                    return JSONResponse(
+                        status_code=202,
+                        content={
+                            "status": "accepted",
+                            "detail": "Turn started.",
+                        },
+                    )
+                except DatabricksAuthError as exc:
+                    # Without server credentials, history/attachment/spec requests cannot succeed.
+                    detail = _client_safe_error_detail(exc, context="message intake")
+                    refusal = JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "runner_credentials_unavailable",
+                            "detail": _with_credential_remedy(exc, detail),
+                        },
+                    )
+                    if turn_started:
+                        _on_proxy_stream_end(
+                            conversation_id, error=_harness_error_response_error(refusal)
+                        )
+                    return refusal
 
         if body_type == "steer_active_turn":
             parsed = _extract_steer_content(body)

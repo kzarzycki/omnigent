@@ -3,24 +3,35 @@
 from __future__ import annotations
 
 import math
+from functools import partial
 from types import SimpleNamespace
 
+import cachetools
 import click
 import pytest
 
 from omnigent.cli import _parse_native_hook_allow_cache_seconds
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime.caps import RuntimeCaps
-from omnigent.runtime.policies import builder as policy_builder
-from omnigent.runtime.policies.builder import (
-    _DEFAULT_POLICY_SPECS_CACHE,
-    _DEFAULT_POLICY_SPECS_KEY,
-    _SESSION_POLICY_SPECS_CACHE,
-    _load_default_policy_specs,
-    _load_session_policy_specs,
-)
+from omnigent.runtime.policies import builder
 from omnigent.server.routes.sessions.routes_hooks import _no_policy_allow_body
 
 _SESSION_ID = "4f5c2c3a1b6d4e0f9a8b7c6d5e4f3a2b"
+
+
+@pytest.fixture
+def frozen_policy_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep policy ages and cache expiry on the same fixed clock in fresh caches."""
+    clock = SimpleNamespace(monotonic=lambda: 100.0)
+    monkeypatch.setattr(builder, "time", clock)
+    for name in ("_DEFAULT_POLICY_SPECS_CACHE", "_SESSION_POLICY_SPECS_CACHE"):
+        factory = partial(
+            cachetools.TTLCache,
+            maxsize=getattr(builder, name)._backing.maxsize,
+            ttl=builder._POLICY_SPECS_CACHE_TTL_S,
+            timer=clock.monotonic,
+        )
+        monkeypatch.setattr(builder, name, WorkspaceScopedCache(factory, reset_on_error=True))
 
 
 @pytest.mark.parametrize(
@@ -60,63 +71,52 @@ def test_failing_window_resolver_still_allows() -> None:
     assert body == {"result": "POLICY_ACTION_ALLOW"}
 
 
-def test_cache_window_counts_from_the_policy_list_reads(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("frozen_policy_caches")
+def test_cache_window_counts_from_the_policy_list_reads(db_uri: str) -> None:
     """The window shrinks by the age of the cached lists behind the no-policy answer.
 
     Otherwise a list cached just before an admin added a policy elsewhere
     would grant a full fresh window on top of its own cache lifetime.
 
     :param db_uri: Per-test SQLite URI from the root conftest.
-    :param monkeypatch: Pytest monkeypatch fixture for deterministic clock.
     """
     from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 
-    monkeypatch.setattr(policy_builder, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     store = SqlAlchemyPolicyStore(db_uri)
-    _DEFAULT_POLICY_SPECS_CACHE.clear()
-    _SESSION_POLICY_SPECS_CACHE.clear()
-    assert _load_default_policy_specs(store) == []
-    assert _load_session_policy_specs(_SESSION_ID, store) == []
-    specs, loaded_at = _DEFAULT_POLICY_SPECS_CACHE[_DEFAULT_POLICY_SPECS_KEY]
-    _DEFAULT_POLICY_SPECS_CACHE[_DEFAULT_POLICY_SPECS_KEY] = (specs, loaded_at - 25.0)
+    assert builder._load_default_policy_specs(store) == []
+    assert builder._load_session_policy_specs(_SESSION_ID, store) == []
+    specs, loaded_at = builder._DEFAULT_POLICY_SPECS_CACHE[builder._DEFAULT_POLICY_SPECS_KEY]
+    builder._DEFAULT_POLICY_SPECS_CACHE[builder._DEFAULT_POLICY_SPECS_KEY] = (
+        specs,
+        loaded_at - 25.0,
+    )
     caps = RuntimeCaps(native_hook_allow_cache_seconds=lambda: 60.0)
 
     body = _no_policy_allow_body(caps, _SESSION_ID, store)
 
     assert body["allow_cache_seconds"] == 35.0
-    _DEFAULT_POLICY_SPECS_CACHE.clear()
-    _SESSION_POLICY_SPECS_CACHE.clear()
 
 
-def test_sub_agent_window_counts_from_the_root_policy_list(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.usefixtures("frozen_policy_caches")
+def test_sub_agent_window_counts_from_the_root_policy_list(db_uri: str) -> None:
     """A sub-agent's window also shrinks by the age of its root's inherited list.
 
     :param db_uri: Per-test SQLite URI from the root conftest.
-    :param monkeypatch: Pytest monkeypatch fixture for deterministic clock.
     """
     from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 
-    monkeypatch.setattr(policy_builder, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     store = SqlAlchemyPolicyStore(db_uri)
     root_id = "9a1b2c3d4e5f60718293a4b5c6d7e8f9"
-    _DEFAULT_POLICY_SPECS_CACHE.clear()
-    _SESSION_POLICY_SPECS_CACHE.clear()
-    assert _load_default_policy_specs(store) == []
-    assert _load_session_policy_specs(_SESSION_ID, store) == []
-    assert _load_session_policy_specs(root_id, store) == []
-    specs, loaded_at = _SESSION_POLICY_SPECS_CACHE[root_id]
-    _SESSION_POLICY_SPECS_CACHE[root_id] = (specs, loaded_at - 25.0)
+    assert builder._load_default_policy_specs(store) == []
+    assert builder._load_session_policy_specs(_SESSION_ID, store) == []
+    assert builder._load_session_policy_specs(root_id, store) == []
+    specs, loaded_at = builder._SESSION_POLICY_SPECS_CACHE[root_id]
+    builder._SESSION_POLICY_SPECS_CACHE[root_id] = (specs, loaded_at - 25.0)
     caps = RuntimeCaps(native_hook_allow_cache_seconds=lambda: 60.0)
 
     body = _no_policy_allow_body(caps, _SESSION_ID, store, root_id)
 
     assert body["allow_cache_seconds"] == 35.0
-    _DEFAULT_POLICY_SPECS_CACHE.clear()
-    _SESSION_POLICY_SPECS_CACHE.clear()
 
 
 @pytest.mark.parametrize(

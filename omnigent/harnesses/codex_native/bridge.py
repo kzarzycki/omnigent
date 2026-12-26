@@ -24,7 +24,11 @@ from typing import TYPE_CHECKING, Literal
 from omnigent.harnesses.codex_egress import CertificateFailure
 from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
 from omnigent.native import native_bridge_common, policy_allow_cache
-from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.process_logging import (
+    DATA_DIR_ENV_VAR,
+    HARNESS_STDERR_ENABLED_ENV_VAR,
+    harness_stderr_capture_enabled,
+)
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
@@ -450,7 +454,7 @@ def codex_mcp_config_overrides(
     Return ``-c`` config overrides that register the Omnigent MCP server.
 
     The overrides configure codex to launch ``serve-mcp`` from
-    :mod:`omnigent.harnesses.claude_native.bridge` as a stdio MCP server.
+    :mod:`omnigent.harnesses.codex_native.mcp_bridge` as a stdio MCP server.
     ``serve-mcp`` reads ``tool_relay.json`` from *bridge_dir*
     dynamically on every ``tools/list`` call, so relay tools appear
     as soon as the runner writes the file.
@@ -481,6 +485,7 @@ def codex_mcp_config_overrides(
         f"mcp_servers.omnigent.args={args_toml}",
         f"mcp_servers.omnigent.tool_timeout_sec={OMNIGENT_MCP_TOOL_TIMEOUT_S}",
         f"mcp_servers.omnigent.env.{DATA_DIR_ENV_VAR}={json.dumps(str(native_bridge_common.native_bridge_data_dir()))}",
+        f'mcp_servers.omnigent.env.{HARNESS_STDERR_ENABLED_ENV_VAR}="{int(harness_stderr_capture_enabled())}"',
     ]
 
 

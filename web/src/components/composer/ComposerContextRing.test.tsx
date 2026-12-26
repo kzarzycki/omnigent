@@ -4,7 +4,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { writeContextFillBasis } from "@/lib/contextFillBasisPreference";
-import { ComposerContextRing, computeContextFill } from "./ComposerContextRing";
+import {
+  ComposerContextRing,
+  computeContextFill,
+  contextUsedPercent,
+} from "./ComposerContextRing";
 
 function renderRing(contextWindow: number | null, tokensUsed: number | null) {
   return render(
@@ -215,5 +219,18 @@ describe("computeContextFill", () => {
       compactionPercent: 0,
     });
     expect(computeContextFill(5000, 1000, 800, "compaction")?.fraction).toBe(1);
+  });
+});
+
+describe("contextUsedPercent", () => {
+  it("rounds usage to a whole percent and clamps it at 100", () => {
+    expect(contextUsedPercent(1000, 123)).toBe(12);
+    expect(contextUsedPercent(1000, 4000)).toBe(100);
+  });
+
+  it("returns null when either figure is unknown or the window is not positive", () => {
+    expect(contextUsedPercent(null, 100)).toBeNull();
+    expect(contextUsedPercent(0, 100)).toBeNull();
+    expect(contextUsedPercent(1000, null)).toBeNull();
   });
 });

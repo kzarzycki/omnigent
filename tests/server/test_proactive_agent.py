@@ -45,7 +45,7 @@ from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxIte
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
+from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher
 
@@ -81,7 +81,7 @@ def test_request_timezone_keeps_a_valid_name() -> None:
     assert request_timezone("America/Los_Angeles") == "America/Los_Angeles"
 
 
-# The tool groups runners released before the gadgets and files groups accept. The bundle is
+# The tool groups runners released before the spaces and files groups accept. The bundle is
 # served to those runners too, and they refuse a config naming any other group.
 _GROUPS_RELEASED_RUNNERS_ACCEPT = {
     "user_inbox",
@@ -103,9 +103,9 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     groups = dataclasses.asdict(spec.tool_groups)
     # A new framework group defaults to on, so the bundle must turn it off explicitly.
     assert groups.pop("user_inbox") is True
-    # Gadgets stay on as a group for older runners' sake; a policy denies their tools instead.
-    assert groups.pop("gadgets") is True
-    # Groups extracted from always-on tools in #3367 default to True and cannot be named in
+    # Spaces stay on as a group for older runners' sake; a policy denies their tools instead.
+    assert groups.pop("spaces") is True
+    # Groups extracted from always-on tools default to True and cannot be named in
     # config.yaml without breaking older runners; the bundle uses session_read (sys_session_list)
     # and omits terminals: so terminal tools never register.
     for group in ("session_read", "session_control", "host_inspect", "terminals", "ui_open_file"):
@@ -115,9 +115,9 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
 
 
-@pytest.mark.parametrize("tool", sorted(GADGET_TOOL_NAMES))
+@pytest.mark.parametrize("tool", sorted(SPACE_TOOL_NAMES))
 @pytest.mark.asyncio
-async def test_bundle_denies_every_gadget_tool(tool: str) -> None:
+async def test_bundle_denies_every_space_tool(tool: str) -> None:
     gate = RunnerToolPolicyGate.from_spec(load(_BUNDLE))
 
     verdict = await gate.evaluate_tool_call(tool, {})

@@ -42,6 +42,9 @@ def __getattr__(name: str) -> object:
     """Load the ORM models on first use: a runner imports this package but has no database."""
     if name not in __all__:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    # Registers the beta_factory_* tables on OmnigentBase.metadata, so schema builds
+    # from metadata (the CockroachDB bootstrap, the create_all fallback) include them.
+    from omnigent.db import beta_factory_models as _beta_factory_models  # noqa: F401
     from omnigent.db import db_models
 
     return getattr(db_models, name)

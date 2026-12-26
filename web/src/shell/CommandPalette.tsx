@@ -44,6 +44,8 @@ export interface CommandPaletteProps {
   onCloseSidebar?: (path: string) => void;
   /** Switches ⌘K to searching sessions only, as its session chord opens it; QuickPick offers it. */
   onGoToSession?: () => void;
+  /** Hide a transient left sidebar (phone drawer or peek card) on jumping to Inbox or Automations. */
+  onDismissTransientSidebar?: () => void;
 }
 
 // Page-opening actions, which close the mobile sidebar drawer like a session pick.
@@ -109,6 +111,7 @@ export function CommandPalette({
   onToggleRightSidebar,
   rightSidebarShortcutEnabled = true,
   onCloseSidebar,
+  onDismissTransientSidebar,
 }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { conversationId } = useParams<{ conversationId: string }>();
@@ -150,6 +153,7 @@ export function CommandPalette({
     onToggleLeftSidebar,
     onToggleRightSidebar,
     rightSidebarShortcutEnabled,
+    onDismissTransientSidebar,
   });
   const actions = useMemo<ActionCommand[]>(
     () => [
