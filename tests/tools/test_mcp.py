@@ -319,7 +319,7 @@ def test_cache_key_stdio_and_http_do_not_collide() -> None:
             name="stdio",
             transport="stdio",
             command="/bin/true",
-            env={"SECRET_TOKEN": "secret-stdio-token"},
+            env={"SECRET_TOKEN": "secret-stdio-token"},  # pragma: allowlist secret
         ),
     ],
 )

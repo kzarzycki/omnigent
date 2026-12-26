@@ -374,7 +374,7 @@ def _mapping_digest(mapping: Mapping[str, str] | None) -> str:
     constant so keys stay comparable across processes.
 
     :param mapping: The env / headers mapping, or ``None``.
-    :returns: A short hex digest, e.g. ``"9f86d081884c7d65"``.
+    :returns: A short hex digest, e.g. ``"9f86d081884c7d65"``.  # pragma: allowlist secret
     """
     items = sorted((mapping or {}).items())
     payload = json.dumps(items, separators=(",", ":"), ensure_ascii=True)

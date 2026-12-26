@@ -212,7 +212,7 @@ async def test_stdio_mcp_auto_respawns_after_subprocess_exit() -> None:
             except ProcessLookupError:
                 break
             await asyncio.sleep(0.05)
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.1)  # custom-lint: disable=sleep-then-assert -- wait for EOF
 
         # Next call must transparently respawn a fresh subprocess and succeed.
         second = await manager.call_tool(spec, "respawn-test__ping", {})
