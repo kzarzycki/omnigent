@@ -761,7 +761,7 @@ class AcpExecutor(Executor):
             # The next process has no session on that model yet, so the pick must be sent again.
             self._active_model = None
             self._proc = await self._open_shared_process(
-                (launch_path, *argv), env, cancel_on_close=self._config.cancel_on_abandon
+                (launch_path, *argv), env, cancel_on_close=self.interrupt_on_abandon()
             )
         else:
             self._proc = await asyncio.create_subprocess_exec(
@@ -1072,6 +1072,8 @@ class AcpExecutor(Executor):
             isinstance(result, dict)
             and result.get("agentCapabilities", {}).get(_PROMPT_PICKUP_CAPABILITY)
         )
+        if isinstance(self._proc, AgentProcessHandle):
+            self._proc.cancel_on_close = self.interrupt_on_abandon()
         idle_exit = (
             result.get("agentCapabilities", {}).get(_IDLE_EXIT_CAPABILITY)
             if isinstance(result, dict)
