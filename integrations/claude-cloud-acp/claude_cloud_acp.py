@@ -1819,6 +1819,8 @@ class Session:
         self.marked = False
         # The last ``result`` mirrored; recorded as seen once Omnigent has the turn.
         self.mirrored = 0
+        # The last event sequence number mirrored in the active turn (even before ``result``).
+        self.last_seq = 0
         # This bridge's last turn was mirrored to its end, so the cloud session is idle.
         self.caught_up = False
         self.lock = threading.RLock()  # re-entered by the SIGTERM handler
@@ -1854,6 +1856,7 @@ class Session:
         self.answering.clear()
         self.marked = False
         self.mirrored = 0
+        self.last_seq = 0
         self.caught_up = False
         self.unsent_mode = ""
         self.started_model = None
@@ -2026,6 +2029,13 @@ class Session:
         """Write down a stop that has no cloud session to go to yet (:func:`run_create`)."""
         if token := self.creating:
             remember(STOP_KEY + token, "archive" if self.ended else "interrupt")
+
+    def note_interrupted_seen(self) -> None:
+        """Record the last event seen so a cancelled turn is not replayed after leaving."""
+        seq = max(self.mirrored, self.last_seq)
+        if self.interrupted and self.running and self.cloud_id and seq:
+            with contextlib.suppress(OSError):
+                remember(f"seen:{self.cloud_id}", str(seq))
 
 
 SESSIONS: dict[str, Session] = {}
@@ -2741,8 +2751,10 @@ def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
             continue
         if n >= again:
             s.taken.append(event)
-        if int(event["sequence_num"]) <= after:
+        seq = int(event["sequence_num"])
+        if seq <= after:
             continue  # from before this turn's message
+        s.last_seq = max(s.last_seq, seq)
         payload = event.get("payload") or {}
         if payload.get("type") == "assistant":
             began, quiet = True, None
@@ -3030,6 +3042,7 @@ def detach_session(acp_id: str) -> None:
     def finish() -> None:  # off the reader, which the other sessions wait on
         if session.cancelled.is_set():
             session.cancel()
+            session.note_interrupted_seen()
         end_children(session)
 
     threading.Thread(target=finish, daemon=True).start()
@@ -3128,6 +3141,7 @@ def leave() -> None:
     for session in list(SESSIONS.values()):
         if session.cancelled.is_set():
             session.cancel()
+            session.note_interrupted_seen()
         elif session.running:
             log(f"leaving {session.cloud_id} running")
     while _posting:

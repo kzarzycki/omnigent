@@ -592,6 +592,15 @@ class TerminalRegistry:
                 for instance in slot.values()
             ]
 
+    def registered_keys(self) -> list[tuple[str, str, str]]:
+        """Snapshot of ``(conversation_id, terminal_name, session_key)`` for all terminals."""
+        with self._lock:
+            return [
+                (conversation_id, terminal_name, session_key)
+                for conversation_id, slot in self._by_conversation.items()
+                for terminal_name, session_key in slot
+            ]
+
     def native_panes(self) -> list[tuple[str, str, Path]]:
         """Return live native-harness CLI panes as ``(conversation_id, name, socket_path)``.
 
