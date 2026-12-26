@@ -6308,13 +6308,15 @@ async def test_a_stuck_shared_runner_is_replaced_after_its_time_to_boot(
     session_id = await _shared_session(client)
 
     def on_launch(number: int) -> None:
-        if number == 2:  # the message rejoins the stuck runner, whose time then runs out
-            monkeypatch.setattr(shared_runners, "_BOOT_WINDOW_S", 0.0)
-        elif number == 3:
+        if number == 3:
             _connect_runner(app, shared_host.runner_ids[-1])
 
     shared_host.on_launch = on_launch
-    response = await _post_hello(client, session_id)
+    post = asyncio.create_task(_post_hello(client, session_id))
+    # The message rejoins the stuck runner, whose time runs out during the wait.
+    await _wait_for_runner_connect_waiter(app, shared_host.runner_ids[0])
+    monkeypatch.setattr(shared_runners, "_BOOT_WINDOW_S", 0.0)
+    response = await post
 
     assert response.status_code == 202, response.text
     stuck, rejoined, replacement = shared_host.runner_ids
