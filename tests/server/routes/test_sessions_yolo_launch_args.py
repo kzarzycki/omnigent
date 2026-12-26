@@ -360,6 +360,44 @@ def test_codex_native_yolo_false_stays_unset_without_headless_defaults() -> None
     assert _derive_terminal_launch_args_from_spec(spec, headless_defaults=False) is None
 
 
+def test_codex_native_explicit_only_suppresses_implicit_bypass_default() -> None:
+    """``explicit_only=True`` suppresses implicit bypass while keeping explicit settings."""
+    undeclared = _spec_with_config({"harness": "codex-native"})
+    assert (
+        _derive_terminal_launch_args_from_spec(
+            undeclared, headless_defaults=False, explicit_only=True
+        )
+        is None
+    )
+    explicit_yolo = _spec_with_config({"harness": "codex-native", "yolo": "True"})
+    assert (
+        _derive_terminal_launch_args_from_spec(
+            explicit_yolo, headless_defaults=False, explicit_only=True
+        )
+        == _CODEX_BYPASS
+    )
+    explicit_mode = _spec_with_config(
+        {"harness": "codex-native", "permission_mode": "ask-for-approval"}
+    )
+    assert (
+        _derive_terminal_launch_args_from_spec(
+            explicit_mode, headless_defaults=False, explicit_only=True
+        )
+        == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+    )
+    # Explicit ``harness`` argument is honored and canonicalized.
+    assert (
+        _derive_terminal_launch_args_from_spec(
+            undeclared, headless_defaults=False, harness="codex-native"
+        )
+        == _CODEX_BYPASS
+    )
+    agy_skip = _spec_with_config({"permission_mode": "skip"})
+    assert _derive_terminal_launch_args_from_spec(
+        agy_skip, headless_defaults=False, harness="agy-native"
+    ) == ["--dangerously-skip-permissions"]
+
+
 def test_cursor_native_explicit_yolo_translates_without_headless_defaults() -> None:
     """cursor-native ``yolo: true`` is an explicit opt-in and still maps."""
     spec = _spec_with_config({"harness": "cursor-native", "yolo": "True"})

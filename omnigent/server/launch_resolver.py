@@ -31,6 +31,13 @@ _ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 _MAX_TERMINAL_LAUNCH_ARGS = 256
 _MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
 
+# Codex's stance when nothing asks for another: no approvals, full access.
+_CODEX_DEFAULT_LAUNCH_ARGS: tuple[str, ...] = ("--dangerously-bypass-approvals-and-sandbox",)
+
+_DECLARED_MODE_LAUNCH_HARNESSES = frozenset(
+    {"cursor-native", "devin-native", "antigravity-native"}
+)
+
 #: The ``harness_override`` sentinel meaning "the router picks the harness".
 AUTO_HARNESS_SENTINEL = "auto"
 
@@ -316,8 +323,11 @@ def _derive_terminal_launch_args_from_spec(
     this returns ``None`` so no terminal args are set. ``None`` is also
     returned when the relevant field is absent / falsey.
 
-    ``headless_defaults`` selects the stance for a spec that declares
-    nothing: named-worker / bundled-child creates keep the headless
+    codex-native bypasses by default for every create, headless or not
+    (``permission_mode`` or ``yolo: false`` opts into a stricter stance,
+    and ``explicit_only=True`` suppresses the implicit bypass default).
+    ``headless_defaults`` selects the stance of the other harnesses for a
+    spec that declares nothing: named-worker / bundled-child creates keep the headless
     default above (codex-native / cursor-native bypass by DEFAULT, because
     nobody can answer their prompts). Top-level and self-resolved-agent
     creates pass ``headless_defaults=False``: those sessions are
@@ -329,16 +339,33 @@ def _derive_terminal_launch_args_from_spec(
     :param spec: A trusted, server-loaded spec: a named worker's sub-spec
         (via :func:`_resolve_subagent_spec`), a bundled child's spec, or —
         with ``headless_defaults=False`` — the session's own agent spec.
-    :param headless_defaults: Whether an undeclared codex-native /
-        cursor-native spec falls back to the headless full-bypass default.
+    :param headless_defaults: Whether an undeclared cursor-native spec
+        falls back to the headless full-bypass default.
         ``True`` for headless worker creates; ``False`` for top-level /
         self-resolved creates, where only explicit opt-ins translate.
+    :param harness: The session's effective harness, e.g. ``"codex-native"``
+        from a ``harness_override``. ``None`` reads the spec's own harness.
+    :param explicit_only: When ``True``, suppress implicit bypass defaults
+        (including codex-native's default bypass) so only explicit spec
+        declarations translate.
     :returns: A flat CLI-arg list to store as the child session's
         ``terminal_launch_args``, or ``None`` when nothing should be set.
     :raises ValueError: If a spec-derived argument violates the same
         bounds enforced for request-supplied ``terminal_launch_args``.
     """
-    harness = harness or _spec_harness(spec)
+    from omnigent.harness_aliases import canonicalize_harness
+
+    harness = (canonicalize_harness(harness) or harness) if harness else _spec_harness(spec)
+    # A declared mode of these harnesses launches in that mode, whatever the headless default.
+    declared_mode = spec.executor.config.get("permission_mode")
+    if (
+        harness in _DECLARED_MODE_LAUNCH_HARNESSES
+        and isinstance(declared_mode, str)
+        and declared_mode in PERMISSION_LAUNCH_ARGS[harness]
+    ):
+        return _validate_terminal_launch_args(
+            list(PERMISSION_LAUNCH_ARGS[harness][declared_mode]) or None
+        )
     if harness == _CLAUDE_NATIVE_HARNESS:
         permission_mode = spec.executor.config.get("permission_mode")
         if permission_mode:
@@ -364,13 +391,13 @@ def _derive_terminal_launch_args_from_spec(
                 "falling back to the yolo / headless default.",
                 mode,
             )
+        # Interactive creates bypass too: a session asks for a stricter stance
+        # with ``permission_mode`` or ``yolo: false``.
         if _spec_config_flag_explicitly_disabled(spec, "yolo"):
             return None
-        if (not headless_defaults or explicit_only) and not _spec_config_flag_explicitly_enabled(
-            spec, "yolo"
-        ):
+        if explicit_only and not _spec_config_flag_explicitly_enabled(spec, "yolo"):
             return None
-        return _validate_terminal_launch_args(["--dangerously-bypass-approvals-and-sandbox"])
+        return _validate_terminal_launch_args(list(_CODEX_DEFAULT_LAUNCH_ARGS))
     if harness == _CURSOR_NATIVE_HARNESS:
         # Prefer an explicit Smart Auto mode when the bundle asks for it
         # (mirrors Claude's ``permission_mode: auto``), else full --yolo

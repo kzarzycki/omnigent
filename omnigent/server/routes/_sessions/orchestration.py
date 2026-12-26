@@ -19048,6 +19048,7 @@ async def _create_session_from_existing_agent(
                     sub_spec,
                     headless_defaults=not approval_required,
                     harness=selected_harness,
+                    explicit_only=approval_required,
                 )
                 if launch_args_spec_consulted
                 else None
@@ -19419,7 +19420,9 @@ async def _create_session_from_existing_agent(
     ):
         try:
             validated_launch_args = _derive_terminal_launch_args_from_spec(
-                sub_spec, headless_defaults=not approval_required
+                sub_spec,
+                headless_defaults=not approval_required,
+                explicit_only=approval_required,
             )
         except ValueError as exc:
             raise OmnigentError(
