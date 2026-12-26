@@ -51,6 +51,9 @@ Env vars read at startup:
   fully own their own system prompt — prepending Omnigent's text can cause the agent's
   internal Claude model to emit XML tool-call fragments when no MCP relay is backing the
   described tools (see ``omnigent_mcp``). Defaults to ``"1"`` (inject).
+- ``HARNESS_ACP_SCRUB_OUTPUT``: ``"1"`` to scrub secret-looking environment values,
+  auth JSON fields, and known token prefixes from streamed session/tool output.
+  Enabled automatically for cloud ACP harnesses; defaults to ``"0"``.
 """
 
 from __future__ import annotations
@@ -93,6 +96,7 @@ _ENV_OS_ENV = "HARNESS_ACP_OS_ENV"
 _ENV_ENV_PASSTHROUGH = "HARNESS_ACP_ENV_PASSTHROUGH"
 _ENV_PERMISSION_MODE = "HARNESS_ACP_PERMISSION_MODE"
 _ENV_SESSION_NEW_META = "HARNESS_ACP_SESSION_NEW_META"
+_ENV_SCRUB_OUTPUT = "HARNESS_ACP_SCRUB_OUTPUT"
 _DEFAULT_PERMISSION_MODE = "auto"
 
 
@@ -189,6 +193,7 @@ def _build_acp_executor(
         cancel_on_abandon=_env_enabled(_ENV_CANCEL_ON_ABANDON, settings, default=True),
         cancel_on_abandon_set=settings.get(_ENV_CANCEL_ON_ABANDON) is not None,
         session_new_meta=_parse_session_new_meta(settings),
+        scrub_output=_env_enabled(_ENV_SCRUB_OUTPUT, settings, default=False),
     )
     return AcpExecutor(
         config=config,
