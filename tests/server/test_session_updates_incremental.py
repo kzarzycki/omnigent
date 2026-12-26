@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import sqlite3
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -168,11 +167,17 @@ async def test_a_revocation_by_another_process_drops_the_row_next_tick(
 ) -> None:
     """A write this process never sees must still not leave a revoked row on the stream."""
     first = watch.ids[0]
-    with contextlib.closing(sqlite3.connect(db_uri.removeprefix("sqlite:///"))) as raw, raw:
-        deleted = raw.execute(
-            "DELETE FROM session_permissions WHERE conversation_id = ?", (bytes.fromhex(first),)
+    engine = get_or_create_engine(db_uri)
+    placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
+    # A DBAPI connection runs no SQLAlchemy events, so the tracker sees nothing.
+    with contextlib.closing(engine.raw_connection()) as raw:
+        cursor = raw.cursor()
+        cursor.execute(
+            f"DELETE FROM session_permissions WHERE conversation_id = {placeholder}",
+            (bytes.fromhex(first),),
         )
-        assert deleted.rowcount == 1
+        assert cursor.rowcount == 1
+        raw.commit()
     rows = await _assert_refetched(watch, [first])
     assert rows[first] is None
 
@@ -253,5 +258,6 @@ async def test_one_fetch_reads_labels_and_metadata_once(watch: _Watch) -> None:
         event.remove(Engine, "before_cursor_execute", _record)
 
     for table in ("conversation_labels", "omnigent_conversation_metadata"):
-        reads = [s for s in statements if f"FROM {table}" in s]
+        # On PostgreSQL one statement joins the two.
+        reads = [s for s in statements if f"FROM {table}" in s or f"JOIN {table}" in s]
         assert len(reads) == 1, reads
