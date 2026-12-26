@@ -2889,18 +2889,28 @@ def _observe_burn_rate_usage(
         _logger.warning("burn-rate observation failed for session=%s", conv.id, exc_info=True)
 
 
-async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: Any) -> None:
+async def _observe_burn_rate_tool_call(
+    session_id: str,
+    item_type: str,
+    data: Any,
+    *,
+    redelivered_from: ConversationItem | None = None,
+) -> None:
     """
     Feed a persisted tool call, or its result, to the circuit breaker's retry-loop heuristic.
 
     A session the breaker has not seen yet costs one conversation read on its first item.
+    A re-delivered item was counted when it was first stored, so it counts nothing here; it
+    only keeps the activity telemetry's in-flight calls right after a server restart.
 
     :param session_id: The session the item belongs to.
     :param item_type: ``"function_call"`` or ``"function_call_output"``; others are ignored.
     :param data: The item's data, as a model or a plain mapping.
+    :param redelivered_from: The already-stored item this one repeats, or ``None`` for a
+        first delivery.
     """
     output_bytes = 0
-    if item_type == "function_call_output":
+    if item_type == "function_call_output" and redelivered_from is None:
         output_bytes = usage_spans.note_tool_output(session_id, data)
     fields = data if isinstance(data, dict) else getattr(data, "__dict__", {})
     if item_type in _TOOL_ITEM_TYPES and telemetry.telemetry_enabled():
@@ -2913,6 +2923,7 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                     str(fields.get("name") or ""),
                     fields.get("arguments"),
                     fields.get("call_id"),
+                    stored_at=redelivered_from.created_at if redelivered_from else None,
                 )
             else:
                 started_at = fields.get("started_at")
@@ -2935,11 +2946,12 @@ async def _observe_burn_rate_tool_call(session_id: str, item_type: str, data: An
                     duration_s=exact_duration_s,
                     output_bytes=output_bytes,
                     output=fields.get("output"),
+                    already_stored=redelivered_from is not None,
                 )
         except Exception:  # noqa: BLE001 - activity telemetry must never fail an item write
             _logger.warning("activity telemetry observation failed", exc_info=True)
     breaker = get_circuit_breaker()
-    if breaker is None or item_type not in _TOOL_ITEM_TYPES:
+    if breaker is None or item_type not in _TOOL_ITEM_TYPES or redelivered_from is not None:
         return
     try:
         if item_type == "function_call":
@@ -13329,12 +13341,6 @@ async def _relay_runner_stream_once(
                     _item = _raw_item if isinstance(_raw_item, dict) else {}
                     _item_type = _item.get("type")
                     _item_call_id = _item.get("call_id")
-                    if (
-                        isinstance(_item_type, str)
-                        and _item_type in _TOOL_ITEM_TYPES
-                        and (_item_type != "function_call" or _item.get("status") == "completed")
-                    ):
-                        await _observe_burn_rate_tool_call(session_id, _item_type, _item)
                     _persist_rid: str | None
                     if (
                         _item_type == "function_call"
@@ -13450,11 +13456,27 @@ async def _relay_runner_stream_once(
                         response_id=_persist_rid,
                         session_id=session_id,
                     )
+                    stored_item: ConversationItem | None = None
                     if conv_item is not None:
-                        await _relay_persist(
+                        stored_item = await _relay_persist(
                             conversation_store,
                             session_id,
                             conv_item,
+                        )
+                    # After the store, which alone knows a frame re-delivered
+                    # across a server restart.
+                    if (
+                        isinstance(_item_type, str)
+                        and _item_type in _TOOL_ITEM_TYPES
+                        and (_item_type != "function_call" or _item.get("status") == "completed")
+                    ):
+                        await _observe_burn_rate_tool_call(
+                            session_id,
+                            _item_type,
+                            _item,
+                            redelivered_from=stored_item
+                            if stored_item is not None and stored_item.deduplicated
+                            else None,
                         )
 
                     # On ANY terminal event (not just completed), persist the

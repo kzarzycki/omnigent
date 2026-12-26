@@ -258,6 +258,9 @@ class _InflightCall(NamedTuple):
     start_ns: int
     # Inner MCP server and tool names of a wrapper call, as span attributes.
     mcp_attrs: Mapping[str, str] = MappingProxyType({})
+    # Rebuilt from a re-delivered call: its result may already have a span, so an
+    # entry that never sees a new result is dropped without one.
+    restored: bool = False
 
 
 @dataclass
@@ -402,6 +405,8 @@ def _get_or_create_session(session_id: str) -> _SessionState:
         # Fail closed: only emit untimed spans for sessions with verified non-excluded context.
         if evicted_state.labels is not None and not evicted_state.excluded:
             for evicted_call_id, entry in evicted_state.inflight.items():
+                if entry.restored:
+                    continue
                 _emit_untimed_tool_call_span(
                     evicted_sid,
                     tool_name=entry.tool_name,
@@ -1282,8 +1287,15 @@ def observe_tool_call(
     excluded: bool | None = None,
     now: float | None = None,
     now_ns: int | None = None,
+    stored_at: float | None = None,
 ) -> tuple[str, str] | None:
-    """Classify one ``function_call``, emit ``omnigent.activity.calls``, and record start time."""
+    """
+    Classify one ``function_call``, emit ``omnigent.activity.calls``, and record start time.
+
+    ``stored_at`` marks a re-delivered call by the epoch second it was first stored. Such a call
+    is not counted again: it only restores a missing in-flight entry, started at that time, so a
+    result that is still to come is recorded.
+    """
     if not telemetry.telemetry_enabled():
         return None
     state = _get_or_create_session(session_id)
@@ -1304,12 +1316,20 @@ def observe_tool_call(
         waited = None if number is None else state.repl_scripts.get(number)
         if waited is not None and waited != ("other", "unknown"):
             act, sub = waited
-    calls, _, _ = _instruments()
-    calls.add(1, {**base, "activity": act, "subactivity": sub})
+    restored = stored_at is not None
+    if restored and (not call_id or call_id in state.inflight):
+        return (act, sub)
+    if not restored:
+        calls, _, _ = _instruments()
+        calls.add(1, {**base, "activity": act, "subactivity": sub})
 
     mcp_attrs = _mcp_span_attrs(tool_name, arguments)
     ts = time.monotonic() if now is None else now
     start_ns = time.time_ns() if now_ns is None else now_ns
+    if stored_at is not None:
+        stored_ns = min(start_ns, int(stored_at * 1e9))
+        ts -= (start_ns - stored_ns) / 1e9
+        start_ns = stored_ns
     if call_id:
         state.inflight[call_id] = _InflightCall(
             tool_name=tool_name,
@@ -1318,10 +1338,13 @@ def observe_tool_call(
             start_mono=ts,
             start_ns=start_ns,
             mcp_attrs=mcp_attrs,
+            restored=restored,
         )
         state.inflight.move_to_end(call_id)
         while len(state.inflight) > _MAX_INFLIGHT_PER_SESSION:
             evicted_call_id, evicted = state.inflight.popitem(last=False)
+            if evicted.restored:
+                continue
             _emit_untimed_tool_call_span(
                 session_id,
                 tool_name=evicted.tool_name,
@@ -1346,6 +1369,8 @@ def observe_tool_call(
             mcp_attrs=mcp_attrs,
         )
 
+    if restored:
+        return (act, sub)
     # Small floor ensures completion-only harnesses still attribute turn cost and spans.
     floor = 0.1 if act == "waiting" else 1.0
     state.pending_weights[(act, sub)] = state.pending_weights.get((act, sub), 0.0) + floor
@@ -1366,11 +1391,14 @@ def observe_tool_result(
     duration_s: float | None = None,
     output_bytes: int = 0,
     output: Any = None,
+    already_stored: bool = False,
 ) -> float | None:
     """
     Match a ``function_call_output`` to its start time and emit activity seconds and a span.
 
     ``output`` is read only for a ``repl`` background receipt and is never stored or emitted.
+    ``already_stored`` marks a re-delivered result: it closes its in-flight entry and records
+    nothing.
     """
     if not telemetry.telemetry_enabled() or not call_id:
         return None
@@ -1397,6 +1425,8 @@ def observe_tool_result(
             state.repl_scripts.move_to_end(number)
             while len(state.repl_scripts) > _MAX_INFLIGHT_PER_SESSION:
                 state.repl_scripts.popitem(last=False)
+    if already_stored:
+        return None
     if (
         duration_s is not None
         and not isinstance(duration_s, bool)
@@ -1409,6 +1439,7 @@ def observe_tool_result(
         elapsed = max(0.0, ts - started.start_mono)
     base = state.labels if state.labels is not None else _normalize_labels(None)
     state.tool_wait_s += elapsed
+    state.tool_seen = True
     if elapsed > 0:
         _, seconds, _ = _instruments()
         seconds.add(
