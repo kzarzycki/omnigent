@@ -432,6 +432,38 @@ async def test_a_keepalive_without_an_open_tool_does_not_hold_off_the_watchdog(
     assert "idle watchdog" in turn.error
 
 
+async def test_session_resumes_after_two_idle_watchdog_expiries(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cloud session that trips the idle watchdog twice still resumes in place."""
+    first = _working_turn(stack, monkeypatch, stall_s=60, tool_stall_s=60)
+    await first.started()
+    session = stack.cloud.session_of("a")
+    assert await first.end() == "response.failed", first.events
+    assert "idle watchdog" in first.error
+
+    # Simulate Omnigent dropping failed turn output before the first resume.
+    stack.history["a"] = [m for m in stack.history["a"] if m["role"] == "user"]
+    second = _working_turn(stack, monkeypatch, stall_s=60, tool_stall_s=60)
+    await second.started()
+    assert await second.end() == "response.failed", second.events
+    assert "idle watchdog" in second.error
+
+    # Second resume: the cloud session finishes its turn and is mirrored in place,
+    # then the follow-up message runs on the same cloud session.
+    stack.history["a"] = [m for m in stack.history["a"] if m["role"] == "user"]
+    script = stack.root / "fast_keepalive.py"
+    third = stack.turn("a", "SAY", command=f"{sys.executable} {script} {_BRIDGE}")
+    await third.started()
+    stack.cloud.finish(session, "recovered after two watchdogs")
+
+    assert await third.end() == "response.completed", third.error
+    assert "recovered after two watchdogs" in third.output
+    assert "said" in third.output
+    assert list(stack.cloud.created) == [session]
+    assert stack.cloud.interrupted == []
+
+
 async def test_each_permission_answer_reaches_the_session_that_asked(stack: Stack) -> None:
     turns = {name: stack.turn(name, "ASK") for name in ("a", "b")}
     cards = {

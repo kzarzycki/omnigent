@@ -1172,6 +1172,9 @@ class TranscriptReadResult:
         next part of the same backlog drops its bare echoes too.
     :param stop_hook_feedback_at: Unix time of the latest ``Stop hook feedback``
         prompt in the batch, which Claude writes when a Stop hook blocks the stop.
+    :param compact_refusal_scanned_offset: Byte offset already searched ahead
+        for a declined ``/compact`` refusal, so later batches in the same
+        backlog only scan records written past that offset.
     """
 
     line_cursor: int
@@ -1185,6 +1188,7 @@ class TranscriptReadResult:
     more_available: bool = False
     compact_declined: bool = False
     stop_hook_feedback_at: float | None = None
+    compact_refusal_scanned_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -4400,6 +4404,7 @@ def read_transcript_items_since_with_position(
     settled_at: float | None = None,
     max_bytes: int | None = None,
     compact_declined: bool = False,
+    compact_refusal_scanned_offset: int = 0,
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -4426,6 +4431,7 @@ def read_transcript_items_since_with_position(
     :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
     :param max_bytes: See :func:`read_transcript_items_from_offset`.
     :param compact_declined: See :func:`read_transcript_items_from_offset`.
+    :param compact_refusal_scanned_offset: See :func:`read_transcript_items_from_offset`.
     :returns: Parsed items plus line and byte cursors.
     """
     cursor = _JsonlCursor(line=0, byte_offset=0)
@@ -4500,9 +4506,15 @@ def read_transcript_items_since_with_position(
                 items=tuple(parsed),
             )
         )
-    compact_declined = compact_declined or _compact_declined_in_read(
-        transcript_path, cursor, items
-    )
+    if compact_declined:
+        compact_refusal_scanned_offset = max(compact_refusal_scanned_offset, cursor.byte_offset)
+    else:
+        compact_declined, compact_refusal_scanned_offset = _compact_declined_in_read(
+            transcript_path,
+            cursor,
+            items,
+            scanned_offset=compact_refusal_scanned_offset,
+        )
     items = _dedupe_compact_noop_echo(items, compact_declined=compact_declined)
     retained_source_ids = {item.source_id for item in items}
     record_items = [
@@ -4524,6 +4536,7 @@ def read_transcript_items_since_with_position(
         more_available=cursor.more_available,
         compact_declined=compact_declined,
         stop_hook_feedback_at=stop_hook_feedback_at,
+        compact_refusal_scanned_offset=compact_refusal_scanned_offset,
     )
 
 
@@ -4615,6 +4628,7 @@ def read_transcript_items_from_offset(
     legacy_agent_messages: bool = False,
     max_bytes: int | None = None,
     compact_declined: bool = False,
+    compact_refusal_scanned_offset: int = 0,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4655,6 +4669,9 @@ def read_transcript_items_from_offset(
     :param compact_declined: The previous part's
         :attr:`TranscriptReadResult.compact_declined`, so parts drop the same
         ``/compact`` echoes as one read.
+    :param compact_refusal_scanned_offset: The previous part's
+        :attr:`TranscriptReadResult.compact_refusal_scanned_offset`, so the
+        refusal look-ahead scans each part of the backlog at most once.
     :returns: Parsed items plus updated line and byte cursors.
     """
     cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
@@ -4738,9 +4755,16 @@ def read_transcript_items_from_offset(
                 items=tuple(parsed),
             )
         )
-    compact_declined = compact_declined or _compact_declined_in_read(
-        transcript_path, cursor, items, include_sidechains=include_sidechains
-    )
+    if compact_declined:
+        compact_refusal_scanned_offset = max(compact_refusal_scanned_offset, cursor.byte_offset)
+    else:
+        compact_declined, compact_refusal_scanned_offset = _compact_declined_in_read(
+            transcript_path,
+            cursor,
+            items,
+            include_sidechains=include_sidechains,
+            scanned_offset=compact_refusal_scanned_offset,
+        )
     items = _dedupe_compact_noop_echo(items, compact_declined=compact_declined)
     retained_source_ids = {item.source_id for item in items}
     record_items = [
@@ -4762,6 +4786,7 @@ def read_transcript_items_from_offset(
         more_available=cursor.more_available,
         compact_declined=compact_declined,
         stop_hook_feedback_at=stop_hook_feedback_at,
+        compact_refusal_scanned_offset=compact_refusal_scanned_offset,
     )
 
 
@@ -11541,23 +11566,28 @@ def _compact_declined_in_read(
     items: list[ClaudeTranscriptItem],
     *,
     include_sidechains: bool = False,
-) -> bool:
+    scanned_offset: int = 0,
+) -> tuple[bool, int]:
     """
     Return whether a declined ``/compact`` is among *items* or what a capped read left.
 
     The rest is looked at only while an echo waits for its refusal, one record
-    at a time.
+    at a time, starting past *scanned_offset* so later batches do not re-read
+    records already searched.
 
     :param transcript_path: Transcript the items came from.
     :param cursor: Where the read stopped; left as it is.
     :param items: Items the read parsed.
     :param include_sidechains: As the read had it.
+    :param scanned_offset: Byte offset already searched ahead in an earlier batch.
+    :returns: ``(compact_declined, new_scanned_offset)``.
     """
+    scanned = max(scanned_offset, cursor.byte_offset)
     if any(item.is_compact_noop for item in items):
-        return True
+        return True, scanned
     if not cursor.more_available or not any(_is_bare_compact_echo(item) for item in items):
-        return False
-    rest = _JsonlCursor(line=cursor.line, byte_offset=cursor.byte_offset)
+        return False, scanned
+    rest = _JsonlCursor(line=cursor.line, byte_offset=scanned)
     for record in _iter_complete_jsonl_records(transcript_path, rest):
         if record.text is None or "local-command-stdout" not in record.text:
             continue
@@ -11575,8 +11605,8 @@ def _compact_declined_in_read(
             include_sidechains=include_sidechains,
         )
         if any(item.is_compact_noop for item in later_items):
-            return True
-    return False
+            return True, rest.byte_offset
+    return False, rest.byte_offset
 
 
 def _dedupe_compact_noop_echo(
