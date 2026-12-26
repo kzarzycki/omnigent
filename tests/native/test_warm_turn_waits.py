@@ -59,7 +59,7 @@ class _ClaudePane:
     def tmux(self, _socket: str, *args: str, **_kwargs: object) -> None:
         if args[0] == "paste-buffer":
             self._pending = [self.pane] * self.lag + [_claude_pane(_PROMPT)]
-        elif args[-1] in ("Enter", "M-m"):
+        elif args[-1] == "Enter":
             self.enters += 1
             if self.enters > self.swallow_enters:
                 echoed = _claude_pane(above=f"\u276f {_PROMPT}")
@@ -184,7 +184,7 @@ class _AgyPane:
 
     lag: int = 0
     renders: bool = True
-    enters: int = 0
+    keys: list[str] = field(default_factory=list)
     pane: str = _agy_pane()
     _pending: list[str] = field(default_factory=list)
 
@@ -192,9 +192,10 @@ class _AgyPane:
         if args[0] == "paste-buffer" and self.renders:
             footer = "esc to cancel" if "esc to cancel" in self.pane else "? for shortcuts"
             self._pending = [self.pane] * self.lag + [_agy_pane(_PROMPT, footer)]
-        elif args[-1] in ("Enter", "M-m"):
-            self.enters += 1
-            self._pending = [self.pane] * self.lag + [_agy_pane(footer="esc to cancel")]
+        elif args[0] == "send-keys":
+            self.keys.append(args[-1])
+            if args[-1] in ("Enter", "M-m"):
+                self._pending = [self.pane] * self.lag + [_agy_pane(footer="esc to cancel")]
 
     def capture(self, *_args: object) -> str:
         if self._pending:
@@ -222,7 +223,7 @@ def test_an_agy_turn_never_sleeps_when_the_pane_keeps_up(
     pane, clock = agy
     agy_bridge.inject_user_message_via_tui(tmp_path, content=_PROMPT)
     assert clock.sleeps == []
-    assert pane.enters == 1
+    assert pane.keys == ["Enter"]
 
 
 def test_a_slow_agy_pane_is_waited_for_and_sent_one_enter(
@@ -232,7 +233,7 @@ def test_a_slow_agy_pane_is_waited_for_and_sent_one_enter(
     pane.lag = 3
     agy_bridge.inject_user_message_via_tui(tmp_path, content=_PROMPT)
     assert clock.sleeps and max(clock.sleeps) <= agy_bridge._TMUX_POLL_INTERVAL_S
-    assert pane.enters == 1
+    assert pane.keys == ["Enter"]
 
 
 def test_an_unrendered_agy_steer_keeps_the_settle_pause(
@@ -244,7 +245,7 @@ def test_an_unrendered_agy_steer_keeps_the_settle_pause(
     pane.pane = _agy_pane(footer="esc to cancel")
     agy_bridge.inject_user_message_via_tui(tmp_path, content=_PROMPT)
     assert clock.sleeps[-1] == agy_bridge._PASTE_SETTLE_S
-    assert pane.enters == 1
+    assert pane.keys == ["M-m"]
 
 
 def test_an_agy_draft_that_never_renders_is_still_refused(
@@ -254,7 +255,7 @@ def test_an_agy_draft_that_never_renders_is_still_refused(
     pane.renders = False
     with pytest.raises(RuntimeError, match="did not render"):
         agy_bridge.inject_user_message_via_tui(tmp_path, content=_PROMPT)
-    assert pane.enters == 0
+    assert pane.keys == []
 
 
 @pytest.mark.parametrize("draft_returns", [True, False])
