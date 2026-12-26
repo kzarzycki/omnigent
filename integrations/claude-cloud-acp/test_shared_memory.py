@@ -228,8 +228,8 @@ def test_a_stuck_runner_is_replaced_for_a_message_sent_well_after_its_start(stac
     try:
         # The message's wait then ends after the runner's time to boot.
         time.sleep(25)
-        stack.send(session, "late")
-        _answered_once(stack, session, "late")
+        stack.send(session, "sent after 25 s")
+        _answered_once(stack, session, "sent after 25 s")
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(stuck, signal.SIGKILL)
