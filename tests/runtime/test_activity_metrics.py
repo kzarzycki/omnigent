@@ -1460,3 +1460,53 @@ async def test_repl_receipt_reaches_activity_metrics_from_the_persisted_output(
         "s_repl", "function_call_output", {"call_id": "r1", "output": _receipt(1)}
     )
     assert _repl_call("repl", {"wait": 1}, "wait") == ("testing", "unit")
+
+
+def test_restored_calls_are_evicted_without_a_span(
+    metric_reader: InMemoryMetricReader,
+    span_exporter: InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-delivered call dropped by either bound may already have a span, so it gets none."""
+    monkeypatch.setattr(activity_metrics, "_MAX_INFLIGHT_PER_SESSION", 1)
+    monkeypatch.setattr(activity_metrics, "_MAX_TRACKED_SESSIONS", 1)
+    activity_metrics.set_session_context("s1", labels={}, excluded=False)
+    for call_id in ("c1", "c2"):
+        activity_metrics.observe_tool_call("s1", "Bash", {}, call_id, stored_at=1.0)
+    assert list(activity_metrics._sessions["s1"].inflight) == ["c2"]
+    activity_metrics.set_session_context("s2", labels={}, excluded=False)
+
+    assert list(activity_metrics._sessions) == ["s2"]
+    assert span_exporter.get_finished_spans() == ()
+    assert activity_metrics.CALLS_METRIC_NAME not in _points(metric_reader)
+
+
+def test_a_redelivered_call_keeps_its_running_entry_and_a_restored_one_its_start(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    del metric_reader
+    activity_metrics.set_session_context("s1", labels={}, excluded=False)
+    activity_metrics.observe_tool_call("s1", "Bash", {}, "running", now=100.0)
+    activity_metrics.observe_tool_call("s1", "Bash", {}, "running", now=110.0, stored_at=1.0)
+    assert activity_metrics.observe_tool_result("s1", "running", now=120.0) == 20.0
+
+    activity_metrics.observe_tool_call(
+        "s1", "Bash", {}, "restored", now=200.0, now_ns=60 * 10**9, stored_at=15.0
+    )
+    assert activity_metrics.observe_tool_result("s1", "restored", now=205.0) == 50.0
+
+
+def test_only_a_restored_call_that_finishes_makes_the_window_a_tool_window(
+    metric_reader: InMemoryMetricReader,
+) -> None:
+    """Replayed calls leave the turn's cost and idle time alone; a finished one is tool work."""
+    del metric_reader
+    activity_metrics.set_session_context("s1", labels={}, excluded=False)
+    state = activity_metrics._sessions["s1"]
+    activity_metrics.observe_tool_call("s1", "Bash", {}, "c1", stored_at=1.0)
+    activity_metrics.observe_tool_result("s1", "c1", duration_s=5.0, already_stored=True)
+    assert (state.pending_weights, state.tool_seen) == ({}, False)
+
+    activity_metrics.observe_tool_call("s1", "Bash", {}, "c2", stored_at=1.0)
+    activity_metrics.observe_tool_result("s1", "c2", duration_s=5.0)
+    assert (list(state.pending_weights.values()), state.tool_seen) == ([5.0], True)

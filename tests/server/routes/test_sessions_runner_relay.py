@@ -7,17 +7,23 @@ import contextlib
 import json
 import logging
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast
 
 import httpx
 import pytest
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from omnigent.entities import Conversation
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.runner.subagent_work import SUBAGENT_DISPATCH_ID_LABEL_KEY
+from omnigent.runtime import activity_metrics, telemetry, usage_spans
 from omnigent.scheduled_context import (
     SCHEDULED_RUN_HEADER,
     add_scheduled_run_header,
@@ -110,6 +116,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
     relay is listening, producing a successful CLI run with empty
     stdout.
     """
+    session_id = "a7f039e9f1311474878eb7d4699c1013"
     from omnigent.server.routes import sessions as sessions_module
 
     sessions_module._runner_relay_tasks.clear()
@@ -146,7 +153,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
             try:
                 with scheduled_run_scope(occurrence), fire_stage("runner_start"):
                     handle = await sessions_module._ensure_runner_relay_ready(
-                        "a7f039e9f1311474878eb7d4699c1013",
+                        session_id,
                         "runner_ready",
                         runner,
                         conversation_store=None,
@@ -159,15 +166,13 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat() -> None:
                 assert handle.ready.is_set()
             finally:
                 release.set()
-                handle = sessions_module._runner_relay_tasks.get(
-                    "a7f039e9f1311474878eb7d4699c1013"
-                )
+                handle = sessions_module._runner_relay_tasks.get(session_id)
                 if handle is not None:
                     await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
                 sessions_module._runner_relay_tasks.clear()
 
     ready_row = next(row for row in rows if row["event_name"] == "runner_stream_ready")
-    assert ready_row["session_id"] == "a7f039e9f1311474878eb7d4699c1013"
+    assert ready_row["session_id"] == session_id
     assert ready_row["attributes"]["runner_id"] == "runner_ready"
     assert ready_row["attributes"]["telemetry_schema"] == "runner_stream_recovery.v1"
     connected_row = next(row for row in rows if row["event_name"] == "runner_stream_connected")
@@ -711,6 +716,221 @@ async def test_relay_stores_a_redelivered_tool_frame_once(db_uri: str) -> None:
         "function_call",
         "function_call_output",
     ]
+
+
+class _RecordingBreaker:
+    """Circuit breaker stand-in that lists the tool items it is given."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str, str | None]] = []
+
+    def knows(self, session_id: str) -> bool:
+        del session_id
+        return True
+
+    def observe_tool_call(
+        self, session_id: str, name: str, arguments: Any, call_id: str | None
+    ) -> None:
+        del session_id, name, arguments
+        self.seen.append(("call", call_id))
+
+    def observe_tool_result(
+        self, session_id: str, call_id: str | None, is_error: bool, **_kwargs: Any
+    ) -> None:
+        del session_id, is_error
+        self.seen.append(("result", call_id))
+
+
+class _RelayToolTelemetry:
+    """What the relay recorded about tool calls, read back from in-memory exporters."""
+
+    def __init__(
+        self,
+        reader: InMemoryMetricReader,
+        exporter: InMemorySpanExporter,
+        breaker: _RecordingBreaker,
+    ) -> None:
+        self._reader = reader
+        self._exporter = exporter
+        self.breaker = breaker
+
+    def spans(self) -> list[ReadableSpan]:
+        return [
+            span
+            for span in self._exporter.get_finished_spans()
+            if span.name == activity_metrics.TOOL_CALL_SPAN_NAME
+        ]
+
+    def span_call_ids(self) -> list[Any]:
+        return [(span.attributes or {}).get("omnigent.tool.call_id") for span in self.spans()]
+
+    def total(self, metric_name: str) -> float:
+        data = self._reader.get_metrics_data()
+        return sum(
+            float(getattr(point, "value", 0.0))
+            for resource in (data.resource_metrics if data else [])
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            if metric.name == metric_name
+            for point in metric.data.data_points
+        )
+
+    def recorded(self, session_id: str) -> tuple[list[Any], float, float, int]:
+        """Return the span call ids, call count, seconds and pending output bytes."""
+        return (
+            self.span_call_ids(),
+            self.total(activity_metrics.CALLS_METRIC_NAME),
+            self.total(activity_metrics.SECONDS_METRIC_NAME),
+            usage_spans._tool_output_bytes.get(session_id, 0),
+        )
+
+
+@pytest.fixture
+def relay_tool_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[_RelayToolTelemetry]:
+    """Record tool spans, activity metrics, output bytes and breaker input in memory."""
+    from omnigent.server.routes._sessions import orchestration
+
+    reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[reader])
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    breaker = _RecordingBreaker()
+    monkeypatch.setattr(telemetry, "telemetry_enabled", lambda: True)
+    monkeypatch.setattr(activity_metrics.otel_metrics, "get_meter", meter_provider.get_meter)
+    monkeypatch.setattr(activity_metrics.otel_trace, "get_tracer", tracer_provider.get_tracer)
+    monkeypatch.setattr(orchestration, "get_circuit_breaker", lambda: breaker)
+    # The fixture's scripted sessions have no agent or owner to resolve labels from.
+    monkeypatch.setattr(
+        orchestration,
+        "_resolve_activity_session_context",
+        lambda session_id: activity_metrics.set_session_context(
+            session_id, labels={}, excluded=False
+        ),
+    )
+    activity_metrics._instruments.cache_clear()
+    activity_metrics.reset_state()
+    usage_spans._tool_output_bytes.clear()
+    yield _RelayToolTelemetry(reader, exporter, breaker)
+    activity_metrics._instruments.cache_clear()
+    activity_metrics.reset_state()
+    usage_spans._tool_output_bytes.clear()
+
+
+async def _relay_tool_frames(
+    store: SqlAlchemyConversationStore, session_id: str, *frames: dict[str, Any]
+) -> None:
+    """Relay ``frames`` as one runner stream attempt."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    release = asyncio.Event()
+    release.set()
+    runner = _ScriptedRunnerClient(
+        release, [{"type": "response.in_progress", "response": {"id": "resp_tools"}}, *frames]
+    )
+    try:
+        await _relay_runner_stream_once(session_id, runner, store)  # type: ignore[arg-type]
+    finally:
+        session_stream.close(session_id)
+
+
+def _timed_tool_output(call_id: str) -> dict[str, Any]:
+    frame = _tool_output(call_id)
+    frame["item"] |= {"started_at": 100.0, "completed_at": 107.0}
+    return frame
+
+
+@pytest.mark.asyncio
+async def test_relay_records_a_first_delivered_tool_call(
+    db_uri: str, relay_tool_telemetry: _RelayToolTelemetry
+) -> None:
+    """A tool call and its result, delivered once, are one span, one call and one breaker pair."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+
+    await _relay_tool_frames(store, session_id, _tool_call("c1"), _timed_tool_output("c1"))
+
+    assert relay_tool_telemetry.recorded(session_id) == (["c1"], 1, 7.0, len("ok"))
+    assert relay_tool_telemetry.breaker.seen == [("call", "c1"), ("result", "c1")]
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["restart", "reconnect"])
+@pytest.mark.asyncio
+async def test_relay_records_nothing_for_a_redelivered_tool_call(
+    db_uri: str, relay_tool_telemetry: _RelayToolTelemetry, restart: bool
+) -> None:
+    """A stored call and result delivered again add no telemetry and no breaker sample."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    turn = (_tool_call("c1"), _timed_tool_output("c1"))
+    await _relay_tool_frames(store, session_id, *turn)
+    recorded = relay_tool_telemetry.recorded(session_id)
+    relay_tool_telemetry.breaker.seen.clear()
+
+    if restart:
+        activity_metrics.reset_state()
+    await _relay_tool_frames(store, session_id, *turn)
+
+    assert relay_tool_telemetry.recorded(session_id) == recorded
+    assert relay_tool_telemetry.breaker.seen == []
+    state = activity_metrics._sessions[session_id]
+    assert not state.inflight, "a re-delivered result must close the restored call"
+    assert state.tool_wait_s == (0.0 if restart else 7.0)
+
+
+@pytest.mark.asyncio
+async def test_relay_records_a_result_that_arrives_after_a_restart_once(
+    db_uri: str, relay_tool_telemetry: _RelayToolTelemetry
+) -> None:
+    """A call stored before a restart, finished after it, is one span and one call."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    await _relay_tool_frames(store, session_id, _tool_call("c1"))
+    [stored_call] = store.list_items(session_id).data
+
+    activity_metrics.reset_state()
+    turn = (_tool_call("c1"), _timed_tool_output("c1"))
+    await _relay_tool_frames(store, session_id, *turn, *turn)
+
+    assert relay_tool_telemetry.recorded(session_id) == (["c1"], 1, 7.0, len("ok"))
+    [span] = relay_tool_telemetry.spans()
+    assert span.start_time == stored_call.created_at * 10**9
+    assert relay_tool_telemetry.breaker.seen == [("call", "c1"), ("result", "c1")]
+
+
+@pytest.mark.asyncio
+async def test_relay_records_every_tool_call_that_has_no_call_id(
+    db_uri: str, relay_tool_telemetry: _RelayToolTelemetry
+) -> None:
+    """Without a ``call_id`` a repeat cannot be told from a new call, so each one counts."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    call = _tool_call("unused")
+    del call["item"]["call_id"]
+
+    await _relay_tool_frames(store, session_id, call, call)
+
+    assert relay_tool_telemetry.recorded(session_id) == ([None, None], 2, 0, 0)
+    assert relay_tool_telemetry.breaker.seen == [("call", None), ("call", None)]
+
+
+@pytest.mark.asyncio
+async def test_relay_records_a_tool_call_the_store_failed_to_write(
+    db_uri: str, relay_tool_telemetry: _RelayToolTelemetry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed store write does not lose the call's telemetry."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+
+    def _fail(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(store, "append", _fail)
+    await _relay_tool_frames(store, session_id, _tool_call("c1"), _timed_tool_output("c1"))
+
+    assert relay_tool_telemetry.recorded(session_id) == (["c1"], 1, 7.0, len("ok"))
+    assert relay_tool_telemetry.breaker.seen == [("call", "c1"), ("result", "c1")]
 
 
 @pytest.mark.asyncio
