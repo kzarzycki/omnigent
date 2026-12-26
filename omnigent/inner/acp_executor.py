@@ -2498,7 +2498,9 @@ class AcpExecutor(Executor):
         self._thought_scrubber = StreamScrubber()
 
         prompt_meta = {_META_INPUT_ITEM_ID: input_item_id}
-        if shared and self._handoff_key is not None:
+        # An agent that keeps records of its prompts finds a session's under one key, whichever
+        # kind of worker ran it.
+        if (shared or self._recognises_prompts) and self._handoff_key is not None:
             prompt_meta[_META_SESSION_ID] = self._handoff_key
         await self._send(
             {

@@ -3186,6 +3186,14 @@ def create_runner_app(
             )
         return None
 
+    async def _stored_session_model(
+        init_context: _SessionInitContext, session_id: str
+    ) -> str | None:
+        """The session's model: from its init envelope, or read from a server that sends none."""
+        if init_context.envelope is not None:
+            return init_context.envelope.snapshot.model_override
+        return await _fetch_session_model_override(session_id)
+
     async def _session_explicit_workspace(
         session_id: str,
     ) -> Path | UnknownSessionWorkspace | None:
@@ -3763,11 +3771,7 @@ def create_runner_app(
             # fall back to a one-shot uncached GET. Both sources are read fresh
             # so a later /model switch can't reseed a stale model. Native
             # harnesses no-op (_build_spawn_env_from_spec guards on env=None).
-            _model_override = (
-                init_context.envelope.snapshot.model_override
-                if init_context.envelope is not None
-                else await _fetch_session_model_override(session_id)
-            )
+            _model_override = await _stored_session_model(init_context, session_id)
             try:
                 spawn_env = _build_spawn_env_from_spec(
                     spec,
@@ -4293,6 +4297,10 @@ def create_runner_app(
             history = []
         else:
             history = await _load_history_as_input(session_id)
+        # Read before the checks below, which must not be followed by an await.
+        session_model = (
+            None if _suppress_recovery else await _stored_session_model(init_context, session_id)
+        )
         # A runner-connect init carries no suppress flag, yet the server may
         # forward the first message concurrently. A forward already past its
         # active-turn check starts the turn itself; a recovery turn started now
@@ -4339,6 +4347,7 @@ def create_runner_app(
                 msg_body = {
                     "agent_id": agent_id,
                     "model": body.get("model", agent_id),
+                    "model_override": session_model,
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
                 }
@@ -4395,6 +4404,7 @@ def create_runner_app(
                 recovery_body: _JsonObject = {
                     "agent_id": agent_id,
                     "model": body.get("model", agent_id),
+                    "model_override": session_model,
                     "browser_renderer_available": False,
                     "content": [
                         {
@@ -10989,6 +10999,10 @@ def create_runner_app(
                         _last_server_item_id[session_id] = last_id
                     if not page.get("has_more", False):
                         break
+                # Read before the checks below, which must not be followed by an await.
+                session_model = (
+                    await _fetch_session_model_override(session_id) if all_new else None
+                )
                 # The server handed this runner everything up to the last message
                 # it forwarded; only what was stored after that is new here.
                 received = set(_received_item_ids.get(session_id, ()))
@@ -11013,6 +11027,7 @@ def create_runner_app(
                     msg_body: _JsonObject = {
                         "agent_id": agent_id,
                         "model": agent_id or "",
+                        "model_override": session_model,
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
                     }
