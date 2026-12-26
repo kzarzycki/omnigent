@@ -2201,9 +2201,12 @@ def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = Non
         spec_cwd
         and pathlib.Path(spec_cwd) != pathlib.Path(".")
         and not pathlib.Path(spec_cwd).is_absolute()
-        and resolved == base
+        and (
+            resolved == base
+            or (selected_cwd is not None and os.environ.get("OMNIGENT_RUNNER_SHARED") == "1")
+        )
     ):
-        return (base / spec_cwd).resolve(strict=False)
+        return (resolved / spec_cwd).resolve(strict=False)
     return resolved
 
 

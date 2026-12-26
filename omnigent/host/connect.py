@@ -2662,11 +2662,13 @@ class HostProcess:
             if frame.session_id
             else {}
         )
+        # Plan from the session workspace so workspace .mcp.json servers are
+        # visible even when a shared runner starts in its own empty directory.
         mcp_plan = await asyncio.to_thread(
             functools.partial(
                 _plan_mcp_secrets,
                 os.environ,
-                runner_directory,
+                workspace,
                 session_env=session_env,
                 inference_config=frame.inference_config,
             )

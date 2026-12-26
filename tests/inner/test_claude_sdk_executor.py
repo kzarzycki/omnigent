@@ -5469,6 +5469,19 @@ def test_resolve_sandbox_cwd_roots_relative_at_runner_workspace(monkeypatch) -> 
     ):
         assert _resolve_sandbox_cwd(declared, selected_cwd=str(selected)) == expected
 
+    # Shared runner: relative spec_cwd resolves against the session workspace,
+    # even though it differs from OMNIGENT_RUNNER_WORKSPACE.
+    monkeypatch.setenv("OMNIGENT_RUNNER_SHARED", "1")
+    external = (workspace.parent / "session").resolve(strict=False)
+    assert _resolve_sandbox_cwd("sub", selected_cwd=str(external)) == (external / "sub").resolve(
+        strict=False
+    )
+    assert _resolve_sandbox_cwd(".", selected_cwd=str(external)) == external
+    assert _resolve_sandbox_cwd(None, selected_cwd=str(external)) == external
+    assert _resolve_sandbox_cwd("/etc/foo", selected_cwd=str(external)) == external
+    assert _resolve_sandbox_cwd("sub") == (workspace / "sub").resolve(strict=False)
+    monkeypatch.delenv("OMNIGENT_RUNNER_SHARED", raising=False)
+
     # No workspace set → falls back to the process cwd (prior behavior).
     monkeypatch.delenv("OMNIGENT_RUNNER_WORKSPACE", raising=False)
     assert _resolve_sandbox_cwd(".") == Path("/tmp").resolve(strict=False)
