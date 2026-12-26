@@ -1391,6 +1391,54 @@ def test_cancel_cascade_steps_false_on_transport_error(
     assert rpc.cancel_cascade_steps(52548, "conv-uuid") is False
 
 
+def test_cancel_cascade_invocation_posts_the_running_cascade_and_csrf(
+    monkeypatch: pytest.MonkeyPatch,
+    authenticated_agy: dict[int, Mock],
+) -> None:
+    """The cancel RPC targets the exact cascade over the port's authenticated transport."""
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["headers"] = request.headers
+        seen["body"] = request.content
+        return httpx.Response(200, json={})
+
+    rpc._PLAIN_HTTP_RPC_PORTS.add(52548)
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4)
+    assert seen["url"] == (
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "CancelCascadeInvocation"
+    )
+    headers = seen["headers"]
+    assert isinstance(headers, httpx.Headers)
+    assert headers["x-codeium-csrf-token"] == "first"
+    body = seen["body"]
+    assert isinstance(body, bytes)
+    assert json.loads(body) == {"cascadeId": "running-cascade"}
+
+
+def test_cancel_cascade_invocation_fails_closed_on_rpc_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected or unreachable cancel request is not reported as accepted."""
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda request: httpx.Response(503, json={"error": "busy"})),
+    )
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4) is False
+
+    def raise_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(raise_transport))
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4) is False
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.0) is False
+
+
 # ---------------------------------------------------------------------------
 # handle_user_interaction (unary RPC, Task 3)
 # ---------------------------------------------------------------------------
@@ -2962,7 +3010,7 @@ def test_resolve_language_server_port_prefers_newest_bridge_launch_log_when_pane
     os.utime(newer_log, (2000.0, 2000.0))
 
     monkeypatch.setattr(rpc, "_list_agy_pids", list)
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port in {40193, 45373})
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port, *_a, **_kw: port in {40193, 45373})
     monkeypatch.setattr(rpc, "_candidate_agy_rpc_ports", lambda: [40193, 45373])
     monkeypatch.setattr(
         rpc,
@@ -3004,7 +3052,7 @@ def test_candidate_agy_rpc_ports_orders_newest_pid_first(
         "_pid_rpc_ports",
         lambda pid: [40193, 40194] if pid == 101 else [45374, 45373],
     )
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port in {40193, 45373})
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port, *_a, **_kw: port in {40193, 45373})
 
     # Newer PID's TLS port (45373) comes before older PID's lower-numbered port (40193).
     assert rpc._candidate_agy_rpc_ports() == [45373, 40193]

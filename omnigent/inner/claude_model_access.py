@@ -31,7 +31,7 @@ from omnigent.databricks_ai_gateway import (
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 
-from .credential_proxy import CredentialRewriteRule
+from .credential_proxy import CredentialRewriteRule, MtlsIdentityRule
 from .datamodel import CredentialSourceSpec
 from .egress.ask_owner import EgressAskOwner
 from .egress.proxy import EgressProxy, RequestBodyTransform
@@ -616,6 +616,7 @@ class ClaudeModelAccess:
         block_private_destinations: bool = True,
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
         ask_owner: EgressAskOwner | None = None,
     ) -> EgressProxy:
@@ -630,6 +631,7 @@ class ClaudeModelAccess:
             block_private_destinations=block_private_destinations,
             auth_token=auth_token,
             credential_rewrites=credential_rewrites,
+            mtls_identities=mtls_identities,
             request_body_transform=request_body_transform,
             ask_owner=ask_owner,
         )
@@ -699,6 +701,7 @@ class _ClaudeRelay(_SignerRelay):
         block_private_destinations: bool,
         auth_token: str | None,
         credential_rewrites: list[CredentialRewriteRule] | None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None,
         ask_owner: EgressAskOwner | None = None,
     ) -> None:
@@ -740,14 +743,17 @@ class _ClaudeRelay(_SignerRelay):
             self._cred_by_host[rule.host.lower()] = rule
             if rule.synthetic is not None:
                 self._cred_by_synthetic.setdefault(rule.synthetic, {})[rule.host.lower()] = rule
+        # Register mTLS rules directly since _SignerRelay.__init__ does not take them.
+        self._register_mtls_identities(mtls_identities, forbidden_host=access.host)
 
-    def _allows_http2_passthrough(self, host: str) -> bool:
-        return host.lower() != self._access.host and super()._allows_http2_passthrough(host)
+    def _allows_http2(self, host: str) -> bool:
+        # Skip _SignerRelay's False override so non-model hosts still get inspected H2.
+        return host.lower() != self._access.host and EgressProxy._allows_http2(self, host)
 
-    def _may_ask_owner_about(self, host: str) -> bool:
+    def _may_ask_owner_about(self, host: str, *, port: int = 443) -> bool:
         if host.lower() == self._access.host:
             return False
-        return super()._may_ask_owner_about(host)
+        return super()._may_ask_owner_about(host, port=port)
 
     async def _ask_owner_or_denial(
         self, method: str, host: str, path: str, *, port: int = 443, scheme: str = "https"

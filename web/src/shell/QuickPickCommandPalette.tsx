@@ -47,7 +47,7 @@ import { useSessionActionsPage } from "./sessionCommands/useSessionActionsPage";
 import type { PaletteTarget as PaletteRow } from "./paletteTarget";
 import { pageStatusSummary, useSettingChoicesPage } from "./settingChoicesPage";
 import { sessionSearchItems, useShowMoreParking } from "./paletteSessionItems";
-import { usePaletteSessionSearch } from "./usePaletteSessionSearch";
+import { PULL_REQUEST_NOT_FOUND, usePaletteSessionSearch } from "./usePaletteSessionSearch";
 
 // Page-opening actions, which close the mobile sidebar drawer like a session pick.
 const ACTION_PATHS: Readonly<Record<string, string>> = {
@@ -58,10 +58,6 @@ const ACTION_PATHS: Readonly<Record<string, string>> = {
 };
 
 const COMMAND_HISTORY_KEY = "command-palette:commands";
-
-/** Said when a pasted `#123` or pull request link names no loaded session's pull request. */
-export const PULL_REQUEST_NOT_FOUND =
-  "No session found for that pull request. Search checks each loaded session's linked pull request.";
 
 /** The child pages' copy; their headings name what they act on. */
 const CHILD_PAGE_COPY = {
@@ -397,9 +393,8 @@ export function QuickPickCommandPalette({
   const label = sessionsOnly ? "Switch session" : "Command palette";
   const searchTimedOut =
     search.searching && [titleSearch, contentSearch].some((group) => isSearchTimeout(group.error));
-  const loadingSessions = sessionsOnly && search.isFetching;
   const loadStatus =
-    search.loadError || loadingSessions ? (
+    search.loadError || search.loadingSessions ? (
       <p className="px-3 py-2 text-xs text-muted-foreground">
         <span role="status">
           {search.loadError
@@ -430,7 +425,7 @@ export function QuickPickCommandPalette({
     return search.searchFetching ? "Searching…" : nothingFound;
   };
   // The cap stays visible with a load message, so hidden matches are never a surprise.
-  const capStatus = sessionsOnly && search.sessions.length > search.visibleSessions.length && (
+  const capStatus = search.sessions.length > search.visibleSessions.length && (
     <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
       Showing {search.visibleSessions.length} of {search.sessions.length} matches. Type more to
       narrow your search.
@@ -443,7 +438,7 @@ export function QuickPickCommandPalette({
         {capStatus}
       </>
     ) : undefined;
-  const olderSessions = sessionsOnly && search.olderSessionsAvailable && !search.loadError && (
+  const olderSessions = search.olderSessionsAvailable && !search.loadError && (
     <Button
       variant="ghost"
       className="w-full"
@@ -508,10 +503,7 @@ export function QuickPickCommandPalette({
       historyKey={sessionsOnly || picking ? undefined : COMMAND_HISTORY_KEY}
       // Sessions lead, unless the query names a command from a word's start, such as "settings".
       sourcesFirst
-      placeholder={
-        pageCopy?.placeholder ??
-        (sessionsOnly ? "Search sessions by name…" : "Search sessions or run a command")
-      }
+      placeholder={pageCopy?.placeholder ?? search.placeholder}
       segments={segments}
       query={childPage && !picking ? pageQuery : query}
       onQueryChange={(next) => {
@@ -535,7 +527,7 @@ export function QuickPickCommandPalette({
             : (optionsPage.empty ?? pageCopy?.empty)
       }
       status={childPage && !picking ? undefined : status}
-      listEnd={childPage ? undefined : olderSessions}
+      listEnd={childPage && !picking ? undefined : olderSessions}
       inputEnd={
         isMobile && (
           // The full-screen sheet has no ⌘K/Esc affordance, so touch users close it here.

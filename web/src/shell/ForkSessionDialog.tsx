@@ -59,6 +59,7 @@ import { useSession } from "@/hooks/useSession";
 import type { NativeModelOption, Session } from "@/lib/types";
 import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { hostBuildLabel } from "./HostLabel";
+import { cursorBaseModelId } from "@/lib/cursorModelIds";
 import {
   newSandboxModelOptions,
   noReachableModelsMessage,
@@ -280,7 +281,13 @@ export interface ForkRunConfigProps {
   sameFamilyAsSource: boolean;
   sameAgentAsSource: boolean;
   selectedHostId: string | null;
-  modelCatalog?: { options: NativeModelOption[]; loading: boolean; emptyReason?: string | null };
+  modelCatalog?: {
+    options: NativeModelOption[];
+    loading: boolean;
+    emptyReason?: string | null;
+    /** The fork keeps the source's saved model whatever this list offers. */
+    keepsSourceModel?: boolean;
+  };
   modelCatalogKey?: string;
   /**
    * Names whose settings these are, for a form that keeps this mounted while its agent
@@ -289,6 +296,8 @@ export interface ForkRunConfigProps {
   settingsKey?: string;
   remembered?: ForkRunConfigValue;
   onChange: (value: ForkRunConfigValue) => void;
+  /** Reports whether the model to send still waits on the destination's catalog. */
+  onModelPendingChange?: (pending: boolean) => void;
 }
 
 /**
@@ -307,6 +316,7 @@ export function useForkRunConfig({
   settingsKey,
   remembered,
   onChange,
+  onModelPendingChange,
 }: ForkRunConfigProps) {
   const reportAll = remembered !== undefined;
   const hasPermission = nativeAgentHasCapability(targetAgent, "permissionMode");
@@ -330,6 +340,10 @@ export function useForkRunConfig({
   );
   const catalogOptions = modelCatalog?.options ?? hostCatalog.data;
   const modelsLoading = modelCatalog?.loading ?? hostCatalog.isLoading;
+  // Loaded, or failed once: retries keep the query pending but can't be waited on.
+  const catalogSettled =
+    !modelsLoading ||
+    (modelCatalog === undefined && (hostCatalog.failureCount > 0 || hostCatalog.isError));
   const modelOptions = useMemo(
     () =>
       (catalogOptions ?? []).map((option) => ({
@@ -355,8 +369,14 @@ export function useForkRunConfig({
       : sameFamilyAsSource
         ? sourceSession?.modelOverride
         : null;
-    return picked && modelOptions.some((m) => m.id === picked) ? picked : MODEL_SELECT_DEFAULT;
-  }, [remembered, sameFamilyAsSource, sourceSession, modelOptions]);
+    if (!picked) return MODEL_SELECT_DEFAULT;
+    if (modelOptions.some((m) => m.id === picked)) return picked;
+    // Cursor lists base ids: show the source variant's base while the untouched row sends
+    // nothing, so the fork still copies the exact variant.
+    const base =
+      !remembered && targetHarness === "cursor-native" ? cursorBaseModelId(picked) : null;
+    return base && modelOptions.some((m) => m.id === base) ? base : MODEL_SELECT_DEFAULT;
+  }, [remembered, sameFamilyAsSource, sourceSession, modelOptions, targetHarness]);
   const [model, setModel] = useState(seededModel);
   const effortOptions = useMemo(
     () =>
@@ -460,6 +480,8 @@ export function useForkRunConfig({
     permission: false,
     mode: false,
   });
+  // A pick dropped because the destination changed, until the user picks again.
+  const [discardedPick, setDiscardedPick] = useState<string | null>(null);
   const changeModel = (v: string) => {
     const nextEfforts = nativeEffortOptions(
       targetHarness,
@@ -468,6 +490,7 @@ export function useForkRunConfig({
     );
     // Settle effort too, so a clone cannot inherit an effort the new model rejects.
     setTouched((t) => ({ ...t, model: true, effort: true }));
+    setDiscardedPick(null);
     setModel(v);
     setEffort(
       nextEfforts?.some((option) => option.value === selectedEffort)
@@ -494,6 +517,7 @@ export function useForkRunConfig({
   if (settingsOf !== settingsKey) {
     setSettingsOf(settingsKey);
     setTouched({ model: false, effort: false, permission: false, mode: false });
+    setDiscardedPick(null);
     setModel(seededModel);
     setPermission(seededPermission);
     setMode(seededModeValue);
@@ -502,11 +526,50 @@ export function useForkRunConfig({
   // A model picked from another destination's list, and the effort that goes
   // with it, starts over rather than naming a model this list may lack.
   const catalogKeyRef = useRef(modelCatalogKey);
+  const pickRef = useRef({ touched: false, model: MODEL_SELECT_DEFAULT });
+  useEffect(() => {
+    pickRef.current = { touched: touched.model, model };
+  }, [touched.model, model]);
   useEffect(() => {
     if (catalogKeyRef.current === modelCatalogKey) return;
     catalogKeyRef.current = modelCatalogKey;
+    const pick = pickRef.current;
+    setDiscardedPick(pick.touched && pick.model !== MODEL_SELECT_DEFAULT ? pick.model : null);
     setTouched((t) => ({ ...t, model: false, effort: false }));
   }, [modelCatalogKey]);
+  // Shown as Default, but a same-agent fork would otherwise copy the source's model: the
+  // pick from the last host, or the source's own model, isn't offered at the destination.
+  // A host's or provider's list bounds the launched model; a saved-inference source keeps its own.
+  const hostCatalogShown = modelCatalog === undefined;
+  // Only Cursor's host catalog is checked here; other harnesses keep the server's carry.
+  const cursorTarget = targetHarness === "cursor-native";
+  // Cursor lists base ids, so a variant the source launched is offered when its base is.
+  const catalogOffers = (id: string) =>
+    modelOptions.some((m) => m.id === id || m.id === cursorBaseModelId(id));
+  const catalogLacks = (id: string | null | undefined) =>
+    catalogSettled && !!id && !catalogOffers(id);
+  const carriesSourceModelAcross =
+    cursorTarget &&
+    !modelCatalog?.keepsSourceModel &&
+    !remembered &&
+    sameFamilyAsSource &&
+    // A given catalog is a new sandbox's; otherwise the destination is the picked host.
+    (!hostCatalogShown || (sourceSession?.hostId ?? null) !== selectedHostId) &&
+    !!sourceSession?.modelOverride;
+  const sourceModelOffHost = carriesSourceModelAcross && catalogLacks(sourceSession?.modelOverride);
+  const reseededToDefault =
+    model === MODEL_SELECT_DEFAULT &&
+    ((cursorTarget && hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
+  // Until the catalog settles, a submit can't tell Default from the model it would copy.
+  const modelPending =
+    showModel &&
+    !touched.model &&
+    !catalogSettled &&
+    ((cursorTarget && hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
+  useEffect(() => {
+    onModelPendingChange?.(modelPending);
+  }, [modelPending, onModelPendingChange]);
+  useEffect(() => () => onModelPendingChange?.(false), [onModelPendingChange]);
 
   // Re-seed whenever the seeding basis changes (agent switch, source load), but
   // never clobber a control the user already touched — a catalog refetch that
@@ -523,6 +586,13 @@ export function useForkRunConfig({
   useEffect(() => {
     if (!touched.mode) setMode(seededModeValue);
   }, [seededModeValue, touched.mode]);
+  // A pick the current host's catalog does not offer must not ride the fork
+  // (e.g. after switching hosts). Once that catalog has resolved, fall back to
+  // the explicit Default rather than letting the source model be inherited.
+  useEffect(() => {
+    if (!cursorTarget || !touched.model || modelsLoading || model === MODEL_SELECT_DEFAULT) return;
+    if (!modelOptions.some((m) => m.id === model)) setModel(MODEL_SELECT_DEFAULT);
+  }, [cursorTarget, touched.model, modelsLoading, model, modelOptions]);
 
   // Report the ready-to-send value on every change. Each field is included
   // ONLY when its control was touched (see `touched` above); an untouched
@@ -532,6 +602,8 @@ export function useForkRunConfig({
     const value: ForkRunConfigValue = {};
     if (showModel && (touched.model || reportAll)) {
       value.modelOverride = model === MODEL_SELECT_DEFAULT ? "default" : model;
+    } else if (showModel && reseededToDefault) {
+      value.modelOverride = "default";
     }
     if (touched.effort || (showEffort && reportAll)) {
       value.reasoningEffort = selectedEffort === EFFORT_SELECT_NONE ? "default" : selectedEffort;
@@ -568,6 +640,7 @@ export function useForkRunConfig({
     hasAgySkip,
     isCodex,
     model,
+    reseededToDefault,
     selectedEffort,
     permission,
     mode,
@@ -1008,6 +1081,7 @@ function SupportedForkSessionForm({
   // section. Empty until that section (rendered only for a native target)
   // reports its seeded value.
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
+  const [runConfigModelPending, setRunConfigModelPending] = useState(false);
   // Working directory + git worktree live behind "Advanced settings",
   // collapsed by default (they prefill sensibly from the source, so the
   // common "clone & start in the same place" path needs no input).
@@ -1467,6 +1541,7 @@ function SupportedForkSessionForm({
         options: [],
         loading: false,
         emptyReason: "The fork keeps the original session's model settings.",
+        keepsSourceModel: true,
       };
     }
     return {
@@ -1609,7 +1684,8 @@ function SupportedForkSessionForm({
     }
     return null;
   })();
-  const canSubmit = submitBlocker === null && !sandboxBranchesPending;
+  const submitPending = sandboxBranchesPending || runConfigModelPending;
+  const canSubmit = submitBlocker === null && !submitPending;
   const fieldError = (field: ForkField) =>
     showErrors && submitBlocker?.field === field ? submitBlocker.message : null;
   useEffect(() => {
@@ -1719,7 +1795,7 @@ function SupportedForkSessionForm({
   }
 
   async function handleFork(): Promise<void> {
-    if (sandboxBranchesPending) return;
+    if (submitPending) return;
     if (submitBlocker !== null) {
       // Point at what's missing rather than ignoring the click.
       setShowErrors(true);
@@ -2198,6 +2274,7 @@ function SupportedForkSessionForm({
             modelCatalog={sandboxModelCatalog}
             modelCatalogKey={modelCatalogSource}
             onChange={setRunConfig}
+            onModelPendingChange={setRunConfigModelPending}
           />
         )}
 
@@ -2423,7 +2500,7 @@ function SupportedForkSessionForm({
           data-testid="fork-session-submit"
           onClick={handleFork}
           loading={busy}
-          disabled={sandboxBranchesPending}
+          disabled={submitPending}
           // Greyed but clickable: a blocked click points at the missing field.
           aria-disabled={!canSubmit || undefined}
           className="aria-disabled:opacity-50"

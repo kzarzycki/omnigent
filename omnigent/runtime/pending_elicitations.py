@@ -87,6 +87,14 @@ _lock = threading.Lock()
 # Optional observer (``subagent_block_notifier``) run synchronously on every
 # tracked event — must be cheap + non-blocking. ``None`` (runner, tests) skips it.
 _observer: Callable[[str, dict[str, Any]], None] | None = None
+_observer_revision: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "pending_observer_revision", default=0
+)
+
+
+def observer_revision() -> int:
+    """Return the revision captured by the current observer notification."""
+    return _observer_revision.get()
 
 
 # Further observers that run alongside ``_observer`` (session subscriptions).
@@ -108,7 +116,7 @@ def add_elicitation_observer(observer: Callable[[str, dict[str, Any]], None]) ->
 
 def set_elicitation_observer(
     observer: Callable[[str, dict[str, Any]], None] | None,
-) -> None:
+) -> Callable[[str, dict[str, Any]], None] | None:
     """
     Register (or clear) the elicitation-event observer.
 
@@ -117,10 +125,12 @@ def set_elicitation_observer(
         ``response.elicitation_resolved`` event passing through
         :func:`record_publish`. Pass ``None`` to clear (e.g. test
         teardown). Replaces any previously registered observer.
-    :returns: None.
+    :returns: The previously registered observer, for scoped restoration.
     """
     global _observer
+    previous = _observer
     _observer = observer
+    return previous
 
 
 # Optional per-session count sink, fired with the new count whenever the
@@ -161,7 +171,12 @@ def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
             _count_notification_revision.reset(token)
 
 
-def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
+def record_publish(
+    conversation_id: str,
+    event: dict[str, Any],
+    *,
+    condition: Callable[[dict[str, Any] | None], bool] | None = None,
+) -> bool:
     """
     Update the index when an SSE event is published.
 
@@ -200,13 +215,19 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
         :func:`omnigent.runtime.session_stream.publish`. Reads
         ``event["type"]`` to dispatch and ``event["elicitation_id"]``
         for both event types.
+    :param condition: Optional bounded predicate on the current pending event,
+        checked under the mutation lock. It must not mutate or publish.
+    :returns: False when the condition refused the event; True otherwise.
     """
     event_type = event.get("type")
     if event_type == "response.elicitation_request":
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
-            return
+            return True
         with _lock:
+            current = _pending.get(conversation_id, {}).get(elicitation_id)
+            if condition is not None and not condition(current):
+                return False
             ids = _pending.setdefault(conversation_id, {})
             if event.get("created_at") is None:
                 first_posted = ids.get(elicitation_id, {}).get("created_at")
@@ -217,13 +238,16 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             count = len(ids)
         bump_live_state_generation(conversation_id)
         _notify_count_hook(conversation_id, count, revision)
-        _notify_observer(conversation_id, event)
-        return
+        _notify_observer(conversation_id, event, revision)
+        return True
     if event_type == "response.elicitation_resolved":
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
-            return
+            return True
         with _lock:
+            current = _pending.get(conversation_id, {}).get(elicitation_id)
+            if condition is not None and not condition(current):
+                return False
             key = (conversation_id, elicitation_id)
             pending = _pending.get(conversation_id, {}).get(elicitation_id, {})
             params = pending.get("params")
@@ -233,8 +257,11 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
                 _native_resolutions[key] = (
                     "unanswered" if event.get("reason") == "unanswered" else "confirmed"
                 )
-        resolve(conversation_id, elicitation_id)
-        _notify_observer(conversation_id, event)
+            count, revision, removed = _resolve_locked(conversation_id, elicitation_id)
+        if removed:
+            _notify_count_hook(conversation_id, count, revision)
+        _notify_observer(conversation_id, event, revision)
+    return True
 
 
 def restore(conversation_id: str, event: dict[str, Any]) -> bool:
@@ -263,7 +290,7 @@ def restore(conversation_id: str, event: dict[str, Any]) -> bool:
     return True
 
 
-def _notify_observer(conversation_id: str, event: dict[str, Any]) -> None:
+def _notify_observer(conversation_id: str, event: dict[str, Any], revision: int) -> None:
     """
     Invoke the registered elicitation observer, if any.
 
@@ -277,10 +304,28 @@ def _notify_observer(conversation_id: str, event: dict[str, Any]) -> None:
     :returns: None.
     """
     observer = _observer
-    if observer is not None:
-        observer(conversation_id, event)
-    for extra in _extra_observers:
-        extra(conversation_id, event)
+    token = _observer_revision.set(revision)
+    try:
+        if observer is not None:
+            observer(conversation_id, event)
+        for extra in _extra_observers:
+            extra(conversation_id, event)
+    finally:
+        _observer_revision.reset(token)
+
+
+def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int, bool]:
+    """Remove one request while the registry lock is held."""
+    ids = _pending.get(conversation_id)
+    removed = ids is not None and ids.pop(elicitation_id, None) is not None
+    count = len(ids) if ids is not None else 0
+    if ids is not None and not ids:
+        _pending.pop(conversation_id, None)
+        _roots.pop(conversation_id, None)
+    revision = (
+        _bump_revision_locked(conversation_id) if removed else _revisions.get(conversation_id, 0)
+    )
+    return count, revision, removed
 
 
 def resolve(conversation_id: str, elicitation_id: str) -> None:
@@ -307,21 +352,16 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
     :param elicitation_id: The elicitation correlation id from the
         approval payload, e.g. ``"elicit_abc123"``.
     """
-    revision = 0
     with _lock:
-        ids = _pending.get(conversation_id)
-        if ids is None:
-            return
-        removed = ids.pop(elicitation_id, None) is not None
-        count = len(ids)
-        if not ids:
-            _pending.pop(conversation_id, None)
-            _roots.pop(conversation_id, None)
-        if removed:
-            revision = _bump_revision_locked(conversation_id)
+        count, revision, removed = _resolve_locked(conversation_id, elicitation_id)
     if removed:
         bump_live_state_generation(conversation_id)
         _notify_count_hook(conversation_id, count, revision)
+        _notify_observer(
+            conversation_id,
+            {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+            revision,
+        )
 
 
 def count_for(conversation_id: str) -> int:
@@ -547,7 +587,10 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def lookup(
-    elicitation_id: str, *, conversation_id: str | None = None
+    elicitation_id: str,
+    *,
+    conversation_id: str | None = None,
+    condition: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """
     Look up a single outstanding elicitation by its correlation id.
@@ -564,6 +607,8 @@ def lookup(
     :param conversation_id: Restrict lookup to this session. Callers that
         know the session must pass it: ancestor mirrors share the same id,
         so the first global match does not establish ownership.
+    :param condition: Optional bounded check under the lock, before copying.
+        It must not mutate or publish.
     :returns: ``(conversation_id, event_dict)`` when found, ``None``
         otherwise. The event dict is a deep copy so callers cannot
         mutate the index.
@@ -571,9 +616,11 @@ def lookup(
     with _lock:
         if conversation_id is not None:
             event = _pending.get(conversation_id, {}).get(elicitation_id)
+            if event is not None and condition is not None and not condition(event):
+                return None
             return (conversation_id, copy.deepcopy(event)) if event is not None else None
         for conv_id, ids in _pending.items():
-            if elicitation_id in ids:
+            if elicitation_id in ids and (condition is None or condition(ids[elicitation_id])):
                 return conv_id, copy.deepcopy(ids[elicitation_id])
     return None
 

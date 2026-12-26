@@ -28,6 +28,7 @@ import {
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
+import { SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY } from "@/lib/sidebarHiddenNavItems";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -58,6 +59,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
+import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as PullRequestsModule from "@/hooks/usePullRequests";
 import {
   markConversationRead,
@@ -122,7 +124,12 @@ const {
   // ?project= filter — so tests that seed project sessions via the global list
   // keep working without a separate per-project fixture.
   conversationsRef: {
-    current: [] as { id: string; labels?: Record<string, string>; archived?: boolean }[],
+    current: [] as {
+      id: string;
+      project_id?: string | null;
+      labels?: Record<string, string>;
+      archived?: boolean;
+    }[],
   },
   // Server-authoritative pinned ids. Kept in a ref (not the legacy localStorage
   // key, which the one-time migration clears on mount) so a seeded pin survives
@@ -164,10 +171,13 @@ vi.mock("@/hooks/useHosts", () => ({
 
 // Mutation hooks are only invoked on row actions; stub them. useConversations
 // is the data source under test, so it's a controllable mock.
-vi.mock("@/hooks/useConversations", async () => {
+vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
+  const { useAutomationsEnabled } = await importOriginal<typeof ConversationsModule>();
   return {
     ...conversationHooksMock(),
+    // The real gate, which the Automations row and its Edit sidebar entry depend on.
+    useAutomationsEnabled,
     PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     usePinnedConversations: () => {
       const idSet = new Set(pinnedIdsRef.current);
@@ -199,8 +209,7 @@ vi.mock("@/hooks/useConversations", async () => {
         ? []
         : (override ??
           conversationsRef.current.filter(
-            (c) =>
-              (c.labels?.omni_project ?? null) === project && (c.archived === true) === archived,
+            (c) => (c.project_id ?? null) === `p_${project}` && (c.archived === true) === archived,
           ));
       return {
         data:
@@ -608,13 +617,17 @@ describe("Sidebar session list", () => {
     onTestFinished(() => {
       vi.stubGlobal("fetch", originalFetch);
     });
-    const enabledInfo = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const enabledInfo = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     const sidebar = renderSidebar(true, "/", undefined, enabledInfo);
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
-    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    // The Lead stays visible while its children remain in Team.
+    await waitFor(() => expect(screen.getByText(lead.id)).toBeVisible());
     expect(screen.queryByText(child(lead).id)).toBeNull();
     expect(screen.getByText(child(ordinary).id)).toBeVisible();
     const newRole = conv("new_review_session", "codex-native-ui", {
@@ -839,7 +852,11 @@ describe("Sidebar session list", () => {
       child("complete", "complete-child"),
       conv("complete-head", "agent", { project_id: "complete" }),
     ];
-    const info = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     mockConversations(rows);
     const sidebar = renderSidebar(true, "/", undefined, info);
     act(() => {
@@ -864,8 +881,8 @@ describe("Sidebar session list", () => {
     remounted.refresh();
     expect(screen.getByText("later")).toBeVisible();
     expect(reads.sort()).toEqual([
-      "/v1/projects/refused/identities?limit=100",
-      "/v1/projects/team/identities?limit=100",
+      "/v1/projects/refused/identities?limit=100&include_sessions=true",
+      "/v1/projects/team/identities?limit=100&include_sessions=true",
     ]);
   });
 
@@ -982,7 +999,8 @@ describe("Sidebar session list", () => {
             conv(id, "Codex", {
               owner: "viewer@example.com",
               shared_with_others: shared,
-              labels: pinned ? { omni_project: "Customer X" } : {},
+              project_id: pinned ? "p_Customer X" : null,
+              labels: {},
             }),
           ]);
           if (surface === "grouping") renderGroupingSidebar();
@@ -1077,7 +1095,7 @@ describe("Sidebar session list", () => {
     projectsMock.push("Work");
     mockConversations([
       conv("pinned-session", "Claude Code"),
-      conv("filed-session", "Claude Code", { labels: { omni_project: "Work" } }),
+      conv("filed-session", "Claude Code", { project_id: "p_Work", labels: {} }),
     ]);
     seedPins(["pinned-session"]);
     const original = useConvMock.getMockImplementation()!;
@@ -2388,6 +2406,257 @@ describe("Sidebar session list", () => {
   });
 });
 
+describe("Sidebar Edit sidebar", () => {
+  const WORKFLOWS_INFO: ServerInfo = { ...AUTOMATIONS_INFO, features: { workflows: true } };
+  const primaryNav = () => screen.getByTestId("sidebar-primary-nav");
+
+  function openEditSidebarFrom(row: HTMLElement) {
+    fireEvent.contextMenu(row);
+    fireEvent.click(
+      within(screen.getByTestId("sidebar-nav-item-menu")).getByRole("menuitem", {
+        name: "Edit sidebar…",
+      }),
+    );
+    return screen.getByRole("dialog", { name: "Edit sidebar" });
+  }
+
+  function openMoreMenu() {
+    fireEvent.pointerDown(screen.getByTestId("sidebar-more-nav"), {
+      button: 0,
+      ctrlKey: false,
+      pointerType: "mouse",
+    });
+    return screen.getByTestId("sidebar-more-nav-menu");
+  }
+
+  it("hides a row from the dialog, lists it under More, and navigates from there", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
+    // With nothing hidden, every row shows and there's no More row.
+    for (const id of ["new-chat-button", "scheduled-tasks-nav", "workflows-nav", "inbox-button"])
+      expect(within(primaryNav()).getByTestId(id)).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+
+    const dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
+    // The dialog lists only the rows this viewer has, each shown.
+    expect(
+      within(dialog)
+        .getAllByRole("switch")
+        .map((toggle) => [toggle.getAttribute("aria-label"), toggle.getAttribute("aria-checked")]),
+    ).toEqual([
+      ["New session", "true"],
+      ["Automations", "true"],
+      ["Workflows", "true"],
+      ["Inbox", "true"],
+    ]);
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(within(dialog).getByRole("switch", { name: "Inbox" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    expect(screen.queryByTestId("inbox-button")).toBeNull();
+    const menu = openMoreMenu();
+    const inbox = within(menu).getByRole("menuitem", { name: "Inbox" });
+    expect(inbox).toHaveAttribute("href", "/inbox");
+    expect(within(menu).getByRole("menuitem", { name: "Edit sidebar…" })).toBeInTheDocument();
+    expect(screen.getByTestId("new-chat-button")).toHaveClass("bg-[var(--sidebar-active)]");
+    fireEvent.click(inbox);
+    // Leaving "/" for the Inbox takes New session's highlight away.
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
+  it("keeps the hidden rows across a remount, ignoring stored IDs it can't show", () => {
+    // An unknown ID, Workflows (off for this server), and a non-string that coerces to "inbox".
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["no-such-row", "workflows", ["inbox"]]),
+    );
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const first = renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    const dialog = openEditSidebarFrom(screen.getByTestId("new-chat-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Automations" }));
+    first.unmount();
+
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    expect(screen.queryByTestId("scheduled-tasks-nav")).toBeNull();
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    const menu = openMoreMenu();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Automations", "Edit sidebar…"]);
+    expect(within(menu).getByRole("menuitem", { name: "Automations" })).toHaveAttribute(
+      "href",
+      "/tasks",
+    );
+  });
+
+  it.each([
+    ["Shift+F10", { key: "F10", shiftKey: true }],
+    ["the Menu key", { key: "ContextMenu" }],
+  ])("opens a row's context menu from %s", (_name, keys) => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.keyDown(screen.getByTestId("inbox-button"), keys);
+    expect(
+      within(screen.getByTestId("sidebar-nav-item-menu")).getByRole("menuitem", {
+        name: "Edit sidebar…",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps Copy link and Open in new tab above Edit sidebar… on a link row", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    onTestFinished(() => {
+      Reflect.deleteProperty(navigator, "clipboard");
+      open.mockRestore();
+    });
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.contextMenu(screen.getByTestId("inbox-button"));
+    const menu = screen.getByTestId("sidebar-nav-item-menu");
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Copy link", "Open in new tab", "Edit sidebar…"]);
+    expect(within(menu).getByRole("separator")).toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy link" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/inbox`));
+
+    fireEvent.contextMenu(screen.getByTestId("inbox-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in new tab" }));
+    expect(open).toHaveBeenCalledWith(
+      `${window.location.origin}/inbox`,
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("returns focus to the row the dialog came from, or to More once that row is hidden", async () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+
+    let dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("scheduled-tasks-nav")).toHaveFocus());
+
+    // Hiding the source row and showing it again re-creates it; focus still finds the row.
+    dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(screen.queryByTestId("inbox-button")).toBeNull();
+    expect(screen.getByTestId("sidebar-more-nav")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("inbox-button")).toHaveFocus());
+
+    dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+    await waitFor(() => expect(more).toHaveFocus());
+  });
+
+  it("lists a hidden extension row under More with its route", () => {
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["extension:acme.review.primary-nav"]),
+    );
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, undefined, [TEST_EXTENSION]);
+
+    expect(screen.queryByTestId("extension-nav-acme.review.primary-nav")).toBeNull();
+    expect(
+      within(openMoreMenu()).getByRole("menuitem", { name: "Extension Inbox" }),
+    ).toHaveAttribute("href", "/extensions/acme.review/inbox");
+  });
+
+  it("runs New session's own click from More: back to My sessions, and the drawer closes", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["new-session"]));
+    mockConversations([
+      conv("conv_mine", "Claude Code"),
+      conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+    ]);
+    const onClose = vi.fn();
+    renderSidebar(true, "/inbox", undefined, undefined, [], onClose);
+    showSharedTab();
+    expect(screen.queryByText("conv_mine")).toBeNull();
+
+    fireEvent.click(within(openMoreMenu()).getByRole("menuitem", { name: "New session" }));
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("conv_shared")).toBeNull();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("gives More its own Edit sidebar… menu, from right-click and the keyboard", async () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+
+    fireEvent.contextMenu(more);
+    const menu = screen.getByTestId("sidebar-nav-item-menu");
+    // More isn't a link, so the menu has no Copy link or Open in new tab.
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Edit sidebar…"]);
+    fireEvent.keyDown(menu, { key: "Escape" });
+
+    fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit sidebar…" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Edit sidebar" }), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
+  });
+
+  it("drops More once its last hidden row is shown again, and focuses a surviving row", async () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.click(within(openMoreMenu()).getByRole("menuitem", { name: "Edit sidebar…" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit sidebar" });
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("new-chat-button")).toHaveFocus());
+  });
+
+  it("carries a hidden Inbox's badge into More, with a dot on the More row", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations([conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 1 })]);
+    renderSidebar();
+
+    const more = screen.getByRole("button", { name: "More sidebar items, new activity" });
+    expect(within(more).getByTestId("sidebar-more-nav-dot")).toBeInTheDocument();
+    const inbox = within(openMoreMenu()).getByRole("menuitem", { name: /^Inbox/ });
+    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
+  });
+
+  it("leaves the More row without a dot while no hidden row has a badge", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+    expect(within(more).queryByTestId("sidebar-more-nav-dot")).toBeNull();
+  });
+});
+
 describe("Sidebar failed session indicator", () => {
   function renderSessionSidebar(initialEntry = "/", gridEnabled = false) {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -2683,7 +2952,8 @@ describe("Sidebar failed session indicator", () => {
         conv(id, "Codex", {
           status: state === "running" ? "running" : "idle",
           pending_elicitations_count: state === "awaiting" ? 1 : 0,
-          labels: { ...(pinned ? { omni_project: "Customer X" } : {}), ...ERROR_LABELS },
+          project_id: pinned ? "p_Customer X" : null,
+          labels: { ...ERROR_LABELS },
         }),
       ]);
       if (state === "starting") {
@@ -2745,10 +3015,8 @@ describe("Sidebar latest-activity error label", () => {
       conv(`conv_filed_${i}`, "Claude Code", {
         status: "idle",
         updated_at: 100 - i,
-        labels: {
-          omni_project: "Customer X",
-          ...(i === PROJECT_FOLDER_PAGE_SIZE ? ERROR_LABELS : {}),
-        },
+        project_id: "p_Customer X",
+        labels: { ...(i === PROJECT_FOLDER_PAGE_SIZE ? ERROR_LABELS : {}) },
       }),
     );
     mockConversations(filed);
@@ -2770,7 +3038,8 @@ describe("Sidebar latest-activity error label", () => {
     mockConversations([
       conv("conv_idle_error", "Claude Code", {
         status: "idle",
-        labels: { omni_project: "Customer X", ...ERROR_LABELS },
+        project_id: "p_Customer X",
+        labels: { ...ERROR_LABELS },
       }),
     ]);
     renderSidebar();
@@ -2888,16 +3157,17 @@ describe("Sidebar sections", () => {
         representative_id: "conv_parent",
         pinned: scope.startsWith("pinned") && scope !== "pinned-legacy",
       };
-      const labels: Record<string, string> = scope.startsWith("project")
-        ? { omni_project: "Example project" }
-        : {};
+      const project_id = scope.startsWith("project") ? "p_Example project" : null;
+      const labels: Record<string, string> = {};
       if (scope.startsWith("project")) projectsMock.push("Example project");
       if (scope === "pinned-legacy") labels[PINNED_LABEL_KEY] = "1";
       if (scope.startsWith("pinned")) seedPins(["conv_parent", "conv_peer", "created"]);
       const members = [
-        conv("conv_parent", "Claude Code", { family, labels }),
-        conv("conv_peer", "Codex", { family, labels }),
-        ...(scope === "source-off-page" ? [conv("conv_other", "Codex", { family, labels })] : []),
+        conv("conv_parent", "Claude Code", { family, labels, project_id }),
+        conv("conv_peer", "Codex", { family, labels, project_id }),
+        ...(scope === "source-off-page"
+          ? [conv("conv_other", "Codex", { family, labels, project_id })]
+          : []),
       ];
       const load = (rows: Conversation[]) => {
         mockConversations(rows);
@@ -2918,6 +3188,7 @@ describe("Sidebar sections", () => {
         title: "conv_parent",
         createdAt: 1,
         labels,
+        projectId: project_id,
         permissionLevel: null,
         family,
       } as Session;
@@ -2941,6 +3212,7 @@ describe("Sidebar sections", () => {
               conv("created", "Codex", {
                 family,
                 labels,
+                project_id,
                 permission_level: 4,
                 title: "New task",
               }),
@@ -2988,7 +3260,7 @@ describe("Sidebar sections", () => {
       }
       load([
         ...members.filter((row) => scope !== "source-off-page" || row.id !== source.id),
-        conv("created", "Codex", { family, labels, title: "New task" }),
+        conv("created", "Codex", { family, labels, project_id, title: "New task" }),
       ]);
       refresh();
       await waitFor(() => expect(screen.queryByText("New nested agent")).toBeNull());
@@ -3064,10 +3336,12 @@ describe("Sidebar sections", () => {
     ({ inProject, legacyRepresentative }) => {
       const family = { id: "family", representative_id: "conv_parent", pinned: false };
       if (inProject) projectsMock.push("Example project");
-      const labels: Record<string, string> = inProject ? { omni_project: "Example project" } : {};
+      const project_id = inProject ? "p_Example project" : null;
+      const labels: Record<string, string> = {};
       const members = ["conv_parent", "conv_peer", "conv_nested"].map((id, index) =>
         conv(id, "Claude Code", {
           family,
+          project_id,
           created_at: index + 1,
           labels: {
             ...labels,
@@ -3119,9 +3393,10 @@ describe("Sidebar sections", () => {
     (inProject) => {
       const family = { id: "family", representative_id: "conv_parent", pinned: false };
       if (inProject) projectsMock.push("Customer X");
-      const labels: Record<string, string> = inProject ? { omni_project: "Customer X" } : {};
+      const project_id = inProject ? "p_Customer X" : null;
+      const labels: Record<string, string> = {};
       const members = ["conv_parent", "conv_peer", "conv_last"].map((id, index) =>
-        conv(id, "Claude Code", { family, labels, created_at: index + 1 }),
+        conv(id, "Claude Code", { family, labels, project_id, created_at: index + 1 }),
       );
       mockConversations(members);
       const { refresh } = renderSidebar();
@@ -3158,7 +3433,8 @@ describe("Sidebar sections", () => {
             created_at: index,
             updated_at: index,
             family,
-            labels: inProject ? { omni_project: "Customer X" } : {},
+            project_id: inProject ? "p_Customer X" : null,
+            labels: {},
           }),
         ),
       );
@@ -3181,6 +3457,52 @@ describe("Sidebar sections", () => {
       expect(screen.getByText("conv_1").closest("li")).toHaveAttribute(
         "data-sibling-session",
         "true",
+      );
+    },
+  );
+
+  it.each(
+    (["sessions", "project", "pinned"] as const).flatMap((scope) =>
+      (["updated", "created"] as const).map((ordering) => [scope, ordering] as const),
+    ),
+  )(
+    "lists nested sessions by the selected ordering beneath their parent (%s, %s)",
+    (scope, ordering) => {
+      localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ ordering }));
+      const pinned = scope === "pinned";
+      const family = {
+        id: "family",
+        representative_id: "conv_parent",
+        pinned,
+        ...(pinned ? { pinned_at: "1" } : {}),
+      };
+      if (scope === "project") projectsMock.push("Customer X");
+      mockConversations(
+        (
+          [
+            ["conv_parent", 1, 10],
+            ["conv_newer", 3, 30],
+            ["conv_older", 2, 50],
+          ] as const
+        ).map(([id, created_at, updated_at]) =>
+          conv(id, "Claude Code", {
+            created_at,
+            updated_at,
+            family,
+            project_id: scope === "project" ? "p_Customer X" : null,
+            labels: {},
+          }),
+        ),
+      );
+      if (pinned) seedPins(["conv_parent"]);
+      renderGroupingSidebar();
+      if (scope === "project") fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      expect(
+        screen.getAllByRole("link", { name: /^conv_/ }).map((link) => link.textContent),
+      ).toEqual(
+        ordering === "updated"
+          ? ["conv_parent", "conv_older", "conv_newer"]
+          : ["conv_parent", "conv_newer", "conv_older"],
       );
     },
   );
@@ -3362,7 +3684,7 @@ describe("Sidebar tabs", () => {
     async (failureStatus) => {
       projectsMock.push("Alpha");
       mockConversations([
-        conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
+        conv("conv_mine", "Claude Code", { project_id: "p_Alpha", labels: {} }),
         conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
       ]);
       const first = { id: "a".repeat(32), name: "Shared planning" };
@@ -3429,18 +3751,18 @@ describe("Sidebar tabs", () => {
   it("keeps a shared session in the flat list on a project-name collision", () => {
     // Filing is owner-only (UNLIKE pins), so `projectGroups` membership is
     // ownership-gated. A session shared with the viewer that carries its own
-    // owner's `omni_project` label colliding with one of the viewer's folder
     // names must NOT be treated as filed — otherwise `filedIds` would swallow
     // it and it would vanish from the flat Sessions list. (The folder's own
     // expanded contents come from the owner-scoped `?project=` server fetch,
     // so this asserts the parent-level flat-list scoping the fix changed.)
     projectsMock.push("Alpha");
     mockConversations([
-      conv("conv_owned", "Claude Code", { labels: { omni_project: "Alpha" } }),
+      conv("conv_owned", "Claude Code", { project_id: "p_Alpha", labels: {} }),
       // Shared (owner set) with the SAME project-name label — the collision.
       conv("conv_shared_alpha", "Claude Code", {
         owner: "other@example.com",
-        labels: { omni_project: "Alpha" },
+        project_id: "p_Alpha",
+        labels: {},
       }),
     ]);
     renderSidebar();
@@ -3657,7 +3979,7 @@ describe("Sidebar project sections", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_unfiled", "Claude Code"),
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     renderSidebar();
 
@@ -3682,8 +4004,8 @@ describe("Sidebar project sections", () => {
     // until you scrolled). The folder fetches them itself via useProjectSessions.
     mockConversations([conv("conv_unfiled", "Claude Code")]);
     projectSessionsMock.current["Customer X"] = [
-      conv("conv_far_1", "Claude Code", { labels: { omni_project: "Customer X" } }),
-      conv("conv_far_2", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_far_1", "Claude Code", { project_id: "p_Customer X", labels: {} }),
+      conv("conv_far_2", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ];
     renderSidebar();
 
@@ -3704,14 +4026,15 @@ describe("Sidebar project sections", () => {
     try {
       projectsMock.push("Customer X");
       const owned = { owner: "viewer@example.com", permission_level: 4 };
-      const filed = { ...owned, labels: { omni_project: "Customer X" } };
+      const filed = { ...owned, project_id: "p_Customer X", labels: {} };
       mockConversations([
         conv("conv_unfiled", "Claude Code", owned),
         conv("conv_filed", "Claude Code", filed),
         conv("conv_shared_filed", "Claude Code", {
           owner: "other@example.com",
           permission_level: 1,
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
         }),
       ]);
       projectSessionsMock.current["Customer X"] = [conv("conv_far", "Claude Code", filed)];
@@ -3739,7 +4062,8 @@ describe("Sidebar project sections", () => {
         conv("conv_far", "Claude Code", {
           owner: "viewer@example.com",
           permission_level: 4,
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
         }),
       ];
       renderSidebar();
@@ -3769,7 +4093,7 @@ describe("Sidebar project sections", () => {
 
     projectSessionsErrorRef.current = null;
     projectSessionsMock.current["Customer X"] = [
-      conv("conv_far", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_far", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ];
     refresh();
     expect(within(projectSection).getByText("conv_far")).toBeInTheDocument();
@@ -3779,7 +4103,7 @@ describe("Sidebar project sections", () => {
   it("keeps a folder's listed sessions alongside the retry when its fetch fails", () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     projectSessionsErrorRef.current = new Error("503 Service Unavailable");
     renderSidebar();
@@ -3832,7 +4156,7 @@ describe("Sidebar project sections", () => {
   it("closes the mobile overlay when New session is selected from the project menu", async () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     const onClose = vi.fn();
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -3856,7 +4180,7 @@ describe("Sidebar project sections", () => {
   it("starts a project folder collapsed with its rows hidden", () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     renderSidebar();
 
@@ -3871,7 +4195,7 @@ describe("Sidebar project sections", () => {
   it("holds the selected session under its collapsed project folder", () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     // Render with the filed session active (a matched /c/:conversationId route
     // so useParams resolves), instead of the default renderSidebar() which
@@ -3929,9 +4253,9 @@ describe("Sidebar project sections", () => {
     projectsMock.push("Customer X");
     const family = { id: "family", representative_id: "conv_pinned", pinned: true };
     mockConversations([
-      conv("conv_plain", "Claude Code", { labels: { omni_project: "Customer X" } }),
-      conv("conv_pinned", "Claude Code", { labels: { omni_project: "Customer X" }, family }),
-      conv("conv_peer", "Codex", { labels: { omni_project: "Customer X" }, family }),
+      conv("conv_plain", "Claude Code", { project_id: "p_Customer X", labels: {} }),
+      conv("conv_pinned", "Claude Code", { project_id: "p_Customer X", labels: {}, family }),
+      conv("conv_peer", "Codex", { project_id: "p_Customer X", labels: {}, family }),
     ]);
     // Pin one of the filed sessions via localStorage (client-side pins).
     seedPins(["conv_pinned"]);
@@ -3957,7 +4281,7 @@ describe("Sidebar project sections", () => {
   it("does not render a project section when useProjects returns nothing", () => {
     // A session with a stale project label but no matching project entry stays
     // in Sessions — projects are driven by the project list, not the labels alone.
-    mockConversations([conv("conv_filed", "Claude Code", { labels: { omni_project: "Ghost" } })]);
+    mockConversations([conv("conv_filed", "Claude Code", { project_id: "Ghost", labels: {} })]);
     renderSidebar();
 
     expect(screen.queryByText("Ghost")).toBeNull();
@@ -3968,8 +4292,8 @@ describe("Sidebar project sections", () => {
   it("expands all project folders at once, then hides the now-redundant control", () => {
     projectsMock.push("Alpha", "Beta");
     mockConversations([
-      conv("conv_a", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_b", "Claude Code", { labels: { omni_project: "Beta" } }),
+      conv("conv_a", "Claude Code", { project_id: "p_Alpha", labels: {} }),
+      conv("conv_b", "Claude Code", { project_id: "p_Beta", labels: {} }),
     ]);
     renderSidebar();
 
@@ -3997,8 +4321,8 @@ describe("Sidebar project sections", () => {
   it("offers both Expand all and Collapse all while folders are in mixed states", () => {
     projectsMock.push("Alpha", "Beta");
     mockConversations([
-      conv("conv_a", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_b", "Claude Code", { labels: { omni_project: "Beta" } }),
+      conv("conv_a", "Claude Code", { project_id: "p_Alpha", labels: {} }),
+      conv("conv_b", "Claude Code", { project_id: "p_Beta", labels: {} }),
     ]);
     renderSidebar();
 
@@ -4027,8 +4351,8 @@ describe("Sidebar project sections", () => {
   it("collapses every folder regardless of how they were opened", () => {
     projectsMock.push("Alpha", "Beta");
     mockConversations([
-      conv("conv_a", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_b", "Claude Code", { labels: { omni_project: "Beta" } }),
+      conv("conv_a", "Claude Code", { project_id: "p_Alpha", labels: {} }),
+      conv("conv_b", "Claude Code", { project_id: "p_Beta", labels: {} }),
     ]);
     renderSidebar();
 
@@ -4056,8 +4380,8 @@ describe("Sidebar project sections", () => {
     // expand-all / revert would be a no-op — the control must not show.
     projectsMock.push("Alpha", "Beta");
     mockConversations([
-      conv("conv_a", "Claude Code", { labels: { omni_project: "Alpha" } }),
-      conv("conv_b", "Claude Code", { labels: { omni_project: "Beta" } }),
+      conv("conv_a", "Claude Code", { project_id: "p_Alpha", labels: {} }),
+      conv("conv_b", "Claude Code", { project_id: "p_Beta", labels: {} }),
     ]);
     renderSidebar();
 
@@ -4082,7 +4406,7 @@ describe("Sidebar project sections", () => {
   it("enters session-selection mode from the Projects header kebab", () => {
     projectsMock.push("Alpha");
     mockConversations([
-      conv("conv_a", "Claude Code", { labels: { omni_project: "Alpha" } }),
+      conv("conv_a", "Claude Code", { project_id: "p_Alpha", labels: {} }),
       conv("conv_loose", "Claude Code"),
     ]);
     renderSidebar();
@@ -4100,7 +4424,7 @@ describe("Sidebar project sections", () => {
   it("bulk-deletes a folder session as its lists last fetched it", () => {
     projectsMock.push("Alpha");
     const fetched = (labels: Record<string, string>) => {
-      const row = conv("conv_a", "Claude Code", { labels: { omni_project: "Alpha", ...labels } });
+      const row = conv("conv_a", "Claude Code", { project_id: "p_Alpha", labels: { ...labels } });
       mockConversations([row, conv("conv_loose", "Claude Code")]);
       projectSessionsMock.current.Alpha = [row];
     };
@@ -4128,7 +4452,7 @@ describe("Sidebar project sections", () => {
   it("deletes a project (and all its sessions) from the folder kebab after confirming", async () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     renderSidebar();
 
@@ -4152,7 +4476,7 @@ describe("Sidebar project sections", () => {
   it("offers a desktop New session shortcut while keeping the mobile menu accessible", async () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     renderSidebar();
 
@@ -4176,7 +4500,8 @@ describe("Sidebar project sections", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_running", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         status: "running",
       }),
     ]);
@@ -4199,7 +4524,8 @@ describe("Sidebar project Show more", () => {
   const filedSessions = (count: number) =>
     Array.from({ length: count }, (_, i) =>
       conv(`conv_filed_${i}`, "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         updated_at: 100 - i,
       }),
     );
@@ -4210,7 +4536,8 @@ describe("Sidebar project Show more", () => {
     return ["conv_parent", ...Array.from({ length: 14 }, (_, i) => `conv_nested_${i}`)].map(
       (id, index) =>
         conv(id, "Claude Code", {
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
           family,
           created_at: index + 1,
           updated_at: 150,
@@ -4299,7 +4626,8 @@ describe("Sidebar project Show more", () => {
 
   // A fork filed with its source, created after Custom started.
   const fork = conv("conv_fork", "Claude Code", {
-    labels: { omni_project: "Customer X" },
+    project_id: "p_Customer X",
+    labels: {},
     created_at: 2000,
     updated_at: 2000,
   });
@@ -4351,7 +4679,8 @@ describe("Sidebar project Show more", () => {
 
     // Created in this tab in the second Custom started, then listed with the fork.
     const cutoff = conv("conv_cutoff", "Claude Code", {
-      labels: { omni_project: "Customer X" },
+      project_id: "p_Customer X",
+      labels: {},
       created_at: 1000,
       updated_at: 1000,
     });
@@ -4465,10 +4794,84 @@ describe("Sidebar project Show more", () => {
     },
   );
 
+  it.each([
+    ...(["project", "sessions"] as const).flatMap((scope) =>
+      [false, true].map((initiallyCollapsed) => ({ scope, initiallyCollapsed, exactFit: false })),
+    ),
+    { scope: "project" as const, initiallyCollapsed: true, exactFit: true },
+  ])(
+    "keeps a session family together at the display page boundary ($scope, collapsed: $initiallyCollapsed, exact fit: $exactFit)",
+    async ({ scope, initiallyCollapsed, exactFit }) => {
+      if (scope === "project") projectsMock.push("Customer X");
+      const family = { id: "family", representative_id: "conv_parent", pinned: false };
+      if (initiallyCollapsed) {
+        localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([family.id]));
+      }
+      const sessions = [
+        ...filedSessions(4),
+        conv("conv_parent", "Claude Code", {
+          project_id: "p_Customer X",
+          updated_at: 50,
+          family,
+        }),
+        conv("conv_nested", "Claude Code", {
+          project_id: "p_Customer X",
+          updated_at: 49,
+          created_at: 1,
+          family,
+        }),
+        ...filedSessions(exactFit ? 4 : 12)
+          .slice(4)
+          .map((row, index) => ({ ...row, updated_at: 40 - index })),
+      ];
+      mockConversations(
+        scope === "project" ? sessions : sessions.map((row) => ({ ...row, project_id: null })),
+      );
+      renderSidebar(true, "/", undefined, undefined, [], vi.fn(), {
+        ...sidebarConfig,
+        displayPageSize: 5,
+      });
+      if (scope === "project") toggleFolder();
+
+      const parent = screen.getByText("conv_parent").closest("li")!;
+      const rowIds = () =>
+        Array.from(
+          parent.closest("section")!.querySelectorAll("[data-sidebar-session-id]"),
+          (row) => row.getAttribute("data-sidebar-session-id"),
+        );
+      const moreLabel = scope === "project" ? "Show more" : "Load more";
+      if (initiallyCollapsed) {
+        expect(rowIds()).toEqual([...filedIds(4), "conv_parent"]);
+        fireEvent.click(within(parent).getByRole("button", { name: "Expand session family" }));
+      }
+      expect(rowIds()).toEqual([...filedIds(4), "conv_parent", "conv_nested"]);
+      expect(screen.getByText("conv_nested").closest("li")).toHaveAttribute(
+        "data-sibling-session",
+        "true",
+      );
+      fireEvent.click(within(parent).getByRole("button", { name: "Collapse session family" }));
+      expect(screen.queryByText("conv_nested")).toBeNull();
+      fireEvent.click(within(parent).getByRole("button", { name: "Expand session family" }));
+      expect(rowIds()).toEqual([...filedIds(4), "conv_parent", "conv_nested"]);
+      if (!exactFit) {
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: moreLabel })));
+        expect(rowIds()).toEqual([
+          ...filedIds(4),
+          "conv_parent",
+          "conv_nested",
+          ...filedIds(9).slice(4),
+        ]);
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: moreLabel })));
+        expect(rowIds()).toHaveLength(14);
+      }
+      expect(screen.queryByRole("button", { name: moreLabel })).toBeNull();
+    },
+  );
+
   it("lists a full page of visible sessions per Show more past a collapsed family", () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_top", "Claude Code", { labels: { omni_project: "Customer X" }, updated_at: 200 }),
+      conv("conv_top", "Claude Code", { project_id: "p_Customer X", labels: {}, updated_at: 200 }),
       ...familySessions(),
       ...filedSessions(10),
     ]);
@@ -4574,7 +4977,8 @@ describe("Sidebar project Show more", () => {
     mockConversations([
       ...filedSessions(5),
       conv("conv_awaiting", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         updated_at: 1,
         pending_elicitations_count: 1,
       }),
@@ -4656,7 +5060,7 @@ describe("Sidebar project Show more", () => {
     expect(folderRowIds()).toEqual(filedIds(5));
 
     // Filing keeps updated_at, so the moved session sorts below the folder's six.
-    mockConversations([...filedSessions(6), { ...older, labels: { omni_project: "Customer X" } }]);
+    mockConversations([...filedSessions(6), { ...older, project_id: "p_Customer X", labels: {} }]);
     const row = screen.getByRole("link", { name: /conv_older/ }).closest("li")!;
     fireEvent.pointerDown(within(row).getByRole("button", { name: "Conversation actions" }), {
       button: 0,
@@ -4678,7 +5082,8 @@ describe("Sidebar project Show more", () => {
     mockConversations([
       ...filedSessions(7),
       conv("conv_other_folder", "Claude Code", {
-        labels: { omni_project: "Customer Y" },
+        project_id: "Customer Y",
+        labels: {},
         updated_at: 1,
       }),
     ]);
@@ -4714,17 +5119,20 @@ describe("Sidebar collapsed project marker", () => {
       ]);
       mockConversations([
         conv("conv_read", "Codex", {
-          labels: { omni_project: "Example project" },
+          project_id: "p_Example project",
+          labels: {},
           status: "idle",
           updated_at: 300,
         }),
         conv("conv_muted", "Codex", {
-          labels: { omni_project: "Example project", [MUTED_LABEL_KEY]: "1" },
+          project_id: "p_Example project",
+          labels: { [MUTED_LABEL_KEY]: "1" },
           status: "idle",
           updated_at: 200,
         }),
         conv("conv_sibling", "Codex", {
-          labels: { omni_project: "Example project" },
+          project_id: "p_Example project",
+          labels: {},
           status: "idle",
           updated_at: 200,
         }),
@@ -4754,12 +5162,14 @@ describe("Sidebar collapsed project marker", () => {
       ]);
       mockConversations([
         conv("conv_read", "Codex", {
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
           status: "idle",
           updated_at: 300,
         }),
         conv("conv_background", "Claude Code", {
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
           status: "idle",
           background_work_running: true,
           updated_at: 200,
@@ -4789,13 +5199,15 @@ describe("Sidebar collapsed project marker", () => {
     ]);
     mockConversations([
       conv("conv_background", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         status: "idle",
         background_work_running: true,
         updated_at: 200,
       }),
       conv("conv_running", "Codex", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         status: "running",
         updated_at: 200,
       }),
@@ -4813,11 +5225,13 @@ describe("Sidebar collapsed project marker", () => {
     seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
     mockConversations([
       conv("conv_error", "Codex", {
-        labels: { omni_project: "Customer X", ...ERROR_LABELS },
+        project_id: "p_Customer X",
+        labels: { ...ERROR_LABELS },
         status: "idle",
       }),
       conv("conv_unread", "Codex", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         status: "idle",
         updated_at: 200,
       }),
@@ -4851,12 +5265,14 @@ describe("Sidebar collapsed project marker", () => {
       ]);
       mockConversations([
         conv("conv_other", "Codex", {
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
           status,
           updated_at: 200,
         }),
         conv("conv_running", "Codex", {
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
           status: "running",
           updated_at: 200,
         }),
@@ -4879,7 +5295,8 @@ describe("Sidebar collapsed project marker", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_error", "Codex", {
-        labels: { omni_project: "Customer X", ...ERROR_LABELS },
+        project_id: "p_Customer X",
+        labels: { ...ERROR_LABELS },
         status: "idle",
       }),
     ]);
@@ -4903,15 +5320,18 @@ describe("Sidebar collapsed project marker", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_error", "Codex", {
-        labels: { omni_project: "Customer X", ...ERROR_LABELS },
+        project_id: "p_Customer X",
+        labels: { ...ERROR_LABELS },
         status: "idle",
       }),
       conv("conv_awaiting", "Codex", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         pending_elicitations_count: 2,
       }),
       conv("conv_running", "Codex", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         status: "running",
       }),
     ]);
@@ -4932,7 +5352,8 @@ describe("Sidebar collapsed project marker", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_awaiting", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         pending_elicitations_count: 1,
       }),
     ]);
@@ -4949,7 +5370,8 @@ describe("Sidebar collapsed project marker", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_awaiting", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         pending_elicitations_count: 1,
       }),
     ]);
@@ -4965,7 +5387,7 @@ describe("Sidebar collapsed project marker", () => {
   it("shows no header marker when no filed row has one", () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_plain", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_plain", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     renderSidebar();
 
@@ -4981,7 +5403,8 @@ describe("Sidebar collapsed project marker", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_running", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         status: "running",
       }),
     ]);
@@ -5007,7 +5430,8 @@ describe("Sidebar collapsed project marker", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_awaiting", "Claude Code", {
-        labels: { omni_project: "Customer X" },
+        project_id: "p_Customer X",
+        labels: {},
         pending_elicitations_count: 1,
       }),
     ]);
@@ -5152,7 +5576,7 @@ describe("Sidebar move-to-project action", () => {
     // last-session check, no confirmation dialog.
     projectsMock.push("Sprint 42");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Sprint 42" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Sprint 42", labels: {} }),
     ]);
     renderSidebar();
 
@@ -5572,7 +5996,8 @@ describe("Sidebar view options", () => {
           harness: "codex-native",
           created_at: 1,
           updated_at: 300,
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
         }),
         conv("conv_shared_sdk", "shared_reviewer", {
           harness: "codex",
@@ -5771,7 +6196,7 @@ describe("Sidebar view options", () => {
   it("leaves selection when the grouping changes", () => {
     projectsMock.push("Customer X");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Customer X" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Customer X", labels: {} }),
     ]);
     renderGroupingSidebar();
     fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
@@ -5804,7 +6229,8 @@ describe("Sidebar view options", () => {
         conv("conv_filed", "Codex", {
           created_at: 0,
           updated_at: 0,
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
         }),
       ]);
       renderGroupingSidebar();
@@ -5964,12 +6390,14 @@ describe("Sidebar view options", () => {
         conv("conv_project_old", "Codex", {
           created_at: 3,
           updated_at: 400,
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
         }),
         conv("conv_project_new", "Codex", {
           created_at: 4,
           updated_at: 300,
-          labels: { omni_project: "Customer X" },
+          project_id: "p_Customer X",
+          labels: {},
         }),
       ]);
       renderGroupingSidebar();
@@ -6033,7 +6461,7 @@ describe("Sidebar view options", () => {
     ];
     const filed = (project: string) => ({
       project_id: `p_${project}`,
-      labels: { omni_project: project },
+      labels: {},
     });
     seedPins(["conv_pinned"]);
     mockConversations([
@@ -6780,16 +7208,17 @@ describe("Sidebar view options", () => {
     "keeps Nested in on the %s card, which doesn't name the creator",
     async (surface) => {
       const pinned = surface === "pinned";
-      const project: Record<string, string> = pinned ? { omni_project: "Customer X" } : {};
+      const project_id = pinned ? "p_Customer X" : null;
       if (pinned) {
         projectsMock.push("Customer X");
         seedPins(["conv_manager"]);
       }
       const family = { id: "conv_manager", representative_id: "conv_manager", pinned };
       mockConversations([
-        conv("conv_manager", "Codex", { labels: project, family, created_at: 1 }),
+        conv("conv_manager", "Codex", { labels: {}, project_id, family, created_at: 1 }),
         conv("conv_worker", "Codex", {
-          labels: { ...project, [CREATED_BY_SESSION_LABEL_KEY]: "conv_manager" },
+          project_id,
+          labels: { [CREATED_BY_SESSION_LABEL_KEY]: "conv_manager" },
           family,
           created_at: 2,
         }),
@@ -6965,7 +7394,7 @@ describe("sidebar_grouping_ui release flag", () => {
   it("shows no loading footer under a folder's rows while its first page is in flight", () => {
     projectsMock.push("Alpha");
     projectSessionsLoadingRef.current = true;
-    mockConversations([conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } })]);
+    mockConversations([conv("conv_mine", "Claude Code", { project_id: "p_Alpha", labels: {} })]);
     renderGroupingSidebar();
     fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
 
@@ -6978,7 +7407,7 @@ describe("sidebar_grouping_ui release flag", () => {
   it("selects project, Shared and Sessions rows together from the Projects header", () => {
     projectsMock.push("Alpha");
     mockConversations([
-      conv("conv_filed", "Claude Code", { labels: { omni_project: "Alpha" } }),
+      conv("conv_filed", "Claude Code", { project_id: "p_Alpha", labels: {} }),
       conv("conv_mine", "Claude Code"),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
     ]);
@@ -7163,7 +7592,7 @@ describe("sidebar_grouping_ui release flag", () => {
       const filed =
         membership === "first-class"
           ? { project_id: "p_Alpha" }
-          : { labels: { omni_project: "Alpha" } };
+          : { project_id: "p_Alpha", labels: {} };
       const live = conv("live_filed", "Claude Code", filed);
       const archived = conv("archived_filed", "Claude Code", {
         ...filed,
@@ -7227,10 +7656,11 @@ describe("sidebar_grouping_ui release flag", () => {
   it("keeps a shared session with a colliding project label in the Shared list", () => {
     projectsMock.push("Alpha");
     mockConversations([
-      conv("conv_owned", "Claude Code", { labels: { omni_project: "Alpha" } }),
+      conv("conv_owned", "Claude Code", { project_id: "p_Alpha", labels: {} }),
       conv("conv_shared_alpha", "Claude Code", {
         owner: "other@example.com",
-        labels: { omni_project: "Alpha" },
+        project_id: "p_Alpha",
+        labels: {},
       }),
     ]);
     renderGroupingSidebar();
@@ -7251,7 +7681,8 @@ describe("sidebar_grouping_ui release flag", () => {
     // Alice filed her automation's runs into her own project.
     conv("conv_shared_run", "Claude Code", {
       owner: ALICE,
-      labels: { ...RUN_LABELS, omni_project: "Alpha" },
+      project_id: "p_Alpha",
+      labels: { ...RUN_LABELS },
     }),
     conv("conv_shared_launch", "Claude Code", {
       owner: ALICE,
@@ -7281,7 +7712,8 @@ describe("sidebar_grouping_ui release flag", () => {
     projectsMock.push("Alpha", "Omnigent Automation");
     mockScopedConversations([
       conv("conv_own_run", "Claude Code", {
-        labels: { ...RUN_LABELS, omni_project: "Omnigent Automation" },
+        project_id: "p_Omnigent Automation",
+        labels: { ...RUN_LABELS },
       }),
       ...SHARED_RUNS,
     ]);
@@ -7336,7 +7768,8 @@ describe("sidebar_grouping_ui release flag", () => {
     projectsMock.push("Alpha", "Omnigent Automation");
     mockScopedConversations([
       conv("conv_own_run", "Claude Code", {
-        labels: { ...RUN_LABELS, omni_project: "Omnigent Automation" },
+        project_id: "p_Omnigent Automation",
+        labels: { ...RUN_LABELS },
       }),
       ...SHARED_RUNS,
     ]);

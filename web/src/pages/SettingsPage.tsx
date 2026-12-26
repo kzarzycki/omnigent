@@ -41,8 +41,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -134,6 +136,7 @@ import {
   CODE_FONT_SIZE_ENTRY,
   CODE_FONT_WEIGHT_ENTRY,
   COLOR_THEME_ENTRY,
+  FULL_WIDTH_CHAT_ENTRY,
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
@@ -233,7 +236,8 @@ import {
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
 import { useLocation, useNavigate } from "@/lib/routing";
-import { useSettingsRoute } from "@/shell/settingsNav";
+import { settingsSectionTitle, useSettingsRoute } from "@/shell/settingsNav";
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -342,6 +346,8 @@ import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
+  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
   type DefaultWorkspaceTab,
@@ -400,6 +406,13 @@ import {
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
   notifyHiddenPickerAgentsChanged,
 } from "@/lib/pickerEntryVisibility";
+import {
+  applyFullWidthChat,
+  DEFAULT_FULL_WIDTH_CHAT,
+  FULL_WIDTH_CHAT_STORAGE_KEY,
+  readFullWidthChat,
+  writeFullWidthChat,
+} from "@/lib/fullWidthChatPreferences";
 import {
   clearThemePalette,
   isThemeSelection,
@@ -512,6 +525,7 @@ export function SettingsPage() {
   // hook re-keys on pathname, so switching sections re-fires under the new id.
   // `section` is a closed SettingsSectionId union (no PII / unbounded values).
   useOmnigentPageView(`settings.${section}`);
+  useDocumentTitle(settingsSectionTitle(section));
 
   // Members / Policies are admin-only management surfaces that own their full
   // layout (their own PageScroll + admin gating), so they render directly —
@@ -843,7 +857,12 @@ function WorkspacePanelDefaultControl() {
 /** Pinned pages and the first tab for sessions without a remembered selection. */
 function WorkspaceTabsControl() {
   const [value, setValue] = useState(() => readDefaultWorkspaceTab());
-  const [pinned, setPinned] = useState(() => readPinnedWorkspaceTabs());
+  // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
+  const layout = useTabsSidebar() ? "tabs" : "classic";
+  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
+    readPinnedWorkspaceTabs(layout).join(","),
+  );
+  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
   const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
   const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
   const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
@@ -859,8 +878,7 @@ function WorkspaceTabsControl() {
     const next = defaultWorkspaceTabs.filter((item) =>
       item === tab ? checked : pinned.includes(item),
     );
-    setPinned(next);
-    writePinnedWorkspaceTabs(next);
+    writePinnedWorkspaceTabs(next, layout);
   };
   return (
     <div className="flex flex-col gap-4">
@@ -1349,8 +1367,32 @@ function NestedAgentsPlacementControl() {
   );
 }
 
+/** Let the chat column and assistant prose span the full pane width. */
+function FullWidthChatControl() {
+  const [value, setValue] = useState(() => readFullWidthChat());
+  const toggle = useCallback((next: boolean) => {
+    setValue(next);
+    writeFullWidthChat(next);
+    applyFullWidthChat(next);
+  }, []);
+  return (
+    <SettingsItem entry={FULL_WIDTH_CHAT_ENTRY} className="flex items-start justify-between gap-6">
+      <SettingsEntryLabel entry={FULL_WIDTH_CHAT_ENTRY} />
+      <Switch
+        {...settingsControlProps(FULL_WIDTH_CHAT_ENTRY)}
+        checked={value}
+        onCheckedChange={toggle}
+        data-testid="full-width-chat-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.appearance.full_width_chat"
+      />
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
+  const workspaceTabsLayout = useTabsSidebar() ? "tabs" : "classic";
   const [resetKey, setResetKey] = useState(0);
   const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
   const [isImportDialogOpen, setIsImportDialogOpen] = useState(false);
@@ -1374,7 +1416,7 @@ function AppearanceSection() {
     writeWorkspacePanelDefault(WORKSPACE_PANEL_DEFAULT);
 
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
-    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    resetPinnedWorkspaceTabs(workspaceTabsLayout);
 
     writeHideUnconfiguredHarnesses(DEFAULT_HIDE_UNCONFIGURED_HARNESSES);
     writeFoldAssistantNarration(DEFAULT_FOLD_ASSISTANT_NARRATION);
@@ -1383,6 +1425,9 @@ function AppearanceSection() {
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
     writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
+
+    writeFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
+    applyFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1418,6 +1463,7 @@ function AppearanceSection() {
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
           NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
+          FULL_WIDTH_CHAT_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
         }
@@ -1448,7 +1494,7 @@ function AppearanceSection() {
     setImportError(null);
     try {
       const imported = await readSettingsFile(file);
-      applyImportedSettings(imported);
+      applyImportedSettings(imported, workspaceTabsLayout);
 
       // Apply DOM side-effects so imported settings take effect immediately.
       // Note: web-theme is stored as plain string by next-themes, not JSON.
@@ -1458,6 +1504,7 @@ function AppearanceSection() {
       applyUiFontFamily(readUiFontFamily());
       reloadThemePalette();
       applyCustomTheme(readCustomTheme());
+      applyFullWidthChat(readFullWidthChat());
 
       setIsImportDialogOpen(false);
       setResetKey((k) => k + 1);
@@ -1493,6 +1540,9 @@ function AppearanceSection() {
             </div>
             <div className="mt-4 border-t border-border pt-4">
               <PeerSessionMessageDisplayControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <FullWidthChatControl />
             </div>
           </SettingsGroup>
 

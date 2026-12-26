@@ -70,7 +70,7 @@ def _ended_at(store: ConversationStore, parent: Conversation) -> int | None:
             return int(parent.labels[ARCHIVED_AT_LABEL_KEY])
         except (KeyError, ValueError):
             pass
-    elif not is_session_closed(parent.labels, parent.title):
+    elif not is_session_closed(parent.labels, parent.title, conversation_id=parent.id):
         return None
     # No recorded time: its last item came before the end, so this only keeps more helpers.
     return _last_item_at(store, parent.id)

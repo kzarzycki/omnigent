@@ -38,6 +38,9 @@ ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 ToolCallMetadata: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ExecutorExtra: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+# ``ExecutorConfig.extra`` key carrying the server conversation id, for executors that
+# expose it to a child process.
+CONVERSATION_ID_EXTRA_KEY = "conversation_id"
 ExecutorUsage: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 CompactedMessages: TypeAlias = list[Message]
 
@@ -82,6 +85,14 @@ class _ClosableIterator(Protocol):
     def close(self) -> None: ...
 
 
+class InterruptOutcome(enum.Enum):
+    """Distinguish an interrupted turn from one that had already finished."""
+
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    ALREADY_FINISHED = "already_finished"
+
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -100,12 +111,16 @@ class ExecutorConfig:
         model response.
     :param extra: Arbitrary executor-specific kwargs merged into the
         underlying SDK call, e.g. ``{"stepwise_internal_turns": True}``.
+    :param factory_role_automation: Server-resolved active Factory role signal, or
+        ``None`` to keep the executor's last value. Kept out of ``extra`` so it never
+        reaches a provider request.
     """
 
     model: str | None = None
     temperature: float = 0.0
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
+    factory_role_automation: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +252,8 @@ class TurnComplete(ExecutorEvent):
     continue_turn: bool = False
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
     runtime_connection: ExecutorRuntimeConnection | None = None
 
 
@@ -428,6 +445,8 @@ class ExecutorError(ExecutorEvent):
         prompt that never rendered), so the message never reached the
         transcript and its sender's queued copy is the only record of it.
         ``False`` (default) once the harness may have accepted it.
+    :param framework_context_injected: Acknowledged context insertion before a
+        later input failure. This does not confirm a successful model turn.
     """
 
     message: str
@@ -439,6 +458,7 @@ class ExecutorError(ExecutorEvent):
     remediation: str | None = None
     undelivered: bool = False
     runtime_connection: ExecutorRuntimeConnection | None = None
+    framework_context_injected: bool | None = None
 
 
 # ``ExecutorError.code`` when an agent process several conversations share died under a turn
@@ -990,6 +1010,16 @@ class Executor:
         only a person's Stop ends it.
         """
         return True
+
+    async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
+        """Report whether a confirmed stop interrupted a turn or found it finished."""
+        if await self.interrupt_session(session_key):
+            return InterruptOutcome.INTERRUPTED
+        return InterruptOutcome.FAILED
+
+    def interrupt_requires_confirmation(self) -> bool:
+        """Whether an interrupt must fail unless the native harness confirms its stop."""
+        return False
 
     def resumes_after_interrupt(self) -> bool:
         """Whether ``interrupt_session()`` keeps the native session for the next turn.

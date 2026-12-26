@@ -111,6 +111,7 @@ _TYPE_INVOKE_SUBAGENT = "CORTEX_STEP_TYPE_INVOKE_SUBAGENT"
 _STATUS_DONE = "CORTEX_STEP_STATUS_DONE"
 _STATUS_WAITING = "CORTEX_STEP_STATUS_WAITING"
 _STATUS_ERROR = "CORTEX_STEP_STATUS_ERROR"
+_STATUS_CANCELED = "CORTEX_STEP_STATUS_CANCELED"
 
 
 def _source_traj_info(step: dict[str, object]) -> dict[str, object] | None:
@@ -927,9 +928,23 @@ def _user_message_event(*, text: str) -> OutboundEvent:
     )
 
 
+def _is_cancelled_planner_error(step: dict[str, object]) -> bool:
+    """Recognize agy's explicit user-cancelled planner result, not stream errors."""
+    error = step.get("error")
+    return (
+        step.get("type") == _TYPE_PLANNER_RESPONSE
+        and step.get("status") == _STATUS_ERROR
+        and isinstance(error, dict)
+        and error.get("shortError") == "context canceled by user"
+    )
+
+
 def _planner_error_event(
-    *, conversation_id: str, step_idx: int, step: dict[str, object]
-) -> OutboundEvent:
+    *,
+    conversation_id: str,
+    step_idx: int,
+    step: dict[str, object],
+) -> OutboundEvent | None:
     """
     Build a committed assistant ``message`` item for an ERROR planner step.
 
@@ -937,13 +952,17 @@ def _planner_error_event(
     DONE), so the turn looks like a silent empty reply. Surface a visible marker —
     preferring any ``plannerResponse`` error text, falling back to a generic
     message — mirroring the tool-level marker (:func:`_tool_error_output`). The
-    reader pairs this with a ``failed`` session-status edge.
+    reader pairs this with a ``failed`` session-status edge. An explicit user cancellation
+    suppresses the planner error item so the runner's cancellation marker remains the
+    visible outcome.
 
     :param conversation_id: agy conversation id (namespaces the response id).
     :param step_idx: The ERROR planner step's index.
     :param step: The ERROR PLANNER_RESPONSE step.
-    :returns: One ``external_conversation_item`` event (role ``"assistant"``).
+    :returns: One assistant error event, or ``None`` when cancellation supersedes it.
     """
+    if _is_cancelled_planner_error(step):
+        return None
     detail = ""
     planner = step.get("plannerResponse")
     if isinstance(planner, dict):
@@ -1055,6 +1074,7 @@ def _function_call_output_event(
     call_id: str,
     started_at: float | None = None,
     completed_at: float | None = None,
+    cancelled: bool = False,
 ) -> OutboundEvent:
     """
     Build a ``function_call_output`` item for one completed agy tool step.
@@ -1065,6 +1085,7 @@ def _function_call_output_event(
     :param call_id: Pairing id shared with the step's invocation item.
     :param started_at: Optional Unix epoch seconds when the tool call started.
     :param completed_at: Optional Unix epoch seconds when the tool call finished.
+    :param cancelled: Whether the tool execution was interrupted.
     :returns: One ``external_conversation_item`` event.
     """
     item_data: dict[str, object] = {"call_id": call_id, "output": output}
@@ -1072,6 +1093,8 @@ def _function_call_output_event(
         item_data["started_at"] = started_at
     if completed_at is not None:
         item_data["completed_at"] = completed_at
+    if cancelled:
+        item_data["cancelled"] = True
     return OutboundEvent(
         event_type="external_conversation_item",
         data={
@@ -1280,16 +1303,15 @@ def map_step_to_events(
             # A model/turn ERROR (safety block, rate-limit, provider overload,
             # internal error) must surface as a VISIBLE error item — otherwise the
             # turn clears to idle with no text and is indistinguishable from a
-            # normal empty reply (the user sees nothing; no retry hint). Emit a
-            # committed error message (the reader also closes the turn as FAILED).
+            # normal empty reply (the user sees nothing; no retry hint). An explicit
+            # user cancellation is the exception: the runner's cancellation marker is its result.
             idx = _step_index(step)
-            return [
-                _planner_error_event(
-                    conversation_id=conversation_id,
-                    step_idx=idx if idx is not None else 0,
-                    step=step,
-                )
-            ]
+            error_event = _planner_error_event(
+                conversation_id=conversation_id,
+                step_idx=idx if idx is not None else 0,
+                step=step,
+            )
+            return [] if error_event is None else [error_event]
         if status != _STATUS_DONE:
             return []
         # Treat absent stepIndex as 0 (proto omits zero-valued scalar).
@@ -1341,12 +1363,16 @@ def map_step_to_events(
     #         combinedOutput proto-omitted empty output) — an empty result
     #         beats a dangling call.
     if _is_tool_step(step):
-        if status not in (_STATUS_DONE, _STATUS_ERROR):
+        if status not in (_STATUS_DONE, _STATUS_ERROR, _STATUS_CANCELED):
             return []
         idx = _step_index(step)
         step_idx = idx if idx is not None else 0
         call_id = _tool_call_id(step, conversation_id)
-        output = _tool_result_output(step, step_type)
+        output = (
+            "[Cancelled — tool execution was interrupted.]"
+            if status == _STATUS_CANCELED
+            else _tool_result_output(step, step_type)
+        )
         if output is None:
             output = _tool_error_output(step) if status == _STATUS_ERROR else ""
         started_at, completed_at = _step_tool_timestamps(step)
@@ -1366,6 +1392,7 @@ def map_step_to_events(
                 call_id=call_id,
                 started_at=started_at,
                 completed_at=completed_at,
+                cancelled=status == _STATUS_CANCELED,
             ),
         ]
 

@@ -259,6 +259,9 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
             # The stored task a sys_scheduled_task_update call changes, loaded by the
             # engine. None on other events and when there is no task to compare with.
             "scheduled_task": dict(ctx.scheduled_task) if ctx.scheduled_task else None,
+            "path_pass": ctx.path_pass,
+            **({"guarded_task_change": True} if ctx.guarded_task_change else {}),
+            **({"claude_sdk_preapproved": True} if ctx.claude_sdk_preapproved else {}),
         },
         # Mutable per-conversation state readable by the callable.
         # Empty dict when no policy has written state yet; the engine

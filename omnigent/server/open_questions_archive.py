@@ -203,7 +203,7 @@ def _is_live(conversation: Conversation | None) -> bool:
     return (
         conversation is not None
         and not conversation.archived
-        and not is_session_closed(conversation.labels)
+        and not is_session_closed(conversation.labels, conversation_id=conversation.id)
     )
 
 

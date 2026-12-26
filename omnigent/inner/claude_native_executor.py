@@ -17,9 +17,6 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
-    CLAUDE_PROMPT_BUSY_CODE,
-    CLAUDE_PROMPT_BUSY_KEEPS,
-    CLAUDE_PROMPT_TIMEOUT_CODE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -512,34 +509,16 @@ class ClaudeNativeExecutor(Executor):
             message = describe_exception(exc)
             if cleanup_error is not None:
                 message = f"{message} Cleanup also failed: {cleanup_error}"
-            yield ExecutorError(message=message, undelivered=True)
+            yield ExecutorError(message=message, code=exc.code, undelivered=True)
             return
         except ClaudePromptTimeout as exc:
             _logger.exception(
                 "claude-native: prompt delivery to harness timed out",
                 extra={"session_id": self._request_session_id},
             )
-            key = str(self._bridge_dir)
-            kept = _kept_prompt_timeouts.get(key, 0)
-            if kept < CLAUDE_PROMPT_BUSY_KEEPS:
-                # The pane is alive, most likely mid-tool-call with no prompt drawn yet:
-                # closing it would kill that work. Leave it and let the runner resend later.
-                _kept_prompt_timeouts[key] = kept + 1
-                yield ExecutorError(
-                    message=describe_exception(exc),
-                    code=CLAUDE_PROMPT_BUSY_CODE,
-                    undelivered=True,
-                )
-                return
-            # The pane is still alive here: this turn's error reports the close,
-            # so the runner must not also report the pane's exit as a failure.
-            cleanup_error = self._reap_failed_turn(expected_close=True)
-            message = describe_exception(exc)
-            if cleanup_error is not None:
-                message = f"{message} Cleanup also failed: {cleanup_error}"
-            # The code lets the runner recycle the reaped terminal and resend the
-            # message once, instead of leaving the sender to stop and resend.
-            yield ExecutorError(message=message, code=CLAUDE_PROMPT_TIMEOUT_CODE, undelivered=True)
+            # Missing composer evidence does not prove the terminal died. A
+            # follow-up must not kill an existing turn or its queued inputs.
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except ClaudeSignInPending as exc:
             # The pane is parked on a launcher sign-in the person finishes from
@@ -566,7 +545,7 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: terminal surface blocks delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except ClaudeUserPromptPending as exc:
             # A question or permission prompt held the message before its submit
@@ -576,7 +555,7 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: pending Claude prompt blocks delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except (TmuxSessionNotAdvertised, ClaudeMessageNotAccepted) as exc:
             # The terminal may still launch, or its unsent draft may be recoverable.
@@ -586,7 +565,11 @@ class ClaudeNativeExecutor(Executor):
             )
             yield ExecutorError(
                 message=describe_exception(exc),
-                code=exc.code if isinstance(exc, ClaudeMessageNotAccepted) else None,
+                code=(
+                    exc.code
+                    if isinstance(exc, ClaudeMessageNotAccepted)
+                    else getattr(exc, "code", None)
+                ),
                 undelivered=True,
             )
             return
@@ -597,6 +580,7 @@ class ClaudeNativeExecutor(Executor):
             )
             yield ExecutorError(message=describe_exception(exc))
             return
+        # Terminal submission does not acknowledge consumption of the prompt-hook output.
         yield TurnComplete(response=None)
 
     async def _inject(self, operation: Callable[[], None]) -> None:

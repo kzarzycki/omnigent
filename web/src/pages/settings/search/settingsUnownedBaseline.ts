@@ -9,6 +9,32 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason:
       "Circuit-breaker settings page: no catalog entry yet, so search can't reveal its controls.",
   },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Button": {
+    count: 14,
+    reason:
+      "Settings controls take ownership through attributes; editing controls are unavailable in Settings.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Checkbox": {
+    count: 1,
+    reason: "Memory row action's ownership comes through attributes, which the guard can't read.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › DialogContent": {
+    count: 2,
+    reason:
+      "Delete overlay's owner comes through attributes; the editing overlay is unavailable in Settings.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Input": {
+    count: 1,
+    reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Textarea": {
+    count: 1,
+    reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › input": {
+    count: 2,
+    reason: "Memory control's ownership comes through attributes, which the guard can't read.",
+  },
   "src/pages/CircuitBreakerSettings.tsx › CircuitBreakerSettings › Button": {
     count: 3,
     reason:
