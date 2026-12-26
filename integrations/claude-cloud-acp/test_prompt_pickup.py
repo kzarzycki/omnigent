@@ -682,3 +682,44 @@ def test_a_prompt_picked_up_after_three_cuts_shows_every_turn_once(cloud: Cloud)
     assert again.answer()["result"]["stopReason"] == "end_turn"
     assert again.text == third.text == f"{_marker(cloud_id)}one two three four "
     assert cloud.posts(cloud_id) == ["go", "more", "and more"]
+
+
+def test_a_picked_up_later_turn_records_its_new_acp_session(cloud: Cloud) -> None:
+    """A bridge started only to end the session after an idle exit finds it from that record."""
+    cloud_id = _finished_first_turn(cloud)
+    Turn(cloud, "a", "more", "item-2")
+    _until(lambda: len(cloud.posts(cloud_id)) == 2)
+    _dies("a")
+
+    again = Turn(cloud, "b", _replay(cloud_id, "more"), "item-2")
+    cloud.end(cloud_id)
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    _dies("b")
+
+    assert bridge.session_for("b").cloud_id == cloud_id
+
+
+def test_a_prompts_record_wins_over_a_marker_naming_another_cloud_session(cloud: Cloud) -> None:
+    cloud_id = _finished_first_turn(cloud)
+    other = Turn(cloud, "other", "other", "item-other")
+    other.shows("\n\n")
+    other_id = list(cloud.logs)[-1]
+    assert other_id != cloud_id
+    cloud.say(other_id, "wrong")
+    cloud.end(other_id)
+    other.answer()
+    _until(lambda: bridge.recall().get(f"seen:{other_id}") not in (None, "0"))
+    _dies("other")
+
+    Turn(cloud, "a", "more", "item-2")
+    _until(lambda: len(cloud.posts(cloud_id)) == 2)
+    cloud.say(cloud_id, "own")
+    _dies("a")
+    cloud.end(cloud_id)
+
+    again = Turn(cloud, "b", _replay(other_id, "more"), "item-2")
+
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    assert again.text == "own"
+    assert cloud.posts(cloud_id) == ["go", "more"]
+    assert cloud.posts(other_id) == ["other"]
