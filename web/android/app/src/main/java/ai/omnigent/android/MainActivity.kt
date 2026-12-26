@@ -1220,16 +1220,7 @@ class MainActivity : AppCompatActivity() {
                 webView,
                 OmnigentBridgeListener.JS_OBJECT_NAME,
                 allowedOrigins,
-                OmnigentBridgeListener(
-                    notifications = notifications,
-                    blobSaver = blobSaver,
-                    onServerPickerRequested = ::onServerPickerRequested,
-                    onSwitchServer = ::onSwitchServerRequested,
-                    onOpenServerSetup = ::onOpenServerSetupRequested,
-                    onSignOut = if (workspaceSession != null) ::requestWorkspaceSignOut else null,
-                    onSignOutOfServer = ::onSignOutOfServerRequested,
-                    onOpenBrowserTab = ::onOpenBrowserTabRequested,
-                ),
+                bridgeListener(),
             )
         } catch (_: IllegalArgumentException) {
             // Malformed origin rule — leave the bridge absent; the web layer falls back.
@@ -1249,6 +1240,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun bridgeListener(): OmnigentBridgeListener =
+        OmnigentBridgeListener(
+            notifications = notifications,
+            blobSaver = blobSaver,
+            onServerPickerRequested = ::onServerPickerRequested,
+            onSwitchServer = ::onSwitchServerRequested,
+            onOpenServerSetup = ::onOpenServerSetupRequested,
+            onSignOut = if (workspaceSession != null) ::requestWorkspaceSignOut else null,
+            onSignOutOfServer = ::onSignOutOfServerRequested,
+            onOpenBrowserTab = ::onOpenBrowserTabRequested,
+        )
 
     private fun applySystemBarContrast(configuration: Configuration = resources.configuration) {
         val isLightMode =

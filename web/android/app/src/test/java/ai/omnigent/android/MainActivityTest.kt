@@ -22,6 +22,7 @@ import android.widget.TextView
 import androidx.browser.auth.AuthTabIntent
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -435,11 +436,15 @@ class MainActivityTest {
 
     /** Asks for [url] as the page does and returns the browser tab it opened, if any. */
     private fun MainActivity.openBrowserTab(url: String): Intent? {
-        invoke(
-            "onOpenBrowserTabRequested",
-            arrayOf(String::class.java, String::class.java),
-            url,
-            "s1",
+        val listener =
+            MainActivity::class
+                .java
+                .getDeclaredMethod("bridgeListener")
+                .apply { isAccessible = true }
+                .invoke(this) as OmnigentBridgeListener
+        listener.handle(
+            JSONObject(mapOf("method" to "openBrowserTab", "url" to url, "state" to "s1"))
+                .toString(),
         )
         return generateSequence { shadowOf(this).nextStartedActivityForResult }
             .map { it.intent }
