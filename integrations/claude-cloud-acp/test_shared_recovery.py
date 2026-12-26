@@ -111,9 +111,13 @@ class _Cloud(local_stack.Cloud):
 class _Stack(local_stack.Stack):
     cloud_of: dict[str, str] = field(default_factory=dict)
 
-    def start(self, count: int) -> list[str]:
+    def start(self, count: int, model: str | None = None) -> list[str]:
         """*count* sessions, each in its first turn with its cloud session created."""
         sessions = [self.create() for _ in range(count)]
+        for session in sessions if model else []:
+            self.client.patch(
+                f"/v1/sessions/{session}", json={"model_override": model}
+            ).raise_for_status()
         self.send_all(sessions, "work on it")
         self.wait("no cloud sessions", lambda: len(self.cloud.events) == count)
         for session in sessions:
