@@ -167,12 +167,29 @@ def test_a_runner_slower_than_a_message_waits_for_it_stays_the_only_one(stack: S
     assert stack.host.log_path.read_text().count("Forked runner via zygote") == 1
 
 
+def _stuck_runner(stack: Stack) -> tuple[str, int]:
+    """A session, and its runner stopped before it could connect."""
+
+    def freeze() -> int:
+        # From before the launch: a runner can connect within one poll of ``stack.wait``.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            for runner in stack.runner_pids():
+                os.kill(runner, signal.SIGSTOP)
+                return runner
+        raise AssertionError("no runner")
+
+    with ThreadPoolExecutor(1) as pool:
+        frozen = pool.submit(freeze)
+        session = stack.create()
+        stuck = frozen.result()
+    assert not stack.snapshot(session)["runner_online"], "the runner connected before it stopped"
+    return session, stuck
+
+
 def test_a_runner_that_connects_while_the_host_is_asked_stays_the_only_one(stack: Stack) -> None:
-    session = stack.create()
-    stack.wait("no runner", stack.runner_pids)
-    [runner] = stack.runner_pids()
+    session, runner = _stuck_runner(stack)
     host = stack.host.proc.pid
-    os.kill(runner, signal.SIGSTOP)
 
     def thaw() -> None:
         # The message waits 10 s for the runner, then up to 3 s for the host's word on it.
@@ -192,10 +209,7 @@ def test_a_runner_that_connects_while_the_host_is_asked_stays_the_only_one(stack
 
 
 def test_a_runner_that_never_connects_is_replaced_for_the_first_message(stack: Stack) -> None:
-    session = stack.create()
-    stack.wait("no runner", stack.runner_pids)
-    [stuck] = stack.runner_pids()
-    os.kill(stuck, signal.SIGSTOP)
+    session, stuck = _stuck_runner(stack)
     try:
         sent = time.monotonic()
         stack.send(session, "hello")
@@ -207,15 +221,6 @@ def test_a_runner_that_never_connects_is_replaced_for_the_first_message(stack: S
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(stuck, signal.SIGKILL)
-
-
-def _stuck_runner(stack: Stack) -> tuple[str, int]:
-    """A session, and its runner stopped before it could connect."""
-    session = stack.create()
-    stack.wait("no runner", stack.runner_pids)
-    [stuck] = stack.runner_pids()
-    os.kill(stuck, signal.SIGSTOP)
-    return session, stuck
 
 
 def _answered_once(stack: Stack, session: str, text: str) -> None:
