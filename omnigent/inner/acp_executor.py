@@ -70,7 +70,11 @@ from omnigent.debug_logging import (
     debug_event,
 )
 from omnigent.inner import _proc
-from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID, _META_SESSION_ID
+from omnigent.inner._acp_metadata import (
+    _META_INPUT_ITEM_ID,
+    _META_SESSION_ID,
+    _META_TOOL_WAIT,
+)
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_output_scrubber import (
@@ -100,6 +104,7 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     ToolCallStatus,
     ToolSpec,
+    ToolWait,
     TurnComplete,
     UsageDelta,
     describe_exception,
@@ -1849,6 +1854,9 @@ class AcpExecutor(Executor):
         """
         update_type = update.get("sessionUpdate", "")
         events: list[ExecutorEvent] = []
+        frame_meta = update.get("_meta")
+        if isinstance(frame_meta, dict) and frame_meta.get(_META_TOOL_WAIT) is True:
+            events.append(ToolWait())
 
         # Sub-agent frames ride a per-agent dialect (Devin: cognition.ai/* on the
         # ``_meta``); a source claims them. When one does, the frame belongs to a

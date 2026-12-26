@@ -882,6 +882,28 @@ def test_executor_wait_does_not_report_progress_or_delivery(watchdog_enabled: bo
     assert ctx._event_queue.empty()
 
 
+@pytest.mark.parametrize("watchdog_enabled", [False, True])
+def test_tool_wait_refreshes_the_turns_watchdogs_and_shows_nothing(watchdog_enabled: bool) -> None:
+    import asyncio
+    from unittest.mock import Mock
+
+    from omnigent.inner.executor import ToolWait
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    ctx = TurnContext(
+        response_id="resp_tool", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    progress = Mock()
+    ctx._reset_idle_watchdog = progress if watchdog_enabled else None
+
+    adapter._translate_event(ToolWait(), ctx)
+
+    assert progress.call_count == int(watchdog_enabled)
+    assert ctx._event_queue.empty()
+
+
 @pytest.mark.parametrize("outcome", ["recovered", "absolute", "cancelled", "stalled_probe"])
 async def test_claude_disk_hold_keeps_only_the_idle_watchdog_alive(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str

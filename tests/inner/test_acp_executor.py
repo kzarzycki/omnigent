@@ -50,6 +50,7 @@ from omnigent.inner.executor import (
     ToolCallComplete,
     ToolCallRequest,
     ToolCallStatus,
+    ToolWait,
     TurnComplete,
     describe_exception,
 )
@@ -3666,6 +3667,22 @@ def test_session_ended_timeouts_nest_from_bridge_to_server() -> None:
     )
     assert bridge.API_CALL_TIMEOUT_S < acp_executor_module._SESSION_ENDED_TIMEOUT_SECONDS
     assert executor_wait < _SESSION_ENDED_FORWARD_TIMEOUT_S < _SESSION_ENDED_TIMEOUT_S
+
+
+@pytest.mark.parametrize(
+    ("meta", "waits"),
+    [
+        ({"omnigent/toolWait": True}, 1),
+        ({"omnigent/toolWait": False}, 0),
+        ({"other": True}, 0),
+        ("omnigent/toolWait", 0),
+        (None, 0),
+    ],
+)
+def test_only_a_tagged_keepalive_reports_a_tool_wait(meta: object, waits: int) -> None:
+    executor = AcpExecutor(AcpAgentConfig(command="x"))
+    update = {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": ""}}
+    assert executor._handle_session_update({**update, "_meta": meta}) == [ToolWait()] * waits
 
 
 @pytest.mark.posix_only

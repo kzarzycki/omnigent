@@ -45,6 +45,7 @@ pytestmark = [
 ]
 
 _CLOUD_DIR = Path(__file__).parents[2] / "integrations" / "claude-cloud-acp"
+_BRIDGE = _CLOUD_DIR / "claude_cloud_acp.py"
 _spec = importlib.util.spec_from_file_location("shared_cloud_memory", _CLOUD_DIR / "memory.py")
 memory = importlib.util.module_from_spec(_spec)
 sys.modules["shared_cloud_memory"] = memory
@@ -233,16 +234,19 @@ class Stack:
         workspace: str | None = None,
         name: str = "Claude Cloud",
         model: str | None = None,
+        command: str | None = None,
         **config: str,
     ) -> dict[str, str]:
         workdir = self.root / (workspace or f"workspace-{conversation}")
         workdir.mkdir(exist_ok=True)
         agent: dict[str, object] = {
             "name": name,
-            "command": f"{sys.executable} {_CLOUD_DIR / 'claude_cloud_acp.py'}",
+            "command": command or f"{sys.executable} {_BRIDGE}",
             "inject_system_prompt": False,
             "cancel_on_abandon": False,
-            "env_passthrough": [n for n in os.environ if n.startswith("CLAUDE_CLOUD_")],
+            "env_passthrough": [
+                n for n in os.environ if n.startswith(("CLAUDE_CLOUD_", "OMNIGENT_CLOUD_"))
+            ],
         }
         if shared:
             agent["shared_worker"] = True
@@ -353,6 +357,79 @@ async def test_two_turns_at_once_keep_their_tool_calls_apart_and_cancel_alone(
     assert "you are session b" in b.output
     assert stack.cloud.interrupted == [stack.cloud.session_of("a")]
     assert "you are session b" not in json.dumps(a.events)
+
+
+# The real bridge, with a keepalive that fits the tests' watchdogs.
+_FAST_KEEPALIVE = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("claude_cloud_acp", sys.argv.pop(1))
+bridge = importlib.util.module_from_spec(spec)
+sys.modules["claude_cloud_acp"] = bridge
+spec.loader.exec_module(bridge)
+bridge.KEEPALIVE_S = 0.3
+bridge.serve()
+"""
+
+
+def _working_turn(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch, *, stall_s: float, tool_stall_s: float
+) -> Turn:
+    """A turn on a worker whose watchdogs, 4 s idle and 5 s in all, fit in a test.
+
+    The idle one stays above the 2 s in which the executor notices a prompt's answer.
+    """
+    monkeypatch.setenv("HARNESS_TURN_TIMEOUT_S", "4")
+    monkeypatch.setenv("HARNESS_TURN_ABSOLUTE_TIMEOUT_S", "5")
+    monkeypatch.setenv("CLAUDE_CLOUD_STALL_TIMEOUT_S", str(stall_s))
+    monkeypatch.setenv("OMNIGENT_CLOUD_TOOL_STALL_TIMEOUT_S", str(tool_stall_s))
+    script = stack.root / "fast_keepalive.py"
+    script.write_text(_FAST_KEEPALIVE)
+    return stack.turn("a", "WORK", command=f"{sys.executable} {script} {_BRIDGE}")
+
+
+def _call_tool(stack: Stack) -> str:
+    session = stack.cloud.session_of("a")
+    call = {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "make"}}
+    stack.cloud.add(session, {"type": "assistant", "message": {"content": [call]}})
+    return session
+
+
+async def test_a_silent_tool_call_outlives_the_stall_limit_and_the_turn_watchdogs(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn = _working_turn(stack, monkeypatch, stall_s=1, tool_stall_s=60)
+    await turn.started()
+    session = _call_tool(stack)
+    await asyncio.sleep(10)  # past the stall limit, the idle window and the absolute limit
+    assert not turn.task.done(), turn.events
+
+    result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "built"}
+    stack.cloud.add(session, {"type": "user", "message": {"content": [result]}})
+    stack.cloud.finish(session, "is done")
+
+    assert await turn.end() == "response.completed", turn.events
+    assert "is done" in turn.output
+
+
+async def test_a_wedged_tool_call_fails_the_turn_with_its_name(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn = _working_turn(stack, monkeypatch, stall_s=1, tool_stall_s=7)
+    await turn.started()
+    _call_tool(stack)
+
+    assert await turn.end() == "response.failed", turn.events
+    assert "made no progress for 7s with open tool call(s) Bash (toolu_1)" in turn.error
+
+
+async def test_a_keepalive_without_an_open_tool_does_not_hold_off_the_watchdog(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn = _working_turn(stack, monkeypatch, stall_s=60, tool_stall_s=60)
+    await turn.started()
+
+    assert await turn.end() == "response.failed", turn.events
+    assert "idle watchdog" in turn.error
 
 
 async def test_each_permission_answer_reaches_the_session_that_asked(stack: Stack) -> None:

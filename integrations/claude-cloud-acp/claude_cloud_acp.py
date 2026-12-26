@@ -69,6 +69,11 @@ RECONNECT_MAX_S = 30
 # A turn waits as long as its cloud session shows life; this long without any, while
 # the session can be reached, fails it.
 STALL_TIMEOUT_S = float(os.environ.get("CLAUDE_CLOUD_STALL_TIMEOUT_S", "1800"))
+# The same limit while a tool call is open: the stream shows its start, then may show nothing
+# until its result. Never below STALL_TIMEOUT_S.
+TOOL_STALL_TIMEOUT_S = max(
+    STALL_TIMEOUT_S, float(os.environ.get("OMNIGENT_CLOUD_TOOL_STALL_TIMEOUT_S", "5400"))
+)
 # A cloud session this bridge just created that has shown no model output this long
 # after its first prompt is not starting (setup stuck, sandbox never came up).
 FIRST_TURN_TIMEOUT_S = float(os.environ.get("CLAUDE_CLOUD_FIRST_TURN_TIMEOUT_S", "600"))
@@ -103,6 +108,9 @@ CONTINUE_PROMPT = (
 # Omnigent ends a turn after HARNESS_ACP_PROMPT_TIMEOUT_S (300 s) with no message,
 # and one cloud tool call can run longer, so a waiting turn sends an empty update.
 KEEPALIVE_S = 60
+# Tags a keepalive sent while a tool call is open, so Omnigent's turn watchdog waits for the
+# tool too (omnigent/inner/_acp_metadata.py).
+TOOL_WAIT_META = "omnigent/toolWait"
 # Omnigent's agent env allowlist drops USER, but the CLI's keychain lookup keys on it.
 os.environ.setdefault("USER", pwd.getpwuid(os.getuid()).pw_name)
 CLI_TIMEOUT_S = 300
@@ -168,12 +176,15 @@ def keepalive(acp_id: str, turn_done: threading.Event) -> None:
     """Until *turn_done*, tell Omnigent the turn is alive after KEEPALIVE_S with nothing sent.
 
     Its own thread, so a slow CLI call or token refresh before the first event is covered too.
+    One sent while the turn waits on a tool call says so (:data:`TOOL_WAIT_META`).
     ponytail: time-based, not proof the cloud is progressing; STALL_TIMEOUT_S bounds a stuck turn.
     """
     while not turn_done.is_set():
         idle = time.monotonic() - _last_sent.get(acp_id, 0.0)
         if idle >= KEEPALIVE_S:
-            thought(acp_id, "")
+            session = SESSIONS.get(acp_id)
+            waiting = session is not None and session.waits_on_tool()
+            thought(acp_id, "", {TOOL_WAIT_META: True} if waiting else None)
         else:
             turn_done.wait(KEEPALIVE_S - idle)
 
@@ -1767,6 +1778,11 @@ class Session:
         # Sub-agent calls still running, mapped to whether they run in the background: a
         # foreground call's result ends its child session, a background one's notification does.
         self.open_subagents: dict[str, bool] = {}
+        # The turn's own tool calls still without a result, by id, mapped to the tool's name. A
+        # sub-agent's calls are not here: the call that started it is open while they run.
+        self.open_tools: dict[str, str] = {}
+        # When the stream last sent an event, for :meth:`waits_on_tool`.
+        self.last_event_at = 0.0
         self.archived = False  # Omnigent ended the session and its cloud session was archived
         # Picked through ``session/set_model``; it applies when the cloud session is created.
         self.model: str | None = None
@@ -1833,6 +1849,7 @@ class Session:
         self.taken.clear()
         self.events = queue.Queue()
         self.open_subagents.clear()
+        self.open_tools.clear()
         self.answering.clear()
         self.marked = False
         self.mirrored = 0
@@ -1893,19 +1910,46 @@ class Session:
         """The network is away: the cloud session cannot be reached, and keeps running."""
         return self.stream_error is not None and unreachable(self.stream_error)
 
+    def note_tools(self, payload: dict) -> None:
+        """Keep :attr:`open_tools` up to date with one stream event."""
+        self.last_event_at = time.monotonic()
+        if payload.get("parent_tool_use_id"):
+            return
+        kind = payload.get("type")
+        if kind == "result" or self.interrupted:
+            self.open_tools.clear()
+            return
+        blocks = (payload.get("message") or {}).get("content")
+        for block in blocks if isinstance(blocks, list) else []:
+            if kind == "assistant" and block.get("type") == "tool_use" and block.get("id"):
+                self.open_tools[block["id"]] = str(block.get("name"))
+            elif kind == "user" and block.get("type") == "tool_result":
+                self.open_tools.pop(block.get("tool_use_id"), None)
+
+    def waits_on_tool(self) -> bool:
+        """A tool call is open, and the stream was not silent for longer than one may take."""
+        silent = time.monotonic() - self.last_event_at
+        return bool(self.open_tools) and silent <= TOOL_STALL_TIMEOUT_S
+
     def events_while_alive(self) -> Iterator[dict | None]:
         """Yield the session's events, and None each quiet second, while it shows life.
 
         Life is an event, or a control request still being answered. After
         STALL_TIMEOUT_S that the session could be reached and showed neither, raise:
-        it has stopped progressing. Time this host slept or had no network is not
-        counted, because the session works on without it and the stream catches up.
+        it has stopped progressing. While a tool call is open the limit is
+        TOOL_STALL_TIMEOUT_S, since a long call may send nothing before its result. Time this
+        host slept or had no network is not counted, because the session works on without it
+        and the stream catches up.
         """
         quiet, last = 0.0, time.monotonic()
         while True:
             self.check_attached()
             first_turn = self.created_here and not self.progressed
-            limit = min(FIRST_TURN_TIMEOUT_S, STALL_TIMEOUT_S) if first_turn else STALL_TIMEOUT_S
+            tools = {} if first_turn else dict(self.open_tools)
+            if first_turn:
+                limit = min(FIRST_TURN_TIMEOUT_S, STALL_TIMEOUT_S)
+            else:
+                limit = TOOL_STALL_TIMEOUT_S if tools else STALL_TIMEOUT_S
             try:
                 event = self.events.get(timeout=1)
             except queue.Empty:
@@ -1925,9 +1969,11 @@ class Session:
                             "the next message starts a new cloud session",
                             started=False,
                         ) from None
+                    waited = ", ".join(f"{name} ({call})" for call, name in tools.items())
+                    waited = f" with open tool call(s) {waited}" if waited else ""
                     raise SessionStalled(
                         f"cloud session https://claude.ai/code/{self.cloud_id} made no progress "
-                        f"for {limit:.0f}s{why}; it is left as it is, and the next "
+                        f"for {limit:.0f}s{waited}{why}; it is left as it is, and the next "
                         "message continues it",
                         started=self.progressed,
                     ) from None
@@ -1935,6 +1981,7 @@ class Session:
                 continue
             quiet, last = 0.0, time.monotonic()
             payload = (event or {}).get("payload") or {}
+            self.note_tools(payload)
             if payload.get("type") == "assistant":
                 self.progressed = True
             elif payload.get("type") == "env_manager_log":
@@ -1972,6 +2019,7 @@ class Session:
                 # Only once delivered: a SIGTERM during the POST aborts it, and
                 # the handler re-entering here sends it again.
                 self.interrupted = True
+                self.open_tools.clear()  # a stopped turn waits for no tool
 
     def note_stop(self) -> None:
         """Write down a stop that has no cloud session to go to yet (:func:`run_create`)."""
@@ -2222,10 +2270,9 @@ def backlog(
     return message, same, frozenset(settled), min([message, *waiting])
 
 
-def thought(acp_id: str, text: str) -> None:
-    update(
-        acp_id, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}}
-    )
+def thought(acp_id: str, text: str, meta: dict | None = None) -> None:
+    upd = {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}}
+    update(acp_id, upd | ({"_meta": meta} if meta else {}))
 
 
 def update(acp_id: str, upd: dict) -> None:
@@ -2602,6 +2649,7 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
                 quiet = 0 if offline or s.answering else quiet + 1
                 if quiet >= CUT_OFF_GRACE_S:
                     log(f"{s.cloud_id}: the sandbox restarted mid-turn; the turn was cut off")
+                    s.open_tools.clear()  # their results died with the sandbox
                     thought(acp_id, "[cloud] the sandbox restarted and cut the turn off\n")
                     return "cut off"
             continue
