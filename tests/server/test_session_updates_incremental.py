@@ -165,19 +165,25 @@ async def test_revoked_and_deleted_sessions_leave_the_stream(watch: _Watch, db_u
 async def test_a_revocation_by_another_process_drops_the_row_next_tick(
     watch: _Watch, db_uri: str
 ) -> None:
-    """A write this process never sees must still not leave a revoked row on the stream."""
+    """A write this process never sees must still not leave old access on the stream."""
     first = watch.ids[0]
     engine = get_or_create_engine(db_uri)
     placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
-    # A DBAPI connection runs no SQLAlchemy events, so the tracker sees nothing.
-    with contextlib.closing(engine.raw_connection()) as raw:
-        cursor = raw.cursor()
-        cursor.execute(
-            f"DELETE FROM session_permissions WHERE conversation_id = {placeholder}",
-            (bytes.fromhex(first),),
-        )
-        assert cursor.rowcount == 1
-        raw.commit()
+
+    def _write_unseen(statement: str) -> None:
+        # A DBAPI connection runs no SQLAlchemy events, so the tracker sees nothing.
+        with contextlib.closing(engine.raw_connection()) as raw:
+            cursor = raw.cursor()
+            cursor.execute(
+                f"{statement} WHERE conversation_id = {placeholder}", (bytes.fromhex(first),)
+            )
+            assert cursor.rowcount == 1
+            raw.commit()
+
+    _write_unseen(f"UPDATE session_permissions SET level = {LEVEL_READ}")
+    assert (await _assert_refetched(watch, [first]))[first]["permission_level"] == LEVEL_READ
+
+    _write_unseen("DELETE FROM session_permissions")
     rows = await _assert_refetched(watch, [first])
     assert rows[first] is None
 
