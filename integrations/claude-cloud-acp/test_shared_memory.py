@@ -6,6 +6,7 @@ the others running, and each works in its own directory.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -164,6 +165,44 @@ def test_a_runner_slower_than_a_message_waits_for_it_stays_the_only_one(stack: S
         stack.wait("no answer", lambda s=session: stack.replies(s) >= 1)
         assert stack.cloud.heard(stack.cloud.session_of(f"to {session}"), f"to {session}") == 1
     assert stack.host.log_path.read_text().count("Forked runner via zygote") == 1
+
+
+def test_a_runner_that_connects_while_the_host_is_asked_stays_the_only_one(stack: Stack) -> None:
+    session = stack.create()
+    stack.wait("no runner", stack.runner_pids)
+    [runner] = stack.runner_pids()
+    host = stack.host.proc.pid
+    os.kill(runner, signal.SIGSTOP)
+
+    def thaw() -> None:
+        # The message waits 10 s for the runner, then up to 3 s for the host's word on it.
+        time.sleep(9)
+        os.kill(host, signal.SIGSTOP)
+        time.sleep(2)
+        os.kill(runner, signal.SIGCONT)
+        time.sleep(3)
+        os.kill(host, signal.SIGCONT)
+
+    with ThreadPoolExecutor(1) as pool:
+        thawed = pool.submit(thaw)
+        stack.send(session, "hello")
+        thawed.result()
+    stack.wait("no answer", lambda: stack.replies(session) == 1)
+    assert stack.host.log_path.read_text().count("Forked runner via zygote") == 1
+
+
+def test_a_runner_that_never_connects_is_replaced_for_the_first_message(stack: Stack) -> None:
+    session = stack.create()
+    stack.wait("no runner", stack.runner_pids)
+    [stuck] = stack.runner_pids()
+    os.kill(stuck, signal.SIGSTOP)
+    try:
+        stack.send(session, "hello")
+        stack.wait("no answer", lambda: stack.replies(session) == 1)
+        assert stack.cloud.heard(stack.cloud.session_of("hello"), "hello") == 1
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stuck, signal.SIGKILL)
 
 
 def test_sessions_woken_together_after_an_idle_exit_end_on_one_runner(stack: Stack) -> None:
