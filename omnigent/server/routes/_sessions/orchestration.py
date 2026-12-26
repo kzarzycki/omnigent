@@ -19079,6 +19079,15 @@ async def _forward_runner_mcp_output(
         ``None`` when the caller has to parse and evaluate itself (the phase
         returned anything but a plain ALLOW without reading the result).
     """
+    if not await asyncio.to_thread(_tool_result_policies_apply, spec, session_id, conv):
+        _logger.debug(
+            "MCP tools/call relayed the runner's result: session=%r tool=%r output_json_len=%d",
+            session_id,
+            tool_name,
+            len(output_json),
+            extra={"session_id": session_id},
+        )
+        return _mcp_ok_text_json_response(rpc_id, output_json)
     unread = _UnreadToolResult(parse)
     ctx = EvaluationContext(
         phase=Phase.TOOL_RESULT,

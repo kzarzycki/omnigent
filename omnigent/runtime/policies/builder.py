@@ -1823,7 +1823,7 @@ class _PolicyTree:
     :param state_document: The stored JSON of the session's state, when read.
     """
 
-    usage_rows: Sequence[Conversation | SpawnTreeUsage]
+    usage_rows: Sequence[SpawnTreeUsage]
     root_conversation_id: str
     conversation: Conversation | None
     root: Conversation | None
@@ -1862,8 +1862,14 @@ def _read_policy_tree(
             fresh = conversation_store.get_conversations([conversation_id, root_conversation_id])
             conv_row = fresh.get(conversation_id)
             root_row = fresh.get(root_conversation_id) or root_row
+        usage_rows = [
+            c
+            if isinstance(c, SpawnTreeUsage)
+            else SpawnTreeUsage(c.id, c.parent_conversation_id, c.session_usage)
+            for c in rows
+        ]
     return _PolicyTree(
-        rows,
+        usage_rows,
         root_conversation_id,
         conv_row,
         root_row,

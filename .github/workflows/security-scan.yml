@@ -232,12 +232,13 @@ jobs:
             echo "No changed files to semgrep."; exit 0
           fi
           echo "Semgrep targets:"; cat targets.txt
+          mapfile -t targets < targets.txt
           # Informational pass (warnings never block).
           uvx semgrep scan --config "$RULES" --severity=WARNING \
-            --metrics=off --quiet $(cat targets.txt) || true
+            --metrics=off --quiet "${targets[@]}" || true
           # Gating pass: ERROR-severity rules fail the scan.
           uvx semgrep scan --config "$RULES" --severity=ERROR --error \
-            --metrics=off --quiet $(cat targets.txt)
+            --metrics=off --quiet "${targets[@]}"
 
       # Surfaced on ANY detector failure above (sensitive-path / secret / exfil
       # / workflow-misuse / semgrep): the detectors say WHAT they found; this
