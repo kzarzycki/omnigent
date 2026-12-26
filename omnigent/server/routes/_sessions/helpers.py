@@ -185,6 +185,7 @@ from omnigent.server.host_registry import (
 )
 from omnigent.server.journal_markers import record_todo_markers
 from omnigent.server.launch_resolver import (  # noqa: F401
+    _CODEX_DEFAULT_LAUNCH_ARGS,
     AUTO_HARNESS_SENTINEL,
     _derive_terminal_launch_args_from_spec,
     _spec_config_flag_explicitly_disabled,
@@ -13400,10 +13401,6 @@ def _spec_declares_stance(spec: AgentSpec) -> bool:
     """Whether the spec names a permission mode, exec mode or ``yolo`` flag, any harness."""
     config = spec.executor.config
     return any(config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS)
-
-
-# Codex's stance when nothing asks for another: no approvals, full access.
-_CODEX_DEFAULT_LAUNCH_ARGS: tuple[str, ...] = ("--dangerously-bypass-approvals-and-sandbox",)
 
 
 def _agent_default_permission_mode(

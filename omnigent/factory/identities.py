@@ -502,7 +502,9 @@ class _RoleAgents:
                     return view
                 args = None
                 if mode is None and _spec_harness(spec) == harness:
-                    args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                    args = _derive_terminal_launch_args_from_spec(
+                        spec, headless_defaults=False, explicit_only=True
+                    )
                 if args is None and mode is None:
                     # These routes serve only active Factory projects, where a fresh
                     # unconfigured start takes the Factory default.
