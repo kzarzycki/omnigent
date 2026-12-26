@@ -674,6 +674,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
             compact_declined: bool = False,
+            compact_refusal_scanned_offset: int = 0,
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -683,6 +684,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 pending_settled_response_id,
                 pending_settled_at,
                 compact_declined,
+                compact_refusal_scanned_offset,
             )
             _relocate()
             return result
@@ -1609,6 +1611,112 @@ async def test_a_declined_compact_posts_once_wherever_its_batch_ends(
         assert len(posted) == 1
     accepted = await _posted_items(tmp_path / "accepted", [echo, title], monkeypatch, 1)
     assert len(accepted) == 1, "a /compact that was not declined keeps its echo"
+
+
+@pytest.mark.asyncio
+async def test_compact_lookahead_scans_backlog_linearly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multiple accepted /compact echoes in a batched backlog scan ahead at most once."""
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+
+    echo, refusal = _compact_records(declined=True)
+    title = {"type": "custom-title", "customTitle": "filler"}
+
+    async def count_records_read(batch_count: int) -> int:
+        records = [
+            {**(echo if idx % 2 == 0 else title), "uuid": f"r-{idx}"}
+            for idx in range(batch_count * 2)
+        ]
+        records_read = 0
+        orig_iter = claude_bridge._iter_complete_jsonl_records
+
+        def counting_iter(*args: Any, **kwargs: Any):
+            nonlocal records_read
+            for record in orig_iter(*args, **kwargs):
+                records_read += 1
+                yield record
+
+        monkeypatch.setattr(claude_bridge, "_iter_complete_jsonl_records", counting_iter)
+        posted = await _posted_items(tmp_path / f"linear-{batch_count}", records, monkeypatch, 1)
+        assert len(posted) == batch_count
+        return records_read
+
+    for batch_count in (4, 8, 16):
+        total_records = batch_count * 2
+        read_count = await count_records_read(batch_count)
+        # Each record is read once in its own batch and at most once in the single look-ahead.
+        assert read_count <= 2 * total_records, (batch_count, read_count, total_records)
+
+    # A refusal appended past the previously scanned offset is still detected on a later batch.
+    transcript = tmp_path / "appended.jsonl"
+    first_records = [{**echo, "uuid": "e1"}, {**echo, "uuid": "e2"}]
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in first_records), encoding="utf-8")
+    first = read_transcript_items_from_offset(
+        transcript, 0, start_line=0, agent_name="claude-native-ui", max_bytes=1
+    )
+    assert not first.compact_declined
+    assert first.compact_refusal_scanned_offset == transcript.stat().st_size
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({**refusal, "uuid": "r-late"}) + "\n")
+    second = read_transcript_items_from_offset(
+        transcript,
+        first.byte_offset,
+        start_line=first.line_cursor,
+        agent_name="claude-native-ui",
+        max_bytes=1,
+        compact_declined=first.compact_declined,
+        compact_refusal_scanned_offset=first.compact_refusal_scanned_offset,
+    )
+    assert second.compact_declined
+    assert second.items == []
+
+
+@pytest.mark.asyncio
+async def test_declined_compact_is_deduped_from_line_cursor_first_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A line-only cursor (byte_offset=None) drops a bare /compact echo whose refusal is later."""
+    echo, refusal = _compact_records(declined=True)
+    prior = {"type": "user", "uuid": "u0", "message": {"role": "user", "content": "before"}}
+    title = {"type": "custom-title", "customTitle": "between"}
+    records = [prior, echo, title, refusal]
+
+    monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", 1)
+    directory = tmp_path / "line-cursor"
+    directory.mkdir()
+    transcript = directory / "session.jsonl"
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    posted: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["type"] == "external_conversation_item":
+            posted.append(body["data"])
+        return httpx.Response(202, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        state = await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_line_cursor",
+            bridge_dir=directory,
+            agent_name="claude-native-ui",
+            state=forwarder.TranscriptForwardState(
+                transcript_path=transcript,
+                line_cursor=1,
+                byte_offset=None,
+                current_response_id=None,
+                seen_source_ids=(),
+            ),
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=forwarder._ForwardDedupeState(),
+        )
+    assert state.byte_offset == transcript.stat().st_size
+    outputs = [item["item_data"].get("output") for item in posted]
+    assert outputs == ["Not enough messages to compact."]
 
 
 @pytest.mark.asyncio
