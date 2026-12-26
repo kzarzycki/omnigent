@@ -71,6 +71,9 @@ from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
+    authorize_session_with_agent as _authorize_session_with_agent,
+)
+from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -644,8 +647,16 @@ def register_agent_routes(
             )
 
         user_id = _require_user(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        # Starlette keeps the body, so a slow upload can't age the rows below.
+        await request.body()
+        _, loaded_session = await asyncio.to_thread(
+            _authorize_session_with_agent,
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            agent_store,
         )
 
         # Parse JSON-RPC body. Return a parse-error response (not HTTP
@@ -736,11 +747,8 @@ def register_agent_routes(
                         rpc_id, -32601, "Gadgets are disabled on this server"
                     )
 
-            # Reuse the row the access check read for this request; admins and
-            # servers without permissions have none.
-            conv = access.conversation
-            if conv is None:
-                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            # Reuse the rows read for this request's access check.
+            conv = loaded_session.conversation
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
             return await _handle_mcp_tools_call(
                 rpc_id,
@@ -753,6 +761,7 @@ def register_agent_routes(
                 credential_user=user_id,
                 request=request,
                 conversation=conv,
+                agent=loaded_session.agent,
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

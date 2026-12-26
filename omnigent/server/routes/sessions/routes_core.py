@@ -3161,7 +3161,7 @@ def register_core_routes(
             SessionAccess, Conversation, Agent | None, bool, SnapshotReads
         ]:
             with shared_read_scope():
-                access, conv, agent = _read_session_snapshot_inputs(
+                access, conv, agent, conv_from_database = _read_session_snapshot_inputs(
                     user_id,
                     session_id,
                     permission_store,
@@ -3197,6 +3197,7 @@ def register_core_routes(
                     viewer_id=user_id,
                     include_families=True,
                     known_viewer_is_owner=known_viewer_is_owner,
+                    conv_from_database=conv_from_database,
                 )
                 return access, conv, agent, side_chat_ok, extras
 

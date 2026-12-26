@@ -450,6 +450,40 @@ class SpawnTreeUsage:
 
 
 @dataclass(frozen=True)
+class ConversationWithAgent:
+    """
+    A conversation and the agent row it is bound to.
+
+    :param conversation: The conversation, or ``None`` when it does not exist.
+    :param agent: Its bound agent from the same read. ``None`` when it was not
+        read or is missing; ask the agent store.
+    :param from_database: Whether the row was read just now, not from a cache.
+    """
+
+    conversation: Conversation | None
+    agent: Agent | None = None
+    from_database: bool = False
+
+
+@dataclass(frozen=True)
+class PolicyTreeRead:
+    """
+    A spawn tree's usage and the two full rows a policy decision reads.
+
+    :param usage_rows: Every member's place in the tree and own usage, in id order.
+    :param conversation: The evaluated session's row.
+    :param root: The tree root's row, or ``None`` when it no longer exists.
+    :param state_document: The evaluated session's stored state JSON, for
+        :meth:`ConversationStore.set_session_state`; ``None`` when it has none.
+    """
+
+    usage_rows: list[SpawnTreeUsage]
+    conversation: Conversation
+    root: Conversation | None
+    state_document: str | None
+
+
+@dataclass(frozen=True)
 class SessionActivity:
     """
     When a session last changed and what it is doing now.
@@ -1138,6 +1172,15 @@ class ConversationStore(ABC):
             ``None``.
         """
         ...
+
+    def get_conversation_with_agent(self, conversation_id: str) -> ConversationWithAgent:
+        """
+        Return the conversation, with its bound agent when one read gets both.
+
+        :param conversation_id: Unique conversation identifier,
+            e.g. ``"conv_abc123"``.
+        """
+        return ConversationWithAgent(self.get_conversation(conversation_id))
 
     def get_conversation_parent_id(self, conversation_id: str) -> tuple[bool, str | None]:
         """Return ``(exists, parent_conversation_id)`` without loading metadata or labels."""
@@ -2043,6 +2086,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         state: dict[str, Any],
+        *,
+        stored_document: str | None = None,
     ) -> None:
         """
         Persist the full session-state snapshot for a conversation.
@@ -2057,6 +2102,9 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param state: The complete session-state dict to persist.
             Serialized as JSON. Empty dict is stored as ``"{}"``.
+        :param stored_document: The stored JSON *state* was derived from, from
+            :attr:`PolicyTreeRead.state_document`. A hint that saves a read
+            when the row still holds it; it never changes what is stored.
         """
         ...
 
@@ -2899,6 +2947,21 @@ class ConversationStore(ABC):
             last_id=page.last_id,
             has_more=page.has_more,
         )
+
+    def read_policy_tree(
+        self, conversation_id: str, root_conversation_id: str, *, limit: int
+    ) -> PolicyTreeRead | None:
+        """
+        Read what one policy decision needs in a single database statement.
+
+        :param conversation_id: The session being evaluated.
+        :param root_conversation_id: The root its tree is expected to have.
+        :param limit: The largest tree to read this way.
+        :returns: ``None`` when the store can't, the tree is larger than *limit*,
+            or the session doesn't exist; the caller then reads step by step.
+        """
+        del conversation_id, root_conversation_id, limit
+        return None
 
     @abstractmethod
     def list_runner_bound_session_ids(self, *, live_since: int | None) -> list[str]:

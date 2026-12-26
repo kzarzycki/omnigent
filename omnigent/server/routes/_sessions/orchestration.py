@@ -260,6 +260,7 @@ from omnigent.server.open_questions_archive import settle_archived_session
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
+    conversation_with_agent,
     require_access_and_level_sync,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -614,6 +615,9 @@ from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore as _SqlAlchemyConversationStore,
+    )
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -3574,12 +3578,83 @@ def _subagent_costs_from_report(data: dict[str, Any]) -> dict[str, float]:
     return costs
 
 
+# Reported cumulative fields and the stored ones they equal when nothing grew.
+_REPEATED_USAGE_FIELDS = (
+    ("cumulative_cost_usd", "total_cost_usd"),
+    ("policy_cost_usd", "policy_cost_usd"),
+    ("cumulative_output_tokens", "output_tokens"),
+)
+
+# Reported fields whose growth is attributed to a model.
+_MODEL_PRICED_USAGE_FIELDS = (
+    "cumulative_cost_usd",
+    "cumulative_input_tokens",
+    "cumulative_output_tokens",
+)
+
+
+@dataclass
+class _UsageBaseline:
+    """What a cumulative usage report starts from, read together just before it.
+
+    :param stored: The session's stored usage document.
+    :param agents_by_id: The session's agent, when the report needs its model.
+    :param usage_and_tree: The subtree usage and spawn tree as read with *stored*,
+        for a report that looks unchanged.
+    :param changed: Set when the report wrote new usage, so *usage_and_tree* is old.
+    """
+
+    stored: dict[str, Any]
+    agents_by_id: dict[str, Agent] | None = None
+    usage_and_tree: tuple[dict[str, Any], Sequence[SpawnTreeUsage | Conversation]] | None = None
+    changed: bool = False
+
+
+def _read_usage_baseline(
+    session_id: str,
+    data: dict[str, Any],
+    conversation_store: _SqlAlchemyConversationStore,
+    conv: Conversation,
+) -> _UsageBaseline:
+    """Read a usage report's inputs on one checkout, released before any write."""
+    from omnigent.runtime._globals import _agent_store
+
+    needs_agent = (
+        any(data.get(key) is not None for key in _MODEL_PRICED_USAGE_FIELDS)
+        and not data.get("model")
+        and not conv.model_override
+        and conv.agent_id is not None
+        and _agent_store is not None
+    )
+    with shared_read_scope():
+        agents_by_id: dict[str, Agent] | None = None
+        if needs_agent:
+            agent = _agent_store.get(conv.agent_id)
+            agents_by_id = {agent.id: agent} if agent is not None else {}
+        # Never from a cache, and read last: it is the baseline of a monotonic
+        # clamp and of a rewrite of the whole document.
+        baseline = _UsageBaseline(
+            conversation_store.get_session_usage_raw(session_id, use_cache=False), agents_by_id
+        )
+        # Harnesses repeat a report until it grows. Only a guess, which decides
+        # whether reading the tree now can pay off; ``changed`` decides its use.
+        if data.get("rate_limits") is None and all(
+            data.get(reported) in (None, baseline.stored.get(stored))
+            for reported, stored in _REPEATED_USAGE_FIELDS
+        ):
+            baseline.usage_and_tree = load_session_usage_and_spawn_tree(
+                session_id, conversation_store, root_conversation_id=conv.root_conversation_id
+            )
+    return baseline
+
+
 def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
     *,
     conv: Conversation | None = None,
+    baseline: _UsageBaseline | None = None,
 ) -> float | None:
     """
     Persist cumulative cost / token usage reported by a native harness.
@@ -3644,6 +3719,7 @@ def _persist_native_cumulative_usage(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param data: The ``external_session_usage`` event ``data`` dict.
     :param conversation_store: Store for reading and writing ``session_usage``.
+    :param baseline: This report's inputs, when the caller just read them.
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or no
@@ -3703,7 +3779,11 @@ def _persist_native_cumulative_usage(
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     if isinstance(conversation_store, SqlAlchemyConversationStore):
-        raw_usage = conversation_store.get_session_usage_raw(session_id, use_cache=False)
+        raw_usage = (
+            baseline.stored
+            if baseline is not None
+            else conversation_store.get_session_usage_raw(session_id, use_cache=False)
+        )
         if conv is None:
             conv = conversation_store.get_conversation(session_id)
         baseline_usage: dict[str, Any] | None = raw_usage
@@ -3804,7 +3884,9 @@ def _persist_native_cumulative_usage(
         (
             data.get("model")
             or (conv.model_override if conv and conv.model_override else None)
-            or _resolve_llm_model(conv)
+            or _resolve_llm_model(
+                conv, agents_by_id=baseline.agents_by_id if baseline is not None else None
+            )
         )
         if needs_model
         else None
@@ -3900,6 +3982,8 @@ def _persist_native_cumulative_usage(
                 _logger.warning("burn-rate rate-limit observation failed", exc_info=True)
 
     if baseline_usage is None or current != baseline_usage:
+        if baseline is not None:
+            baseline.changed = True
         conversation_store.set_session_usage(session_id, current)
     growth: dict[str, Any] = {
         key: int(current[key]) - old_tokens[key] for key in _MODEL_TOKEN_KEYS if key in current
@@ -4002,8 +4086,8 @@ async def _persist_external_session_usage(
         the tree root to the one tree load the subtree roll-up and the
         ancestor publish share — read-only, and it verifies a supplied root
         against the tree it produces — so that load doesn't re-read the row.
-        NOT passed to the own-usage persist: its monotonic-clamp baseline must
-        be a fresh read (see :func:`_persist_native_cumulative_usage`).
+        Its usage is never the monotonic-clamp baseline, which must be a fresh
+        read (see :func:`_read_usage_baseline`).
         ``None`` makes each step resolve the row itself.
     :param user_id: The flush POST's authenticated caller, hashed into the
         usage telemetry event. ``None`` falls back to the ambient request user.
@@ -4070,7 +4154,20 @@ async def _persist_external_session_usage(
 
     def _persist_and_load_usage() -> tuple[int | None, dict[str, Any] | None, Any]:
         nonlocal raw_window
-        _persist_native_cumulative_usage(session_id, body.data, conversation_store, conv=conv)
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            SqlAlchemyConversationStore,
+        )
+
+        baseline = (
+            _read_usage_baseline(session_id, body.data, conversation_store, conv)
+            if has_cumulative
+            and conv is not None
+            and isinstance(conversation_store, SqlAlchemyConversationStore)
+            else None
+        )
+        _persist_native_cumulative_usage(
+            session_id, body.data, conversation_store, conv=conv, baseline=baseline
+        )
         if raw_tokens is not None and raw_window is None:
             known = conv or conversation_store.get_conversation(session_id)
             stored_window = (
@@ -4091,11 +4188,14 @@ async def _persist_external_session_usage(
                 existing_labels.get(k) != v for k, v in label_updates.items()
             ):
                 conversation_store.set_labels(session_id, label_updates)
-        subtree, loaded_tree = load_session_usage_and_spawn_tree(
-            session_id,
-            conversation_store,
-            root_conversation_id=conv.root_conversation_id if conv is not None else None,
-        )
+        if baseline is not None and baseline.usage_and_tree is not None and not baseline.changed:
+            subtree, loaded_tree = baseline.usage_and_tree
+        else:
+            subtree, loaded_tree = load_session_usage_and_spawn_tree(
+                session_id,
+                conversation_store,
+                root_conversation_id=conv.root_conversation_id if conv is not None else None,
+            )
         return raw_window, subtree, loaded_tree
 
     raw_window, subtree_usage, tree = await asyncio.to_thread(_persist_and_load_usage)
@@ -17453,6 +17553,7 @@ async def _handle_mcp_tools_call(
     credential_user: str | None = None,
     use_approval_broker: bool = False,
     conversation: Conversation | None = None,
+    agent: Agent | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -17497,6 +17598,7 @@ async def _handle_mcp_tools_call(
         independent of the initiating policy actor.
     :param conversation: The session row, when the caller read it for this
         request; ``None`` reads it here.
+    :param agent: The agent bound to *conversation*, read with it.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -17547,7 +17649,7 @@ async def _handle_mcp_tools_call(
             rpc_id, -32000, f"Session not found or has no agent: {session_id!r}"
         )
 
-    spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
+    spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store, agent)
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
@@ -19097,8 +19199,13 @@ def read_snapshot_extras(
     viewer_id: str | None = None,
     include_families: bool = False,
     known_viewer_is_owner: bool | None = None,
+    conv_from_database: bool = False,
 ) -> SnapshotReads:
-    """Read the snapshot's items, liveness, usage, and overlays; call inside a read scope."""
+    """Read the snapshot's items, liveness, usage, and overlays; call inside a read scope.
+
+    :param conv_from_database: Whether *conv* was read in this scope. Its runner and
+        host then answer the liveness lookup, which otherwise reads them again.
+    """
     host_for_resume: Host | None = None
     if (
         include_host_for_resume
@@ -19126,13 +19233,17 @@ def read_snapshot_extras(
             viewer_id,
             known_ownership=known_ownership,
         )
+    from omnigent.stores.conversation_store.sqlalchemy_store import preloaded_connectivity
+
+    with preloaded_connectivity([conv] if conv_from_database else []):
+        liveness = liveness_lookup([conv.id]) if liveness_lookup is not None else None
     return SnapshotReads(
         items_page=(
             conversation_store.list_items(conversation_id=conv.id, limit=100, order="desc")
             if include_items
             else None
         ),
-        liveness=liveness_lookup([conv.id]) if liveness_lookup is not None else None,
+        liveness=liveness,
         subtree_usage=(
             load_session_usage(
                 conv.id, conversation_store, root_conversation_id=conv.root_conversation_id
@@ -19154,7 +19265,7 @@ def _read_session_snapshot_inputs(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
-) -> tuple[SessionAccess, Conversation, Agent | None]:
+) -> tuple[SessionAccess, Conversation, Agent | None, bool]:
     """Authorize a snapshot read and fetch its store inputs over one checkout.
 
     Read authorization and snapshot inputs synchronously (for
@@ -19163,21 +19274,26 @@ def _read_session_snapshot_inputs(
 
     :returns: The access result, the conversation (read here when the access
         check did not), and the bound agent row, or ``None`` when the session
-        has no agent binding, the row is gone, or its read failed.
+        has no agent binding, the row is gone, or its read failed; last, whether
+        the conversation came from the database rather than a cache.
     :raises OmnigentError: 401 / 403 / 404 from the access check, or 404 when
         the conversation does not exist.
     """
     with shared_read_scope():
         access = require_access_and_level_sync(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+            load_agent=True,
         )
-        conv = access.conversation
-        if conv is None:
-            conv = conversation_store.get_conversation(session_id)
+        loaded = access.loaded or conversation_with_agent(conversation_store, session_id)
+        conv = loaded.conversation
         if conv is None:
             raise _session_not_found()
-        agent: Agent | None = None
-        if conv.agent_id is not None:
+        agent = loaded.agent
+        if agent is None and conv.agent_id is not None:
             try:
                 agent = agent_store.get(conv.agent_id)
             except Exception:  # noqa: BLE001 - enrichment only; the snapshot retries best-effort
@@ -19189,7 +19305,7 @@ def _read_session_snapshot_inputs(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
-    return access, conv, agent
+    return access, conv, agent, loaded.from_database
 
 
 __all__ = [

@@ -48,7 +48,13 @@ from sqlalchemy.sql.selectable import Subquery
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
-from omnigent.db.bulk_read import fetch_rows, fetch_with_map, reads_in_one_statement
+from omnigent.db.bulk_read import (
+    JoinedRow,
+    PackedRows,
+    fetch_rows,
+    fetch_with_map,
+    reads_in_one_statement,
+)
 from omnigent.db.change_tracking import NO_ROW_CHANGE_OPTION
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
@@ -108,6 +114,7 @@ from omnigent.db.utils import (
     strip_nul_bytes,
 )
 from omnigent.entities import (
+    Agent,
     Conversation,
     ConversationItem,
     MessageData,
@@ -167,9 +174,11 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
     ConversationUpdateResult,
+    ConversationWithAgent,
     CreatedSession,
     DailyCostState,
     OpenQuestionLimitError,
+    PolicyTreeRead,
     ProfileHostBinding,
     RunnerLivenessDebouncer,
     SessionActivity,
@@ -653,6 +662,17 @@ def _lost_at_if_running(lost_at: int) -> Any:
             lost_at,
         ),
         else_=SqlConversationMetadata.background_work_lost_at,
+    )
+
+
+def _spawn_tree_usage(
+    conversation_id: str, parent_id: str | None, usage: str | None
+) -> SpawnTreeUsage:
+    """Build one tree member from its columns."""
+    return SpawnTreeUsage(
+        id=conversation_id,
+        parent_conversation_id=parent_id,
+        session_usage=pydantic_core.from_json(usage) if usage else {},
     )
 
 
@@ -1880,7 +1900,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         include_detail_blobs: bool = True,
         include_pull_requests: bool = False,
-    ) -> list[tuple[Any, Any, dict[str, str]]] | None:
+        include_agent: bool = False,
+        extra: ColumnElement[Any] | None = None,
+    ) -> list[JoinedRow] | None:
         """Read rows, metadata and labels in one statement, or ``None`` if it cannot.
 
         Applies when both tables live on one PostgreSQL engine. The rows come
@@ -1888,6 +1910,8 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param session: A conversation-database session.
         :param conversation_ids: Conversations to read; missing ids are omitted.
+        :param include_agent: Read each row's bound agent as its ``reference``.
+        :param extra: One more column to read per row.
         """
         if self._engine is not self._conv_engine or not reads_in_one_statement(session):
             return None
@@ -1916,14 +1940,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversation.id.in_(list(conversation_ids)),
             ),
             skip=frozenset(skip),
+            reference=(
+                (
+                    SqlAgent,
+                    and_(
+                        SqlAgent.workspace_id == SqlConversation.workspace_id,
+                        SqlAgent.id == SqlConversation.agent_id,
+                    ),
+                )
+                if include_agent
+                else None
+            ),
+            extra=extra,
         )
         return [
-            (
-                row,
-                meta,
-                {k: v for k, v in labels.items() if not k.startswith(RECOVERY_LABEL_PREFIX)},
+            row._replace(
+                pairs={
+                    key: value
+                    for key, value in row.pairs.items()
+                    if not key.startswith(RECOVERY_LABEL_PREFIX)
+                }
             )
-            for row, meta, labels in found
+            for row in found
         ]
 
     def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
@@ -2373,29 +2411,42 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        return self._read_conversation(conversation_id, use_cache=use_cache).conversation
+
+    def get_conversation_with_agent(self, conversation_id: str) -> ConversationWithAgent:
+        """See base class; one statement for both on a single PostgreSQL engine."""
+        return self._read_conversation(conversation_id, include_agent=True)
+
+    def _read_conversation(
+        self, conversation_id: str, *, use_cache: bool = True, include_agent: bool = False
+    ) -> ConversationWithAgent:
         ws = current_workspace_id()
         if use_cache:
             cached = self.try_get_conversation_cached(conversation_id)
             if cached is not None:
-                return cached
+                return ConversationWithAgent(cached)
         gen = self._conv_cache.generation()
+        agent: Agent | None = None
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-            joined = self._fetch_joined(session, [conversation_id])
+            joined = self._fetch_joined(session, [conversation_id], include_agent=include_agent)
             if joined is None:
                 row = session.get(SqlConversation, (ws, conversation_id))
                 if row is None:
-                    return None
+                    return ConversationWithAgent(None)
                 meta = self._get_meta(conversation_id)
                 labels = _fetch_labels(session, conversation_id)
             else:
                 if not joined:
-                    return None
-                [(row, meta, labels)] = joined
+                    return ConversationWithAgent(None)
+                [(row, meta, labels, agent_row, _)] = joined
+                if agent_row is not None:
+                    # Any root using the agent may be its session; this one does.
+                    agent = sql_agent_to_entity(agent_row, session_id=row.root_conversation_id)
             entity = _to_conversation(row, meta, labels)
         self._conv_cache.put((ws, entity.id), entity, generation=gen)
         if conversation_id != entity.id:
             self._conv_cache.put((ws, conversation_id), entity, generation=gen)
-        return _clone_conversation(entity)
+        return ConversationWithAgent(_clone_conversation(entity), agent, from_database=True)
 
     def get_conversation_parent_id(self, conversation_id: str) -> tuple[bool, str | None]:
         """Return ``(exists, parent_conversation_id)`` via a single PK lookup."""
@@ -2756,9 +2807,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     include_pull_requests=pull_request_documents is not None,
                 )
                 if joined is not None:
-                    rows = [row for row, _, _ in joined]
-                    meta_rows = [meta for _, meta, _ in joined if meta is not None]
-                    labels_by_conv = {row.id: labels for row, _, labels in joined}
+                    rows = [row.parent for row in joined]
+                    meta_rows = [row.extension for row in joined if row.extension is not None]
+                    labels_by_conv = {row.parent.id: row.pairs for row in joined}
                 else:
                     rows = list(
                         session.execute(
@@ -3097,6 +3148,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         state: dict[str, Any],
+        *,
+        stored_document: str | None = None,
     ) -> None:
         """
         Persist policy session state while preserving the reserved Plan key.
@@ -3107,9 +3160,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
         :param state: The complete session-state dict to persist.
+        :param stored_document: The stored JSON the caller last read. When the row
+            still holds it, its reserved keys are known, so one conditional
+            update replaces the locking read and the update.
         """
 
         def write(session: Session) -> None:
+            if stored_document is not None:
+                _, reserved = _decode_session_state(stored_document)
+                replaced = session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                        SqlConversationMetadata.session_state == stored_document,
+                    )
+                    .values(session_state=_encode_session_state(state, reserved))
+                )
+                if cast(CursorResult[Any], replaced).rowcount == 1:
+                    return
             q = select(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == conversation_id,
@@ -6716,7 +6785,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     list_gen = self._list_conv_cache.generation()
                     joined = self._fetch_joined(session, miss_ids, include_detail_blobs=False)
                     if joined is not None:
-                        for row, meta, labels in joined:
+                        for row, meta, labels, _, _ in joined:
                             entity = _to_conversation(
                                 row, meta, labels, include_detail_blobs=False
                             )
@@ -6896,28 +6965,63 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=page.has_more,
         )
 
+    def read_policy_tree(
+        self, conversation_id: str, root_conversation_id: str, *, limit: int
+    ) -> PolicyTreeRead | None:
+        """See base class; needs both tables on one PostgreSQL engine."""
+        usage = PackedRows(self._spawn_tree_usage_query(root_conversation_id).limit(limit + 1))
+        with self._conv_session("read_policy_tree") as session:
+            joined = self._fetch_joined(
+                session,
+                [conversation_id, root_conversation_id],
+                # Once, on the session's own row, not again on its root's.
+                extra=case((SqlConversation.id == conversation_id, usage.column()), else_=None),
+            )
+            if joined is None:
+                return None
+            by_id = {row.parent.id: row for row in joined}
+            own = by_id.get(normalize_uuid(conversation_id) or conversation_id)
+            if own is None:
+                return None
+            usage_rows = usage.rows(session, own.extra)
+        if len(usage_rows) > limit:
+            return None
+        root = by_id.get(normalize_uuid(root_conversation_id) or root_conversation_id)
+        return PolicyTreeRead(
+            usage_rows=[_spawn_tree_usage(*row) for row in usage_rows],
+            conversation=_to_conversation(own.parent, own.extension, own.pairs),
+            root=_to_conversation(root.parent, root.extension, root.pairs) if root else None,
+            state_document=own.extension.session_state if own.extension else None,
+        )
+
+    @staticmethod
+    def _spawn_tree_usage_query(root_conversation_id: str) -> Select[Any]:
+        """Select a tree's id, parent and usage columns in id order, on one engine."""
+        return (
+            select(
+                SqlConversation.id,
+                SqlConversation.parent_conversation_id,
+                SqlConversationMetadata.session_usage,
+            )
+            .outerjoin(
+                SqlConversationMetadata,
+                (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                & (SqlConversationMetadata.id == SqlConversation.id),
+            )
+            .where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.root_conversation_id == root_conversation_id,
+            )
+            .order_by(SqlConversation.id)
+        )
+
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int, after: str | None = None
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids, parents, and usage without ORM/label hydration."""
         ws = current_workspace_id()
         if self._conv_engine is self._engine:
-            query = (
-                select(
-                    SqlConversation.id,
-                    SqlConversation.parent_conversation_id,
-                    SqlConversationMetadata.session_usage,
-                )
-                .outerjoin(
-                    SqlConversationMetadata,
-                    (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
-                    & (SqlConversationMetadata.id == SqlConversation.id),
-                )
-                .where(
-                    SqlConversation.workspace_id == ws,
-                    SqlConversation.root_conversation_id == root_conversation_id,
-                )
-            )
+            query = self._spawn_tree_usage_query(root_conversation_id)
             if after is not None:
                 query = query.where(SqlConversation.id > after)
             with self._conv_session("list_spawn_tree_usage") as session:
@@ -6931,17 +7035,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).scalar_one_or_none()
                     if cursor_exists is None:
                         raise StaleCursorError(after)
-                joined = fetch_rows(session, query.order_by(SqlConversation.id).limit(limit + 1))
+                joined = fetch_rows(session, query.limit(limit + 1))
             has_more = len(joined) > limit
             joined = joined[:limit]
-            rows = [
-                SpawnTreeUsage(
-                    id=conversation_id,
-                    parent_conversation_id=parent_id,
-                    session_usage=pydantic_core.from_json(usage) if usage else {},
-                )
-                for conversation_id, parent_id, usage in joined
-            ]
+            rows = [_spawn_tree_usage(*row) for row in joined]
         else:
             conv_query = select(SqlConversation.id, SqlConversation.parent_conversation_id).where(
                 SqlConversation.workspace_id == ws,

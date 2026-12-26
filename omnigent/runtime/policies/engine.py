@@ -132,6 +132,7 @@ class PolicyEngine:
         llm_client: Any = None,
         permission_mode: str | None = None,
         scheduled_task_opt_in: tuple[str, ...] = (),
+        stored_state_document: str | None = None,
     ) -> None:
         self.permission_mode = permission_mode
         self.scheduled_task_opt_in = scheduled_task_opt_in
@@ -147,6 +148,8 @@ class PolicyEngine:
         self._root_conversation_id = root_conversation_id or conversation_id
         self._labels = dict(initial_labels)
         self._session_state: dict[str, Any] = dict(initial_session_state or {})
+        # The stored JSON the state above came from, until this engine replaces it.
+        self._stored_state_document = stored_state_document
         self._usage: dict[str, float] = dict(
             initial_usage
             or {
@@ -678,7 +681,13 @@ class PolicyEngine:
         if session_ops:
             for op in session_ops:
                 _apply_one(self._session_state, op)
-            self._store.set_session_state(self._conversation_id, self._session_state)
+            hint = (
+                {}
+                if self._stored_state_document is None
+                else {"stored_document": self._stored_state_document}
+            )
+            self._stored_state_document = None
+            self._store.set_session_state(self._conversation_id, self._session_state, **hint)
 
     def _record_root_cost_ask_approved(self, op: StateUpdate) -> None:
         """
