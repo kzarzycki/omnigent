@@ -89,6 +89,7 @@ _EXPECTED_CURSOR_TOOLS: frozenset[str] = frozenset(
         "sys_session_rename",
         "sys_session_send",
         "sys_session_stop",
+        "sys_session_move",
         "sys_session_subscribe",
         "sys_session_subscriptions",
         "sys_session_unsubscribe",

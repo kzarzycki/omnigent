@@ -101,6 +101,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    SESSION_AGENT_MOVE = "session_agent_move"
 
 
 class FeatureIntent(StrEnum):
@@ -740,6 +741,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.33.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_AGENT_MOVE,
+        description=(
+            "Allow moving a session across agents/harnesses (and hosts) in place while "
+            "preserving conversation history and subscriptions"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=True,
+        default_enabled=False,
     ),
 )
 

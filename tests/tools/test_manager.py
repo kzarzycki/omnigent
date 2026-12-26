@@ -77,6 +77,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",
         "sys_session_stop",
+        "sys_session_move",
         "ui_open_file",
         "sys_session_keep",
         "sys_compact",

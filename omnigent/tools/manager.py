@@ -542,6 +542,7 @@ class ToolManager:
         is via inbox auto-delivery.)
         """
         from omnigent.tools.builtins.session_control import (
+            SysSessionMoveTool,
             SysSessionResolveElicitationTool,
             SysSessionStopTool,
         )
@@ -554,6 +555,7 @@ class ToolManager:
             if peer_session_messaging_enabled():
                 self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
             self._tools[SysSessionStopTool.name()] = SysSessionStopTool()
+            self._tools[SysSessionMoveTool.name()] = SysSessionMoveTool()
             if self._spec.agent_elicitation_resolution:
                 self._tools[SysSessionResolveElicitationTool.name()] = (
                     SysSessionResolveElicitationTool()

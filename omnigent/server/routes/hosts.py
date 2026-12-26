@@ -1140,6 +1140,8 @@ class LaunchRunnerRequest(BaseModel):
     session_env_handoff_id: str | None = Field(
         default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
     )
+    agent_id: str | None = Field(default=None, min_length=1, max_length=128)
+    model: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 async def _resolve_agent_spec_cwd(
@@ -1690,6 +1692,14 @@ def create_hosts_router(
         # a runner on another user's host. 401 instead.
         user_id = require_user(request, auth_provider)
 
+        wants_agent_move = body.agent_id is not None or body.model is not None
+        if wants_agent_move and not flags.enabled(Feature.SESSION_AGENT_MOVE):
+            raise OmnigentError(
+                "Moving a session across agents is not enabled on this server "
+                "(enable session_agent_move in OMNIGENT_FEATURES).",
+                code=ErrorCode.FORBIDDEN,
+            )
+
         await require_session_scope(request, body.session_id)
         # Authorize against BOTH the host and the session before
         # spawning anything (see _host_launch for the threat model).
@@ -1705,12 +1715,54 @@ def create_hosts_router(
             sandbox_profiles=getattr(request.app.state, "sandbox_profiles", None),
             machine_access=getattr(request.app.state, "machine_session_access", None),
         )
+        if wants_agent_move:
+            from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+
+            if (
+                target.conv.kind == "sub_agent"
+                or target.conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+            ):
+                raise OmnigentError(
+                    "Sub-agents and side chats run on their parent's runner; "
+                    "move the parent session instead.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+
+        target_agent = None
+        if body.agent_id is not None:
+            if agent_store is None:
+                raise OmnigentError(
+                    "Agent switching is unavailable on this server.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            from omnigent.server.routes._session_create_validation import validate_session_agent
+
+            target_agent = await validate_session_agent(
+                user_id=user_id,
+                agent_id=body.agent_id,
+                agent_store=agent_store,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            )
+
+        agent_changed = body.agent_id is not None and body.agent_id != target.conv.agent_id
+        effective_agent_id = body.agent_id if body.agent_id is not None else target.conv.agent_id
+        effective_conv = (
+            replace(
+                target.conv,
+                agent_id=effective_agent_id,
+                harness_override=None if agent_changed else target.conv.harness_override,
+            )
+            if agent_changed
+            else target.conv
+        )
+
         machine_access = machine_access_for(request, user_id)
         if machine_access is not None:
             # A session the machine principal made earlier may name any agent.
-            machine_agent = (
-                await asyncio.to_thread(agent_store.get, target.conv.agent_id)
-                if agent_store is not None and target.conv.agent_id is not None
+            machine_agent = target_agent or (
+                await asyncio.to_thread(agent_store.get, effective_agent_id)
+                if agent_store is not None and effective_agent_id is not None
                 else None
             )
             if machine_agent is None:
@@ -1719,8 +1771,59 @@ def create_hosts_router(
                 machine_access,
                 machine_agent,
                 agent_cache,
-                conversation=target.conv,
+                conversation=effective_conv,
             )
+
+        from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+        raw_orch_source = request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        if raw_orch_source:
+            from omnigent.runner.routing import routing_host_session
+            from omnigent.server.scripted_host_policy import (
+                placement_check_applies,
+                require_scripted_host_placement,
+            )
+            from omnigent.session_host import normalize_session_id
+
+            try:
+                source_session_id = normalize_session_id(raw_orch_source)
+            except ValueError:
+                source_session_id = raw_orch_source.strip()
+            source_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, source_session_id
+            )
+            sender_placement = (
+                await asyncio.to_thread(routing_host_session, source_conv, conversation_store)
+                if source_conv is not None
+                else None
+            )
+            scripted_policy = getattr(request.app.state, "scripted_host_policy", None)
+            if placement_check_applies(
+                flags.enabled(Feature.SCRIPTED_SESSIONS) or scripted_policy is not None,
+                True,
+                sender_placement.host_id if sender_placement is not None else None,
+                host_id,
+            ):
+                await require_scripted_host_placement(
+                    scripted_policy,
+                    host_store,
+                    host_id,
+                    agent_store,
+                    effective_agent_id,
+                    agent_cache,
+                )
+
+        orchestration_marks = getattr(request.app.state, "orchestration_hosts", None)
+        if orchestration_marks is not None and agent_changed:
+            from omnigent.server.orchestration_hosts import require_host_allows_agent
+
+            await require_host_allows_agent(
+                orchestration_marks,
+                target.host,
+                target_agent,
+                agent_cache,
+            )
+
         conn = target.conn
         if target.conv.family_id is not None and flags.enabled(Feature.SIBLING_SESSIONS):
             from omnigent.server.session_families import require_sibling_destination
@@ -1737,7 +1840,7 @@ def create_hosts_router(
 
             await asyncio.to_thread(
                 require_session_runtime_support,
-                target.conv,
+                effective_conv,
                 conn.hello.capabilities,
                 component="host",
                 agent_store=agent_store,
@@ -1745,6 +1848,38 @@ def create_hosts_router(
             )
         set_current_session_id(body.session_id)
         add_audit_attrs(session_id=body.session_id, host_id=host_id)
+
+        # Resolve the harness and verify target host readiness before workspace stat.
+        harness: str | None = None
+        if agent_store is not None and agent_cache is not None:
+            harness = await _resolve_agent_harness(effective_conv, agent_store, agent_cache)
+        if wants_agent_move and harness and harness != "auto":
+            from omnigent.harness_availability import (
+                HARNESS_TMUX_UNAVAILABLE,
+                harness_launch_availability,
+            )
+            from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
+
+            available, reason = harness_launch_availability(
+                harness, target.host.configured_harnesses
+            )
+            if available is False:
+                if reason == HARNESS_TMUX_UNAVAILABLE:
+                    raise OmnigentError(
+                        f"Harness {harness!r} needs tmux {MIN_TMUX_VERSION_HINT} or newer on the "
+                        "target host. Install or upgrade tmux there, then try again.",
+                        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                    )
+                if harness.startswith("acp:"):
+                    raise OmnigentError(
+                        f"ACP agent {harness.removeprefix('acp:')!r} is not configured on the "
+                        f"target host ({reason}).",
+                        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                    )
+                raise OmnigentError(
+                    f"Harness {harness!r} is not configured on the target host ({reason}).",
+                    code=ErrorCode.HARNESS_NOT_CONFIGURED,
+                )
 
         # W6: validate the requested workspace against the agent's
         # os_env.cwd sandbox boundary BEFORE binding — the same check
@@ -1761,7 +1896,7 @@ def create_hosts_router(
                 validate_workspace,
             )
 
-            spec_cwd = await _resolve_agent_spec_cwd(target.conv, agent_store, agent_cache)
+            spec_cwd = await _resolve_agent_spec_cwd(effective_conv, agent_store, agent_cache)
             try:
                 workspace = await validate_workspace(
                     host_registry=host_registry,
@@ -1786,11 +1921,6 @@ def create_hosts_router(
                 validate_branch_name(body.git.branch_name)
             except WorktreeError as exc:
                 raise HTTPException(status_code=400, detail=exc.message) from exc
-
-        # Resolve the harness before creating host-side state.
-        harness: str | None = None
-        if agent_store is not None and agent_cache is not None:
-            harness = await _resolve_agent_harness(target.conv, agent_store, agent_cache)
 
         git_branch: str | None = None
         worktree = None
@@ -1830,6 +1960,25 @@ def create_hosts_router(
             else None
         )
 
+        from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
+        from omnigent.acp_permission_mode import ACP_PERMISSION_MODE_LABEL_KEY
+        from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+        from omnigent.server.routes._sessions.common import (
+            _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        )
+        from omnigent.stores.conversation_store import (
+            CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
+        )
+
+        harness_move_label_keys = (
+            WRAPPER_LABEL_KEY,
+            UI_MODE_LABEL_KEY,
+            _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+            CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
+            ACP_PERMISSION_MODE_LABEL_KEY,
+        )
+        agent_rebound = False
+
         async def _rollback_failed_launch() -> None:
             """Clear state created by a failed runner launch."""
             _logger.error(
@@ -1866,8 +2015,54 @@ def create_hosts_router(
                     await _rollback_worktree()
                     return
             elif host_profile is None:
-                await asyncio.to_thread(conversation_store.clear_host_binding, body.session_id)
+                if agent_rebound and target.conv.host_id is not None:
+                    await asyncio.to_thread(
+                        conversation_store.set_host_id,
+                        body.session_id,
+                        target.conv.host_id,
+                        target.conv.workspace,
+                        target.conv.git_branch,
+                    )
+                    current = await asyncio.to_thread(
+                        conversation_store.get_conversation, body.session_id
+                    )
+                    if current is not None and current.runner_id == runner_id:
+                        with contextlib.suppress(ValueError):
+                            await asyncio.to_thread(
+                                conversation_store.clear_runner_id,
+                                body.session_id,
+                                expected_binding=current,
+                            )
+                else:
+                    await asyncio.to_thread(conversation_store.clear_host_binding, body.session_id)
             try:
+                if agent_rebound:
+                    prev_harness_labels = {
+                        key: target.conv.labels[key]
+                        for key in harness_move_label_keys
+                        if key in target.conv.labels
+                    }
+                    del_harness_labels = tuple(
+                        key for key in harness_move_label_keys if key not in target.conv.labels
+                    )
+                    await asyncio.to_thread(
+                        conversation_store.rebind_session_agent,
+                        body.session_id,
+                        target.conv.agent_id,
+                        model_override=target.conv.model_override,
+                        unset_model_override=(target.conv.model_override is None),
+                        harness_override=target.conv.harness_override,
+                        unset_harness_override=(target.conv.harness_override is None),
+                        restore_external_session_id=target.conv.external_session_id,
+                        restore_external_session_id_set=True,
+                        terminal_launch_args=(
+                            list(target.conv.terminal_launch_args)
+                            if target.conv.terminal_launch_args is not None
+                            else []
+                        ),
+                        set_labels=prev_harness_labels or None,
+                        delete_labels=del_harness_labels,
+                    )
                 from omnigent.server.routes._sessions.helpers import restore_seed_origin
 
                 await asyncio.to_thread(
@@ -1893,7 +2088,7 @@ def create_hosts_router(
                 await _rollback_worktree()
 
         harness_telemetry = await asyncio.to_thread(
-            harness_telemetry_launch, target.conv, conn.hello.capabilities, conversation_store
+            harness_telemetry_launch, effective_conv, conn.hello.capabilities, conversation_store
         )
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
@@ -1980,7 +2175,7 @@ def create_hosts_router(
                 raise
 
             runner_id = await placement.choose(
-                replace(target.conv, workspace=workspace),
+                replace(effective_conv, workspace=workspace),
                 conn,
                 conversation_store,
                 runner_id,
@@ -2000,7 +2195,7 @@ def create_hosts_router(
 
             async def persist_binding() -> None:
                 """Record cleanup identity before making the new binding visible."""
-                nonlocal profile_binding
+                nonlocal profile_binding, agent_rebound
                 if worktree is not None:
                     from omnigent.server.routes._host_worktree import (
                         WORKTREE_ROOT_LABEL_KEY,
@@ -2068,10 +2263,31 @@ def create_hosts_router(
                     _drop_claude_launch_args_from_another_host,
                 )
 
+                if agent_changed or body.model is not None:
+                    new_harness_labels: dict[str, str] = {}
+                    if agent_changed:
+                        native_agent = native_coding_agent_for_harness(harness)
+                        if native_agent is not None:
+                            new_harness_labels[WRAPPER_LABEL_KEY] = native_agent.wrapper_label
+                            new_harness_labels[UI_MODE_LABEL_KEY] = "terminal"
+                    await asyncio.to_thread(
+                        conversation_store.rebind_session_agent,
+                        body.session_id,
+                        effective_agent_id,
+                        model_override=body.model,
+                        unset_model_override=(agent_changed and body.model is None),
+                        unset_harness_override=agent_changed,
+                        clear_external_session_id=agent_changed,
+                        terminal_launch_args=[] if agent_changed else None,
+                        set_labels=new_harness_labels if agent_changed else None,
+                        delete_labels=harness_move_label_keys if agent_changed else (),
+                    )
+                    agent_rebound = True
+
                 bound = await asyncio.to_thread(
                     conversation_store.get_conversation, body.session_id
                 )
-                if bound is not None:
+                if bound is not None and not agent_changed:
                     await asyncio.to_thread(
                         _drop_claude_launch_args_from_another_host, conversation_store, bound
                     )
@@ -2083,7 +2299,9 @@ def create_hosts_router(
                     target.conv.host_id is None and FORK_SOURCE_LABEL_KEY in target.conv.labels
                 )
                 if not is_fork_first_bind and (
-                    target.conv.host_id != host_id or target.conv.workspace != workspace
+                    target.conv.host_id != host_id
+                    or target.conv.workspace != workspace
+                    or agent_changed
                 ):
                     from omnigent.server.routes._sessions.helpers import stamp_seed_origin
 
@@ -2127,7 +2345,9 @@ def create_hosts_router(
                 stage="runner_launch",
             ),
         )
-        thinking_summaries = await asyncio.to_thread(host_registry.thinking_summaries, target.conv)
+        thinking_summaries = await asyncio.to_thread(
+            host_registry.thinking_summaries, effective_conv
+        )
         request_id = secrets.token_hex(8)
         future: asyncio.Future[HostLaunchResult] = asyncio.get_running_loop().create_future()
         conn.pending_launches[request_id] = future
@@ -2233,6 +2453,73 @@ def create_hosts_router(
             # with no host, then launched), so file it by its workspace. After
             # the host's ack, so a refused launch files nothing.
             await file_session_by_workspace(conversation_store, body.session_id, user_id)
+        if wants_agent_move:
+            add_audit_attrs(
+                from_host_id=target.conv.host_id,
+                to_host_id=host_id,
+                from_agent_id=target.conv.agent_id,
+                to_agent_id=effective_agent_id,
+            )
+            _logger.info(
+                "Session moved across agent/host",
+                extra=debug_event(
+                    "session_agent_moved",
+                    session_id=body.session_id,
+                    from_host=target.conv.host_id,
+                    to_host=host_id,
+                    from_agent=target.conv.agent_id,
+                    to_agent=effective_agent_id,
+                    model=body.model,
+                ),
+            )
+            try:
+                from omnigent.entities import ErrorData, NewConversationItem
+                from omnigent.server.routes._sessions.helpers import (
+                    _publish_external_conversation_item,
+                )
+
+                from_agent_label = target.conv.agent_id or "unknown"
+                if agent_store is not None and target.conv.agent_id:
+                    prev_agent_row = await asyncio.to_thread(agent_store.get, target.conv.agent_id)
+                    if prev_agent_row is not None:
+                        from_agent_label = prev_agent_row.name
+                to_agent_label = (
+                    target_agent.name
+                    if target_agent is not None
+                    else (effective_agent_id or "unknown")
+                )
+                from_host_label = target.conv.host_id or "none"
+                to_host_label = target.host.name or host_id
+                notice_item = NewConversationItem(
+                    type="error",
+                    response_id=f"move_{secrets.token_hex(8)}",
+                    data=ErrorData(
+                        source="execution",
+                        code="session_agent_moved",
+                        message=(
+                            f"Session moved: {from_agent_label} ({from_host_label}) "
+                            f"→ {to_agent_label} ({to_host_label})."
+                        ),
+                        level="info",
+                    ),
+                )
+                persisted = await asyncio.to_thread(
+                    conversation_store.append, body.session_id, [notice_item]
+                )
+                if persisted:
+                    _publish_external_conversation_item(body.session_id, persisted[0])
+            except Exception:
+                _logger.warning(
+                    "Failed to persist session move notice for session %s",
+                    body.session_id,
+                    exc_info=True,
+                    extra={"session_id": body.session_id},
+                )
+            return {
+                "runner_id": runner_id,
+                "status": "launching",
+                "agent_id": effective_agent_id,
+            }
         return {
             "runner_id": runner_id,
             "status": "launching",

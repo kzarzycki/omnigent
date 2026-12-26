@@ -27,12 +27,13 @@ import { WorkspacePathField } from "./WorkspacePathField";
 import { HostLabel } from "./HostLabel";
 import { SandboxRepositoryFields } from "./SandboxRepositoryFields";
 import { normalizeWorkspacePath } from "./NewChatDialog";
-import { fetchHosts, useHosts } from "@/hooks/useHosts";
+import { fetchHosts, useHosts, type Host } from "@/hooks/useHosts";
+import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useSession } from "@/hooks/useSession";
 import { useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { useRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { sandboxHostChoice, sandboxHostChoiceProvider } from "@/lib/hostPreferences";
 import { managedSandboxHostId } from "@/lib/managedSandboxHost";
 import {
@@ -104,6 +105,7 @@ function SupportedSwitchHostDialog({
   const markRunnerLaunched = useChatStore((s) => s.markRunnerLaunched);
 
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   // A new server-provisioned sandbox picked instead of a connected host; its
   // provider is null on a server that names none.
   const [sandboxSelected, setSandboxSelected] = useState(false);
@@ -124,11 +126,14 @@ function SupportedSwitchHostDialog({
   // Sandbox rows appear only when the server can launch a sandbox and move a
   // session onto it; "loading" keeps them hidden until the boot probe resolves.
   const info = useServerInfo();
+  const sessionAgentMoveEnabled =
+    info !== "loading" && isFeatureEnabled(info, "session_agent_move");
   const moveSupported =
     info !== "loading" && info.managed_sandboxes_enabled && info.move_to_managed_sandbox;
   // A session with no host and no runner (a half-finished switch, an import) has
   // nothing to move from, so any launchable sandbox attaches to it.
   const { session } = useSession(sessionId);
+  const currentAgentId = session?.agentId ?? null;
   const sessionHostless = session != null && session.hostId === null && session.runnerId == null;
   // A launch the server already reports owns the session's binding.
   const sandboxProvisioning = useChatStore(
@@ -154,12 +159,21 @@ function SupportedSwitchHostDialog({
   const [originHostId] = useState(currentHostId);
 
   // A completed stop or release makes the online origin a recovery target too.
+  // When session_agent_move is enabled, keeping the same host is also valid
+  // (to switch agents/harnesses in place).
   const targetHosts = useMemo(
     () =>
       (hosts ?? []).filter(
-        (h) => h.status === "online" && (originAvailable || h.host_id !== originHostId),
+        (h) =>
+          h.status === "online" &&
+          (originAvailable || sessionAgentMoveEnabled || h.host_id !== originHostId),
       ),
-    [hosts, originHostId, originAvailable],
+    [hosts, originHostId, originAvailable, sessionAgentMoveEnabled],
+  );
+
+  const selectedHost = useMemo(
+    () => (hosts ?? []).find((h) => h.host_id === selectedHostId) ?? null,
+    [hosts, selectedHostId],
   );
 
   // Land on a usable selection instead of an empty form: take the first
@@ -204,14 +218,17 @@ function SupportedSwitchHostDialog({
     userEditedRef.current = false;
   }, [selectedHostId]);
 
-  // Default the directory for the chosen host: the last workspace used
-  // there, else its home. Never overwrites typed text — a late-arriving
-  // home listing must not clobber what the user is entering.
+  // Default the directory for the chosen host: the session's current workspace
+  // when staying on the same host, else the last workspace used there, else its
+  // home. Never overwrites typed text — a late-arriving home listing must not
+  // clobber what the user is entering.
   useEffect(() => {
     if (!open || selectedHostId === null || workspace !== "" || userEditedRef.current) return;
-    const preferred = recent[0] ?? resolvedHome;
+    const sameHostWorkspace =
+      selectedHostId === originHostId && session?.workspace ? session.workspace : null;
+    const preferred = sameHostWorkspace ?? recent[0] ?? resolvedHome;
     if (preferred) setWorkspace(preferred);
-  }, [open, selectedHostId, workspace, recent, resolvedHome]);
+  }, [open, selectedHostId, originHostId, session?.workspace, workspace, recent, resolvedHome]);
 
   function handleWorkspaceChange(next: string): void {
     userEditedRef.current = true;
@@ -221,6 +238,7 @@ function SupportedSwitchHostDialog({
   function handleOpenChange(next: boolean): void {
     if (!next) {
       setSelectedHostId(null);
+      setSelectedAgentId(null);
       setSandboxSelected(false);
       setSandboxProvider(null);
       setSandboxRepoUrl("");
@@ -267,9 +285,15 @@ function SupportedSwitchHostDialog({
   const repoProblem = sandboxRepoProblem(sandboxRepoUrl, sandboxRepoBranch);
   const repositoryError = repoProblem?.field === "repository" ? repoProblem.message : null;
   const branchError = repoProblem?.field === "branch" ? repoProblem.message : null;
+  const isSameHost = !sandboxSelected && selectedHostId !== null && selectedHostId === originHostId;
+  const agentChanged =
+    sessionAgentMoveEnabled &&
+    !sandboxSelected &&
+    selectedAgentId !== null &&
+    selectedAgentId !== currentAgentId;
   const canSwitch = sandboxSelected
     ? repoProblem === null
-    : selectedHostId !== null && workspaceValid;
+    : selectedHostId !== null && workspaceValid && (!isSameHost || stranded || agentChanged);
 
   async function handleSwitch(): Promise<void> {
     if (!canSwitch) return;
@@ -390,7 +414,13 @@ function SupportedSwitchHostDialog({
           await updateSession(sessionId, { modelOverride: null, silent: true }).catch(() => {});
         }
       } else if (selectedHostId !== null) {
-        await launchRunner(selectedHostId, sessionId, workspaceTrimmed);
+        if (agentChanged && selectedAgentId !== null) {
+          await launchRunner(selectedHostId, sessionId, workspaceTrimmed, undefined, {
+            agentId: selectedAgentId,
+          });
+        } else {
+          await launchRunner(selectedHostId, sessionId, workspaceTrimmed);
+        }
         // The new runner is booting but nothing on the wire says so yet, and
         // no turn is in flight to imply it — without this the session reads as
         // idle and the move lands on a silent, empty chat.
@@ -491,6 +521,15 @@ function SupportedSwitchHostDialog({
               </Select>
             </div>
 
+            {open && sessionAgentMoveEnabled && !sandboxSelected && (
+              <SwitchHostAgentField
+                selectedHost={selectedHost}
+                currentAgentId={currentAgentId}
+                selectedAgentId={selectedAgentId}
+                onSelectAgent={setSelectedAgentId}
+              />
+            )}
+
             {sandboxSelected ? (
               <div className="flex flex-col gap-3">
                 <SandboxRepositoryFields
@@ -542,8 +581,9 @@ function SupportedSwitchHostDialog({
                     >
                       <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
                       <span>
-                        Files don't move across hosts. Anything uncommitted stays on the old
-                        machine, and the agent picks up in this directory instead.
+                        {isSameHost
+                          ? "The session stays on this host and carries its conversation history into the new agent."
+                          : "Files don't move across hosts. Anything uncommitted stays on the old machine, and the agent picks up in this directory instead."}
                       </span>
                     </p>
                   </>
@@ -587,12 +627,83 @@ function SupportedSwitchHostDialog({
                 loading={submitting}
                 onClick={handleSwitch}
               >
-                Switch host
+                {isSameHost && agentChanged
+                  ? "Switch agent"
+                  : agentChanged
+                    ? "Switch host & agent"
+                    : "Switch host"}
               </Button>
             </DialogFooter>
           </>
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+
+function SwitchHostAgentField({
+  selectedHost,
+  currentAgentId,
+  selectedAgentId,
+  onSelectAgent,
+}: {
+  selectedHost: Host | null;
+  currentAgentId: string | null;
+  selectedAgentId: string | null;
+  onSelectAgent: (agentId: string | null) => void;
+}) {
+  const { data: availableAgents } = useAvailableAgents({ enabled: true });
+
+  const supportedAgents = useMemo(() => {
+    if (!availableAgents) return [];
+    const readiness = selectedHost?.configured_harnesses;
+    if (!readiness) return availableAgents;
+    return availableAgents.filter((agent) => {
+      if (!agent.harness || agent.harness === "auto") return true;
+      return readiness[agent.harness] === true;
+    });
+  }, [availableAgents, selectedHost]);
+
+  useEffect(() => {
+    if (supportedAgents.length === 0) return;
+    if (selectedAgentId === null) {
+      const currentSupported =
+        currentAgentId !== null && supportedAgents.some((a) => a.id === currentAgentId);
+      onSelectAgent(currentSupported ? currentAgentId : (supportedAgents[0]?.id ?? null));
+      return;
+    }
+    if (!supportedAgents.some((a) => a.id === selectedAgentId)) {
+      const currentSupported =
+        currentAgentId !== null && supportedAgents.some((a) => a.id === currentAgentId);
+      onSelectAgent(currentSupported ? currentAgentId : (supportedAgents[0]?.id ?? null));
+    }
+  }, [selectedAgentId, currentAgentId, supportedAgents, onSelectAgent]);
+
+  if (supportedAgents.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-2">
+      <span className="text-xs font-medium text-muted-foreground">Agent</span>
+      <Select
+        value={selectedAgentId ?? ""}
+        onValueChange={onSelectAgent}
+        componentId="switch_host.agent"
+      >
+        <SelectTrigger className="w-full text-xs" data-testid="switch-host-agent-select">
+          <SelectValue placeholder="Select an agent" />
+        </SelectTrigger>
+        <SelectContent>
+          {supportedAgents.map((agent) => (
+            <SelectItem
+              key={agent.id}
+              value={agent.id}
+              data-testid={`switch-host-agent-option-${agent.id}`}
+            >
+              {agent.display_name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
   );
 }

@@ -122,3 +122,76 @@ class SysSessionResolveElicitationTool(Tool):
                 },
             },
         }
+
+
+class SysSessionMoveTool(Tool):
+    """Schema-only tool that moves an owned session to another host and/or agent."""
+
+    @classmethod
+    def name(cls) -> str:
+        """Return the tool name."""
+        return "sys_session_move"
+
+    @classmethod
+    def description(cls) -> str:
+        """Return the LLM-facing description."""
+        return (
+            "Move an owned session to another online host and/or switch its agent/harness "
+            "in place while preserving its session_id, conversation history, workspace/branch "
+            "context, family links, and active subscriptions. Requires the server "
+            "session_agent_move feature flag when changing agent or model."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """Return the OpenAI-format schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Target session ID to move.",
+                        },
+                        "host_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "Target host ID. Omit to keep the session's current host "
+                                "(when switching agent/harness in place)."
+                            ),
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "Absolute workspace directory on the target host. Omit to "
+                                "keep the session's current workspace."
+                            ),
+                        },
+                        "agent_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "Target agent ID to switch the session to. Omit to keep "
+                                "the session's current agent."
+                            ),
+                        },
+                        "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "Optional model override for the target agent. Omit to "
+                                "use the target agent's default model."
+                            ),
+                        },
+                    },
+                    "required": ["session_id"],
+                    "additionalProperties": False,
+                },
+            },
+        }

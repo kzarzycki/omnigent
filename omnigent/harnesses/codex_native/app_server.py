@@ -384,6 +384,9 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     # Destructive, permission, cross-session, and metadata mutations/reads
     "sys_session_close": "Destructive session close requires interactive approval in codex.",
     "sys_session_stop": "Interrupts or stops another session; requires approval in codex.",
+    "sys_session_move": (
+        "Moves another session to a new host or agent; requires approval in codex."
+    ),
     "sys_session_resolve_elicitation": (
         "Resolves another session's approval prompt; requires approval in codex."
     ),
