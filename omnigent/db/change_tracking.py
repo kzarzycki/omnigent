@@ -281,7 +281,8 @@ def _statement_changes(context: Any, statement: str) -> _Changes:
         }
         if columns and columns <= _LIVENESS_COLUMNS:
             return changes
-        changes.families = bool(columns & _FAMILY_COLUMNS)
+        # A grant moved to another user changes who owns a member, so who represents.
+        changes.families = table == "session_permissions" or bool(columns & _FAMILY_COLUMNS)
     else:
         changes.families = table in ("conversations", "session_permissions")
 

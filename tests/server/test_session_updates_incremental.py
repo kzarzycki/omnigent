@@ -11,6 +11,7 @@ import dataclasses
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,8 +22,11 @@ from sqlalchemy import Engine, event, text
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server import session_updates_hub
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.helpers import _set_read_state
+from omnigent.server.routes._sessions.orchestration import _mark_dispatch_in_flight
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -267,3 +271,137 @@ async def test_one_fetch_reads_labels_and_metadata_once(watch: _Watch) -> None:
         # On PostgreSQL one statement joins the two.
         reads = [s for s in statements if f"FROM {table}" in s or f"JOIN {table}" in s]
         assert len(reads) == 1, reads
+
+
+def _write_unseen(db_uri: str, statement: str, *values: object) -> None:
+    """Write as another server process would: no SQLAlchemy event, so nothing is tracked."""
+    engine = get_or_create_engine(db_uri)
+    placeholder = "?" if engine.dialect.name == "sqlite" else "%s"
+    with contextlib.closing(engine.raw_connection()) as raw:
+        cursor = raw.cursor()
+        cursor.execute(statement.replace("?", placeholder), values)
+        assert cursor.rowcount == 1
+        raw.commit()
+
+
+@pytest.mark.asyncio
+async def test_runner_liveness_alone_refreshes_its_row(watch: _Watch, db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    first = watch.ids[0]
+    runner = "runner-liveness-test"
+    assert conversations.set_runner_id(first, runner)
+    assert (await _assert_refetched(watch, [first]))[first]["runner_online"] is False
+
+    # Stamping and clearing write only liveness, which change tracking skips.
+    conversations.touch_runner_liveness([runner], int(time.time()), force=True)
+    assert (await _assert_refetched(watch, [first]))[first]["runner_online"] is True
+
+    conversations.clear_runner_liveness(runner)
+    assert (await _assert_refetched(watch, [first]))[first]["runner_online"] is False
+
+
+@pytest.mark.asyncio
+async def test_host_liveness_alone_refreshes_its_row(
+    watch: _Watch, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = "1" * 32
+    first = watch.ids[0]
+    # The test app has no host store, so host liveness is the tunnel registry's.
+    tunnels: set[str] = set()
+    monkeypatch.setattr(
+        HostRegistry,
+        "get",
+        lambda _self, host_id: (
+            SimpleNamespace(hello=SimpleNamespace(version="1")) if host_id in tunnels else None
+        ),
+    )
+    HostStore(db_uri).upsert_on_connect(host, "laptop", _USER)
+    SqlAlchemyConversationStore(db_uri).set_host_id(first, host, workspace="/tmp/work")
+    assert (await _assert_refetched(watch, [first]))[first]["host_online"] is False
+
+    tunnels.add(host)
+    assert (await _assert_refetched(watch, [first]))[first]["host_online"] is True
+
+    tunnels.clear()
+    assert (await _assert_refetched(watch, [first]))[first]["host_online"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_message_waiting_on_its_runner_refreshes_its_row(watch: _Watch) -> None:
+    first = watch.ids[0]
+    with _mark_dispatch_in_flight(first):
+        assert (await _assert_refetched(watch, [first]))[first]["status"] == "running"
+    assert (await _assert_refetched(watch, [first]))[first]["status"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_losing_admin_drops_a_row_seen_only_as_admin(watch: _Watch, db_uri: str) -> None:
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    first = watch.ids[0]
+    permissions.set_admin(_USER, True)
+    assert permissions.revoke(_USER, first)
+    assert (await watch.tick())[first] is not None
+    await _assert_refetched(watch, [])
+
+    _write_unseen(db_uri, "UPDATE users SET is_admin = FALSE WHERE id = ?", _USER)
+    assert (await _assert_refetched(watch, [first]))[first] is None
+
+
+@pytest.mark.asyncio
+async def test_family_members_and_representative_reach_the_watched_row(
+    watch: _Watch, db_uri: str
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    first = watch.ids[0]
+    representative = conversations.create_conversation(title="representative")
+    member = conversations.create_conversation(title="member")
+    for sibling in (representative, member):
+        permissions.grant(_USER, sibling.id, LEVEL_OWNER)
+    conversations.add_new_sibling(representative.id, first, user_id=_USER, move_existing=True)
+    conversations.add_new_sibling(representative.id, member.id, user_id=_USER, move_existing=True)
+    rows = await watch.tick()
+    assert rows[first]["family"]["representative_id"] == representative.id
+
+    # A member the row does not name: only the family flag can catch this.
+    conversations.update_conversation(member.id, title="renamed")
+    await _assert_refetched(watch, [first])
+
+    # Live state writes nothing: only the representative's id in the row's deps can.
+    sessions_routes._session_status_cache[representative.id] = "running"
+    try:
+        await _assert_refetched(watch, [first])
+    finally:
+        sessions_routes._session_status_cache.pop(representative.id, None)
+
+
+@pytest.mark.asyncio
+async def test_reassigned_grants_reach_family_siblings(watch: _Watch, db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    first = watch.ids[0]
+    previous = "previous@example.test"
+    representative = conversations.create_conversation(title="representative")
+    permissions.ensure_user(previous)
+    permissions.grant(previous, representative.id, LEVEL_OWNER)
+    conversations.add_new_sibling(representative.id, first, user_id=_USER, move_existing=True)
+    assert (await watch.tick())[first]["family"]["representative_id"] == first
+
+    # The update names only the representative, which the watched row does not show yet.
+    assert permissions.reassign_user_grants(previous, _USER) == 1
+    rows = await _assert_refetched(watch, [first])
+    assert rows[first]["family"]["representative_id"] == representative.id
+
+
+@pytest.mark.asyncio
+async def test_agent_edits_refresh_every_row(watch: _Watch, db_uri: str) -> None:
+    agents = SqlAlchemyAgentStore(db_uri)
+    # A new agent is bound to no session yet.
+    agents.create(agent_id="2" * 32, name="unused", bundle_location="unused/bundle")
+    await _assert_refetched(watch, [])
+
+    assert agents.update(load._AGENT_ID, f"{load._AGENT_ID}/edited") is not None
+    await _assert_refetched(watch, watch.ids)
+
+    assert agents.delete("2" * 32)
+    await _assert_refetched(watch, watch.ids)

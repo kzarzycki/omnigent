@@ -11,6 +11,7 @@ from omnigent.db.db_models import (
     SqlConversationLabel,
     SqlConversationMetadata,
     SqlPolicy,
+    SqlSessionPermission,
 )
 from omnigent.db.utils import get_or_create_engine
 
@@ -132,3 +133,36 @@ def test_an_unsettled_sequence_predates_the_latest_write(db_uri: str) -> None:
     _run(db_uri, insert(SqlConversationLabel).values(_label(_TWO)))
     assert _changed(change_tracking.settled_sequence(60)) == [_TWO]
     assert _changed(change_tracking.settled_sequence(0)) == []
+
+
+def test_a_moved_grant_reaches_family_rows(db_uri: str) -> None:
+    moved = _run(
+        db_uri,
+        update(SqlSessionPermission)
+        .where(SqlSessionPermission.user_id == "a", SqlSessionPermission.conversation_id == _ONE)
+        .values(user_id="b"),
+    )
+    assert _changed(moved) == [_ONE]
+    assert _changed(moved, family=True) == [_ONE, _TWO, _THREE]
+
+
+def test_a_write_the_tracker_cannot_read_marks_every_session(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _unreadable(*_args: object) -> None:
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr(change_tracking, "_statement_changes", _unreadable)
+    written = _run(db_uri, insert(SqlConversationLabel).values(_label(_ONE)))
+    assert _changed(written) == [_ONE, _TWO, _THREE]
+
+
+def test_forgetting_session_sequences_marks_every_session(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(change_tracking, "_session_sequences", {})
+    monkeypatch.setattr(change_tracking, "_MAX_SESSIONS", 2)
+    before = _run(db_uri, insert(SqlConversationLabel).values([_label(_ONE), _label(_TWO)]))
+    # The table is full: this write drops the sequences of the two above.
+    _run(db_uri, insert(SqlConversationLabel).values(_label(_THREE)))
+    assert _changed(before) == [_ONE, _TWO, _THREE]
