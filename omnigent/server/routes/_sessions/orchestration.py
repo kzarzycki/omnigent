@@ -9827,6 +9827,7 @@ async def _ensure_runner_session_initialized(
                 trigger=trigger,
             )
         else:
+
             async def _post_init(body: dict[str, object]) -> httpx.Response:
                 enriched = await with_execution_source(
                     await with_session_instructions(body, conv),

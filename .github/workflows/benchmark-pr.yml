@@ -143,6 +143,7 @@ jobs:
             echo "BASELINE_FOUND=false" >> "$GITHUB_ENV"
             exit 0
           fi
+          # shellcheck disable=SC2015
           gh api \
             "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" \
             > baseline.zip && \

@@ -32,11 +32,17 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from functools import partial
-from typing import Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
-import anyio
-import httpx
+# httpx and anyio cost more than the whole relay round trip, so only the paths
+# that post to a server import them; the loopback relay uses the stdlib
+# (post_relay_evaluate).
+if TYPE_CHECKING:
+    import httpx
+
+    _HELD_POLL_SEVER_ERRORS: tuple[type[Exception], ...]
+    _UNREACHABLE_OR_TORN_ERRORS: tuple[type[Exception], ...]
 
 # How long to keep retrying transient 429 / 499 / 5xx / connect errors on the
 # policy evaluate POST before asking a person or blocking the request.
@@ -55,20 +61,37 @@ _EVALUATE_POLICY_CONNECT_TIMEOUT_S = 5.0
 # sick server: it re-POSTs the same id at once and spends no budget.
 # Mirrors the PermissionRequest hook's held-poll floor.
 _EVALUATE_POLICY_HELD_POLL_FLOOR_S = 10.0
-# Transport errors that mean an established connection was torn down
-# mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
-# after the server held the poll for the whole read budget.
-_HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
-# A restart or network interruption can tear down an established connection.
-_UNREACHABLE_OR_TORN_ERRORS = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-    # ProxyError is a failed proxy handshake; no origin request has been sent.
-    httpx.ProxyError,
-    httpx.ReadError,
-    httpx.WriteError,
-    httpx.RemoteProtocolError,
-)
+
+
+def _held_poll_sever_errors() -> tuple[type[Exception], ...]:
+    """Transport errors meaning an established connection was torn down mid-poll."""
+    import httpx
+
+    return (httpx.RemoteProtocolError, httpx.ReadError)
+
+
+def _unreachable_or_torn_errors() -> tuple[type[Exception], ...]:
+    """Transport errors meaning a connect failed or an established connection dropped."""
+    import httpx
+
+    return (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        # ProxyError is a failed proxy handshake; no origin request has been sent.
+        httpx.ProxyError,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.RemoteProtocolError,
+    )
+
+
+def __getattr__(name: str) -> object:
+    if name == "_HELD_POLL_SEVER_ERRORS":
+        return _held_poll_sever_errors()
+    if name == "_UNREACHABLE_OR_TORN_ERRORS":
+        return _unreachable_or_torn_errors()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Hook event names that gate tool execution and therefore carry policy
 # meaning. ``PreToolUse`` fires before the tool runs (can block);
@@ -782,9 +805,7 @@ def post_relay_evaluate(
             if absolute_deadline is not None
             else read_timeout
         )
-        connection = HTTPConnection(
-            parts.hostname, parts.port, timeout=attempt_connect_timeout
-        )
+        connection = HTTPConnection(parts.hostname, parts.port, timeout=attempt_connect_timeout)
         connected = False
         try:
             connection.connect()
@@ -846,9 +867,13 @@ def _post_evaluate_request(
     absolute_deadline: float | None,
 ) -> httpx.Response:
     """Close the request and its body stream when the harness deadline expires."""
+    import httpx
+
     if absolute_deadline is None:
         with httpx.Client(headers=headers, timeout=timeout, trust_env=trust_env) as client:
             return client.post(url, json=request_body)
+
+    import anyio
 
     async def post_before_deadline() -> httpx.Response:
         with anyio.fail_after(max(0.0, absolute_deadline - time.monotonic())):
@@ -960,7 +985,8 @@ def post_evaluate_with_retry(
     # Transport errors that mean an established connection was torn down
     # mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
     # after the server held the poll for the whole read budget.
-    held_poll_sever_errors = (httpx.RemoteProtocolError, httpx.ReadError)
+    held_poll_sever_errors = _held_poll_sever_errors()
+    unreachable_or_torn_errors = _unreachable_or_torn_errors()
     # Mint one stable id for the whole retry sequence. Each retry re-sends
     # it so the server can re-park the SAME elicitation rather than opening
     # a second approval card. The ``elicit_evaluate_`` namespace is validated
@@ -1077,18 +1103,19 @@ def post_evaluate_with_retry(
                 f"omnigent {hook_label}: Omnigent request failed; retrying: {exc}",
                 file=sys.stderr,
             )
-        except held_poll_sever_errors as exc:
+        except httpx.HTTPError as exc:
             last_error = f"request error: {exc}"
             # A held poll can be re-parked immediately; a fast drop spends the budget.
             held_poll_severed = (
-                time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                isinstance(exc, held_poll_sever_errors)
+                and time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
             )
             if held_poll_severed:
                 print(
                     f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
                     file=sys.stderr,
                 )
-            elif isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+            elif isinstance(exc, unreachable_or_torn_errors):
                 print(
                     f"omnigent {hook_label}: Omnigent connection dropped; retrying: {exc}",
                     file=sys.stderr,

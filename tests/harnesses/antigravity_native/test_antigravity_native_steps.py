@@ -1264,7 +1264,6 @@ class TestStreamProjection:
                 call_id = item.get("call_id", "") if isinstance(item, dict) else ""
                 assert "orphan" not in str(call_id), f"{path.stem} minted {call_id}"
 
-
     def test_streamed_mcp_tool_extracts_server_tool_args_and_result(self) -> None:
         """Streamed MCP_TOOL preserves server/tool identity, args, and unwrapped output."""
         step: dict[str, Any] = {

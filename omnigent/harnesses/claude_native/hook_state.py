@@ -15,6 +15,7 @@ from typing import Any
 BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 _CONFIG_FILE = "bridge.json"
 _CONTEXT_FILE = "context.json"
 _PERMISSION_HOOK_FILE = "permission_hook.json"

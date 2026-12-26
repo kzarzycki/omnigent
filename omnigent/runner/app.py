@@ -2119,6 +2119,7 @@ def create_runner_app(
                 _disarm_native_completion(session_id)
 
         arm(session_id, observed)
+
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
 

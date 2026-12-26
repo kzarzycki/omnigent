@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from omnigent.harnesses.claude_native.hook_state import (
+    _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
@@ -1330,7 +1331,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     if relay:
         headers["X-Omnigent-Policy-Started-At"] = str(hook_started_at)
     requested_at = time.time()
-    hook_deadline = policy_hook_deadline(_bridge()._CLAUDE_POLICY_HOOK_TIMEOUT_S, hook_started_at)
+    hook_deadline = policy_hook_deadline(_CLAUDE_POLICY_HOOK_TIMEOUT_S, hook_started_at)
     if relay:
         # Stdlib transport: the runner's relay is on this machine.
         resp, api_error = post_relay_evaluate(

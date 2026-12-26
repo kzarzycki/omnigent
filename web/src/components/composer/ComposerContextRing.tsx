@@ -243,8 +243,8 @@ export function ComposerContextRing({
           data-testid="composer-context-ring-secondary-window"
           className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground"
         >
-          Autocompact window: {formatTokenCount(compactionWindow)} tokens (
-          {fill.compactionPercent}% used)
+          Autocompact window: {formatTokenCount(compactionWindow)} tokens ({fill.compactionPercent}%
+          used)
         </p>
       )}
     </>

@@ -9,6 +9,7 @@ paths = [
   '''\.env\.example$''',
   '''\.secrets\.baseline$''',
   '''tests/codex_parity/sidecar/Cargo\.lock$''',
+  '''web/src/lib/shortcuts/shortcutSurfaces\.golden\.txt$''',
 ]
 regexTarget = "match"
 regexes = [
@@ -22,4 +23,22 @@ regexes = [
   '''79b22ebd2309e48fdeb450c65611d51b''',
   '''s3cr3t-goose-hindsight-api-key-000001''',
   '''danger-full-access", "--ask-for-approval=never"''',
+  '''token,\n  empty/invalid ''',
+  '''TEST_API_KEY", "sk-resolved-123"''',
+  '''BUNDLE_LLM_KEY", "sk-live-abc123"''',
+  '''b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2''',
+  '''a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2''',
+  '''CSRF-SECRET-abc123''',
+  '''s3cretpw-hunter2''',
+  '''sentinel-flush-[ab]-[0-9a-f]{4}''',
+  '''sentinel-missed-reply-6c3a''',
+  '''api_key=synthetic-key-marker ''',
+  '''minted-tok-123''',
+  '''sk-test-hidden-secret-1234567890''',
+  '''AIza_(explicit_999|ambient_456)''',
+  '''crsr_ambient_456''',
+  '''auth-fix", parent_conversation_id=parent\.id''',
+  '''ya29\.missing-expiry''',
+  '''(alice|replacement|explicit|second|mallory)-pw-(1234|12345|67890)''',
+  '''password": "anything12345"''',
 ]

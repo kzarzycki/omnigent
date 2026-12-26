@@ -7752,6 +7752,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage]:
+        """Delegate paged spawn-tree usage reads to the single-query implementation."""
+        return self.list_spawn_tree_usage(root_conversation_id, limit=limit, after=after)
+
     @staticmethod
     def _resolve_sort_column(sort_by: str) -> QueryableAttribute[Any]:
         """

@@ -3231,6 +3231,7 @@ class ConversationStore(ABC):
         :raises StaleCursorError: If *after* is no longer in the tree.
         """
         return None
+
     @abstractmethod
     def list_conversations_by_runner_id(
         self,
