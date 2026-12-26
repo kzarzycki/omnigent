@@ -99,12 +99,11 @@ def _has_recent_user_message(store: ConversationStore, session_id: str, now: flo
     return full_page and now - items[-1].created_at < OWNER_ACTIVE_WINDOW_S
 
 
-def session_blocker(conv: Conversation, deps: ReplacementDeps, now: float) -> str | None:
-    """Why *conv* must keep its runner now, or ``None`` when it may be replaced.
+def busy_reason(conv: Conversation, deps: ReplacementDeps) -> str | None:
+    """What stopping *conv*'s runner now would interrupt, or ``None`` when it is idle.
 
     :param conv: A session bound to the runner.
     :param deps: Session state readers.
-    :param now: Current Unix time.
     :returns: A reason such as ``"turn_running"``, or ``None``.
     """
     if conv.live_status in _MID_TURN_STATUSES or deps.status_of(conv.id) in _MID_TURN_STATUSES:
@@ -113,12 +112,25 @@ def session_blocker(conv: Conversation, deps: ReplacementDeps, now: float) -> st
         return "background_work_running"
     if deps.has_queued_input(conv.id) or deps.store.list_pending_inputs(conv.id):
         return "turn_queued"
-    if conv.open_questions:
-        return "pending_question"
     if conv.pending_elicitation_count:
         return "pending_elicitation"
     if deps.has_terminal_attach(conv.id):
         return "terminal_attached"
+    return None
+
+
+def session_blocker(conv: Conversation, deps: ReplacementDeps, now: float) -> str | None:
+    """Why *conv* must keep its runner now, or ``None`` when it may be replaced.
+
+    :param conv: A session bound to the runner.
+    :param deps: Session state readers.
+    :param now: Current Unix time.
+    :returns: A reason such as ``"turn_running"``, or ``None``.
+    """
+    if (reason := busy_reason(conv, deps)) is not None:
+        return reason
+    if conv.open_questions:
+        return "pending_question"
     if _has_recent_user_message(deps.store, conv.id, now):
         return "owner_active"
     return None

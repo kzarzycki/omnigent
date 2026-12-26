@@ -339,6 +339,43 @@ def _host_update(
     return update
 
 
+def start_host_update(
+    host_registry: HostRegistry, host_id: str, conn: HostConnection, target: str
+) -> None:
+    """Record an update as running, for the banner, and ask the host to run its updater.
+
+    :param host_registry: Live host connections and their update progress.
+    :param host_id: The host to update.
+    :param conn: Its live connection.
+    :param target: The ``target`` that :func:`_host_update` reported.
+    :raises ConnectionError: If the host's connection is lost; no progress is kept.
+    """
+    deploy_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
+    # The full commit when the target is the deploy's; else the minimum version.
+    frame_target = deploy_commit if deploy_commit and target == deploy_commit[:9] else target
+    request_id = secrets.token_hex(8)
+    host_registry.record_update_progress(
+        host_id,
+        {
+            "state": "updating",
+            "target": target,
+            "request_id": request_id,
+            "message": "",
+            "exit_code": None,
+            "error": None,
+            "at": time.time(),
+        },
+    )
+    try:
+        host_registry.send_text(
+            conn,
+            encode_host_frame(HostUpdateFrame(request_id=request_id, target=frame_target)),
+        )
+    except ConnectionError:
+        host_registry.clear_update_progress(host_id)
+        raise
+
+
 def _host_policy_summary(
     host: Host,
     orchestration_hosts: Any,
@@ -2556,30 +2593,10 @@ def create_hosts_router(
             raise HTTPException(
                 status_code=409, detail="an update is already running on this host"
             )
-        target = str(update["target"])  # display / progress matching
-        deploy_commit = os.environ.get(_DEPLOY_COMMIT_ENV, "").strip()
-        # The full commit when the target is the deploy's; else the minimum version.
-        frame_target = deploy_commit if deploy_commit and target == deploy_commit[:9] else target
-        request_id = secrets.token_hex(8)
-        host_registry.record_update_progress(
-            host.host_id,
-            {
-                "state": "updating",
-                "target": target,
-                "request_id": request_id,
-                "message": "",
-                "exit_code": None,
-                "error": None,
-                "at": time.time(),
-            },
-        )
+        target = str(update["target"])
         try:
-            host_registry.send_text(
-                conn,
-                encode_host_frame(HostUpdateFrame(request_id=request_id, target=frame_target)),
-            )
+            start_host_update(host_registry, host.host_id, conn, target)
         except ConnectionError as exc:
-            host_registry.clear_update_progress(host.host_id)
             raise HTTPException(
                 status_code=502, detail=f"host '{host.host_id}' connection lost"
             ) from exc

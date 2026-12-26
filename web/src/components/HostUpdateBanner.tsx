@@ -44,7 +44,7 @@ export interface OutdatedHost {
 }
 
 // An updater that restarts the host drops it for a while: the server then lists no
-// update for it. A click remembered here keeps the banner on "Updating" meanwhile.
+// update for it. An update remembered here, clicked or automatic, keeps the banner on "Updating" meanwhile.
 const AWAITING_RECONNECT_MS = 15 * 60_000;
 const awaitingReconnect = new Map<string, { update: HostUpdate; at: number }>();
 
@@ -70,6 +70,13 @@ export function useOutdatedHost(hostId: string | null | undefined) {
   useEffect(() => {
     if (host && settled) awaitingReconnect.delete(host.host_id);
   }, [host, settled]);
+  // An update the host started itself had no click to remember it.
+  const running = online && updating ? host.update : null;
+  useEffect(() => {
+    if (host && running && !awaitingReconnect.has(host.host_id)) {
+      awaitingReconnect.set(host.host_id, { update: running, at: Date.now() });
+    }
+  }, [host, running]);
   // A refusal belongs to the host that was clicked: forget it when the session moves.
   const resetUpdate = updateMutation.reset;
   useEffect(() => {
