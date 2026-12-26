@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(IS_WINDOWS, reason="owner-only modes are POSIX")
 
 SENTINEL = "sentinel-mcp-token-0001"
 OTHER = "sentinel-shell-secret-0002"
-PROJECT_SECRET = "sentinel-project-token-0003"
+PROJECT_SECRET = "sentinel-project-token-0003"  # pragma: allowlist secret
 HOST_ONLY = "sentinel-host-only-0004"
 URL = "https://mcp.example.com/mcp"
 
@@ -651,7 +651,7 @@ def test_a_secret_holding_dollar_signs_expands_once_and_never_reaches_an_error(
     from omnigent.errors import OmnigentError
     from omnigent.spec.parser import expand_env_vars
 
-    secret = "p$HOME-${bar}-$foo-q"
+    secret = "p$HOME-${bar}-$foo-q"  # pragma: allowlist secret
     resolved = tmp_path / "resolved.json"
     resolved.write_text(json.dumps({"version": 1, "values": {"WITHHELD": secret}}))
     monkeypatch.setenv(RESOLVED_FILE_ENV_VAR, str(resolved))
