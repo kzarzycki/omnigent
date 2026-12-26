@@ -69,3 +69,13 @@ allowed_domains:
 # that (and for every server-wide policy change) the request making the change
 # waits one window before it returns. Set 0 to keep every hook a round trip.
 # native_hook_allow_cache_seconds: 120
+
+# Long-term memory backend (requires OMNIGENT_FEATURES=memory). Defaults to
+# `sqlalchemy` on the server database; `hindsight` enables `memory_search` and
+# needs the Docker server image built with `--build-arg OMNIGENT_EXTRAS=hindsight`
+# (and `HINDSIGHT_API_KEY` set in the environment).
+# memory:
+#   backend: hindsight
+#   hindsight:
+#     api_url: https://api.hindsight.vectorize.io   # optional; defaults to Hindsight Cloud
+#     api_key: env:HINDSIGHT_API_KEY

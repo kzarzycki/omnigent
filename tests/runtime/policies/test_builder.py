@@ -224,6 +224,13 @@ def test_scheduled_task_review_follows_the_session_mode(
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
     assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    if reviewed:
+        # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
+        function = "ask_on_scheduled_task_change"
+        if harness in (_CLAUDE, _CODEX):
+            function = "ask_on_scheduled_task_change_except_reminders"
+        path = engine.policies[1].spec.function.path
+        assert path == f"omnigent.policies.builtins.safety.{function}"
 
 
 @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
@@ -1449,8 +1456,10 @@ def test_build_issues_one_read_and_one_tree_scan(
     preloaded: bool,
 ) -> None:
     """
-    One engine build costs one conversation read plus ONE spawn-tree scan,
-    and nothing at all for the read when the caller supplies the row.
+    One engine build costs one conversation read plus ONE spawn-tree read,
+    and nothing at all for the conversation read when the caller supplies the
+    row. The tree read hydrates full rows only for the conversation and its
+    root.
 
     Counts SQL STATEMENTS, not store-method calls: the redundancy this
     change removes was measured in queries, and a store-call count cannot
@@ -1497,18 +1506,20 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert engine._subtree_usage is not None
     assert engine._subtree_usage["total_cost_usd"] == pytest.approx(0.05)
 
-    # The tree scan is one paged listing; the conversation read is a triplet
-    # (row + metadata + labels) and disappears entirely with a preload.
-    # Shape first, then the total. SQLite's connection PRAGMAs are setup, not
-    # work the builder asked for.
+    # The tree scan is one walk of the tree's ids and parents, then full rows
+    # only for the conversation and its root, and usage for the other members;
+    # the conversation read is a triplet (row + metadata + labels) and
+    # disappears entirely with a preload. Shape first, then the total. SQLite's
+    # connection PRAGMAs are setup, not work the builder asked for.
     executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
     tree_scans = [q for q in executed if "root_conversation_id = " in q]
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels). The tree costs
-    # one usage scan plus one triplet for the session's and root's full rows;
-    # the preload removes the builder's own read.
+    # The tree read is four statements, however big the tree's page: the walk
+    # with each member's usage, and the two full rows as one bulk triplet (a
+    # store split across two databases reads the usage separately, five). The
+    # preload removes the conversation read's triplet.
     assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
 
 
@@ -2153,6 +2164,13 @@ class _MutateOnTreeLoad:
             self._hazard()
         return self._inner.list_spawn_tree_usage(*args, **kwargs)  # type: ignore[attr-defined]
 
+    def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object) -> object:
+        # The engine's tree scan when the store offers the light read.
+        if not self._fired:
+            self._fired = True
+            self._hazard()
+        return self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[attr-defined]
+
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
@@ -2295,12 +2313,14 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
     )
 
 
+@pytest.mark.parametrize("read", ["light", "full-rows"])
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    read: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -2337,8 +2357,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             self._pages = 0
             self._fired = False
 
-        def list_spawn_tree_usage(self, *args: object, **kwargs: object):
-            page = self._inner.list_spawn_tree_usage(*args, **kwargs)  # type: ignore[arg-type]
+        def _after_page(self, page):
             self._pages += 1
             # Fire once the page holding the evaluated row has been read —
             # which page that is depends on listing order, so keying on "page
@@ -2351,17 +2370,32 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
                     asyncio.run(self._inner.delete_conversation(child.id))
             return page
 
+        def list_conversations(self, *args: object, **kwargs: object):
+            return self._after_page(self._inner.list_conversations(*args, **kwargs))  # type: ignore[arg-type]
+
+        def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object):
+            if read == "full-rows":
+                return None  # the store declines the light read: full rows are listed
+            return self._after_page(
+                self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[arg-type]
+            )
+
+        # Force the paged tree walk rather than the single-query fast path.
+        read_policy_tree = None
+
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
     # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the agent-binding guard ("moved"). A delete of the
-    # evaluated row invalidates the page cursor, so the walk restarts and the
-    # clean re-read observes the row is genuinely gone ("disappeared") — a
-    # different guard, same fail-closed refusal.
+    # walk and is caught by the paged-tree guard ("moved"). Listing full rows, a
+    # delete of the evaluated row invalidates the page cursor, so the walk
+    # restarts and the clean re-read observes the row is genuinely gone
+    # ("disappeared"). The light read pages by id, so its cursor never goes
+    # stale: the walk finishes and the paged-tree guard's confirming read finds
+    # the row gone ("moved"). Different guards, the same fail-closed refusal.
     expected = (
         "moved while its spawn tree"
-        if mutation == "switch"
+        if mutation == "switch" or read == "light"
         else "disappeared while building its policy engine"
     )
     original_page_size = builder_mod._SUBTREE_USAGE_PAGE_SIZE
@@ -2597,12 +2631,18 @@ def test_session_usage_pages_the_stores_usage_read(
     """
     from omnigent.runtime.policies import builder as builder_mod
     from omnigent.runtime.policies.builder import load_session_usage
+    from omnigent.stores.conversation_store import ConversationStore
 
     monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
     store = _UsagePageStore(db_uri)
     members = _seed_usage_page_tree(store)
     root = members[0]
     full_rows = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(
+        full_rows,
+        "list_spawn_tree_usage_page",
+        ConversationStore.list_spawn_tree_usage_page.__get__(full_rows),
+    )
     assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
 
     for conv in members:

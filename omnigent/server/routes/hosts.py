@@ -1429,6 +1429,7 @@ def create_hosts_router(
                 "running_sessions_count": running_counts.get(host.host_id, 0),
                 **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
                 **_reported_build(host.host_id),
+                "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
                 # False also when another replica holds the tunnel: unverified.
                 "long_session_messages_supported": bool(
                     conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
@@ -1519,6 +1520,7 @@ def create_hosts_router(
             "running_sessions_count": running_counts.get(host.host_id, 0),
             **_host_policy_summary(host, orchestration_hosts, scripted_host_policy),
             **_reported_build(host.host_id),
+            "workspace_file_mentions": conn.hello.workspace_file_mentions if conn else None,
             "long_session_messages_supported": bool(
                 conn is not None and CAP_LONG_SESSION_MESSAGES in conn.hello.capabilities
             ),

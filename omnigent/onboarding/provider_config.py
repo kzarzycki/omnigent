@@ -48,6 +48,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -55,7 +56,6 @@ from typing import Literal
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.spec.parser import check_unresolved_env_vars
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -574,6 +574,9 @@ def resolve_secret(ref: str) -> str:
         # newline (e.g. ``export KEY=$(cat file)``) must not be forwarded
         # verbatim to a harness/SDK, where the padding fails auth.
         return value.strip()
+    # Local import: the spec parser stack is heavy and `omnigent --help` never reaches it.
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     # Bare inline reference, e.g. "$ANTHROPIC_API_KEY" or a literal value.
     expanded = expand_envvars_with_omnigent_prefix(ref)
     check_unresolved_env_vars(ref, expanded)
@@ -595,26 +598,13 @@ def _config_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".omnigent", "config.yaml")
 
 
-# A file written this recently is parsed but not cached: a second write within the
-# filesystem's timestamp granularity would leave its identity unchanged.
-_CONFIG_CACHE_MIN_AGE_NS = 2_000_000_000
-
-
-@dataclass(frozen=True)
-class _ParsedConfig:
-    """One parse of the config file, and the file identity it was read from."""
-
-    path: str
-    identity: tuple[int, int, int, int, int]
-    config: dict[str, object]
-
-
-_parsed_config: _ParsedConfig | None = None
-
-
-def _file_identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
-    """What changes whenever a file is edited in place or replaced."""
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+#: The last global config file parsed: ``(identity, mapping)``, where the identity is
+#: the file's path, inode, size, and modification and change times.
+_cached_config: tuple[tuple[str, int, int, int, int], dict[str, object]] | None = None
+_cached_config_lock = threading.Lock()
+#: File timestamps are coarse, so two quick same-size rewrites can share an
+#: identity. A file changed more recently than this is re-read on every call.
+_CONFIG_SETTLE_NS = 1_000_000_000
 
 
 def _load_config() -> dict[str, object]:
@@ -623,31 +613,44 @@ def _load_config() -> dict[str, object]:
     The server reads it on every policy-engine build, where a YAML parse costs
     milliseconds of GIL-bound CPU. Each caller gets its own copy.
 
+    Every policy-engine build and usage update calls this, on each turn and
+    tool call, so the parsed file is cached: while the file is unchanged, a
+    call costs one ``stat`` and a copy instead of a read and a YAML parse. An
+    edit applies on the next call. Each call returns its own deep copy, which
+    the caller may mutate.
+
     :returns: The parsed YAML mapping, or ``{}`` when the file is missing,
         empty, or unreadable.
     """
-    global _parsed_config
-    path = _config_path()
-    try:
-        identity = _file_identity(os.stat(path))
-    except OSError:
-        return {}
-    cached = _parsed_config
-    if cached is not None and cached.path == path and cached.identity == identity:
-        return copy.deepcopy(cached.config)
-
+    global _cached_config
     import yaml
 
+    path = _config_path()
+    try:
+        # Read the clock before the stat: a slow parse must not make a snapshot
+        # that was unsettled when it was taken look settled.
+        checked_at_ns = time.time_ns()
+        stat = os.stat(path)
+    except OSError:
+        return {}
+    identity = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    with _cached_config_lock:
+        cached = _cached_config
+    if cached is not None and cached[0] == identity:
+        return copy.deepcopy(cached[1])
     try:
         with open(path) as f:
             stat = os.fstat(f.fileno())
             raw = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError):
         return {}
-    config = raw if isinstance(raw, dict) else {}
-    if time.time_ns() - max(stat.st_mtime_ns, stat.st_ctime_ns) >= _CONFIG_CACHE_MIN_AGE_NS:
-        _parsed_config = _ParsedConfig(path, _file_identity(stat), copy.deepcopy(config))
-    return config
+    if not isinstance(raw, dict):
+        return {}
+    if checked_at_ns - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
+        return raw
+    with _cached_config_lock:
+        _cached_config = (identity, raw)
+    return copy.deepcopy(raw)
 
 
 def _expand(key: str, value: str) -> str:
@@ -660,6 +663,8 @@ def _expand(key: str, value: str) -> str:
     :returns: The expanded value, e.g. ``"sk-or-..."``.
     :raises OmnigentError: If a referenced variable is unset.
     """
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     expanded = expand_envvars_with_omnigent_prefix(value)
     check_unresolved_env_vars(key, expanded)
     return expanded
@@ -1569,7 +1574,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     True for ACP-backed harnesses whose spawn wires no Omnigent provider
     (``acp``/``acp:<slug>``, goose, and unmapped community ACP plugins):
     the external agent authenticates itself, so describing an Omnigent
-    provider for one would name a credential the session never uses.
+    provider for one would name a credential the session never uses. Also
+    true for ``genie``, which runs on the workspace and model its own
+    onboarding configured.
 
     A harness mapped in :data:`_HARNESS_FAMILY` is provider-routed at spawn
     (e.g. qwen consumes the openai family via its gateway env) even when its
@@ -1585,6 +1592,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     canonical = canonicalize_harness(harness) or harness
     if canonical in _HARNESS_FAMILY:
         return False
+    if canonical == "genie":
+        # Genie Code CLI reads its workspace credential and model from its own config.
+        return True
     caps = harness_capabilities().get(canonical)
     if caps is None:
         return False

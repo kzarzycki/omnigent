@@ -19,6 +19,7 @@ from omnigent.runner.app_support import (
     _SpecEntry,
 )
 from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runtime.prompt import agent_message_content
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -163,7 +164,12 @@ def build_session_history(
             if not newest_first and page_items[0].get("id"):
                 _last_server_item_id[session_id] = page_items[0]["id"]
             boundary = next(
-                (i for i, it in enumerate(page_items) if it.get("type") == "compaction"),
+                (
+                    i
+                    for i, it in enumerate(page_items)
+                    if it.get("type") == "compaction"
+                    and (drop_item_id is None or it.get("id") != drop_item_id)
+                ),
                 None,
             )
             if boundary is not None:
@@ -275,7 +281,7 @@ def build_session_history(
                     {
                         "type": "message",
                         "role": item.get("role", "user"),
-                        "content": item.get("content", []),
+                        "content": agent_message_content(item),
                         "id": item.get("id"),
                     }
                 )

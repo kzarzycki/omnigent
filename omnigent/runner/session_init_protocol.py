@@ -94,6 +94,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
+    # The server's live answer for agents' browser tools in host Chrome; older servers
+    # leave it out, and the runner then keeps what it knew.
+    chrome_browser_agent_tools: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
@@ -104,6 +107,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Stored user item IDs that the runner answered ``buffered`` and has not yet
     # consumed in a turn, ordered oldest first.
     buffered_item_ids: list[str] = Field(default_factory=list)
+    # The revision the server stamps on this session's turns, for the spec this init
+    # loads. Left out by older servers; the runner then records none, as before.
+    agent_revision: str | None = None
 
     @field_validator("execution_source", mode="before")
     @classmethod
@@ -127,12 +133,19 @@ def build_runner_session_init_payload(
     smart_routing_available: bool | None = None,
     autocompact_tokens: int | None = None,
     buffered_item_ids: list[str] | None = None,
+    agent_revision: str | None = None,
+    chrome_browser_agent_tools: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
+
+    :param agent_revision: The revision the session's turns carry, e.g. the
+        value of ``mcp_selection_revision``. ``None`` leaves the field out.
 
     :param smart_routing_available: The routing answer to stamp. ``None`` stamps
         this process's own answer: the builder runs on the server, the only
         process that can route, so no call site has to remember to pass it.
+    :param chrome_browser_agent_tools: The host-Chrome answer to stamp; ``None``
+        stamps this server's live one.
     """
     from omnigent.inference_config import snapshot_runtime_config
     from omnigent.server.buffered_items import buffered_item_ids_from_labels
@@ -148,6 +161,10 @@ def build_runner_session_init_payload(
         if buffered_item_ids is not None
         else buffered_item_ids_from_labels(conversation.labels)
     )
+    if chrome_browser_agent_tools is None:
+        from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
+
+        chrome_browser_agent_tools = host_chrome_agent_tools_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -163,6 +180,8 @@ def build_runner_session_init_payload(
         accepts_input_only_failures=True,
         smart_routing_available=smart_routing_available,
         buffered_item_ids=resolved_buffered_ids,
+        agent_revision=agent_revision,
+        chrome_browser_agent_tools=chrome_browser_agent_tools,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
@@ -190,7 +209,9 @@ def build_runner_session_init_payload(
         # exactly what it was before the field existed. with_session_instructions adds
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
-            mode="json", exclude={"session_instructions", "execution_source"}
+            mode="json",
+            exclude={"session_instructions", "execution_source"}
+            | ({"agent_revision"} if agent_revision is None else set()),
         ),
     }
 

@@ -687,11 +687,6 @@ def seed_isolated_agy_home(
     the user's real ``~/.gemini`` (the footgun this whole design avoids).
 
     :param bridge_dir: Native Antigravity bridge directory.
-    :param trusted_workspace: Optional workspace path to pre-trust inside the
-        isolated agy settings file. This suppresses agy's unhookable first-run
-        "Do you trust this project?" TUI gate for host-spawned sessions, mirroring
-        ``ensure_claude_workspace_trusted`` while keeping trust scoped to this
-        bridge-owned ``--gemini_dir``.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
     """

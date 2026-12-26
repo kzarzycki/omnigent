@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from functools import partial
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 # httpx and anyio cost more than the whole relay round trip, so only the paths
@@ -86,6 +86,10 @@ def _unreachable_or_torn_errors() -> tuple[type[Exception], ...]:
 
 
 def __getattr__(name: str) -> object:
+    if name == "httpx":
+        import httpx
+
+        return httpx
     if name == "_HELD_POLL_SEVER_ERRORS":
         return _held_poll_sever_errors()
     if name == "_UNREACHABLE_OR_TORN_ERRORS":
@@ -602,6 +606,25 @@ _EVAL_UNAVAILABLE_ASK_REASON = (
     "Omnigent server); please approve or deny this tool call manually."
 )
 
+# Controls the PreToolUse fallback when policy evaluation is unavailable.
+POLICY_UNAVAILABLE_ACTION_ENV = "OMNIGENT_POLICY_UNAVAILABLE_ACTION"
+
+
+def policy_unavailable_action() -> Literal["ask", "deny"]:
+    """Return the configured ``PreToolUse`` fallback when policy evaluation is unavailable.
+
+    Defaults to ``"ask"`` when :data:`POLICY_UNAVAILABLE_ACTION_ENV` is unset or
+    empty. Returns ``"deny"`` when set to ``"deny"`` or any unrecognized non-empty
+    value so a misconfigured override never weakens enforcement.
+
+    Note: the host forwards this variable to spawned runners by default
+    (it is on ``_RUNNER_ENV_ALLOWLIST`` in ``omnigent/host/connect.py``).
+    """
+    raw = os.environ.get(POLICY_UNAVAILABLE_ACTION_ENV, "").strip().lower()
+    if raw in ("", "ask"):
+        return "ask"
+    return "deny"
+
 
 _EVAL_UNAVAILABLE_DENY_REASON = (
     "Omnigent server unavailable, so this tool call could not be checked against "
@@ -635,37 +658,41 @@ def _unavailable_fallback() -> str:
 
 def fail_ask_hook_output(hook_event: str, detail: str | None = None) -> dict[str, object] | None:
     """
-    Build the fail-ask hook output for an unobtainable policy verdict.
+    Build the unavailable-verdict hook output for interactive native harnesses.
 
-    Like :func:`fail_closed_hook_output` but for ``PreToolUse``: instead of
-    auto-denying the tool call, returns ``permissionDecision: "ask"`` so the
-    harness explicitly prompts the user for approval. This preserves human
-    oversight when the policy server is transiently unreachable — the user
-    still decides — rather than blocking all tool calls until the server
-    recovers. Unlike returning ``None`` (which fails open in
-    ``bypassPermissions`` / ``acceptEdits`` modes), ``"ask"`` forces the
+    By default, for ``PreToolUse`` this returns ``permissionDecision: "ask"`` so
+    the harness explicitly prompts the user for approval rather than blocking all
+    tool calls during a transient outage. Unlike returning ``None`` (which fails
+    open in ``bypassPermissions`` / ``acceptEdits`` modes), ``"ask"`` forces the
     approval dialog regardless of the current permission mode.
 
-    ``UserPromptSubmit`` still blocks (fail-closed) because it is the sole
-    pre-turn enforcement gate for native sessions; a server hiccup must not
-    let an over-budget or otherwise-blocked request proceed silently.
+    When ``OMNIGENT_POLICY_UNAVAILABLE_ACTION=deny`` (or any unrecognized
+    non-empty value, failing closed) is set in the environment, ``PreToolUse``
+    delegates to :func:`fail_closed_hook_output` and returns
+    ``permissionDecision: "deny"`` instead, suitable for unattended or
+    strict-governance deployments where no human is monitoring the TUI.
+
+    ``UserPromptSubmit`` still blocks (fail-closed) regardless of this setting
+    because it is the sole pre-turn enforcement gate for native sessions; a
+    server hiccup must not let an over-budget or otherwise-blocked request
+    proceed silently.
 
     Use this for harnesses whose native TUI has an interactive approval UI
     (claude-native, codex-native). For headless harnesses where no approval
     UI is available, prefer :func:`fail_closed_hook_output`.
 
     :param hook_event: Hook event name, e.g. ``"PreToolUse"``.
-    :param detail: Optional diagnostic string appended to the ask reason
-        shown in the UI. Forwarded to :func:`fail_closed_hook_output` for
-        non-PreToolUse events.
+    :param detail: Optional diagnostic string appended to the reason shown in
+        the UI. Forwarded to :func:`fail_closed_hook_output` for non-PreToolUse
+        events (or when fail-closed deny is configured).
     Unattended sessions can set ``policy_unavailable_fallback: deny`` in the
     user config (``~/.omnigent/config.yaml``). ``PreToolUse`` is then denied
     with a reason telling the agent to retry the call shortly, so the session
     keeps working instead of waiting on a prompt nobody will answer.
 
     :returns: ``permissionDecision: "ask"`` hook output for ``PreToolUse``
-        (``"deny"`` under ``policy_unavailable_fallback: deny``); delegates to
-        :func:`fail_closed_hook_output` for all other events.
+        (``"deny"`` when configured or under ``policy_unavailable_fallback: deny``);
+        delegates to :func:`fail_closed_hook_output` for all other events.
     """
     if hook_event == _PRE_TOOL_USE and _unavailable_fallback() == "deny":
         deny_reason = (
@@ -681,6 +708,8 @@ def fail_ask_hook_output(hook_event: str, detail: str | None = None) -> dict[str
             },
         }
     if hook_event == _PRE_TOOL_USE:
+        if policy_unavailable_action() == "deny":
+            return fail_closed_hook_output(hook_event, detail)
         ask_reason = (
             f"{_EVAL_UNAVAILABLE_ASK_REASON} Detail: {detail}"
             if detail

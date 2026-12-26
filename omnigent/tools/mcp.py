@@ -50,6 +50,7 @@ from mcp.types import (
     ContentBlock,
     ElicitRequestParams,
     ElicitResult,
+    ErrorData,
     ImageContent,
     TextContent,
 )
@@ -516,11 +517,12 @@ class McpServerConnection:
     # Elicitation callback invoked when the MCP server sends
     # ``elicitation/create`` inline during a ``tools/call``.
     # Receives ``(session_id, params)`` and returns an
-    # ``ElicitResult``. When ``None``, inline elicitations are
-    # declined by the SDK's default handler.
-    elicitation_callback: Callable[[str, ElicitRequestParams], Awaitable[ElicitResult]] | None = (
-        field(default=None, repr=False)
-    )
+    # ``ElicitResult``, or ``ErrorData`` when the question never reached
+    # the user. When ``None``, inline elicitations are declined by the
+    # SDK's default handler.
+    elicitation_callback: (
+        Callable[[str, ElicitRequestParams], Awaitable[ElicitResult | ErrorData]] | None
+    ) = field(default=None, repr=False)
     # When False, call_tool surfaces connection errors directly so an outer
     # pool (RunnerMcpManager for stdio) can invalidate and respawn cleanly.
     reconnect_on_call_error: bool = True
@@ -1381,7 +1383,7 @@ class McpServerConnection:
         self,
         context: Any,
         params: ElicitRequestParams,
-    ) -> ElicitResult:
+    ) -> ElicitResult | ErrorData:
         """
         MCP SDK elicitation callback for inline ``elicitation/create``.
 
@@ -1393,7 +1395,8 @@ class McpServerConnection:
 
         :param context: MCP SDK ``RequestContext`` (unused).
         :param params: Elicitation params from the server.
-        :returns: User verdict as an :class:`ElicitResult`.
+        :returns: User verdict as an :class:`ElicitResult`, or ``ErrorData``
+            when the question never reached the user.
         """
         del context
         session_id = self._active_session_id

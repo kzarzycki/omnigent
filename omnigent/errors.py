@@ -253,6 +253,10 @@ class ErrorCode:
         runner took it (HTTP 503). Distinct from ``RUNNER_UNAVAILABLE`` so a
         forwarder bounds its retries; the parent's relaunch or restart
         recovery delivers the result without it.
+    :cvar RATE_LIMITED: The server rate limited work done for this request
+        for longer than the work could wait, e.g. the runner's read of a
+        native terminal's launch config (HTTP 429). Retrying once the limit
+        lifts succeeds.
     """
 
     UNAUTHORIZED = "unauthorized"
@@ -284,6 +288,7 @@ class ErrorCode:
     SEARCH_TIMEOUT = "search_timeout"
     SUBAGENT_DELIVERY_NOT_CONFIRMED = "subagent_delivery_not_confirmed"
     HOST_AT_CAPACITY = "host_at_capacity"
+    RATE_LIMITED = "rate_limited"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -353,6 +358,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # 504: the server gave up on the query, not the caller's input.
     ErrorCode.SEARCH_TIMEOUT: 504,
     ErrorCode.SUBAGENT_DELIVERY_NOT_CONFIRMED: 503,
+    # 429, so the caller's rate-limit handling waits and retries.
+    ErrorCode.RATE_LIMITED: 429,
 }
 
 
@@ -405,6 +412,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.SEARCH_TIMEOUT: ErrorCategory.SERVER,
     # The parent's inbox lives on a runner we route to; no caller input fixes it.
     ErrorCode.SUBAGENT_DELIVERY_NOT_CONFIRMED: ErrorCategory.SERVER,
+    # The caller's traffic went over its limit; the limit is working as designed.
+    ErrorCode.RATE_LIMITED: ErrorCategory.USER,
 }
 
 
@@ -437,14 +446,15 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
-    # artifact the client re-addresses, and an upstream cancellation a retry
-    # outlives. No progress is lost.
+    # artifact the client re-addresses, and an upstream cancellation or a rate
+    # limit a retry outlives. No progress is lost.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorImpact.TRANSIENT,
     ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
     ErrorCode.HOST_AT_CAPACITY: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
     ErrorCode.SUBAGENT_DELIVERY_NOT_CONFIRMED: ErrorImpact.TRANSIENT,
+    ErrorCode.RATE_LIMITED: ErrorImpact.TRANSIENT,
     # A single rejected request; the session stays healthy and usable.
     ErrorCode.FORBIDDEN: ErrorImpact.BENIGN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorImpact.BENIGN,
@@ -507,6 +517,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
     ErrorCode.SEARCH_TIMEOUT: ErrorPhase.REQUEST,
     ErrorCode.SUBAGENT_DELIVERY_NOT_CONFIRMED: ErrorPhase.TURN,
+    # Context-driven: work at any stage can be rate limited.
+    ErrorCode.RATE_LIMITED: ErrorPhase.UNKNOWN,
 }
 
 
@@ -536,6 +548,7 @@ class OmnigentError(Exception):
         category: ErrorCategory | None = None,
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -554,10 +567,13 @@ class OmnigentError(Exception):
         :param phase: Lifecycle-phase override. Defaults to the mapping for
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
+        :param details: Optional structured data a client can act on, sent as
+            ``error.details``; omitted from the response when unset.
         """
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = details
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase
@@ -700,6 +716,27 @@ class WrongReplicaError(OmnigentError):
         super().__init__(message, code=ErrorCode.WRONG_REPLICA)
         self.host_id = normalize_uuid(host_id)
         self.replay_safe = replay_safe
+
+
+class RateLimitedError(OmnigentError):
+    """Work for a request was rate limited for longer than it could wait (HTTP 429).
+
+    :param message: What was limited, e.g. ``"Native Codex terminal couldn't start:
+        rate limited by the server."``.
+    :param retry_after_s: Seconds the limit's own ``Retry-After`` asked for, e.g.
+        ``1.0``; ``None`` when it gave none. The HTTP error handler passes it on.
+    :param phase: Lifecycle-phase override, as for :class:`OmnigentError`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_s: float | None = None,
+        phase: ErrorPhase | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.RATE_LIMITED, phase=phase)
+        self.retry_after_s = retry_after_s
 
 
 # Full-enumeration attempts before a persistently stale cursor propagates.

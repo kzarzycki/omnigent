@@ -152,7 +152,7 @@ class _FixedPolicyEngine:
     ask_timeout: int = 300
     permission_mode: str | None = None
 
-    async def evaluate(self, ctx: EvaluationContext) -> PolicyResult:
+    async def evaluate(self, ctx: EvaluationContext, **_kwargs: object) -> PolicyResult:
         """
         Return the canned result regardless of context.
 
@@ -738,7 +738,7 @@ class _CapturingPolicyEngine:
 
     captured: list[EvaluationContext]
 
-    async def evaluate(self, ctx: EvaluationContext) -> PolicyResult:
+    async def evaluate(self, ctx: EvaluationContext, **_kwargs: object) -> PolicyResult:
         """Record ``ctx`` and return ALLOW.
 
         :param ctx: The evaluation context passed by the handler.
