@@ -13,8 +13,11 @@ LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
 
 # The first line a relayed message opens with; the web's sessionMessageOrigin.ts reads the same.
 _SESSION_LABEL_RE = re.compile(r"\[Message from session ([A-Za-z0-9_-]+)\]\r?\n")
-# Any relay's first line, or a server or runner notice.
-_NOT_TYPED_RE = re.compile(r"\[(?:Message from [^\]\[\r\n]{1,80}\]\r?\n|System: )")
+# Any relay's first line, a server or runner notice, or what sys_compact posts for its agent
+# (runner/session_compact.py's prefixes).
+_NOT_TYPED_RE = re.compile(
+    r"\[(?:Message from [^\]\[\r\n]{1,80}\]\r?\n|System: |sys_compact (?:resume|failed)\] )"
+)
 
 
 def labelled_sender_session(text: str) -> str | None:
@@ -24,7 +27,7 @@ def labelled_sender_session(text: str) -> str | None:
 
 
 def has_automated_label(text: str) -> bool:
-    """Whether *text* opens as a relayed ``[Message from …]`` or a ``[System: …]`` notice."""
+    """Whether *text* opens as a relay, a ``[System: …]`` notice or a ``[sys_compact …]`` post."""
     return _NOT_TYPED_RE.match(text) is not None
 
 

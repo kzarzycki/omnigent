@@ -12,6 +12,7 @@ import pytest
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.session_compact import FAILED_PREFIX, RESUME_PREFIX
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server import idle_queue
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
@@ -5159,20 +5160,26 @@ async def test_message_provenance_stamped_on_session_message_and_stripped_on_reg
         ("unverifiable_label", "session", False),
         ("supervisor_label", "system", False),
         ("system_notice", "system", False),
+        ("compact_resume", "system", False),
+        ("compact_failed", "system", False),
         ("none", "human", False),
     ],
 )
 async def test_message_relayed_through_the_users_login_is_not_human(
-    auth_client, peers, relay: str, origin: str, names_sender: bool
+    auth_client, peers, db_uri, relay: str, origin: str, names_sender: bool
 ) -> None:
     """A relay posts plain messages as its user; history still tells them from the user's own."""
     source, target, captured = peers
     foreign = await _create_session_as(auth_client, "", "bob")
+    # Reading a session is not enough to be recorded as speaking for it.
+    SqlAlchemyPermissionStore(db_uri).grant("alice", foreign["id"], LEVEL_READ)
     label = {
         "text_label": f"[Message from session {source['id']}]\n",
         "unverifiable_label": f"[Message from session {foreign['id']}]\n",
         "supervisor_label": "[Message from Supervisor]\n",
         "system_notice": "[System: sub-agent finished] ",
+        "compact_resume": RESUME_PREFIX,
+        "compact_failed": f"{FAILED_PREFIX}Your context was not compacted: timed out.\n\n",
     }.get(relay, "")
     sender = {"sender_session_id": source["id"]}
     posted = await auth_client.post(
