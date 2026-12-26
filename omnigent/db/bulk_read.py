@@ -14,10 +14,23 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
-from sqlalchemy import ColumnElement, LargeBinary, Select, case, func, inspect, select
+from sqlalchemy import (
+    ColumnElement,
+    Dialect,
+    LargeBinary,
+    ScalarSelect,
+    Select,
+    Subquery,
+    case,
+    func,
+    inspect,
+    select,
+)
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import InstrumentedAttribute, Session
 from sqlalchemy.types import TypeDecorator, TypeEngine
 
@@ -52,6 +65,13 @@ def fetch_rows(session: Session, statement: Select[Any]) -> list[tuple[Any, ...]
     packed = session.execute(
         select(func.json_group_array(func.json_array(*cells))).select_from(source)
     ).scalar_one()
+    return _unpack_rows(json.loads(packed), source, dialect)
+
+
+def _unpack_rows(
+    packed_rows: list[list[Any]], source: Subquery, dialect: Dialect
+) -> list[tuple[Any, ...]]:
+    """Turn rows packed as JSON, with binary columns in hex, back into Python values."""
     columns = [
         (
             _stored_as_bytes(column.type),
@@ -60,13 +80,37 @@ def fetch_rows(session: Session, statement: Select[Any]) -> list[tuple[Any, ...]
         for column in source.c
     ]
     rows: list[tuple[Any, ...]] = []
-    for packed_row in json.loads(packed):
+    for packed_row in packed_rows:
         values: list[Any] = []
         for value, (is_bytes, convert) in zip(packed_row, columns, strict=True):
             stored = bytes.fromhex(value) if is_bytes and value is not None else value
             values.append(stored if convert is None else convert(stored))
         rows.append(tuple(values))
     return rows
+
+
+class PackedRows:
+    """Rows of a side query carried in one column of another PostgreSQL statement.
+
+    :param statement: A select of plain columns, not ORM entities, whose
+        ordering column comes first; the rows keep that column's order.
+    """
+
+    def __init__(self, statement: Select[Any]) -> None:
+        self._source = statement.subquery()
+
+    def column(self) -> ScalarSelect[Any]:
+        """Return the scalar subquery to select beside the other columns."""
+        cells = [
+            func.encode(column, "hex") if _stored_as_bytes(column.type) else column
+            for column in self._source.c
+        ]
+        ordered = aggregate_order_by(func.json_build_array(*cells), self._source.c[0])
+        return select(func.json_agg(ordered)).select_from(self._source).scalar_subquery()
+
+    def rows(self, session: Session, value: list[list[Any]] | None) -> list[tuple[Any, ...]]:
+        """Decode the *value* that :meth:`column` produced (NULL means no rows)."""
+        return _unpack_rows(value or [], self._source, session.get_bind().dialect)
 
 
 def reads_in_one_statement(session: Session) -> bool:
@@ -83,6 +127,27 @@ def _column_attributes(model: type, skip: frozenset[str]) -> tuple[tuple[str, An
     )
 
 
+class JoinedRow(NamedTuple):
+    """One row read by :func:`fetch_with_map`.
+
+    The joined rows are plain records, typed ``Any`` because they stand in for
+    the ORM rows whose attributes they carry.
+
+    :param parent: The parent row's columns.
+    :param extension: The extension row's, or ``None`` when it is absent.
+    :param pairs: The key/value map, empty when it has no rows.
+    :param reference: The referenced row's columns, or ``None`` when it is
+        absent or was not asked for.
+    :param extra: The value of the *extra* column, if one was asked for.
+    """
+
+    parent: Any
+    extension: Any
+    pairs: dict[str, str]
+    reference: Any
+    extra: Any
+
+
 def fetch_with_map(
     session: Session,
     parent: type,
@@ -94,7 +159,9 @@ def fetch_with_map(
     map_on: ColumnElement[bool],
     where: ColumnElement[bool],
     skip: frozenset[str] = frozenset(),
-) -> list[tuple[SimpleNamespace, SimpleNamespace | None, dict[str, str]]]:
+    reference: tuple[type, ColumnElement[bool]] | None = None,
+    extra: ColumnElement[Any] | None = None,
+) -> list[JoinedRow]:
     """Read rows of *parent* with their *extension* row and key/value map.
 
     PostgreSQL only (see :func:`reads_in_one_statement`). Values pass through
@@ -108,11 +175,13 @@ def fetch_with_map(
     :param map_on: Condition tying a map row to its *parent* row.
     :param where: Which *parent* rows to read.
     :param skip: Attribute names of *extension* not to read.
-    :returns: One ``(parent, extension, map)`` per row; *extension* is ``None``
-        when its row is absent, and the map is empty when it has no rows.
+    :param reference: Another model a *parent* row points at, and the join
+        condition to its one row.
+    :param extra: One more column to read per row.
     """
     parent_columns = _column_attributes(parent, frozenset())
     extension_columns = _column_attributes(extension, skip)
+    reference_columns = _column_attributes(reference[0], frozenset()) if reference else ()
     pairs = (
         select(func.json_object_agg(map_key, map_value))
         .where(map_on)
@@ -123,28 +192,36 @@ def fetch_with_map(
         select(
             *(column.label(f"p_{name}") for name, column in parent_columns),
             *(column.label(f"e_{name}") for name, column in extension_columns),
+            *(column.label(f"r_{name}") for name, column in reference_columns),
             pairs.label("pairs"),
+            *(() if extra is None else (extra.label("extra"),)),
         )
         .select_from(parent)
         .outerjoin(extension, on)
         .where(where)
     )
+    if reference is not None:
+        statement = statement.outerjoin(*reference)
     found = []
-    split = len(parent_columns)
     for row in session.execute(statement):
-        values = tuple(row)
-        record = SimpleNamespace(
-            **{
-                name: value
-                for (name, _), value in zip(parent_columns, values[:split], strict=True)
-            }
+        values = iter(tuple(row))
+        record = _record(parent_columns, values)
+        joined = _record(extension_columns, values)
+        referenced = _record(reference_columns, values) if reference else None
+        pairs_value = next(values)
+        found.append(
+            JoinedRow(
+                parent=record,
+                # An absent joined row reads as all NULL, its primary key included.
+                extension=joined if joined.id is not None else None,
+                pairs=pairs_value or {},
+                reference=referenced if referenced and referenced.id is not None else None,
+                extra=next(values, None),
+            )
         )
-        joined = SimpleNamespace(
-            **{
-                name: value
-                for (name, _), value in zip(extension_columns, values[split:-1], strict=True)
-            }
-        )
-        # An absent extension row reads as all NULL, its primary key included.
-        found.append((record, joined if joined.id is not None else None, values[-1] or {}))
     return found
+
+
+def _record(columns: tuple[tuple[str, Any], ...], values: Iterator[Any]) -> SimpleNamespace:
+    """Take the next value for each of *columns*."""
+    return SimpleNamespace(**{name: next(values) for name, _ in columns})

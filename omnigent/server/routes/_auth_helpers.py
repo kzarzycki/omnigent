@@ -42,7 +42,8 @@ from omnigent.server.permissions import (
     resolved_allows,
     resolved_level,
 )
-from omnigent.stores import ConversationStore
+from omnigent.stores import AgentStore, ConversationStore
+from omnigent.stores.conversation_store import ConversationWithAgent
 from omnigent.stores.permission_store import PermissionStore, ResolvedAccess
 
 _LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
@@ -320,12 +321,15 @@ class SessionAccess:
         when permissions are disabled (no lookup happened) or for admins
         (who bypass the conversation lookup) — callers fall back to their
         own fetch in those cases.
+    :param loaded: How *conversation* was read and the agent read with it, when
+        the caller asked for the agent.
     """
 
     level: int | None
     conversation: Conversation | None
     user_grant_level: int | None = None
     conversation_verified: bool = False
+    loaded: ConversationWithAgent | None = None
 
 
 def require_access_and_level_sync(
@@ -336,6 +340,7 @@ def require_access_and_level_sync(
     conversation_store: ConversationStore,
     *,
     load_conversation: bool = True,
+    load_agent: bool = False,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
 
@@ -364,6 +369,8 @@ def require_access_and_level_sync(
     :param load_conversation: When ``False``, non-admin callers verify
         existence and parent delegation via a single PK lookup without loading
         metadata or labels (``SessionAccess.conversation`` stays ``None``).
+    :param load_agent: Fill ``SessionAccess.loaded`` when the conversation is
+        read, with the bound agent if the store reads both at once.
     :returns: A :class:`SessionAccess` with the level and (for non-admin
         callers when ``load_conversation=True``) the fetched conversation.
     :raises OmnigentError: 401 unauthenticated, 403 insufficient level,
@@ -402,8 +409,13 @@ def require_access_and_level_sync(
             )
 
         conv: Conversation | None = None
+        loaded: ConversationWithAgent | None = None
         if load_conversation:
-            conv = conversation_store.get_conversation(conversation_id)
+            if load_agent:
+                loaded = conversation_with_agent(conversation_store, conversation_id)
+                conv = loaded.conversation
+            else:
+                conv = conversation_store.get_conversation(conversation_id)
             if conv is None:
                 raise OmnigentError(
                     "Conversation not found",
@@ -439,6 +451,7 @@ def require_access_and_level_sync(
                 conversation=conv,
                 user_grant_level=access.user_grant_level,
                 conversation_verified=True,
+                loaded=loaded,
             )
 
         # Denied — distinguish "has some access but not enough" (403) from
@@ -459,6 +472,50 @@ def require_access_and_level_sync(
         "Conversation not found",
         code=ErrorCode.NOT_FOUND,
     )
+
+
+def conversation_with_agent(
+    conversation_store: ConversationStore, conversation_id: str
+) -> ConversationWithAgent:
+    read = getattr(conversation_store, "get_conversation_with_agent", None)
+    if read is None:
+        return ConversationWithAgent(conversation_store.get_conversation(conversation_id))
+    return read(conversation_id)
+
+
+def authorize_session_with_agent(
+    user_id: str | None,
+    conversation_id: str,
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+) -> tuple[SessionAccess, ConversationWithAgent]:
+    """Authorize a caller, then read the session and its agent, on one checkout.
+
+    Nothing is kept past the call: each request authorizes against, and gets,
+    rows read for it.
+
+    :returns: The access result, exactly as :func:`require_access_and_level_sync`
+        gives it, and the session, also for callers whose access check reads no
+        conversation (admins, or permissions disabled). Its agent is ``None``
+        only when the session has none or the agent is gone.
+    :raises OmnigentError: As :func:`require_access_and_level_sync`.
+    """
+    with shared_read_scope():
+        access = require_access_and_level_sync(
+            user_id,
+            conversation_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            load_agent=True,
+        )
+        loaded = access.loaded or conversation_with_agent(conversation_store, conversation_id)
+        conversation = loaded.conversation
+        if loaded.agent is None and conversation is not None and conversation.agent_id is not None:
+            loaded = dataclasses.replace(loaded, agent=agent_store.get(conversation.agent_id))
+        return access, loaded
 
 
 def try_require_access_and_level_cached(

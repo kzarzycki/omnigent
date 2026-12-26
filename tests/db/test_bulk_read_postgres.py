@@ -12,207 +12,58 @@ Skipped unless ``OMNIGENT_TEST_DB_URI`` points at PostgreSQL, as CI's
 from __future__ import annotations
 
 import dataclasses
-import os
-import re
 import threading
-import time
 import uuid
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-import pytest_asyncio
-from sqlalchemy import Engine, event
 
 from omnigent.db.db_models import SqlConversationLabel, SqlConversationMetadata
-from omnigent.db.utils import get_or_create_engine, shared_read_scope
-from omnigent.runtime import _globals
-from omnigent.runtime import init as init_runtime
-from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
-from omnigent.server.routes._sessions import orchestration
+from omnigent.db.utils import shared_read_scope
+from omnigent.runtime.policies import builder
 from omnigent.session_import import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store import sqlalchemy_store as conversation_store_module
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-from tests._helpers.session import post_session_bundle
-from tests.server.helpers import build_agent_bundle
+from tests.server.test_hot_route_reads import (
+    cold_caches,
+    hot_client,
+    test_a_low_report_never_undoes_spend_a_warm_cache_missed,
+    test_a_revoked_guest_is_refused_on_the_next_request,
+    test_a_session_agent_reports_a_session_that_uses_it,
+    test_a_state_write_keeps_what_was_stored_beside_the_policy_state,
+    test_access_revoked_during_the_upload_is_refused,
+    test_concurrent_state_and_plan_writes_lose_neither,
+    test_hot_routes_stay_within_their_database_budget,
+    test_policy_decisions_count_every_call_and_see_other_writers,
+    test_usage_events_publish_the_tree_as_it_is_now,
+)
 
-_OWNER = "owner@example.test"
-_HEADERS = {"X-Forwarded-Email": _OWNER}
-_LISTED_SESSIONS = 30
-_REPEATS = 5
+# These run on SQLite in their own module; collecting them here covers PostgreSQL.
+__all__ = [
+    "cold_caches",
+    "hot_client",
+    "test_a_low_report_never_undoes_spend_a_warm_cache_missed",
+    "test_a_revoked_guest_is_refused_on_the_next_request",
+    "test_a_session_agent_reports_a_session_that_uses_it",
+    "test_a_state_write_keeps_what_was_stored_beside_the_policy_state",
+    "test_access_revoked_during_the_upload_is_refused",
+    "test_concurrent_state_and_plan_writes_lose_neither",
+    "test_hot_routes_stay_within_their_database_budget",
+    "test_policy_decisions_count_every_call_and_see_other_writers",
+    "test_usage_events_publish_the_tree_as_it_is_now",
+]
+
+pytestmark = pytest.mark.usefixtures("cold_caches")
 
 
 @pytest.fixture(autouse=True)
 def postgres_only(db_uri: str) -> None:
     if not db_uri.startswith("postgresql"):
         pytest.skip("needs OMNIGENT_TEST_DB_URI=postgresql+psycopg://...")
-
-
-@pytest.fixture(autouse=True)
-def cold_caches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Expire hot read caches at once: live requests are seconds apart."""
-    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0.000001")
-
-
-def _runner_client(_request: httpx.Request) -> httpx.Response:
-    result = {"content": [{"type": "text", "text": "ok"}]}
-    return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
-
-
-@pytest_asyncio.fixture
-async def client(
-    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[httpx.AsyncClient]:
-    """A full server on PostgreSQL with auth, policies and a runner that answers."""
-    agents = SqlAlchemyAgentStore(db_uri)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    files = SqlAlchemyFileStore(db_uri)
-    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
-    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
-    init_runtime(
-        conversation_store=conversations,
-        agent_store=agents,
-        agent_cache=cache,
-        file_store=files,
-        artifact_store=artifacts,
-    )
-    app = create_app(
-        agent_store=agents,
-        file_store=files,
-        conversation_store=conversations,
-        artifact_store=artifacts,
-        agent_cache=cache,
-        comment_store=SqlAlchemyCommentStore(db_uri),
-        permission_store=SqlAlchemyPermissionStore(db_uri),
-        policy_store=SqlAlchemyPolicyStore(db_uri),
-        auth_provider=UnifiedAuthProvider(source="header"),
-    )
-    monkeypatch.setattr(_globals, "_policy_store", SqlAlchemyPolicyStore(db_uri))
-    runner = httpx.AsyncClient(
-        transport=httpx.MockTransport(_runner_client), base_url="http://runner"
-    )
-
-    async def _get_runner_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
-        return runner
-
-    monkeypatch.setattr(orchestration, "_get_runner_client", _get_runner_client)
-    monkeypatch.setattr(
-        "omnigent.server.session_pull_requests.PullRequestRefresher.request",
-        lambda _self, _session_id: None,
-    )
-    transport = httpx.ASGITransport(app=app)
-    async with (
-        runner,
-        httpx.AsyncClient(transport=transport, base_url="http://test", headers=_HEADERS) as http,
-    ):
-        yield http
-
-
-async def _create_session(client: httpx.AsyncClient) -> str:
-    response = await post_session_bundle(
-        client.post,
-        "/v1/sessions",
-        build_agent_bundle(name="hello_world"),
-        headers={**_HEADERS, "origin": "omnigent://internal"},
-    )
-    assert response.status_code == 201, response.text
-    return response.json()["session_id"]
-
-
-@dataclass
-class Cost:
-    """What one request costs, averaged over the repeats."""
-
-    statements: float = 0
-    checkouts: float = 0
-    cpu_ms: float = 0
-    wall_ms: float = 0
-
-    def __str__(self) -> str:
-        return (
-            f"sql={self.statements:.1f} checkouts={self.checkouts:.1f} "
-            f"cpu={self.cpu_ms:.1f}ms wall={self.wall_ms:.1f}ms"
-        )
-
-
-class _Meter:
-    def __init__(self) -> None:
-        self.statements = 0
-        self.checkouts = 0
-        self.log: list[str] = []
-
-    def _statement(self, _conn: object, _cursor: object, statement: str, *_args: object) -> None:
-        self.statements += 1
-        self.log.append(" ".join(statement.split()))
-
-    def _checkout(self, *_args: object) -> None:
-        self.checkouts += 1
-        if os.environ.get("TRACE_CHECKOUT"):
-            import traceback
-
-            frames = [
-                f"{f.filename.split('omnigent/')[-1]}:{f.lineno}:{f.name}"
-                for f in traceback.extract_stack()
-                if "/omnigent/omnigent/" in f.filename and "db/utils" not in f.filename
-            ]
-            self.log.append("CHECKOUT " + " < ".join(reversed(frames[-5:])))
-
-    async def measure(
-        self, client: httpx.AsyncClient, method: str, url: str, body: Any = None
-    ) -> Cost:
-        async def _send() -> None:
-            response = await client.request(method, url, json=body)
-            assert response.status_code < 300, f"{method} {url}: {response.text}"
-            if isinstance(body, dict) and body.get("jsonrpc"):
-                assert "error" not in response.json(), response.text
-
-        await _send()
-        self.statements = self.checkouts = 0
-        self.log.clear()
-        cpu, wall = time.process_time(), time.perf_counter()
-        for _ in range(_REPEATS):
-            await _send()
-        return Cost(
-            self.statements / _REPEATS,
-            self.checkouts / _REPEATS,
-            (time.process_time() - cpu) * 1000 / _REPEATS,
-            (time.perf_counter() - wall) * 1000 / _REPEATS,
-        )
-
-
-# Per request on unmodified ``mine`` (same test, same machine): SQL statements and
-# pool checkouts. The budgets are what this branch needs; neither may grow.
-_BEFORE = {
-    "POST events (usage)": (7.0, 4.0),
-    "POST events (status)": (6.6, 2.4),
-    "GET session": (9.0, 1.0),
-    "POST mcp": (17.0, 7.0),
-    "POST policies/evaluate": (11.0, 4.0),
-    "GET sessions": (10.0, 1.0),
-}
-_BUDGET = {
-    "POST events (usage)": (5.0, 4.0),
-    # The live-status write runs on a background thread, so it lands in or out
-    # of the measured window.
-    "POST events (status)": (3.0, 3.0),
-    "GET session": (6.0, 1.0),
-    "POST mcp": (9.0, 5.0),
-    "POST policies/evaluate": (7.0, 4.0),
-    "GET sessions": (8.0, 1.0),
-}
 
 
 def test_one_statement_read_matches_the_orm_and_sqlite(
@@ -325,84 +176,79 @@ def test_a_shared_read_scope_sees_what_other_writers_commit(db_uri: str) -> None
         assert store.get_conversations([sid])[sid].labels == {"gate": "closed"}
 
 
-@pytest.mark.asyncio
-async def test_hot_routes_cost(
-    client: httpx.AsyncClient, db_uri: str, capsys: pytest.CaptureFixture[str]
+def test_one_statement_policy_tree_matches_the_stepwise_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ids = [await _create_session(client) for _ in range(_LISTED_SESSIONS)]
-    conversations = SqlAlchemyConversationStore(db_uri)
-    for sid in ids:
-        conversations.set_labels(sid, {"team": "core", "omni_project": "bench"})
-    target = ids[0]
-    response = await client.post(
-        f"/v1/sessions/{target}/policies",
-        json={
-            "name": "cap",
-            "type": "python",
-            "handler": "omnigent.policies.builtins.safety.max_tool_calls_per_session",
-            "factory_params": {"limit": 1000000},
-        },
+    """Every member's usage and both full rows, whatever is archived, missing or nested."""
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation(title="root").id
+    child, sibling, grandchild = (
+        store.create_conversation(parent_conversation_id=parent, kind="sub_agent", title=title).id
+        for parent, title in ((root, "helper:a"), (root, "helper:b"), (None, "other"))
     )
-    assert response.status_code < 300, response.text
-    events = f"/v1/sessions/{target}/events"
-    routes: dict[str, tuple[str, str, Any]] = {
-        "POST events (usage)": (
-            "POST",
-            events,
-            {"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.5}},
-        ),
-        "POST events (status)": (
-            "POST",
-            events,
-            {"type": "external_session_status", "data": {"status": "running"}},
-        ),
-        "GET session": ("GET", f"/v1/sessions/{target}", None),
-        "POST mcp": (
-            "POST",
-            f"/v1/sessions/{target}/mcp",
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "sys_os_read", "arguments": {"path": "x"}},
-            },
-        ),
-        "POST policies/evaluate": (
-            "POST",
-            f"/v1/sessions/{target}/policies/evaluate",
-            {
-                "event": {
-                    "type": "PHASE_TOOL_CALL",
-                    "target": "Bash",
-                    "data": {"name": "Bash", "arguments": {"command": "ls"}},
-                }
-            },
-        ),
-        "GET sessions": ("GET", "/v1/sessions?limit=30&sort_by=updated_at", None),
-    }
-    meter = _Meter()
-    event.listen(Engine, "before_cursor_execute", meter._statement)
-    engine = get_or_create_engine(db_uri)
-    event.listen(engine, "checkout", meter._checkout)
-    try:
-        costs: dict[str, Cost] = {}
-        for name, (method, url, body) in routes.items():
-            costs[name] = await meter.measure(client, method, url, body)
-            if os.environ.get("TRACE_SQL"):
-                with capsys.disabled():
-                    for line in meter.log[: int(costs[name].statements + costs[name].checkouts)]:
-                        print(
-                            "\n    " + re.sub(r"SELECT .*? FROM", "SELECT .. FROM", line)[:200],
-                            end="",
-                        )
-            sql, checkouts = _BEFORE[name]
-            with capsys.disabled():
-                print(
-                    f"\n{name:26s} {costs[name]}  (mine: sql={sql} checkouts={checkouts})", end=""
-                )
-    finally:
-        event.remove(Engine, "before_cursor_execute", meter._statement)
-        event.remove(engine, "checkout", meter._checkout)
-    for name, (statements, checkouts) in _BUDGET.items():
-        assert costs[name].statements <= statements, f"{name}: {costs[name]}"
-        assert costs[name].checkouts <= checkouts, f"{name}: {costs[name]}"
+    nested = store.create_conversation(
+        parent_conversation_id=child, kind="sub_agent", title="helper:c"
+    ).id
+    store.set_labels(child, {"team": "core"})
+    store.set_session_state(child, {"count": 2})
+    # Long enough to be stored compressed, with text JSON must escape.
+    models = {f'mo"del \\ é {n}': {"input_tokens": n} for n in range(60)}
+    store.set_session_usage(child, {"total_cost_usd": 1.5, "by_model": models})
+    store.set_session_usage(nested, {"total_cost_usd": 0.25})
+    store.update_conversation(sibling, archived=True)
+    with store._session("drop_metadata") as session:
+        session.delete(session.get(SqlConversationMetadata, (0, sibling)))
+
+    def _trees() -> list[Any]:
+        return [
+            dataclasses.replace(builder._load_policy_tree(sid, hint, store), state_document=None)
+            for sid, hint in ((root, root), (child, root), (nested, root), (nested, grandchild))
+        ]
+
+    joined = _trees()
+    assert store.read_policy_tree(child, root, limit=4) is not None
+    assert [len(tree.usage_rows) for tree in joined] == [4] * 4
+    assert joined[1].conversation.session_state == {"count": 2}
+    assert {row.id: row.session_usage for row in joined[1].usage_rows}[child]["by_model"] == models
+    with monkeypatch.context() as patch:
+        patch.setattr(SqlAlchemyConversationStore, "read_policy_tree", lambda *_a, **_k: None)
+        assert _trees() == joined
+
+    # A larger tree, or a session that is gone, is left to the stepwise read.
+    assert store.read_policy_tree(child, root, limit=3) is None
+    missing = uuid.UUID(int=4).hex
+    assert store.read_policy_tree(missing, root, limit=4) is None
+    assert builder._load_policy_tree(missing, root, store).conversation is None
+
+
+def test_a_session_read_with_its_agent_matches_the_separate_reads(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    agents = SqlAlchemyAgentStore(db_uri)
+    template = agents.create(uuid.UUID(int=11).hex, "template", "bundles/template")
+    own = store.create_session_with_agent(
+        agent_id=uuid.UUID(int=12).hex,
+        agent_name="own",
+        agent_bundle_location="bundles/own",
+        agent_description="Its own",
+        labels={"team": "core"},
+    ).conversation
+    shared = store.create_conversation(agent_id=template.id)
+    gone = store.create_conversation(agent_id=uuid.UUID(int=13).hex)
+    unbound = store.create_conversation()
+
+    for conv in (own, shared, gone, unbound):
+        loaded = store.get_conversation_with_agent(conv.id)
+        assert loaded.from_database
+        assert loaded.conversation == store.get_conversation(conv.id, use_cache=False)
+        expected = agents.get(conv.agent_id, use_cache=False) if conv.agent_id else None
+        assert loaded.agent == expected
+    assert store.get_conversation_with_agent(own.id).agent.session_id == own.id
+    assert store.get_conversation_with_agent(uuid.UUID(int=4).hex).conversation is None
+
+    # A cached row says so: its runner and host may be older than a liveness read's.
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "60")
+    warm = SqlAlchemyConversationStore(db_uri)
+    assert warm.get_conversation_with_agent(own.id).from_database
+    assert not warm.get_conversation_with_agent(own.id).from_database
