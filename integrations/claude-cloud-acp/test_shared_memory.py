@@ -197,7 +197,11 @@ def test_a_runner_that_never_connects_is_replaced_for_the_first_message(stack: S
     [stuck] = stack.runner_pids()
     os.kill(stuck, signal.SIGSTOP)
     try:
+        sent = time.monotonic()
         stack.send(session, "hello")
+        # 10 s for the runner and 30 s more once rejoined, then a new one; not the 60 s
+        # a runner the host has just started gets.
+        assert time.monotonic() - sent < 65
         stack.wait("no answer", lambda: stack.replies(session) == 1)
         assert stack.cloud.heard(stack.cloud.session_of("hello"), "hello") == 1
     finally:
