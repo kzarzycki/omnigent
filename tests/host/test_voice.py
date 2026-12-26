@@ -428,7 +428,9 @@ async def test_host_dispatch_unavailable_invalidates_voice_probe_cache(
 
 
 @pytest.mark.asyncio
-async def test_host_reconnect_hello_preserves_cached_voice_availability(tmp_path) -> None:
+async def test_host_reconnect_hello_preserves_cached_voice_availability(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """A reconnecting host includes its cached voice_available in HostHelloFrame."""
     from omnigent.host.frames import HostHelloFrame, decode_host_frame
 
@@ -438,6 +440,10 @@ async def test_host_reconnect_hello_preserves_cached_voice_availability(tmp_path
         identity=identity,
         config_path=tmp_path / "config.yaml",
     )
+    # Match a reconnecting host whose initial capability discovery already ran,
+    # avoiding real host CLI probes and a leaked model-options prewarm task.
+    process._capabilities_initialized = True
+    monkeypatch.setattr(process, "_ensure_model_options_prewarm", lambda: None)
     process._voice_available = True
     process._configured_harnesses = {"codex-native": True}
     process._gateway_inference = {"codex-native": False}
