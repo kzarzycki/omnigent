@@ -10,9 +10,10 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
@@ -41,13 +42,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import CursorResult, Engine
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import QueryableAttribute, Session, aliased, defer, load_only
+from sqlalchemy.orm import QueryableAttribute, Session, aliased, defer, load_only, undefer
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
-from omnigent.db.bulk_read import fetch_rows
+from omnigent.db.bulk_read import fetch_rows, fetch_with_map, reads_in_one_statement
+from omnigent.db.change_tracking import NO_ROW_CHANGE_OPTION
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
@@ -250,6 +252,36 @@ _RESERVED_SESSION_STATE_KEYS = (
     _SESSION_ANSWERS_STATE_KEY,
     _SESSION_PROPOSALS_STATE_KEY,
 )
+
+
+# Connectivity of rows the caller already read (see ``preloaded_connectivity``).
+_preloaded_connectivity: ContextVar[dict[str, SessionConnectivity] | None] = ContextVar(
+    "omnigent_preloaded_connectivity", default=None
+)
+
+
+@contextmanager
+def preloaded_connectivity(conversations: Iterable[Conversation]) -> Iterator[None]:
+    """Answer connectivity reads for *conversations* from the rows already read.
+
+    :param conversations: Sessions as just read, with their labels.
+    """
+    token = _preloaded_connectivity.set(
+        {
+            conv.id: SessionConnectivity(
+                runner_id=conv.runner_id,
+                host_id=conv.host_id,
+                needs_workspace=FORK_SOURCE_LABEL_KEY in conv.labels,
+                imported=IMPORT_SOURCE_LABEL_KEY in conv.labels,
+                runner_last_seen=conv.runner_last_seen,
+            )
+            for conv in conversations
+        }
+    )
+    try:
+        yield
+    finally:
+        _preloaded_connectivity.reset(token)
 
 
 _LIVE_CONVERSATION_STORES_LOCK = threading.Lock()
@@ -1841,6 +1873,59 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _invalidate_runner_liveness_debounce(self, runner_id: str | None) -> None:
         self.runner_liveness_debouncer.invalidate(current_workspace_id(), runner_id)
 
+    def _fetch_joined(
+        self,
+        session: Session,
+        conversation_ids: Sequence[str],
+        *,
+        include_detail_blobs: bool = True,
+        include_pull_requests: bool = False,
+    ) -> list[tuple[Any, Any, dict[str, str]]] | None:
+        """Read rows, metadata and labels in one statement, or ``None`` if it cannot.
+
+        Applies when both tables live on one PostgreSQL engine. The rows come
+        back as plain records that ``_to_conversation`` reads like ORM rows.
+
+        :param session: A conversation-database session.
+        :param conversation_ids: Conversations to read; missing ids are omitted.
+        """
+        if self._engine is not self._conv_engine or not reads_in_one_statement(session):
+            return None
+        skip: set[str] = set()
+        if not include_detail_blobs:
+            skip.update(("inference_snapshot", "terminal_launch_args"))
+        if not include_pull_requests:
+            skip.add("pull_requests")
+        ws = current_workspace_id()
+        found = fetch_with_map(
+            session,
+            SqlConversation,
+            SqlConversationMetadata,
+            on=and_(
+                SqlConversationMetadata.workspace_id == SqlConversation.workspace_id,
+                SqlConversationMetadata.id == SqlConversation.id,
+            ),
+            map_key=SqlConversationLabel.key,
+            map_value=SqlConversationLabel.value,
+            map_on=and_(
+                SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                SqlConversationLabel.conversation_id == SqlConversation.id,
+            ),
+            where=and_(
+                SqlConversation.workspace_id == ws,
+                SqlConversation.id.in_(list(conversation_ids)),
+            ),
+            skip=frozenset(skip),
+        )
+        return [
+            (
+                row,
+                meta,
+                {k: v for k, v in labels.items() if not k.startswith(RECOVERY_LABEL_PREFIX)},
+            )
+            for row, meta, labels in found
+        ]
+
     def _get_meta(self, conversation_id: str) -> SqlConversationMetadata | None:
         """
         Fetch the metadata row for a conversation from the Omnigent DB.
@@ -1912,6 +1997,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Raw SQL bypasses the Uuid16 decorator; bind the 16-byte form
                 # so the WHERE matches the binary id column.
                 {"id": uuid_to_bytes(conversation_id)},
+                execution_options={NO_ROW_CHANGE_OPTION: True},
             )
 
     def create_conversation(
@@ -2294,11 +2380,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return cached
         gen = self._conv_cache.generation()
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-            row = session.get(SqlConversation, (ws, conversation_id))
-            if row is None:
-                return None
-            meta = self._get_meta(conversation_id)
-            entity = _to_conversation(row, meta, _fetch_labels(session, conversation_id))
+            joined = self._fetch_joined(session, [conversation_id])
+            if joined is None:
+                row = session.get(SqlConversation, (ws, conversation_id))
+                if row is None:
+                    return None
+                meta = self._get_meta(conversation_id)
+                labels = _fetch_labels(session, conversation_id)
+            else:
+                if not joined:
+                    return None
+                [(row, meta, labels)] = joined
+            entity = _to_conversation(row, meta, labels)
         self._conv_cache.put((ws, entity.id), entity, generation=gen)
         if conversation_id != entity.id:
             self._conv_cache.put((ws, conversation_id), entity, generation=gen)
@@ -2447,6 +2540,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         ws = current_workspace_id()
         unique_ids = list(dict.fromkeys(conversation_ids))
+        preloaded = _preloaded_connectivity.get()
+        if preloaded is not None and all(cid in preloaded for cid in unique_ids):
+            return {cid: preloaded[cid] for cid in unique_ids}
         result: dict[str, SessionConnectivity] = {}
         if use_cache:
             hits, miss_keys = self._connectivity_cache.get_many([(ws, cid) for cid in unique_ids])
@@ -2457,40 +2553,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             miss_ids = unique_ids
         gen = self._connectivity_cache.generation()
-        # runner_id and host_id are in the Omnigent DB (metadata).
-        with self._session("get_session_connectivity") as session:
-            meta_rows = session.execute(
-                select(
-                    SqlConversationMetadata.id,
-                    SqlConversationMetadata.runner_id,
-                    SqlConversationMetadata.host_id,
-                    SqlConversationMetadata.runner_last_seen,
-                ).where(
-                    SqlConversationMetadata.workspace_id == ws,
-                    SqlConversationMetadata.id.in_(miss_ids),
-                )
-            ).all()
-        # Connectivity markers are in the AP DB. Both signal on presence:
-        # the fork-source label forces an unbound clone to pick a workspace;
-        # the import-source label marks a transcript with no live executor.
-        with self._conv_session("get_session_connectivity") as ap_sess:
-            label_rows = ap_sess.execute(
-                select(
-                    SqlConversationLabel.conversation_id,
-                    SqlConversationLabel.key,
-                    SqlConversationLabel.value,
-                ).where(
-                    SqlConversationLabel.workspace_id == ws,
-                    SqlConversationLabel.conversation_id.in_(miss_ids),
-                    SqlConversationLabel.key.in_([FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]),
-                )
-            ).all()
-        needs_workspace_ids = {
-            row.conversation_id for row in label_rows if row.key == FORK_SOURCE_LABEL_KEY
-        }
-        imported_ids = {
-            row.conversation_id for row in label_rows if row.key == IMPORT_SOURCE_LABEL_KEY
-        }
+        meta_rows, needs_workspace_ids, imported_ids = self._read_connectivity(miss_ids)
         fetched = {
             row.id: SessionConnectivity(
                 runner_id=row.runner_id,
@@ -2512,6 +2575,62 @@ class SqlAlchemyConversationStore(ConversationStore):
                 result[cid] = conn
         self._connectivity_cache.put_many(to_cache, generation=gen)
         return result
+
+    def _read_connectivity(
+        self, conversation_ids: list[str]
+    ) -> tuple[Sequence[Any], set[str], set[str]]:
+        """Read bindings and the ids carrying the fork-source and import-source labels.
+
+        One statement when both tables are on one PostgreSQL engine, else two.
+        """
+        ws = current_workspace_id()
+        # Both markers signal on presence: the fork-source label forces an unbound
+        # clone to pick a workspace; the import-source label marks a transcript
+        # with no live executor.
+        markers = [FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]
+        bindings = select(
+            SqlConversationMetadata.id,
+            SqlConversationMetadata.runner_id,
+            SqlConversationMetadata.host_id,
+            SqlConversationMetadata.runner_last_seen,
+        ).where(
+            SqlConversationMetadata.workspace_id == ws,
+            SqlConversationMetadata.id.in_(conversation_ids),
+        )
+        # runner_id and host_id are in the Omnigent DB (metadata).
+        with self._session("get_session_connectivity") as session:
+            if self._engine is self._conv_engine and reads_in_one_statement(session):
+                marked = (
+                    select(func.json_agg(SqlConversationLabel.key))
+                    .where(
+                        SqlConversationLabel.workspace_id == ws,
+                        SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                        SqlConversationLabel.key.in_(markers),
+                    )
+                    .correlate(SqlConversationMetadata)
+                    .scalar_subquery()
+                )
+                rows = session.execute(bindings.add_columns(marked.label("markers"))).all()
+                return (
+                    rows,
+                    {r.id for r in rows if FORK_SOURCE_LABEL_KEY in (r.markers or ())},
+                    {r.id for r in rows if IMPORT_SOURCE_LABEL_KEY in (r.markers or ())},
+                )
+            rows = session.execute(bindings).all()
+        # Connectivity markers are in the AP DB.
+        with self._conv_session("get_session_connectivity") as ap_sess:
+            label_rows = ap_sess.execute(
+                select(SqlConversationLabel.conversation_id, SqlConversationLabel.key).where(
+                    SqlConversationLabel.workspace_id == ws,
+                    SqlConversationLabel.conversation_id.in_(conversation_ids),
+                    SqlConversationLabel.key.in_(markers),
+                )
+            ).all()
+        return (
+            rows,
+            {r.conversation_id for r in label_rows if r.key == FORK_SOURCE_LABEL_KEY},
+            {r.conversation_id for r in label_rows if r.key == IMPORT_SOURCE_LABEL_KEY},
+        )
 
     def get_session_activity(self, conversation_ids: list[str]) -> dict[str, SessionActivity]:
         """One ``SELECT`` per database for the ids' activity and usage."""
@@ -2581,7 +2700,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         return activity
 
     def get_conversations(
-        self, conversation_ids: list[str], *, include_detail_blobs: bool = True
+        self,
+        conversation_ids: list[str],
+        *,
+        include_detail_blobs: bool = True,
+        pull_request_documents: dict[str, str | None] | None = None,
     ) -> dict[str, Conversation]:
         """
         Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
@@ -2595,6 +2718,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param include_detail_blobs: When ``False``, defer heavy metadata
             blobs unused by list surfaces (``inference_snapshot``,
             ``terminal_launch_args``) to avoid reading and decompressing them.
+        :param pull_request_documents: When given, filled with the stored
+            pull-request document of each row read from the database, so
+            the caller need not read the metadata rows again for it.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
@@ -2620,25 +2746,37 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return result
             list_gen = self._list_conv_cache.generation()
         meta_rows: list[SqlConversationMetadata] = []
+        joined = None
         with shared_read_scope():
             with self._conv_session("get_conversations") as session:
-                rows = list(
-                    session.execute(
-                        select(SqlConversation).where(
-                            SqlConversation.workspace_id == ws,
-                            SqlConversation.id.in_(miss_ids),
-                        )
-                    )
-                    .scalars()
-                    .all()
+                joined = self._fetch_joined(
+                    session,
+                    miss_ids,
+                    include_detail_blobs=include_detail_blobs,
+                    include_pull_requests=pull_request_documents is not None,
                 )
-                # Batch the labels in the same session so the bulk fetch sees a
-                # consistent snapshot and avoids the per-row label fan-out that
-                # get_conversation incurs. Build the entities inside the session
-                # too — _to_conversation reads ORM columns, which would raise
-                # DetachedInstanceError once the session closes.
-                labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
-            if rows:
+                if joined is not None:
+                    rows = [row for row, _, _ in joined]
+                    meta_rows = [meta for _, meta, _ in joined if meta is not None]
+                    labels_by_conv = {row.id: labels for row, _, labels in joined}
+                else:
+                    rows = list(
+                        session.execute(
+                            select(SqlConversation).where(
+                                SqlConversation.workspace_id == ws,
+                                SqlConversation.id.in_(miss_ids),
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    # Batch the labels in the same session so the bulk fetch sees
+                    # a consistent snapshot and avoids the per-row label fan-out
+                    # that get_conversation incurs. Build the entities inside the
+                    # session too — _to_conversation reads ORM columns, which
+                    # would raise DetachedInstanceError once the session closes.
+                    labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
+            if rows and joined is None:
                 row_ids = [r.id for r in rows]
                 meta_stmt = select(SqlConversationMetadata).where(
                     SqlConversationMetadata.workspace_id == ws,
@@ -2649,9 +2787,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                         defer(SqlConversationMetadata.inference_snapshot),
                         defer(SqlConversationMetadata.terminal_launch_args),
                     )
+                if pull_request_documents is not None:
+                    meta_stmt = meta_stmt.options(undefer(SqlConversationMetadata.pull_requests))
                 with self._session("get_conversations") as meta_sess:
                     meta_rows = list(meta_sess.execute(meta_stmt).scalars().all())
         meta_by_id = {m.id: m for m in meta_rows}
+        if pull_request_documents is not None:
+            pull_request_documents.update({m.id: m.pull_requests for m in meta_rows})
         # Key by the caller's spelling, not the bare hex the column reads back.
         # A Uuid16 column resolves a dashed or legacy ``conv_``-prefixed id on
         # the way in, so the row is found either way — but a caller indexing the
@@ -6572,6 +6714,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                             has_more=has_more,
                         )
                     list_gen = self._list_conv_cache.generation()
+                    joined = self._fetch_joined(session, miss_ids, include_detail_blobs=False)
+                    if joined is not None:
+                        for row, meta, labels in joined:
+                            entity = _to_conversation(
+                                row, meta, labels, include_detail_blobs=False
+                            )
+                            self._list_conv_cache.put_many(
+                                {(ws, row.id): entity}, generation=list_gen
+                            )
+                            cached_by_id[row.id] = _clone_conversation(entity)
+                        convs = [cached_by_id[cid] for cid in id_rows if cid in cached_by_id]
+                        return PagedList(
+                            data=convs,
+                            first_id=convs[0].id if convs else None,
+                            last_id=convs[-1].id if convs else None,
+                            has_more=has_more,
+                        )
                     miss_rows = list(
                         session.execute(
                             select(SqlConversation).where(

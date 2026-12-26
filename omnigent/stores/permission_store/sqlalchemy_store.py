@@ -1049,6 +1049,32 @@ class SqlAlchemyPermissionStore(PermissionStore):
             by_norm.update(fetched)
         return {cid: list(by_norm.get(norm, ())) for cid, norm in norm_by_caller.items()}
 
+    def list_viewer_grants(
+        self, conversation_ids: list[str], user_id: str
+    ) -> dict[str, list[SessionPermission]]:
+        """One ``SELECT`` of the deciding grants.  See base class for contract."""
+        if not conversation_ids:
+            return {}
+        norm_by_caller = {cid: normalize_uuid(cid) or cid for cid in conversation_ids}
+        found: dict[str, list[SessionPermission]] = {norm: [] for norm in norm_by_caller.values()}
+        with self._session("list_viewer_permissions") as session:
+            rows = session.execute(
+                select(
+                    SqlSessionPermission.user_id,
+                    SqlSessionPermission.conversation_id,
+                    SqlSessionPermission.level,
+                ).where(
+                    SqlSessionPermission.workspace_id == current_workspace_id(),
+                    SqlSessionPermission.conversation_id.in_(list(found)),
+                    SqlSessionPermission.user_id.in_((user_id, RESERVED_USER_PUBLIC)),
+                )
+            ).all()
+        for grantee, conversation_id, level in rows:
+            found[conversation_id].append(
+                SessionPermission(user_id=grantee, conversation_id=conversation_id, level=level)
+            )
+        return {cid: found[norm] for cid, norm in norm_by_caller.items()}
+
     def list_for_user(self, user_id: str, *, limit: int = 1000) -> list[SessionPermission]:
         """Return all grants for a user. See base class for contract."""
         with self._session("list_user_permissions") as session:

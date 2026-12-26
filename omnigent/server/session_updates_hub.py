@@ -19,23 +19,56 @@ from __future__ import annotations
 import asyncio
 import collections
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass
 from typing import Any
 
 import pydantic_core
 
+from omnigent.db.change_tracking import changed_since, settled_sequence
 from omnigent.server.auth import admin_view_enabled
-from omnigent.server.hot_read_cache import hot_read_cache_ttl_s
+from omnigent.server.hot_read_cache import (
+    get_conv_live_state_generation,
+    get_global_live_state_generation,
+    get_live_state_generation,
+    hot_read_cache_ttl_s,
+)
 
 _MAX_COALESCE_WINDOW_S = 1.5
 _MAX_CACHED_ROWS_PER_USER = 2048
 _MAX_TRACKED_USERS = 1024
+# How long an unchanged row is kept before it is read again anyway. It bounds what
+# the change tracking cannot see: writes by another server process.
+_MAX_ROW_AGE_S = 30.0
 
 
 def serialize_ws_frame(frame: dict[str, Any]) -> str:
     """Serialize a WebSocket JSON text frame in Rust via ``pydantic_core``."""
     return pydantic_core.to_json(frame).decode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class RowDeps:
+    """What a built row shows beyond its own session."""
+
+    session_ids: tuple[str, ...] = ()
+    family: bool = False
+    # The volatile state the row was built with.
+    volatile: Hashable = None
+
+
+@dataclass(frozen=True, slots=True)
+class IncrementalSource:
+    """Reads that let the hub re-fetch only the rows that changed.
+
+    :param fetch: Build rows for ids, with what each row depends on.
+    :param volatile: Per-id state that changes without a write, such as liveness.
+        It is read only for rows already cached.
+    """
+
+    fetch: Callable[[list[str]], Awaitable[tuple[list[dict[str, Any]], dict[str, RowDeps]]]]
+    volatile: Callable[[list[str]], Awaitable[dict[str, Hashable]]]
+    max_row_age_s: float = _MAX_ROW_AGE_S
 
 
 @dataclass(slots=True)
@@ -47,6 +80,22 @@ class CachedWatchedRow:
     dump: dict[str, Any] | None  # None = absent or inaccessible
     generation: Any | None = None
     fetch_seq: int = 0
+    # Change sequences sampled before the read, for incremental invalidation.
+    db_seen: int = 0
+    live_seen: int = 0
+    deps: RowDeps = RowDeps()
+
+    def is_stale(self, session_id: str, volatile: Hashable) -> bool:
+        """Whether anything this row was built from changed since it was read."""
+        if get_global_live_state_generation() > self.live_seen:
+            return True
+        # An absent or inaccessible row shows nothing volatile.
+        if self.dump is not None and volatile != self.deps.volatile:
+            return True
+        session_ids = (session_id, *self.deps.session_ids)
+        if any(get_conv_live_state_generation(sid) > self.live_seen for sid in session_ids):
+            return True
+        return changed_since(self.db_seen, session_ids, family=self.deps.family)
 
 
 class _UserWatchState:
@@ -136,6 +185,7 @@ class SessionUpdatesHub:
         fresh: bool = False,
         state_generation: Any | None = None,
         admin_view: bool | None = None,
+        incremental: IncrementalSource | None = None,
     ) -> dict[str, CachedWatchedRow]:
         """Return ``session_id -> CachedWatchedRow`` for *watched_ids*, coalescing fetches.
 
@@ -148,11 +198,18 @@ class SessionUpdatesHub:
         - When ``fresh=True`` without a matching generation, concurrent callers
           still serialize cleanly and any follower whose arrival preceded a
           just-completed fetch reuses it.
+
+        With *incremental* (and caching enabled), *fetcher* and *state_generation*
+        are not used: a cached row is served until a write or a volatile change
+        touches it, or until it is ``max_row_age_s`` old.
         """
         if not watched_ids:
             return {}
 
         base_window_s = self.effective_window_s(poll_interval_s)
+        if incremental is not None and base_window_s > 0.0:
+            state = self._state_for(workspace_id, user_id, admin_view=admin_view)
+            return await self._get_changed_rows(state, watched_ids, incremental)
         # Periodic ticker polls (fresh=False) intentionally coalesce across the
         # full window even while background PATCH/usage traffic writes labels;
         # initial watch snapshots (fresh=True) require an exact generation match.
@@ -204,41 +261,82 @@ class SessionUpdatesHub:
 
             if missing:
                 fetched_items = await fetcher(missing)
-                fetched_by_id = {item["id"]: item for item in fetched_items}
-                fetched_at = self._clock()
-                state.fetch_seq += 1
-                current_seq = state.fetch_seq
-                for cid in missing:
-                    new_dump = fetched_by_id.get(cid)
-                    prev = state.rows.get(cid)
-                    if prev is not None and prev.dump == new_dump:
-                        # Content unchanged: refresh timestamp without bumping revision
-                        # so every watching tab skips this row in O(1).
-                        prev.fetched_at = fetched_at
-                        prev.generation = state_generation
-                        prev.fetch_seq = current_seq
-                    else:
-                        rev = state.next_revision
-                        state.next_revision = rev + 1
-                        state.rows[cid] = CachedWatchedRow(
-                            fetched_at=fetched_at,
-                            revision=rev,
-                            dump=new_dump,
-                            generation=state_generation,
-                            fetch_seq=current_seq,
-                        )
-                # Keep per-user cache bounded if watch sets churn heavily.
-                if len(state.rows) > _MAX_CACHED_ROWS_PER_USER:
-                    watched_set = set(watched_ids)
-                    evictable = [key for key in state.rows if key not in watched_set]
-                    overflow = len(state.rows) - _MAX_CACHED_ROWS_PER_USER
-                    oldest_keys = sorted(evictable, key=lambda key: state.rows[key].fetched_at)[
-                        :overflow
-                    ]
-                    for key in oldest_keys:
-                        state.rows.pop(key, None)
+                self._store_rows(state, watched_ids, missing, fetched_items, state_generation)
 
             return {cid: state.rows[cid] for cid in watched_ids if cid in state.rows}
+
+    async def _get_changed_rows(
+        self, state: _UserWatchState, watched_ids: list[str], source: IncrementalSource
+    ) -> dict[str, CachedWatchedRow]:
+        async with state.lock:
+            # Sampled before every read, so a write that lands during one is seen
+            # by the next call.
+            db_seen = settled_sequence(hot_read_cache_ttl_s())
+            live_seen = get_live_state_generation()
+            cached = [
+                cid
+                for cid in watched_ids
+                if (row := state.rows.get(cid)) is not None and row.dump is not None
+            ]
+            volatile = await source.volatile(cached) if cached else {}
+            now = self._clock()
+            missing = [
+                cid
+                for cid in watched_ids
+                if (row := state.rows.get(cid)) is None
+                or row.fetched_at == 0.0
+                or now - row.fetched_at >= source.max_row_age_s
+                or row.is_stale(cid, volatile.get(cid))
+            ]
+            if missing:
+                items, deps = await source.fetch(missing)
+                self._store_rows(state, watched_ids, missing, items, None)
+                for cid in missing:
+                    row = state.rows[cid]
+                    row.db_seen = db_seen
+                    row.live_seen = live_seen
+                    row.deps = deps.get(cid, RowDeps())
+            return {cid: state.rows[cid] for cid in watched_ids if cid in state.rows}
+
+    def _store_rows(
+        self,
+        state: _UserWatchState,
+        watched_ids: list[str],
+        fetched_ids: list[str],
+        items: list[dict[str, Any]],
+        state_generation: Any | None,
+    ) -> None:
+        fetched_by_id = {item["id"]: item for item in items}
+        fetched_at = self._clock()
+        state.fetch_seq += 1
+        current_seq = state.fetch_seq
+        for cid in fetched_ids:
+            new_dump = fetched_by_id.get(cid)
+            prev = state.rows.get(cid)
+            if prev is not None and prev.dump == new_dump:
+                # Content unchanged: refresh timestamp without bumping revision
+                # so every watching tab skips this row in O(1).
+                prev.fetched_at = fetched_at
+                prev.generation = state_generation
+                prev.fetch_seq = current_seq
+            else:
+                rev = state.next_revision
+                state.next_revision = rev + 1
+                state.rows[cid] = CachedWatchedRow(
+                    fetched_at=fetched_at,
+                    revision=rev,
+                    dump=new_dump,
+                    generation=state_generation,
+                    fetch_seq=current_seq,
+                )
+        # Keep per-user cache bounded if watch sets churn heavily.
+        if len(state.rows) > _MAX_CACHED_ROWS_PER_USER:
+            watched_set = set(watched_ids)
+            evictable = [key for key in state.rows if key not in watched_set]
+            overflow = len(state.rows) - _MAX_CACHED_ROWS_PER_USER
+            oldest_keys = sorted(evictable, key=lambda key: state.rows[key].fetched_at)[:overflow]
+            for key in oldest_keys:
+                state.rows.pop(key, None)
 
     def serialize_snapshot_cached(
         self,

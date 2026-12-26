@@ -11,7 +11,7 @@ import secrets
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Mapping, Sequence
 from itertools import batched
 from typing import Any, cast
 
@@ -35,6 +35,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.change_tracking import install_change_tracking
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import (
     generate_agent_id,
@@ -114,6 +115,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
     AuthProvider,
     admin_view_enabled,
 )
@@ -350,7 +352,12 @@ from omnigent.server.session_orchestration import (
     require_owned_session,
 )
 from omnigent.server.session_recaps import STATUS_BY_KEY, STATUS_LINE_KEY
-from omnigent.server.session_updates_hub import SessionUpdatesHub, serialize_ws_frame
+from omnigent.server.session_updates_hub import (
+    IncrementalSource,
+    RowDeps,
+    SessionUpdatesHub,
+    serialize_ws_frame,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -371,7 +378,10 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
     runner_seen_is_fresh,
 )
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    SqlAlchemyConversationStore,
+    preloaded_connectivity,
+)
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
@@ -807,6 +817,7 @@ def register_core_routes(
 
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
+    install_change_tracking()
     updates_hub = SessionUpdatesHub()
     list_sessions_cache: AsyncResponseCache[tuple[Any, ...]] = AsyncResponseCache(
         max_entries=128, max_ttl_s=2.0
@@ -4164,7 +4175,9 @@ def register_core_routes(
 
     pull_request_store = server_prs.open_store(conversation_store)
 
-    def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
+    def _pull_request_summaries_sync(
+        conv_ids: list[str], documents: Mapping[str, str | None] | None = None
+    ) -> dict[str, SessionSummary]:
         """
         Read each session's first linked pull request in one query.
 
@@ -4177,6 +4190,8 @@ def register_core_routes(
         if pull_request_store is None or not conv_ids:
             return {}
         try:
+            if documents:
+                return pull_request_store.summaries(conv_ids, documents=documents)
             return pull_request_store.summaries(conv_ids)
         except Exception:  # The list must load even if PR storage fails.
             rollback_shared_reads()
@@ -4261,6 +4276,7 @@ def register_core_routes(
     async def _fetch_watched_items(
         watched: list[str],
         user_id: str | None,
+        deps: dict[str, RowDeps] | None = None,
     ) -> list[dict[str, Any]]:
         """
         Build current list-item payloads for the watched ids.
@@ -4283,6 +4299,8 @@ def register_core_routes(
             deduplicated and length-capped by the caller.
         :param user_id: The authenticated requesting user, or ``None``
             when permissions are disabled, e.g. ``"alice@example.com"``.
+        :param deps: When given, filled with what each returned row shows
+            beyond its own session, for incremental invalidation.
         :returns: One JSON-ready dict per accessible, existing watched
             session, in no particular order.
         """
@@ -4318,8 +4336,13 @@ def register_core_routes(
                     and getattr(conversation_store.get_conversations, "__func__", None)
                     is _SQL_GET_CONVERSATIONS
                 )
+                pr_documents: dict[str, str | None] = {}
                 by_id = (
-                    conversation_store.get_conversations(accessible, include_detail_blobs=False)
+                    conversation_store.get_conversations(
+                        accessible,
+                        include_detail_blobs=False,
+                        pull_request_documents=pr_documents,
+                    )
                     if use_sql_get_fast_path
                     else conversation_store.get_conversations(accessible)
                 )
@@ -4341,8 +4364,12 @@ def register_core_routes(
                     conv_ids
                 )
                 comments_fingerprints = _comments_fingerprints_sync(conv_ids)
-                pull_request_summaries = _pull_request_summaries_sync(conv_ids)
-                liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+                pull_request_summaries = _pull_request_summaries_sync(conv_ids, pr_documents)
+                if liveness_lookup is None:
+                    liveness = None
+                else:
+                    with preloaded_connectivity(convs):
+                        liveness = liveness_lookup(conv_ids)
 
             # Harness resolution may load agent bundles, so it runs after shared_read_scope closes.
             cached_meta = _try_session_agent_metadata_cached(convs, agents_by_id)
@@ -4357,6 +4384,26 @@ def register_core_routes(
             pending_counts = pending_elicitations.counts_for(conv_ids)
             dumped_items: list[dict[str, Any]] = []
             from omnigent.tools.builtins.ask_user_question import QUESTION_ID_PREFIX
+
+            if deps is not None:
+                for conv in convs:
+                    family = family_info.get(conv.id)
+                    representative = family.representative_id if family else None
+                    deps[conv.id] = RowDeps(
+                        session_ids=(
+                            *child_ids_by_parent[conv.id],
+                            *((representative,) if representative else ()),
+                        ),
+                        family=conv.family_id is not None,
+                        # Sampled before the row is built below.
+                        volatile=_volatile_state(
+                            conv.id,
+                            liveness,
+                            user_id,
+                            perms_by_conv.get(conv.id, []),
+                            user_is_admin,
+                        ),
+                    )
 
             for conv in convs:
                 pr_entry = pull_requests.get(conv.id, (None, None))
@@ -4404,6 +4451,70 @@ def register_core_routes(
             for conv_id in pr_refresh_ids:
                 pull_request_refresher.request(conv_id)
         return dumped_items
+
+    def _volatile_state(
+        conv_id: str,
+        liveness: Mapping[str, SessionLiveness] | None,
+        user_id: str | None,
+        grants: list[SessionPermission],
+        user_is_admin: bool,
+    ) -> Hashable:
+        """What a watched row shows that can change with no write seen here.
+
+        The viewer's grants are read each tick, so a revocation made by another
+        server process drops the row at once rather than when it ages out.
+        """
+        live = liveness.get(conv_id) if liveness is not None else None
+        return (
+            (live.runner_online, live.host_online) if live is not None else None,
+            _session_is_starting(conv_id),
+            # Only a row without a grant of the user's own depends on admin status.
+            user_is_admin
+            if _permission_level_from_grants(user_id, grants, False) is None
+            else None,
+            tuple(
+                sorted(
+                    (grant.user_id, grant.level)
+                    for grant in grants
+                    if grant.user_id in (user_id, RESERVED_USER_PUBLIC)
+                )
+            ),
+        )
+
+    def _volatile_state_sync(conv_ids: list[str], user_id: str | None) -> dict[str, Hashable]:
+        with shared_read_scope():
+            grants: dict[str, list[SessionPermission]] = {}
+            user_is_admin = False
+            if permission_store is not None and user_id is not None:
+                grants = permission_store.list_viewer_grants(conv_ids, user_id)
+                # Admin status decides only rows the user holds no grant on.
+                user_is_admin = (
+                    user_id is not None
+                    and any(
+                        _permission_level_from_grants(user_id, grants.get(cid, []), False) is None
+                        for cid in conv_ids
+                    )
+                    and permission_store.is_admin(user_id)
+                )
+            liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+        return {
+            cid: _volatile_state(cid, liveness, user_id, grants.get(cid, []), user_is_admin)
+            for cid in conv_ids
+        }
+
+    def _incremental_source(user_id: str | None) -> IncrementalSource | None:
+        """Per-row invalidation for the updates hub, or ``None`` to re-read every row."""
+        if _state_generation(include_liveness=True, require_sql_get=True) is None:
+            return None
+
+        async def fetch(ids: list[str]) -> tuple[list[dict[str, Any]], dict[str, RowDeps]]:
+            deps: dict[str, RowDeps] = {}
+            return await _fetch_watched_items(ids, user_id, deps), deps
+
+        async def volatile(ids: list[str]) -> dict[str, Hashable]:
+            return await asyncio.to_thread(_volatile_state_sync, ids, user_id)
+
+        return IncrementalSource(fetch=fetch, volatile=volatile)
 
     @router.websocket("/sessions/updates")
     async def session_updates(websocket: WebSocket) -> None:
@@ -4509,6 +4620,7 @@ def register_core_routes(
                 fetcher=lambda ids: _fetch_watched_items(ids, user_id),
                 fresh=True,
                 state_generation=state_gen,
+                incremental=_incremental_source(user_id),
             )
             trace_probe: dict[str, Any] = {}
             telemetry.inject_trace_context(trace_probe)
@@ -4553,6 +4665,7 @@ def register_core_routes(
                     fetcher=lambda ids: _fetch_watched_items(ids, user_id),
                     fresh=False,
                     state_generation=state_gen,
+                    incremental=_incremental_source(user_id),
                 )
                 changed: list[dict[str, Any]] = []
                 removed: list[str] = []

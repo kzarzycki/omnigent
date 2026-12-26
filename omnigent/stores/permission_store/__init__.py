@@ -283,6 +283,28 @@ class PermissionStore(ABC):
         """
         ...
 
+    def list_viewer_grants(
+        self, conversation_ids: list[str], user_id: str
+    ) -> dict[str, list[SessionPermission]]:
+        """Read, uncached, the grants that decide whether *user_id* may see each session.
+
+        Those are the user's own and the ``"__public__"`` grants; other
+        grantees' rows are left out, so the read stays small on widely shared
+        sessions.
+
+        :param conversation_ids: Sessions to check.
+        :param user_id: The viewing user.
+        :returns: Every id mapped to its deciding grants, possibly none.
+        """
+        from omnigent.server.auth import RESERVED_USER_PUBLIC
+
+        deciding = (user_id, RESERVED_USER_PUBLIC)
+        found = self.list_for_sessions(conversation_ids)
+        return {
+            cid: [grant for grant in found.get(cid, []) if grant.user_id in deciding]
+            for cid in conversation_ids
+        }
+
     @abstractmethod
     def list_for_user(self, user_id: str, *, limit: int = 1000) -> list[SessionPermission]:
         """Return all grants for a user.

@@ -253,7 +253,8 @@ def test_fork_drops_the_automation_run_label(
     conversation_store.set_labels(
         source.id,
         {
-            SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            # pragma: allowlist nextline secret
+            SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",  # gitleaks:allow
             SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
             SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1",
@@ -314,7 +315,7 @@ def test_fork_drops_sandbox_repo_label(
         source.id,
         {
             MANAGED_REPO_LABEL_KEY: "https://github.com/org/repo#main",
-            REQUESTED_HOST_ID_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            REQUESTED_HOST_ID_LABEL_KEY: "0123456789abcdef0123456789abcdef",  # gitleaks:allow
             "kept": "yes",
         },
     )
@@ -582,6 +583,7 @@ def test_create_retries_metadata_phase_after_conversation_commit(tmp_path: Path)
 
 
 def test_get_nonexistent(conversation_store: SqlAlchemyConversationStore) -> None:
+    # pragma: allowlist nextline secret
     assert conversation_store.get_conversation("c55a64c3f6f954fe0fc8738ba3f45f26") is None
 
 
@@ -671,6 +673,7 @@ def test_get_session_activity(
     event.listen(conversation_store._engine, "before_cursor_execute", record_query)
     try:
         result = conversation_store.get_session_activity(
+            # pragma: allowlist nextline secret
             [a.id, b.id, child.id, a.id, "5eca720dc2bc6cdc3a99028d7bd0f917"]
         )
     finally:
@@ -989,6 +992,7 @@ def test_list_latest_message_items_for_conversations(
     )
 
     result = conversation_store.list_latest_message_items_for_conversations(
+        # pragma: allowlist nextline secret
         [conv_a.id, conv_b.id, conv_empty.id, "5eca720dc2bc6cdc3a99028d7bd0f917"],
         per_conversation_limit=2,
     )
@@ -1007,10 +1011,12 @@ def test_list_latest_message_items_for_conversations(
             texts.append(item.data.content[0]["text"])
         return texts
 
+    # pragma: allowlist nextline secret
     assert set(result) == {conv_a.id, conv_b.id, conv_empty.id, "5eca720dc2bc6cdc3a99028d7bd0f917"}
     assert _texts(conv_a.id) == ["alpha new", "alpha old"]
     assert _texts(conv_b.id) == ["bravo new", "bravo middle"]
     assert result[conv_empty.id] == []
+    # pragma: allowlist nextline secret
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
 
 
@@ -1077,6 +1083,7 @@ def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
     assert updated.title == "Chat 1"
 
     assert (
+        # pragma: allowlist nextline secret
         conversation_store.update_conversation("c55a64c3f6f954fe0fc8738ba3f45f26", title="x")
         is None
     )
@@ -1163,6 +1170,7 @@ def test_update_conversation_with_changes_missing_conversation(
 ) -> None:
     assert (
         conversation_store.update_conversation_with_changes(
+            # pragma: allowlist nextline secret
             "c55a64c3f6f954fe0fc8738ba3f45f26",
             reasoning_effort="high",
             model_override="model-a",
@@ -4107,11 +4115,15 @@ def test_create_same_title_under_different_parents_succeeds(
     p1 = conversation_store.create_conversation()
     p2 = conversation_store.create_conversation()
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=p1.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=p1.id,  # gitleaks:allow
     )
     # Same title, different parent — no conflict.
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=p2.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=p2.id,  # gitleaks:allow
     )
     # Both children must exist; the app-level check scopes to a single parent,
     # so a same-title child under a different parent is never a collision.
@@ -4150,7 +4162,9 @@ def test_list_conversations_filtered_by_parent_returns_children_only(
     parent_a = conversation_store.create_conversation()
     parent_b = conversation_store.create_conversation()
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent_a.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent_a.id,  # gitleaks:allow
     )
     conversation_store.create_conversation(
         kind="sub_agent", title="coder:payments", parent_conversation_id=parent_a.id
@@ -4176,7 +4190,9 @@ def test_list_conversations_filtered_by_title(
     """``title`` filter returns only children with an exact title match."""
     parent = conversation_store.create_conversation()
     conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent.id,  # gitleaks:allow
     )
     conversation_store.create_conversation(
         kind="sub_agent", title="coder:payments", parent_conversation_id=parent.id
@@ -4215,7 +4231,9 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     parent_a = conversation_store.create_conversation()
     parent_b = conversation_store.create_conversation()
     child_a1 = conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent_a.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent_a.id,  # gitleaks:allow
     )
     child_a2 = conversation_store.create_conversation(
         kind="sub_agent", title="coder:payments", parent_conversation_id=parent_a.id
@@ -4228,13 +4246,16 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     )
 
     result = conversation_store.list_child_conversation_ids_by_parent(
+        # pragma: allowlist nextline secret
         [parent_a.id, parent_b.id, "5eca720dc2bc6cdc3a99028d7bd0f917", parent_a.id]
     )
 
+    # pragma: allowlist nextline secret
     assert set(result) == {parent_a.id, parent_b.id, "5eca720dc2bc6cdc3a99028d7bd0f917"}
     assert len(result[parent_a.id]) == 2
     assert sorted(result[parent_a.id]) == sorted([child_a1.id, child_a2.id])
     assert result[parent_b.id] == [child_b.id]
+    # pragma: allowlist nextline secret
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
     # A grandchild is a direct child of child_a1, not of parent_a — the helper
     # groups by the immediate parent and does not widen to nested descendants.
@@ -4512,7 +4533,9 @@ def test_cascade_delete_removes_descendants(
 
     parent = conversation_store.create_conversation()
     child = conversation_store.create_conversation(
-        kind="sub_agent", title="coder:auth", parent_conversation_id=parent.id
+        kind="sub_agent",
+        title="coder:auth",
+        parent_conversation_id=parent.id,  # gitleaks:allow
     )
     grandchild = conversation_store.create_conversation(
         kind="sub_agent", title="reviewer:nested", parent_conversation_id=child.id
@@ -5141,6 +5164,7 @@ def test_create_conversation_with_host_id(
     dropping the column or the row→entity converter is skipping it.
     """
     # host_id is an FK to hosts.host_id, so the host must exist first.
+    # pragma: allowlist nextline secret
     _register_host(db_uri, "4f64b6ee625f4e8259185c35c6e63f3d")
     conv = conversation_store.create_conversation(
         host_id="4f64b6ee625f4e8259185c35c6e63f3d",
@@ -5206,6 +5230,7 @@ def test_set_host_id(
     statement is not executing or not committing.
     """
     # host_id is an FK to hosts.host_id, so the host must exist first.
+    # pragma: allowlist nextline secret
     _register_host(db_uri, "292dfcdf8a31f1319b469f4fa179ac6b")
     # Pre-set workspace so the host_id update doesn't violate the
     # workspace-required-for-host check constraint.
@@ -5238,7 +5263,10 @@ def test_set_host_id_missing_conversation_raises(
 
     with pytest.raises(ConversationNotFoundError):
         conversation_store.set_host_id(
-            "ad563e906854634c49e1a6fd2fbb31d4", "2173662ad94ab46f03cfbdd5f968d22b"
+            # pragma: allowlist nextline secret
+            "ad563e906854634c49e1a6fd2fbb31d4",
+            # pragma: allowlist nextline secret
+            "2173662ad94ab46f03cfbdd5f968d22b",
         )
 
 
@@ -5256,6 +5284,7 @@ def test_set_host_id_with_workspace_satisfies_constraint(
     request.
     """
     # host_id is an FK to hosts.host_id, so the host must exist first.
+    # pragma: allowlist nextline secret
     _register_host(db_uri, "8f48061706cb92d5e7cd7c4aadc56ef0")
     conv = conversation_store.create_conversation()
     assert conv.host_id is None
@@ -5263,6 +5292,7 @@ def test_set_host_id_with_workspace_satisfies_constraint(
 
     updated = conversation_store.set_host_id(
         conv.id,
+        # pragma: allowlist nextline secret
         "8f48061706cb92d5e7cd7c4aadc56ef0",
         workspace="/Users/corey/projects/myapp",
     )
@@ -5291,7 +5321,9 @@ def test_set_host_id_keeps_git_branch_with_its_workspace(
     expected_branch: str | None,
 ) -> None:
     """A moved session must not reuse its former worktree branch for side chats."""
+    # pragma: allowlist nextline secret
     original_host = "292dfcdf8a31f1319b469f4fa179ac6b"
+    # pragma: allowlist nextline secret
     other_host = "8f48061706cb92d5e7cd7c4aadc56ef0"
     _register_host(db_uri, original_host)
     _register_host(db_uri, other_host)
@@ -5329,12 +5361,14 @@ def test_clear_host_binding_nulls_all_binding_fields(
     worktree-cleanup paths (git_branch IS NOT NULL); a leftover runner_id
     would block the picker's retry on the atomic set_runner_id CAS.
     """
+    # pragma: allowlist nextline secret
     _register_host(db_uri, "873f058a4a48002a654a80be0ee09bfb")
     conv = conversation_store.create_conversation()
     # Fully bind it the way a worktree launch would: host + worktree path
     # + branch, then a runner.
     conversation_store.set_host_id(
         conv.id,
+        # pragma: allowlist nextline secret
         "873f058a4a48002a654a80be0ee09bfb",
         workspace="/Users/corey/repo-worktrees/feature-x",
         git_branch="feature/x",
@@ -5372,6 +5406,7 @@ def test_clear_host_binding_missing_conversation_raises(
     from omnigent.stores.conversation_store import ConversationNotFoundError
 
     with pytest.raises(ConversationNotFoundError):
+        # pragma: allowlist nextline secret
         conversation_store.clear_host_binding("ad563e906854634c49e1a6fd2fbb31d4")
 
 
@@ -5615,6 +5650,7 @@ def test_create_session_with_agent_missing_parent_fails_loud(
             parent_conversation_id="1d0b12236c77f69f5073a53583de1a3f",
         )
     # The transaction rolled back: no agent row leaked either.
+    # pragma: allowlist nextline secret
     assert conversation_store.get_conversation("1d0b12236c77f69f5073a53583de1a3f") is None
 
 
@@ -6013,6 +6049,7 @@ def test_set_external_session_id_missing_conversation_raises(
 
     with pytest.raises(ConversationNotFoundError):
         conversation_store.set_external_session_id(
+            # pragma: allowlist nextline secret
             "1d0b12236c77f69f5073a53583de1a3f",
             "sid-1",
         )
@@ -7002,6 +7039,7 @@ def test_fork_conversation_nonexistent_raises(
 ) -> None:
     """Forking a non-existent conversation raises LookupError."""
     with pytest.raises(LookupError, match="conversation not found"):
+        # pragma: allowlist nextline secret
         conversation_store.fork_conversation("1d0b12236c77f69f5073a53583de1a3f")
 
 
@@ -7187,6 +7225,7 @@ def _append_three_responses(
 
     :param conversation_store: Store to append into.
     :param conversation_id: Target conversation id, e.g.
+        # pragma: allowlist nextline secret
         ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
     """
     for index in (1, 2, 3):
@@ -7598,7 +7637,9 @@ def test_fork_clone_agent_is_session_scoped(
     # The clone is session-scoped, so it must NOT leak into the built-in
     # list (the source built-in is the only template-name row).
     builtin_ids = {a.id for a in agent_store.list(limit=100).data}
+    # pragma: allowlist nextline secret
     assert "42176d50dd2adf7a0ad796da46b94968" not in builtin_ids
+    # pragma: allowlist nextline secret
     assert "2f9e296b0ecfc976c94f8630a80881f8" in builtin_ids
 
 
@@ -7670,6 +7711,7 @@ def test_fork_clone_agent_failure_leaves_no_orphan(
         )
 
     # The clone must not exist at all, and the built-in list is unchanged.
+    # pragma: allowlist nextline secret
     assert agent_store.get("77511ca47f5b6c6085061ccf10622eb5") is None
     after = {a.id for a in agent_store.list(limit=100).data}
     assert after == before
@@ -7893,6 +7935,7 @@ def test_get_session_connectivity_batches_runner_and_host(
     - an unknown id is absent from the result (callers treat that as
       reachable, matching the legacy single-row path).
     """
+    # pragma: allowlist nextline secret
     _register_host(db_uri, "a6bfc420101272fcd5906a9eff904dfd")
     runner_bound = conversation_store.create_conversation(runner_id="runner_xyz")
     host_bound = conversation_store.create_conversation(
@@ -7900,6 +7943,7 @@ def test_get_session_connectivity_batches_runner_and_host(
     )
 
     result = conversation_store.get_session_connectivity(
+        # pragma: allowlist nextline secret
         [runner_bound.id, host_bound.id, "fee171f70cf25c4cff8203046e727fd4"]
     )
 
@@ -10481,6 +10525,7 @@ def test_get_conversation_costs_one_checkout(
     # Omnigent-metadata fields — all None if the metadata read were dropped.
     assert (conv.runner_id, conv.host_id) == (
         "runner_budget",
+        # pragma: allowlist nextline secret
         "4f64b6ee625f4e8259185c35c6e63f3d",
     )
     assert (conv.workspace, conv.git_branch) == ("/tmp/ws", "feature/x")
@@ -10490,7 +10535,7 @@ def test_get_conversation_costs_one_checkout(
 def test_get_conversation_keeps_distinct_query_names(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Sharing one checkout must not collapse the three reads' semantic names."""
+    """Sharing one checkout must not collapse the reads' semantic names."""
     from omnigent.db import current_query_name
 
     created = conversation_store.create_conversation(title="named")
@@ -10516,11 +10561,15 @@ def test_get_conversation_keeps_distinct_query_names(
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
 
-    assert names == [
+    expected = [
         "omnigent.conversation_store.select_conversation_by_id",
         "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
-    ], names
+    ]
+    # PostgreSQL reads all three in the first statement.
+    if engine.dialect.name == "postgresql":
+        expected = expected[:1]
+    assert names == expected, names
 
 
 @pytest.mark.parametrize("operation", ["clear", "replace"])
