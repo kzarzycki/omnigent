@@ -7,4 +7,19 @@ useDefault = true
 description = "Project allowlist for known false positives"
 paths = [
   '''\.env\.example$''',
+  '''\.secrets\.baseline$''',
+  '''tests/codex_parity/sidecar/Cargo\.lock$''',
+]
+regexTarget = "match"
+regexes = [
+  '''secret,\nPS256-signed''',
+  '''OPENAI_API_KEY=sk-live-abc123''',
+  '''0123456789abcdef0123456789abcdef''',
+  '''fedcba9876543210fedcba9876543210''',
+  '''1234567890abcdef1234567890abcdef''',
+  '''5f2a9c81d4e64b0f9a7c3e1b2d8f4a60''',
+  '''b3e788af0ecd4516439ee859b8c74536-cleared''',
+  '''79b22ebd2309e48fdeb450c65611d51b''',
+  '''s3cr3t-goose-hindsight-api-key-000001''',
+  '''danger-full-access", "--ask-for-approval=never"''',
 ]

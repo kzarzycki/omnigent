@@ -105,6 +105,7 @@ export function QuickPickCommandPalette({
   rightSidebarShortcutEnabled = true,
   onCloseSidebar,
   onGoToSession,
+  onDismissTransientSidebar,
 }: CommandPaletteProps) {
   const navigate = useNavigate();
   const { conversationId } = useParams<{ conversationId: string }>();
@@ -139,6 +140,7 @@ export function QuickPickCommandPalette({
     onToggleLeftSidebar,
     onToggleRightSidebar,
     rightSidebarShortcutEnabled,
+    onDismissTransientSidebar,
   });
   const actions: ActionCommand[] = [
     ...appActions.map((command) => {

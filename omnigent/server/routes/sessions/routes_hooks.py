@@ -1039,11 +1039,11 @@ def register_hooks_routes(
         # Fast path: if no policies would fire (no agent guardrails, no
         # session policies, no server-wide defaults), skip the engine build
         # entirely. This avoids conversation-store reads for labels/state/usage
-        # on every tool call for the common no-policy case. Session policies are
-        # LRU-cached so this check is cheap after the first call per session.
-        # Mutations invalidate that cache, so a newly added policy applies on
-        # the next call, or once a native hook's allow window (see
-        # _no_policy_allow_body) expires.
+        # on every tool call for the common no-policy case. Mutations invalidate
+        # the policy caches, so a newly added policy applies on the next call,
+        # or once a native hook's allow window (see _no_policy_allow_body)
+        # expires. The caches expire every 30 s and start empty after a restart,
+        # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
 
         def policies_apply() -> bool:
@@ -1060,7 +1060,7 @@ def register_hooks_routes(
                 conversation=conv,
             )
 
-        applies = policies_apply()
+        applies = await asyncio.to_thread(policies_apply)
         # Tool denials only fire on tool calls, but a hook reuses one ALLOW for
         # every event, so such a spec never gets a window.
         reusable = not spec_denies_tools(loaded.spec, conv)
@@ -1074,7 +1074,7 @@ def register_hooks_routes(
             invalidate_default_policy_specs_cache()
             invalidate_session_policy_specs_cache(session_id)
             invalidate_session_policy_specs_cache(conv.root_conversation_id)
-            applies = policies_apply()
+            applies = await asyncio.to_thread(policies_apply)
         if not applies:
             return Response(
                 content=json.dumps(

@@ -172,6 +172,7 @@ import {
   useViewedMarks,
   viewedFingerprint,
   viewedBatch,
+  viewedProgress,
   viewedUnavailableReason,
   viewedMarkCovers,
 } from "./viewedFiles";
@@ -642,6 +643,11 @@ export function DiffReview<A = undefined>({
       if (content?.status === "ready") requestPreview(path, content.fileDiff);
     }
   }, [findOpen, shownRich, contents, requestPreview]);
+  // The review's viewed count, over every file whatever the filters list.
+  const viewedCount = useMemo(
+    () => (viewedMarksOffered ? viewedProgress(files, viewedPaths, contents) : null),
+    [viewedMarksOffered, files, viewedPaths, contents],
+  );
   // The toolbar's totals and its by-language breakdown come from one pass over the same counts;
   // the toolbar counts only files not yet viewed, so marking one brings its number down.
   const breakdown = useMemo(
@@ -1611,6 +1617,8 @@ export function DiffReview<A = undefined>({
       if (isForeignScroll(ownScrollWrite, view, details)) {
         yieldWidthRestore.current?.();
         yieldWidthRestore.current = null;
+        // The place it left is the reader's now: a width change that follows has none to restore.
+        widthAnchor.current.reset();
       }
       // Reading rows on every scroll event is wasted work; once per frame is enough.
       if (anchorFrame.current !== undefined) return;
@@ -2364,6 +2372,7 @@ export function DiffReview<A = undefined>({
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
     treePopover: !wide,
+    ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };
 
   const codeView = (

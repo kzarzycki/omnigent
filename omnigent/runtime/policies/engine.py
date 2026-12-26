@@ -21,7 +21,7 @@ from omnigent.llms.context_window import ModelPricing, compute_llm_cost
 from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
-from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.policies.types import INITIAL_USAGE, EvaluationContext, PolicyResult
 from omnigent.runtime.policies.scheduled_task_snapshot import load_owned_task_snapshot
 from omnigent.runtime.policies.session_fence import FENCE_POLICY_NAME, session_fence_reason
 from omnigent.spec.types import (
@@ -150,17 +150,7 @@ class PolicyEngine:
         self._session_state: dict[str, Any] = dict(initial_session_state or {})
         # The stored JSON the state above came from, until this engine replaces it.
         self._stored_state_document = stored_state_document
-        self._usage: dict[str, float] = dict(
-            initial_usage
-            or {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "total_cost_usd": 0.0,
-            }
-        )
+        self._usage: dict[str, float] = dict(initial_usage or INITIAL_USAGE)
         # Ensure cache-token keys exist even when seeded from old
         # persisted usage that predates cache-token tracking.
         self._usage.setdefault("cache_read_input_tokens", 0)

@@ -7,7 +7,7 @@ import threading
 import weakref
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Engine, Select, and_, asc, case, desc, or_, select, update
+from sqlalchemy import CursorResult, Engine, Select, and_, asc, case, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -20,17 +20,19 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_conversation_engine,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
     shared_read_scope,
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
 from omnigent.server.hot_read_cache import TtlLruCache
-from omnigent.stores.agent_store import _UNSET, AgentStore
+from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 
 
 def _root_using_agent(workspace_id: Any, agent_id: Any) -> Select[tuple[str]]:
@@ -67,8 +69,7 @@ _USER_AGENT_READ_CAP = 50
 
 def _is_original(row: SqlAgent) -> bool:
     """Whether the row's bundle is stored under its own id (not a fork/switch copy)."""
-    location = row.bundle_location
-    return location.startswith((f"{row.id}/", f"ag_{row.id}/"))
+    return is_original_agent(row.id, row.bundle_location)
 
 
 class SqlAlchemyAgentStore(AgentStore):
@@ -79,7 +80,11 @@ class SqlAlchemyAgentStore(AgentStore):
     """
 
     def __init__(
-        self, storage_location: str, conversation_storage_location: str | None = None
+        self,
+        storage_location: str,
+        conversation_storage_location: str | None = None,
+        *,
+        schema_policy: SchemaPolicy = "create",
     ) -> None:
         """
         Initialize the SQLAlchemy agent store.
@@ -98,7 +103,7 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         super().__init__(storage_location)
         self.conversation_storage_location = conversation_storage_location
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.agent_store",
@@ -112,7 +117,7 @@ class SqlAlchemyAgentStore(AgentStore):
         self._conv_engine = (
             self._engine
             if conv_uri == storage_location
-            else get_or_create_conversation_engine(conv_uri)
+            else get_or_create_conversation_engine(conv_uri, **schema_options(schema_policy))
         )
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,
@@ -247,43 +252,57 @@ class SqlAlchemyAgentStore(AgentStore):
             (used by mutation ownership checks).
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
+        return self._get_agent(agent_id, include_project=False, use_cache=use_cache)
+
+    def get_for_factory(self, agent_id: str) -> Agent | None:
+        """Read the deferred project reference after the Factory gate."""
+        return self._get_agent(agent_id, include_project=True, use_cache=False)
+
+    def _get_agent(
+        self, agent_id: str, *, include_project: bool, use_cache: bool = True
+    ) -> Agent | None:
+        from sqlalchemy.orm import undefer
+
         ws_id = current_workspace_id()
         key = (ws_id, agent_id)
-        if use_cache:
+        if use_cache and not include_project:
             hit, cached = self._agent_cache.get(key)
             if hit:
                 return cached
-        gen = self._agent_cache.generation()
+        gen = self._agent_cache.generation() if not include_project else 0
         with shared_read_scope():
             # For session-scoped agents, derive the owning conversation id
             # from the forward pointer so callers can use agent.session_id.
             session_id: str | None = None
             one_engine = self._engine is self._conv_engine
+            load_options = [undefer(SqlAgent.project_id)] if include_project else []
             with self._session("select_agent_by_id") as session:
                 if one_engine:
                     owner = _root_using_agent(SqlAgent.workspace_id, SqlAgent.id)
-                    found = session.execute(
-                        select(
-                            SqlAgent,
-                            case(
-                                (
-                                    SqlAgent.kind == encode_agent_kind("user"),
-                                    owner.scalar_subquery(),
-                                ),
-                                else_=None,
+                    stmt = select(
+                        SqlAgent,
+                        case(
+                            (
+                                SqlAgent.kind == encode_agent_kind("user"),
+                                owner.scalar_subquery(),
                             ),
-                        ).where(SqlAgent.workspace_id == ws_id, SqlAgent.id == agent_id)
-                    ).one_or_none()
+                            else_=None,
+                        ),
+                    ).where(SqlAgent.workspace_id == ws_id, SqlAgent.id == agent_id)
+                    if load_options:
+                        stmt = stmt.options(*load_options)
+                    found = session.execute(stmt).one_or_none()
                     row, session_id = found if found is not None else (None, None)
                 else:
-                    row = session.get(SqlAgent, key)
+                    row = session.get(SqlAgent, key, options=load_options)
                 if row is None:
                     return None
             # Runs outside the Omnigent session: the lookup targets the AP DB.
             if not one_engine and row.kind == encode_agent_kind("user"):
                 session_id = self._session_id_for_agent(agent_id)
             entity = sql_agent_to_entity(row, session_id=session_id)
-            self._agent_cache.put(key, entity, generation=gen)
+            if not include_project:
+                self._agent_cache.put(key, entity, generation=gen)
             return entity
 
     def get_by_name(self, name: str) -> Agent | None:
@@ -607,6 +626,8 @@ class SqlAlchemyAgentStore(AgentStore):
         bundle_location: str,
         owner: str | None,
         description: str | None = None,
+        *,
+        project_id: str | None = None,
     ) -> Agent:
         """
         Insert a user agent owned by *owner*.
@@ -616,6 +637,7 @@ class SqlAlchemyAgentStore(AgentStore):
         :param bundle_location: Artifact key, ``"<agent_id>/<sha256>"``.
         :param owner: Owning user id, or ``None`` on an auth-less server.
         :param description: Optional description.
+        :param project_id: The project it belongs to, or ``None`` for a personal agent.
         :returns: The created :class:`Agent`.
         :raises IntegrityError: When a row with *agent_id* already exists.
         """
@@ -632,12 +654,66 @@ class SqlAlchemyAgentStore(AgentStore):
                 description=description,
                 created_by=owner,
             )
+            if project_id is not None:
+                row.project_id = project_id
             session.add(row)
             return sql_agent_to_entity(row)
 
         created = run_write_transaction(self._session_immediate, "create_user_agent", write)
         self._invalidate_agent(agent_id)
         return created
+
+    def create_project_agent(
+        self,
+        agent_id: str,
+        name: str,
+        bundle_location: str,
+        *,
+        owner: str | None,
+        project_id: str,
+        description: str | None = None,
+    ) -> Agent:
+        """Insert *owner*'s agent in *project_id* (see :meth:`AgentStore.create_project_agent`)."""
+        return self.create_user_agent(
+            agent_id, name, bundle_location, owner, description, project_id=project_id
+        )
+
+    def list_project_agents(
+        self,
+        owner: str | None,
+        project_id: str,
+        limit: int = 50,
+        after: str | None = None,
+    ) -> PagedList[Agent]:
+        """*owner*'s agents in *project_id*, newest first, paged like personal ones."""
+        return self._list_owned(owner, project_id, limit, after)
+
+    def promote_project_agent(
+        self, agent_id: str, *, owner: str | None, project_id: str
+    ) -> Agent | None:
+        """Clear the agent's project (see :meth:`AgentStore.promote_project_agent`)."""
+
+        from sqlalchemy.orm import undefer
+
+        def write(session: Session) -> Agent | None:
+            row = session.get(
+                SqlAgent,
+                (current_workspace_id(), agent_id),
+                with_for_update=True,
+                options=[undefer(SqlAgent.project_id)],
+            )
+            if (
+                row is None
+                or row.kind != encode_agent_kind("user")
+                or row.created_by != owner
+                or row.project_id != project_id
+            ):
+                return None
+            row.project_id = None
+            row.updated_at = now_epoch()
+            return sql_agent_to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "promote_project_agent", write)
 
     def list_user_agents(
         self,
@@ -657,26 +733,47 @@ class SqlAlchemyAgentStore(AgentStore):
         :returns: The page; ``last_id`` is the last row read.
         :raises StaleCursorError: When the *after* row no longer exists.
         """
+        return self._list_owned(owner, None, limit, after)
+
+    def _list_owned(
+        self,
+        owner: str | None,
+        project_id: str | None,
+        limit: int,
+        after: str | None,
+    ) -> PagedList[Agent]:
+        """List owned originals; only a gated project listing reads the project column."""
         mine = (
             SqlAgent.workspace_id == current_workspace_id(),
             SqlAgent.kind == encode_agent_kind("user"),
             SqlAgent.created_by == owner,
         )
-        with self._session("list_user_agents") as session:
+        from sqlalchemy.orm import undefer
+
+        if project_id is not None:
+            mine = (*mine, SqlAgent.project_id == project_id)
+        session_context = (
+            self._session("list_user_agents")
+            if project_id is None
+            else self._session("list_project_agents")
+        )
+        with session_context as session:
             stmt = select(SqlAgent).where(*mine)
+            if project_id is not None:
+                stmt = stmt.options(undefer(SqlAgent.project_id))
             if after:
                 cursor_at = session.execute(
                     select(SqlAgent.created_at).where(*mine, SqlAgent.id == after)
                 ).scalar_one_or_none()
                 if cursor_at is None:
                     raise StaleCursorError(after)
-                # The non-strict bound makes the index seek start at the cursor.
                 stmt = stmt.where(
-                    SqlAgent.created_at <= cursor_at,
-                    or_(
-                        SqlAgent.created_at < cursor_at,
-                        and_(SqlAgent.created_at == cursor_at, SqlAgent.id < after),
-                    ),
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlAgent.created_at, SqlAgent.id),
+                        (cursor_at, after),
+                        descending=True,
+                    )
                 )
             stmt = stmt.order_by(desc(SqlAgent.created_at), desc(SqlAgent.id))
             rows = list(session.execute(stmt.limit(_USER_AGENT_READ_CAP + 1)).scalars())

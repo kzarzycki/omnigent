@@ -60,6 +60,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -298,7 +299,7 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
     if policy == DEFAULT_FILESYSTEM_ATTACHMENT_POLICY:
         return (
             f"{detail}, or use a supported native coding agent for archives, "
-            "Office documents, databases, and MP4 videos."
+            "Office documents, databases, and MP4, MOV, and WebM videos."
         )
     if policy.extensions:
         extensions = ", ".join(sorted(policy.extensions))
@@ -2120,6 +2121,7 @@ def register_resources_routes(
                 "'target_session_id' is required",
                 code=ErrorCode.INVALID_INPUT,
             )
+        await require_session_scope(request, target_session_id)
         await _validate_session(target_session_id, request, LEVEL_OWNER)
 
         user_id = _get_user_id(request, auth_provider)
@@ -2702,6 +2704,7 @@ def register_resources_routes(
         # the parent_conversation_id chain. A session may not name itself
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
+        await require_session_scope(request, body.source_session_id, "read")
         if body.source_session_id not in set(
             _ancestor_session_ids(conversation_store, session_id)
         ):

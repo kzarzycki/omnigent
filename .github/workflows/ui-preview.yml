@@ -371,10 +371,45 @@ jobs:
             if jq -e '.active_deployment != null or .pending_deployment != null
               or (.default_source_code_path // "") != ""' <<< "$APP_JSON" > /dev/null; then
               echo "App already has a deployment; reusing without recreation"
+              APP_STATE=$(jq -er '.compute_status.state' <<< "$APP_JSON")
+              if [ "$APP_STATE" = "STOPPING" ]; then
+                echo "App compute is STOPPING; waiting before starting $APP_NAME"
+                for _ in $(seq 1 40); do
+                  refresh_app
+                  if [ "$APP_STATE" != "STOPPING" ]; then
+                    break
+                  fi
+                  sleep 15
+                done
+                if [ "$APP_STATE" = "STOPPING" ]; then
+                  refresh_app
+                fi
+              fi
+              if [ "$APP_STATE" = "STOPPED" ]; then
+                echo "App compute is STOPPED; starting $APP_NAME"
+                databricks apps start "$APP_NAME" --no-wait
+                APP_STATE="STARTING"
+              fi
+              if [ "$APP_STATE" = "STARTING" ] || [ "$APP_STATE" = "UPDATING" ]; then
+                for _ in $(seq 1 40); do
+                  refresh_app
+                  if [ "$APP_STATE" = "ACTIVE" ] || [ "$APP_STATE" = "ERROR" ] || [ "$APP_STATE" = "DELETING" ]; then
+                    break
+                  fi
+                  sleep 15
+                done
+                if [ "$APP_STATE" != "ACTIVE" ] && [ "$APP_STATE" != "ERROR" ] && [ "$APP_STATE" != "DELETING" ]; then
+                  refresh_app
+                fi
+              fi
+              if [ "$APP_STATE" != "ACTIVE" ]; then
+                echo "::error::Existing deployed app compute did not become ACTIVE (last state: $APP_STATE)"
+                exit 1
+              fi
               break
             fi
 
-            for poll in $(seq 1 40); do
+            for _ in $(seq 1 40); do
               refresh_app
               if [ "$APP_STATE" = "ACTIVE" ]; then
                 break
@@ -411,7 +446,7 @@ jobs:
 
             echo "::warning::Compute did not become ACTIVE (last state: $APP_STATE); recreating $APP_NAME"
             databricks apps delete "$APP_NAME" --auto-approve
-            for poll in $(seq 1 20); do
+            for _ in $(seq 1 20); do
               APP_JSON=$(databricks apps list -o json | jq -c --arg name "$APP_NAME" \
                 '.[] | select(.name == $name)')
               if [ -z "$APP_JSON" ]; then
@@ -494,7 +529,7 @@ jobs:
           # source.
           echo "Stopping app..."
           databricks apps stop "$APP_NAME"
-          for i in $(seq 1 40); do
+          for _ in $(seq 1 40); do
             STATE=$(databricks apps get "$APP_NAME" -o json | jq -r '.compute_status.state')
             echo "Compute state: $STATE"
             if [ "$STATE" = "STOPPED" ]; then
@@ -508,7 +543,7 @@ jobs:
 
           echo "Starting app..."
           databricks apps start "$APP_NAME"
-          for i in $(seq 1 40); do
+          for _ in $(seq 1 40); do
             STATE=$(databricks apps get "$APP_NAME" -o json | jq -r '.compute_status.state')
             echo "Compute state: $STATE"
             if [ "$STATE" = "ACTIVE" ]; then

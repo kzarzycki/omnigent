@@ -440,19 +440,13 @@ _AGY_POLICY_HOOK_MODULE = "omnigent.harnesses.antigravity_native.hook"
 _AGY_POLICY_HOOK_TIMEOUT_SECONDS = 86400
 
 
-# agy's non-plugin skill trees, relative to the Gemini dir — the "Global" and
-# "Shared" sources its ``/skills`` panel names. They are linked for the same
-# reason plugins are: :func:`~omnigent.spec.skill_sources._agy_skill_dirs`
-# enumerates them from the user's REAL home, so a session that could not resolve
-# them under ``--gemini_dir`` would offer a skill agy then fails to expand.
-#
-# The panel's other two sources need no seeding: the workspace tree
-# (``<ws>/.agents/skills``) is not under the Gemini dir at all, and agy recreates
-# ``antigravity-cli/builtin/skills`` in whatever Gemini dir it is launched with
-# (live-verified — isolated dirs carry the same builtins as the real home).
+# Link agy's home skill trees so skills discovered from the user's home also
+# resolve under the isolated Gemini dir. Workspace skills are outside that dir,
+# and agy recreates its builtins there.
 _AGY_SKILL_DIRS = (
     Path("antigravity-cli") / "skills",
     Path("skills"),
+    Path(_MCP_CONFIG_DIR) / "skills",
 )
 
 
@@ -909,27 +903,48 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
         )
 
 
+_AGY_ONBOARDING_COMPLETION_FLAGS = (
+    "consumerOnboardingComplete",
+    "enterpriseOnboardingComplete",
+    "onboardingComplete",
+)
+
+
 def _seed_isolated_agy_onboarding_marker(real_home: Path, iso_gemini: Path) -> None:
     """Copy the user's real onboarding marker into the isolated cache when present.
 
-    The real marker carries the user's completed onboarding and auth-flow state
-    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), which avoids
-    re-opening the wizard on hosts where the user already completed first run.
-    When no real marker exists, nothing is synthesized: ``agy`` has no local
-    setting or interactive CLI flag to turn interaction data sharing off, so
-    synthesizing a completed marker would silently skip the data-use screen.
-    Re-copied on every seed so the freshest real-home state wins.
+    The user's real marker is preferred when it records a completed onboarding
+    flow: it carries auth-flow state the synthetic default lacks
+    (``enterpriseOnboardingComplete``, ``previousAuthMethod``), without which an
+    enterprise/GCP login re-enters the first-run wizard and blocks TUI
+    injection. The marker is intentionally re-written on every seed (unlike the
+    guarded settings copy): it is a regenerable, non-secret wizard gate that agy
+    does not meaningfully edit per-session, so the freshest real-home state wins.
+
+    Otherwise every completion flag is set over the real marker's other keys.
+    agy writes an all-false marker whenever it runs authenticated before the
+    wizard is finished (for example ``agy models`` with an API key), and
+    copying that verbatim would show the wizard on every session. Marking BOTH
+    flows complete is required: ``enterpriseOnboardingComplete: false``
+    verifiably re-triggers the wizard for enterprise/GCP accounts.
 
     :param real_home: The user's real home directory.
     :param iso_gemini: The bridge-owned ``--gemini_dir`` being seeded.
     """
     onboarding = iso_gemini / "antigravity-cli" / "cache" / "onboarding.json"
     real_onboarding = real_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
-    if not real_onboarding.is_file():
-        return
+    try:
+        raw = real_onboarding.read_bytes()
+        loaded = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        raw, loaded = b"", None
+    existing = loaded if isinstance(loaded, dict) else {}
+    if not any(existing.get(flag) is True for flag in _AGY_ONBOARDING_COMPLETION_FLAGS):
+        completed = {**existing, **dict.fromkeys(_AGY_ONBOARDING_COMPLETION_FLAGS, True)}
+        raw = (json.dumps(completed, sort_keys=True) + "\n").encode()
     with contextlib.suppress(OSError):
         onboarding.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        onboarding.write_bytes(real_onboarding.read_bytes())
+        onboarding.write_bytes(raw)
 
 
 def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:
@@ -958,13 +973,13 @@ def _seed_isolated_agy_plugins(real_home: Path, iso_gemini: Path) -> None:
 
 
 def _seed_isolated_agy_skills(real_home: Path, iso_gemini: Path) -> None:
-    """Expose the user's Global and Shared agy skills under the isolated Gemini dir.
+    """Expose the user's standalone agy skills under the isolated Gemini dir.
 
     Links the trees in :data:`_AGY_SKILL_DIRS` back to the real home so the
     ``/skills`` menu — which enumerates them from that same real home — cannot
     offer a skill this session's agy would fail to expand.
 
-    Best-effort, like the plugin seed: a user with neither tree, or a platform
+    Best-effort, like the plugin seed: a user with no skill trees, or a platform
     that refuses symlinks, gets a session without them rather than a failed launch.
 
     :param real_home: The user's real home directory.

@@ -27,7 +27,7 @@ import click
 
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.native_mcp_server import SERVE_MCP_MODULE
-from omnigent.tools.builtins.gadgets import GADGET_TOOL_NAMES
+from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -66,8 +66,8 @@ CURSOR_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     ),
     "sys_session_share": "Changes session access permissions; requires explicit approval.",
     **dict.fromkeys(
-        sorted(GADGET_TOOL_NAMES),
-        "Gadget tools create, edit and publish gadgets; prompt before use.",
+        sorted(SPACE_TOOL_NAMES),
+        "Space tools create, edit and publish spaces; prompt before use.",
     ),
 }
 _TMUX_READY_TIMEOUT_S = 30.0

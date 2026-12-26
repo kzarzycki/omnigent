@@ -21,6 +21,7 @@ from omnigent.server.harness_telemetry import (
     harness_telemetry_decision,
     record_host_harness_telemetry,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
@@ -418,11 +419,15 @@ class RunnerSessionInitializer:
 
                 async def post(payload: dict[str, object]) -> httpx.Response:
                     try:
+                        session_payload = await with_session_instructions(
+                            payload, conversation, store_slots=store_slots
+                        )
+                        self.require_generation(runner_id, runner_client, generation)
                         response = await self._post_initialize(
                             runner_client,
                             session_id=conversation.id,
                             runner_id=runner_id,
-                            payload=payload,
+                            payload=session_payload,
                             timeout=timeout,
                             resume_interrupted_turn=resume,
                             suppress_recovery_turn=suppress_recovery_turn,

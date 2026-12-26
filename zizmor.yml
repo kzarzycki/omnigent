@@ -1,0 +1,16 @@
+# zizmor configuration for upstream workflows that carry upstream-owned triggers/caching/templates.
+# Fork-owned workflows (gate.yml, approvals.yml, fork-nightly.yml, etc.) remain fully audited.
+rules:
+  artipacked:
+    ignore:
+      - ci.yml
+  cache-poisoning:
+    ignore:
+      - ci.yml
+  dangerous-triggers:
+    ignore:
+      - ui-preview.yml
+  template-injection:
+    ignore:
+      - ci.yml
+      - web-tests.yml
