@@ -311,7 +311,7 @@ def find_same_workspace_daemon(
     :param server_url: Server URL the caller wants a daemon for, e.g.
         ``"https://example.databricks.com/api/2.0/omnigent"``.
     :param host_id: Host id the caller would advertise, e.g.
-        ``"9eb97e60d38b43919d996b4918f63493"``. ``None`` never matches.
+        ``"9eb97e60d38b43919d996b4918f63493"``. ``None`` never matches.  # pragma: allowlist secret
     :param is_live: Liveness check for a record's owner.
     :param workspace_id: *server_url*'s workspace id when the caller already
         knows it, e.g. ``"123"``.

@@ -1140,8 +1140,8 @@ def test_probe_workspace_id_reads_the_org_header(
     [
         # Userinfo is dropped, so the probe sends no credentials.
         (
-            "https://user:secret@example.databricks.com:8443/api/2.0/omnigent",
-            "https://example.databricks.com:8443/api/2.0/omnigent/v1/me",
+            "https://user:secret@example.com:8443/api/2.0/omnigent",  # pragma: allowlist secret
+            "https://example.com:8443/api/2.0/omnigent/v1/me",
         ),
         ("http://[::1]:8000/api/2.0/omnigent", "http://[::1]:8000/api/2.0/omnigent/v1/me"),
         # Malformed and non-HTTP URLs are never requested.
