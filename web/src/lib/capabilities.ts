@@ -110,7 +110,8 @@ export type FeatureKey =
   | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
-  | "terminal_file_upload";
+  | "terminal_file_upload"
+  | "session_agent_move";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;

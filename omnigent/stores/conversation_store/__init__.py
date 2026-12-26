@@ -1995,6 +1995,44 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def rebind_session_agent(
+        self,
+        conversation_id: str,
+        agent_id: str | None,
+        *,
+        model_override: str | None = None,
+        unset_model_override: bool = False,
+        harness_override: str | None = None,
+        unset_harness_override: bool = False,
+        clear_external_session_id: bool = False,
+        restore_external_session_id: str | None = None,
+        restore_external_session_id_set: bool = False,
+        terminal_launch_args: list[str] | None = None,
+        set_labels: dict[str, str] | None = None,
+        delete_labels: tuple[str, ...] = (),
+    ) -> Conversation | None:
+        """Rebind a session's agent and clear or restore harness-specific state.
+
+        Used when moving a session across agents/harnesses (and rolling back on
+        failed launch). Preserves session id, family/parent links, project, and
+        subscriptions.
+
+        :param conversation_id: Target session id.
+        :param agent_id: New ``agent_id`` to bind (or ``None`` to restore NULL).
+        :param model_override: New ``model_override`` when set.
+        :param unset_model_override: Clear ``model_override`` to ``None``.
+        :param harness_override: New ``harness_override`` when set.
+        :param unset_harness_override: Clear ``harness_override`` to ``None``.
+        :param clear_external_session_id: Clear ``external_session_id`` to ``None``.
+        :param restore_external_session_id: Restore ``external_session_id`` on rollback.
+        :param restore_external_session_id_set: Whether ``restore_external_session_id`` applies.
+        :param terminal_launch_args: Replace stored ``terminal_launch_args`` when not ``None``.
+        :param set_labels: Labels to upsert alongside the agent change.
+        :param delete_labels: Label keys to remove alongside the agent change.
+        :returns: Updated :class:`Conversation`, or ``None`` if not found.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def update_conversation_with_changes(
         self,

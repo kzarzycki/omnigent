@@ -136,6 +136,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
 )
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_control import (
+    SysSessionMoveTool,
     SysSessionResolveElicitationTool,
     SysSessionStopTool,
 )
@@ -444,6 +445,7 @@ _PR_WATCH_TOOLS = frozenset(
 _SESSION_CONTROL_TOOLS = frozenset(
     {
         SysSessionStopTool.name(),
+        SysSessionMoveTool.name(),
         SysSessionResolveElicitationTool.name(),
     }
 )
@@ -811,6 +813,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionRenameTool,
             SysSessionMessageTool,
             SysSessionStopTool,
+            SysSessionMoveTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
             SysSessionUpdateTool,
@@ -10151,6 +10154,10 @@ async def execute_tool(
             from omnigent.runner.session_control import execute_session_stop
 
             output = await execute_session_stop(args, server_client, conversation_id)
+        elif tool_name == SysSessionMoveTool.name():
+            from omnigent.runner.session_control import execute_session_move
+
+            output = await execute_session_move(args, server_client, conversation_id)
         elif tool_name == SysSessionResolveElicitationTool.name():
             from omnigent.runner.session_control import execute_session_resolve_elicitation
 

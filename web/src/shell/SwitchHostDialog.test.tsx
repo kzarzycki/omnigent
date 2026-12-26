@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { SwitchHostDialog } from "./SwitchHostDialog";
 import { fetchHosts, useHosts } from "@/hooks/useHosts";
+import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useSession } from "@/hooks/useSession";
 import { useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -74,6 +75,7 @@ vi.mock("./HostLabel", () => ({
   HostLabel: ({ host }: { host: { name: string } }) => <span>{host.name}</span>,
 }));
 vi.mock("@/hooks/useHosts", () => ({ fetchHosts: vi.fn(), useHosts: vi.fn() }));
+vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
 vi.mock("@/hooks/useSession", () => ({ useSession: vi.fn() }));
 vi.mock("@/hooks/useHostFilesystem", () => ({ useHostFilesystem: vi.fn() }));
 vi.mock("@/hooks/useRecentWorkspaces", () => ({
@@ -97,14 +99,16 @@ vi.mock("@/components/ui/select", () => ({
   Select: ({
     value,
     onValueChange,
+    componentId,
     children,
   }: {
     value: string;
     onValueChange: (v: string) => void;
+    componentId?: string;
     children: ReactNode;
   }) => (
     <select
-      data-testid="mock-host-select"
+      data-testid={componentId === "switch_host.agent" ? "mock-agent-select" : "mock-host-select"}
       value={value}
       onChange={(e) => onValueChange(e.target.value)}
     >
@@ -1294,6 +1298,153 @@ describe("SwitchHostDialog", () => {
       expect(error).toHaveTextContent("Check its current host before retrying.");
       expect(error).toHaveTextContent("is not configured on this server");
       expect(screen.getByTestId("switch-host-option-host_old")).toBeInTheDocument();
+    });
+  });
+
+  describe("session_agent_move feature flag", () => {
+    const AGENT_MOVE_SERVER: ServerInfo = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, session_agent_move: true },
+    };
+
+    const AVAILABLE_AGENTS: AvailableAgent[] = [
+      {
+        id: "ag_cloud",
+        name: "agy-cloud",
+        display_name: "Agy Cloud",
+        description: null,
+        harness: "acp:agy-cloud",
+        skills: [],
+      },
+      {
+        id: "ag_local_agy",
+        name: "antigravity-native",
+        display_name: "Antigravity Native",
+        description: null,
+        harness: "antigravity-native",
+        skills: [],
+      },
+      {
+        id: "ag_local_claude",
+        name: "claude-native",
+        display_name: "Claude Native",
+        description: null,
+        harness: "claude-native",
+        skills: [],
+      },
+    ];
+
+    beforeEach(() => {
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: AVAILABLE_AGENTS,
+      } as ReturnType<typeof useAvailableAgents>);
+      vi.mocked(useSession).mockReturnValue({
+        session: {
+          id: "conv_1",
+          agentId: "ag_cloud",
+          hostId: "host_old",
+          runnerId: "runner_old",
+          workspace: "/Users/alice/current-repo",
+          title: "Test",
+          createdAt: 0,
+          updatedAt: 0,
+          labels: {},
+        },
+        isLoading: false,
+        error: null,
+      } as ReturnType<typeof useSession>);
+      vi.mocked(useHosts).mockReturnValue({
+        data: [
+          {
+            host_id: "host_old",
+            name: "origin-mac",
+            status: "online",
+            configured_harnesses: {
+              "acp:agy-cloud": true,
+              "antigravity-native": true,
+              "claude-native": false,
+            },
+          },
+          {
+            host_id: "host_new",
+            name: "workstation",
+            status: "online",
+            configured_harnesses: {
+              "acp:agy-cloud": false,
+              "antigravity-native": true,
+              "claude-native": true,
+            },
+          },
+        ],
+      } as unknown as ReturnType<typeof useHosts>);
+    });
+
+    it("hides the agent selector when session_agent_move is disabled", () => {
+      renderDialog(FALLBACK_SERVER_INFO);
+      expect(screen.queryByTestId("mock-agent-select")).toBeNull();
+    });
+
+    it("allows keeping the same host and filters agents by host configured_harnesses", async () => {
+      renderDialog(AGENT_MOVE_SERVER);
+
+      // Origin host is selectable when session_agent_move is enabled.
+      expect(screen.getByTestId("switch-host-option-host_old")).toBeInTheDocument();
+      expect(screen.getByTestId("switch-host-option-host_new")).toBeInTheDocument();
+
+      // Default host is host_old; claude-native is false there so filtered out.
+      await waitFor(() => expect(screen.getByTestId("mock-host-select")).toHaveValue("host_old"));
+      expect(screen.getByTestId("switch-host-agent-option-ag_cloud")).toBeInTheDocument();
+      expect(screen.getByTestId("switch-host-agent-option-ag_local_agy")).toBeInTheDocument();
+      expect(screen.queryByTestId("switch-host-agent-option-ag_local_claude")).toBeNull();
+
+      // Same host + same agent keeps the submit button disabled.
+      expect(screen.getByTestId("switch-host-button")).toBeDisabled();
+
+      // Switching to Antigravity Native on the same host enables submit and preserves workspace.
+      fireEvent.change(screen.getByTestId("mock-agent-select"), {
+        target: { value: "ag_local_agy" },
+      });
+      expect(screen.getByTestId("switch-host-button")).toBeEnabled();
+      expect(screen.getByTestId("switch-host-button")).toHaveTextContent("Switch agent");
+
+      fireEvent.click(screen.getByTestId("switch-host-button"));
+      await waitFor(() => expect(launchRunnerMock).toHaveBeenCalledTimes(1));
+      expect(launchRunnerMock).toHaveBeenCalledWith(
+        "host_old",
+        "conv_1",
+        "/Users/alice/current-repo",
+        undefined,
+        { agentId: "ag_local_agy" },
+      );
+    });
+
+    it("moves across both host and agent and re-filters agents for the new host", async () => {
+      renderDialog(AGENT_MOVE_SERVER);
+
+      fireEvent.change(screen.getByTestId("mock-host-select"), {
+        target: { value: "host_new" },
+      });
+
+      // On host_new, ag_cloud is unavailable and claude-native is available.
+      await waitFor(() =>
+        expect(screen.getByTestId("switch-host-agent-option-ag_local_claude")).toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId("switch-host-agent-option-ag_cloud")).toBeNull();
+
+      fireEvent.change(screen.getByTestId("mock-agent-select"), {
+        target: { value: "ag_local_claude" },
+      });
+      expect(screen.getByTestId("switch-host-button")).toHaveTextContent("Switch host & agent");
+
+      fireEvent.click(screen.getByTestId("switch-host-button"));
+      await waitFor(() => expect(launchRunnerMock).toHaveBeenCalledTimes(1));
+      expect(launchRunnerMock).toHaveBeenCalledWith(
+        "host_new",
+        "conv_1",
+        "/Users/alice/repo",
+        undefined,
+        { agentId: "ag_local_claude" },
+      );
     });
   });
 });
