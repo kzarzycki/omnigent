@@ -228,6 +228,11 @@ class AgentCache:
         self._cache_root = current_root
         return True
 
+    def peek_spec(self, agent_id: str, bundle_location: str) -> AgentSpec | None:
+        """Return only current in-memory metadata, without disk access or repair."""
+        cached = self._specs.get(agent_id)
+        return cached[1] if cached is not None and cached[0] == bundle_location else None
+
     def load_spec(
         self, agent_id: str, bundle_location: str, *, expand_env: bool = False
     ) -> AgentSpec:
@@ -236,9 +241,9 @@ class AgentCache:
         Cache misses use the normal validated load path. Callers that need a
         working directory must use :meth:`load`, including its path checks.
         """
-        cached = self._specs.get(agent_id)
-        if cached is not None and cached[0] == bundle_location:
-            return cached[1]
+        spec = self.peek_spec(agent_id, bundle_location)
+        if spec is not None:
+            return spec
         return self.load(agent_id, bundle_location, expand_env=expand_env).spec
 
     def load(

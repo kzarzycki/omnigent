@@ -11,6 +11,7 @@ from uuid import uuid4
 from omnigent.db.utils import now_epoch, shared_read_scope
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
+from omnigent.server.runner_session_init import SESSION_HANDSHAKE_DEADLINE_S
 from omnigent.server.schemas import ErrorDetail
 from omnigent.session_recovery import (
     MAX_RECOVERY_ATTEMPTS,
@@ -38,6 +39,17 @@ _RECOVERY_PAGE_LIMIT = 256
 _UNSET = object()
 
 
+def turn_evidence_host_id(conv: Conversation, runner_id: str) -> str | None:
+    """
+    The host whose recovery keeps *conv*'s turn evidence, if any.
+
+    :returns: ``conv.host_id`` for a top-level host session on *runner_id*, else ``None``.
+    """
+    if conv.runner_id != runner_id or conv.parent_conversation_id is not None:
+        return None
+    return conv.host_id or None
+
+
 def record_turn(
     store: ConversationStore,
     session_id: str,
@@ -48,19 +60,26 @@ def record_turn(
     conversation: Conversation | None = None,
     previous_recovery: SessionRecovery | object | None = _UNSET,
 ) -> None:
-    """Keep turn evidence under the input lock, independently of recovery admission."""
+    """
+    Keep turn evidence under the input lock, independently of recovery admission.
+
+    :param conversation: The session's row when the caller has just read it.
+    """
     if not store.supports_session_recovery or not runner_id:
         return
     if not finished and not response_id:
         return
     conv: Conversation | None
     previous: SessionRecovery | None
+    host_id: str | None
     if (
         conversation is not None
         and conversation.id == session_id
         and previous_recovery is not _UNSET
     ):
         conv = conversation
+        if (host_id := turn_evidence_host_id(conv, runner_id)) is None:
+            return
         previous = cast(SessionRecovery | None, previous_recovery)
     else:
         with shared_read_scope():
@@ -69,25 +88,13 @@ def record_turn(
                 if conversation is not None and conversation.id == session_id
                 else store.get_conversation(session_id)
             )
-            if (
-                conv is None
-                or not conv.host_id
-                or conv.runner_id != runner_id
-                or conv.parent_conversation_id is not None
-            ):
+            if conv is None or (host_id := turn_evidence_host_id(conv, runner_id)) is None:
                 return
             previous = (
                 store.get_session_recovery(session_id)
                 if previous_recovery is _UNSET
                 else cast(SessionRecovery | None, previous_recovery)
             )
-    if (
-        conv is None
-        or not conv.host_id
-        or conv.runner_id != runner_id
-        or conv.parent_conversation_id is not None
-    ):
-        return
     if finished:
         _stop_recovery(
             store, conv, only_pending=True, response_id=response_id, previous_recovery=previous
@@ -96,19 +103,21 @@ def record_turn(
     assert response_id is not None
     if previous is None:
         state = SessionRecovery(
-            conv.host_id, runner_id, now_epoch(), phase="active", response_id=response_id
+            host_id, runner_id, now_epoch(), phase="active", response_id=response_id
         )
     elif previous.phase in {"dispatching", "submitted"}:
         state = replace(previous, phase="submitted", response_id=response_id)
     elif (
         previous.phase == "stopped"
-        and previous.host_id == conv.host_id
+        and previous.host_id == host_id
         and previous.runner_id == runner_id
         and response_id != previous.response_id
     ):
         # A new native start needs its matching input before it can authorize recovery.
         state = replace(previous, next_response_id=response_id, interrupted_at=now_epoch())
     else:
+        return
+    if state == previous:
         return
     store.replace_session_recovery(session_id, previous, state, expected_conversation=conv)
 
@@ -188,6 +197,9 @@ def _stop_recovery(
             response_id=(previous.next_response_id or previous.response_id) if previous else None,
             next_response_id=None,
         )
+        # Already fenced at this response: rewriting the same row changes nothing.
+        if stopped == previous:
+            return
         # Accepted input clears the episode atomically; output must not defeat its fence.
         if store.replace_session_recovery(
             conv.id, previous, stopped, expected_conversation=conv if previous is None else None
@@ -701,7 +713,7 @@ class HostSessionRecoverer:
             response = await self.initializer.initialize(
                 conv,
                 routed.client,
-                timeout=60,
+                timeout=SESSION_HANDSHAKE_DEADLINE_S,
                 resume_interrupted_turn=True,
                 recovery_id=attempt.attempt_id,
                 recovery_prompt=prompt,

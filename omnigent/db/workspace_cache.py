@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
+from contextlib import suppress
 from typing import Any, Generic, TypeVar, overload
 
 from omnigent.db.workspace_context import current_workspace_id
@@ -88,6 +89,10 @@ class WorkspaceScopedCache(Generic[K, V]):
         self._reset_on_error = reset_on_error
         self._on_mutate = on_mutate
         self._on_mutate_key = on_mutate_key
+        # Only the owned plain dict has no eviction or external mutations.
+        # Keep the shared backing for cross-workspace insertion order.
+        self._indexed_backing = self._backing if factory is dict else None
+        self._workspace_entries: dict[int, dict[K, V]] = {}
 
     def _notify_key_mutated(self, key: K) -> None:
         if self._on_mutate_key is not None:
@@ -97,6 +102,37 @@ class WorkspaceScopedCache(Generic[K, V]):
 
     def _scoped(self, key: K) -> tuple[int, K]:
         return (current_workspace_id(), key)
+
+    def _remember_entry(self, scoped: tuple[int, K], value: V) -> None:
+        if self._backing is self._indexed_backing:
+            try:
+                self._workspace_entries.setdefault(scoped[0], {})[scoped[1]] = value
+            except Exception:
+                self._discard_workspace_index()
+                with suppress(Exception):
+                    _logger.warning(
+                        "Discarding workspace iteration index after a write failed", exc_info=True
+                    )
+
+    def _forget_entry(self, scoped: tuple[int, K]) -> None:
+        if self._backing is self._indexed_backing:
+            try:
+                entries = self._workspace_entries.get(scoped[0])
+                if entries is not None:
+                    entries.pop(scoped[1], None)
+                    if not entries:
+                        del self._workspace_entries[scoped[0]]
+            except Exception:
+                self._discard_workspace_index()
+                with suppress(Exception):
+                    _logger.warning(
+                        "Discarding workspace iteration index after removal failed", exc_info=True
+                    )
+
+    def _discard_workspace_index(self) -> None:
+        # The backing is authoritative even if optional bookkeeping fails after a write.
+        self._indexed_backing = None
+        self._workspace_entries.clear()
 
     def _handle_backing_error(self, operation: str, error: Exception) -> None:
         """Caller holds the lock so a failed operation and reset stay atomic."""
@@ -109,6 +145,8 @@ class WorkspaceScopedCache(Generic[K, V]):
             exc_info=error,
         )
         self._backing = self._factory()
+        self._indexed_backing = self._backing if self._factory is dict else None
+        self._workspace_entries.clear()
 
     def __getitem__(self, key: K) -> V:
         with self._lock:
@@ -125,6 +163,7 @@ class WorkspaceScopedCache(Generic[K, V]):
                     except Exception:  # noqa: BLE001
                         changed = True
                 self._backing[scoped] = value
+                self._remember_entry(scoped, value)
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("set", error)
                 changed = True
@@ -132,8 +171,10 @@ class WorkspaceScopedCache(Generic[K, V]):
             self._notify_key_mutated(key)
 
     def __delitem__(self, key: K) -> None:
+        scoped = self._scoped(key)
         with self._lock:
-            del self._backing[self._scoped(key)]
+            del self._backing[scoped]
+            self._forget_entry(scoped)
         self._notify_key_mutated(key)
 
     def __contains__(self, key: object) -> bool:
@@ -173,6 +214,7 @@ class WorkspaceScopedCache(Generic[K, V]):
             try:
                 if scoped not in self._backing:
                     self._backing[scoped] = default
+                    self._remember_entry(scoped, default)
                     inserted = True
                 result = self._backing[scoped]
             except Exception as error:  # noqa: BLE001
@@ -190,7 +232,9 @@ class WorkspaceScopedCache(Generic[K, V]):
         with self._lock:
             try:
                 for key, value in entries:
-                    self._backing[(ws, key)] = value
+                    scoped = (ws, key)
+                    self._backing[scoped] = value
+                    self._remember_entry(scoped, value)
             except Exception as error:  # noqa: BLE001
                 self._handle_backing_error("update", error)
         if entries:
@@ -214,11 +258,13 @@ class WorkspaceScopedCache(Generic[K, V]):
         with self._lock:
             if default is _MISSING:
                 result = self._backing.pop(scoped)
+                self._forget_entry(scoped)
                 removed = True
             else:
                 try:
                     if scoped in self._backing:
                         result = self._backing.pop(scoped)
+                        self._forget_entry(scoped)
                         removed = True
                     else:
                         result = default
@@ -233,18 +279,26 @@ class WorkspaceScopedCache(Generic[K, V]):
         """Current workspace's keys, in backing order (a snapshot)."""
         ws = current_workspace_id()
         with self._lock:
+            if self._backing is self._indexed_backing:
+                return list(self._workspace_entries.get(ws, ()))
             return [key for (w, key) in self._backing if w == ws]
 
     def values(self) -> list[V]:
         """Current workspace's values (a snapshot)."""
         ws = current_workspace_id()
         with self._lock:
+            if self._backing is self._indexed_backing:
+                entries = self._workspace_entries.get(ws)
+                return list(entries.values()) if entries is not None else []
             return [value for (w, _key), value in self._backing.items() if w == ws]
 
     def items(self) -> list[tuple[K, V]]:
         """Current workspace's ``(key, value)`` pairs (a snapshot)."""
         ws = current_workspace_id()
         with self._lock:
+            if self._backing is self._indexed_backing:
+                entries = self._workspace_entries.get(ws)
+                return list(entries.items()) if entries is not None else []
             return [(key, value) for (w, key), value in self._backing.items() if w == ws]
 
     def __iter__(self) -> Iterator[K]:
@@ -254,12 +308,15 @@ class WorkspaceScopedCache(Generic[K, V]):
         """Number of entries in the current workspace only."""
         ws = current_workspace_id()
         with self._lock:
+            if self._backing is self._indexed_backing:
+                return len(self._workspace_entries.get(ws, ()))
             return sum(1 for (w, _key) in self._backing if w == ws)
 
     def clear(self) -> None:
         """Drop EVERY workspace's entries (process-wide reset primitive)."""
         with self._lock:
             self._backing.clear()
+            self._workspace_entries.clear()
         if self._on_mutate is not None:
             self._on_mutate()
 

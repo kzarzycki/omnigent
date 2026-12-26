@@ -38,7 +38,7 @@ from omnigent.inner.datamodel import (
     parse_write_paths,
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
-from omnigent.inner.sandbox import containment_prefix
+from omnigent.inner.sandbox import containment_prefix, has_unresolved_symlink
 from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
@@ -113,6 +113,7 @@ _YAML_1_2_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 # ``executor.config`` keys whose YAML types must survive instead of being string-coerced.
 _STRUCTURED_EXECUTOR_CONFIG_KEYS: frozenset[str] = frozenset(
     {
+        "acp_agent",
         "allowed_tools",
         "broker_gateway",
         "context_files",
@@ -2566,7 +2567,7 @@ def _read_contained_file(root: Path, value: str) -> str | None:
     except (OSError, ValueError):
         return None
     try:
-        if resolved.startswith(root_prefix):
+        if resolved.startswith(root_prefix) and not has_unresolved_symlink(resolved):
             candidate = Path(resolved)
             if candidate.is_file():
                 return candidate.read_text(encoding="utf-8")

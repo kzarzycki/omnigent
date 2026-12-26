@@ -43,7 +43,6 @@ from omnigent.harness_plugins import (
     CODEX_NATIVE_CODING_AGENT,
     CURSOR_NATIVE_CODING_AGENT,
     DEVIN_NATIVE_CODING_AGENT,
-    KIMI_NATIVE_CODING_AGENT,
     KIRO_NATIVE_CODING_AGENT,
     OPENCODE_NATIVE_CODING_AGENT,
     PI_NATIVE_CODING_AGENT,
@@ -57,6 +56,15 @@ from omnigent.native.permission_modes import (
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.hot_read_cache import bump_live_state_generation
+from omnigent.server.launch_resolver import (
+    _ANTIGRAVITY_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_HARNESS,
+    _CODEX_NATIVE_HARNESS,
+    _CURSOR_NATIVE_HARNESS,
+    _KIMI_NATIVE_HARNESS,
+    _MAX_TERMINAL_LAUNCH_ARG_LEN,
+    _MAX_TERMINAL_LAUNCH_ARGS,
+)
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
     McpServerStartup,
@@ -428,16 +436,10 @@ _CLAUDE_NATIVE_UI_LABEL_KEY = "omnigent.ui"
 _CLAUDE_NATIVE_UI_LABEL_VALUE = "terminal"
 
 
-_CLAUDE_NATIVE_HARNESS = CLAUDE_NATIVE_CODING_AGENT.harness
-
-
 _CLAUDE_NATIVE_MODEL = CLAUDE_NATIVE_CODING_AGENT.agent_name
 
 
 _CODEX_NATIVE_WRAPPER_LABEL_VALUE = CODEX_NATIVE_CODING_AGENT.wrapper_label
-
-
-_CODEX_NATIVE_HARNESS = CODEX_NATIVE_CODING_AGENT.harness
 
 
 _CODEX_NATIVE_MODEL = CODEX_NATIVE_CODING_AGENT.agent_name
@@ -447,15 +449,6 @@ _OPENCODE_NATIVE_WRAPPER_LABEL_VALUE = OPENCODE_NATIVE_CODING_AGENT.wrapper_labe
 
 
 _CURSOR_NATIVE_WRAPPER_LABEL_VALUE = CURSOR_NATIVE_CODING_AGENT.wrapper_label
-
-
-_CURSOR_NATIVE_HARNESS = CURSOR_NATIVE_CODING_AGENT.harness
-
-
-_KIMI_NATIVE_HARNESS = KIMI_NATIVE_CODING_AGENT.harness
-
-
-_ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 
 
 _ANTIGRAVITY_NATIVE_WRAPPER_LABEL_VALUE = ANTIGRAVITY_NATIVE_CODING_AGENT.wrapper_label
@@ -784,6 +777,14 @@ _runner_status_probe_inflight: WorkspaceScopedCache[str, asyncio.Task[str | None
 
 
 _session_active_response_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Pending forwards survive response end for queued turns; idle/failure and handoff drop them.
+# Bound both the pending IDs per session and the number of retained sessions.
+_session_forwarded_input_ids: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=1024)
+)
+_session_response_opener_cache: WorkspaceScopedCache[str, tuple[str, str | None]] = (
+    WorkspaceScopedCache()
+)
 
 
 _session_background_task_count_cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache(
@@ -830,6 +831,11 @@ _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCach
 _read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache(
     on_mutate=bump_live_state_generation
 )
+
+
+# Session -> viewer -> epoch-us revision: removing a session must not scan viewers.
+# Revisions order updates from the user's other devices.
+_read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
@@ -1226,12 +1232,6 @@ def deny_sentinel(reason: str) -> str:
     return f"{_DENY_SENTINEL_PREFIX}{reason}]"
 
 
-_MAX_TERMINAL_LAUNCH_ARGS = 256
-
-
-_MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
-
-
 COST_CONTROL_OVERRIDE_VALUES = frozenset({"on", "off"})
 
 
@@ -1536,6 +1536,7 @@ __all__ = [
     "_pushed_model_options_cache",
     "_read_explicit_unread",
     "_read_last_seen",
+    "_read_state_revision",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
     "_runner_status_probe_backoff",
@@ -1549,8 +1550,10 @@ __all__ = [
     "_session_blocked_on_cache",
     "_session_error_label_intake",
     "_session_error_label_locks",
+    "_session_forwarded_input_ids",
     "_session_last_applied_intake",
     "_session_mcp_startup_cache",
+    "_session_response_opener_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",

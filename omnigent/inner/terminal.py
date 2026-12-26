@@ -94,6 +94,10 @@ logger = logging.getLogger(__name__)
 
 _TMUX_CONFIG_PATH = os.devnull
 _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
+# Holds the launch directory: ``new-session -c`` would expand a format in the
+# path (e.g. ``#(cmd)``) as a tmux job outside the sandbox, while an option's
+# value is substituted without a second expansion.
+_TMUX_START_DIR_OPTION = "@omnigent-start-dir"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
 # Each terminal instance lives in a private tmpdir with this prefix
@@ -398,9 +402,35 @@ async def _communicate_or_kill(proc: asyncio.subprocess.Process) -> tuple[bytes,
             await proc.wait()
 
 
+# When this process was last refused a new process for lack of process or thread
+# slots (EAGAIN), on the monotonic clock. Host-wide evidence: the limit is shared
+# by everything the user runs, so a terminal that dies soon after likely hit it too.
+_process_start_refused_at: float | None = None
+
+
+def note_process_start_refusal(exc: OSError) -> None:
+    """Remember an ``EAGAIN`` refusal to start a process, the host's process limit.
+
+    :param exc: The error a process launch raised.
+    """
+    global _process_start_refused_at
+    if exc.errno == errno.EAGAIN:
+        _process_start_refused_at = time.monotonic()
+
+
+def process_start_refused_recently(within_s: float = 300.0) -> bool:
+    """Whether a process launch here was refused with ``EAGAIN`` in the last *within_s* seconds.
+
+    :param within_s: How far back a refusal still counts, e.g. ``300.0``.
+    """
+    refused_at = _process_start_refused_at
+    return refused_at is not None and time.monotonic() - refused_at <= within_s
+
+
 def _tmux_process_start_error(cmd: list[str], exc: OSError) -> RuntimeError:
     """Classify a tmux launch failure without masking permanent errors."""
     detail = f"tmux command could not start: {' '.join(cmd)}: {exc}"
+    note_process_start_refusal(exc)
     if _is_transient_tmux_process_start_error(exc):
         return _TmuxProcessStartError(detail)
     return RuntimeError(detail)
@@ -509,6 +539,21 @@ _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
 # The same cap covers the whole launch invocation, setup options included, so a
 # shell-quoted pane command above this size runs from a private script instead.
 _TMUX_INLINE_COMMAND_BYTES = 8192
+
+
+def _tmux_literal_arg(value: str) -> str:
+    """Return *value* so tmux passes it to ``send-keys`` as one operand, unchanged.
+
+    When tmux parses its own argv into commands, an argument that ends in ``;``
+    ends the command and starts another one; tmux strips one backslash from a
+    trailing ``\\;`` instead. So a trailing ``;`` gets a backslash in front.
+    Callers also pass ``--`` before the operands, so a value starting with ``-``
+    is not read as an option.
+    """
+    if value.endswith(";"):
+        return value[:-1] + "\\;"
+    return value
+
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -2228,6 +2273,13 @@ class TerminalInstance:
                 _TMUX_CONVERSATION_LINK_OPTION,
                 self.conversation_link or _TMUX_EMPTY_OPTION_VALUE,
             ],
+            # A trailing ``;`` would end the tmux command, so it is escaped.
+            [
+                "set-option",
+                "-g",
+                _TMUX_START_DIR_OPTION,
+                f"{host_cwd[:-1]}\\;" if host_cwd.endswith(";") else host_cwd,
+            ],
         ]
         if self.tmux_start_on_attach:
             option_commands.append(
@@ -2266,7 +2318,7 @@ class TerminalInstance:
                         "-y",
                         "24",
                         "-c",
-                        host_cwd,
+                        f"#{{{_TMUX_START_DIR_OPTION}}}",
                         *pane_command,
                     ],
                     *pane_died_hook,
@@ -2290,7 +2342,26 @@ class TerminalInstance:
                     launch_script, f"command -p rm -f {script_quoted}\n{pane_script}\n"
                 )
             if self._clipboard_bridge is not None:
-                self._clipboard_bridge.start()
+                try:
+                    self._clipboard_bridge.start()
+                except RuntimeError as exc:
+                    if str(exc) != "can't start new thread":
+                        raise
+                    logger.warning(
+                        "Continuing terminal launch without clipboard copying: "
+                        "worker thread creation was refused.",
+                        extra=debug_event(
+                            "terminal_clipboard_unavailable",
+                            session_id=self.lifecycle_trace.session_id,
+                            terminal_instance_id=self.diagnostic_id,
+                            terminal_launch_id=self.lifecycle_trace.launch_id,
+                            terminal_name=self.name,
+                            terminal_key=self.session_key,
+                            clipboard_available=False,
+                            reason="thread_start_refused",
+                            exception_type=type(exc).__name__,
+                        ),
+                    )
             tmux_started_at = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -2385,14 +2456,17 @@ class TerminalInstance:
                         "-l",
                         "-t",
                         self.tmux_target,
-                        text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL],
+                        "--",
+                        _tmux_literal_arg(text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL]),
                     )
 
             if keys:
                 if text:
                     await asyncio.sleep(0.05)
                 for key in keys.split():
-                    await self._tmux("send-keys", "-t", self.tmux_target, key)
+                    await self._tmux(
+                        "send-keys", "-t", self.tmux_target, "--", _tmux_literal_arg(key)
+                    )
         except (_TmuxProcessStartError, _TmuxCommandFailedError) as exc:
             return {"error": str(exc)}
         except RuntimeError:
@@ -3393,6 +3467,7 @@ class TerminalInstance:
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as exc:
+            note_process_start_refusal(exc)
             if _is_transient_tmux_process_start_error(exc):
                 logger.warning(
                     "tmux liveness probe could not start for terminal %s:%s; "

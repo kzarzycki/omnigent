@@ -48,6 +48,7 @@ INBOX_BADGE_PREFERENCE_KEY = "inbox_badge"
 CIRCUIT_BREAKER_ADMIN_KEY = "circuit_breaker.v1.admin_override"
 # Same reserved owner as :mod:`omnigent.stores.proactive_agent_settings_store`.
 WORKSPACE_SETTINGS_USER = "__workspace_settings__"
+MANAGED_MEMORY_PREFERENCE_KEY = "managed_memory_enabled"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 # The only stored value; turning the setting off deletes the row.
@@ -77,6 +78,47 @@ class UserSettingsStore:
         # read once and kept until this process writes it.
         self._breaker_cache: dict[tuple[int, str], BreakerPreferences] = {}
         self._breaker_lock = threading.RLock()
+
+    def get_managed_memory_enabled(self, *, user_id: str | None, strict: bool = False) -> bool:
+        """Return the workspace user's choice; an unset preference stays enabled."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("read_managed_memory_enabled") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == MANAGED_MEMORY_PREFERENCE_KEY,
+                )
+            )
+        if raw is None:
+            return True
+        # Unexpected stored values must not silently re-enable memory.
+        try:
+            value = decode(raw, max_decoded_bytes=16)
+            if value not in ("true", "false"):
+                raise ValueError("Invalid managed memory preference")
+            return value == "true"
+        except (ValueError, zstandard.ZstdError):
+            _logger.warning("Stored managed memory preference is unreadable; disabling memory")
+            if strict:
+                raise
+            return False
+
+    def save_managed_memory_enabled(self, enabled: bool, *, user_id: str | None) -> bool:
+        """Persist the authenticated user's choice without changing session settings."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=MANAGED_MEMORY_PREFERENCE_KEY,
+                value="true" if enabled else "false",
+            )
+
+        run_write_transaction(self._session_immediate, "save_managed_memory_enabled", write)
+        return enabled
 
     def _read_value(self, key: str, *, user_id: str | None, operation: str) -> str | None:
         """Return the user's decoded value for ``key``, or ``None`` when unset or unreadable."""

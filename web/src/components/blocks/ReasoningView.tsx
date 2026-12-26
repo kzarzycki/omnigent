@@ -3,6 +3,7 @@
 // the "Thought for N seconds" timer via wall clock; we just thread
 // through `isStreaming` and the accumulated text.
 
+import { memo } from "react";
 import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-elements/reasoning";
 import { FIND_CURRENT_ATTRIBUTE, type FindReveal } from "@/components/chat/chatFindReveal";
 import { firstLine } from "@/lib/toolValue";
@@ -38,7 +39,13 @@ function reasoningPreview(text: string): string {
   return "";
 }
 
-export function ReasoningView({ text, isStreaming, duration, findReveal }: ReasoningViewProps) {
+// Later deltas rebuild the whole turn, including its already settled thoughts.
+export const ReasoningView = memo(function ReasoningView({
+  text,
+  isStreaming,
+  duration,
+  findReveal,
+}: ReasoningViewProps) {
   // A reasoning section is only worth expanding when it has something to
   // show. While streaming we keep it expandable even before the first
   // chunk lands (the "Thinking..." shimmer is live feedback, and content
@@ -67,4 +74,4 @@ export function ReasoningView({ text, isStreaming, duration, findReveal }: Reaso
       <ReasoningContent>{text}</ReasoningContent>
     </Reasoning>
   );
-}
+});
