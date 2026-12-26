@@ -130,6 +130,9 @@ def _column_attributes(model: type, skip: frozenset[str]) -> tuple[tuple[str, An
 class JoinedRow(NamedTuple):
     """One row read by :func:`fetch_with_map`.
 
+    The joined rows are plain records, typed ``Any`` because they stand in for
+    the ORM rows whose attributes they carry.
+
     :param parent: The parent row's columns.
     :param extension: The extension row's, or ``None`` when it is absent.
     :param pairs: The key/value map, empty when it has no rows.
@@ -138,10 +141,10 @@ class JoinedRow(NamedTuple):
     :param extra: The value of the *extra* column, if one was asked for.
     """
 
-    parent: SimpleNamespace
-    extension: SimpleNamespace | None
+    parent: Any
+    extension: Any
     pairs: dict[str, str]
-    reference: SimpleNamespace | None
+    reference: Any
     extra: Any
 
 

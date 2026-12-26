@@ -3623,12 +3623,10 @@ def _read_usage_baseline(
         any(data.get(key) is not None for key in _MODEL_PRICED_USAGE_FIELDS)
         and not data.get("model")
         and not conv.model_override
-        and conv.agent_id is not None
-        and _agent_store is not None
     )
     with shared_read_scope():
         agents_by_id: dict[str, Agent] | None = None
-        if needs_agent:
+        if needs_agent and conv.agent_id is not None and _agent_store is not None:
             agent = _agent_store.get(conv.agent_id)
             agents_by_id = {agent.id: agent} if agent is not None else {}
         # Never from a cache, and read last: it is the baseline of a monotonic
