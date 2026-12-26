@@ -1334,7 +1334,11 @@ export async function launchRunner(
     existingWorktree?: boolean;
     existingBranch?: boolean;
   },
-): Promise<{ runnerId: string }> {
+  options?: {
+    agentId?: string;
+    model?: string;
+  },
+): Promise<{ runnerId: string; agentId?: string }> {
   const body: {
     session_id: string;
     workspace: string;
@@ -1344,7 +1348,15 @@ export async function launchRunner(
       existing_worktree?: boolean;
       existing_branch?: boolean;
     };
+    agent_id?: string;
+    model?: string;
   } = { session_id: sessionId, workspace };
+  if (options?.agentId) {
+    body.agent_id = options.agentId;
+  }
+  if (options?.model) {
+    body.model = options.model;
+  }
   if (git !== undefined) {
     // `existing_worktree` binds a pre-existing worktree (no worktree is
     // created; the branch is recorded for the sidebar + delete flow) and

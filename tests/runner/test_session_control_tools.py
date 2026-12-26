@@ -354,3 +354,124 @@ async def test_resolve_elicitation_refuses_invalid_or_disallowed_targets_before_
         )
 
     assert expected in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_session_move_stops_releases_and_launches_with_agent_and_model() -> None:
+    source_id = uuid4().hex
+    target_id = uuid4().hex
+    seen: list[tuple[str, str, dict[str, object] | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append(
+            (
+                request.method,
+                request.url.path,
+                body,
+                request.headers.get(ORCHESTRATION_SOURCE_HEADER),
+            )
+        )
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{target_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": target_id,
+                    "host_id": "host_old",
+                    "workspace": "/repo",
+                    "runner_id": "runner_old",
+                    "agent_id": "ag_cloud",
+                },
+            )
+        if request.method == "POST" and request.url.path == f"/v1/sessions/{target_id}/events":
+            return httpx.Response(200, json={"delivered": True})
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{target_id}":
+            return httpx.Response(200, json={"id": target_id, "runner_id": None})
+        if request.method == "POST" and request.url.path == "/v1/hosts/host_new/runners":
+            return httpx.Response(
+                200,
+                json={
+                    "runner_id": "runner_new",
+                    "status": "launching",
+                    "agent_id": "ag_native",
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "unexpected"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_move",
+                arguments=json.dumps(
+                    {
+                        "session_id": target_id,
+                        "host_id": "host_new",
+                        "agent_id": "ag_native",
+                        "model": "claude-opus-4-7",
+                    }
+                ),
+                server_client=client,
+                conversation_id=source_id,
+                agent_spec=AgentSpec(spec_version=1),
+            )
+        )
+
+    assert result == {
+        "session_id": target_id,
+        "from_host_id": "host_old",
+        "to_host_id": "host_new",
+        "from_agent_id": "ag_cloud",
+        "to_agent_id": "ag_native",
+        "workspace": "/repo",
+        "runner_id": "runner_new",
+        "status": "launching",
+    }
+    assert [(m, p) for m, p, _, _ in seen] == [
+        ("GET", f"/v1/sessions/{target_id}"),
+        ("POST", f"/v1/sessions/{target_id}/events"),
+        ("PATCH", f"/v1/sessions/{target_id}"),
+        ("POST", "/v1/hosts/host_new/runners"),
+    ]
+    assert seen[-1][2] == {
+        "session_id": target_id,
+        "workspace": "/repo",
+        "agent_id": "ag_native",
+        "model": "claude-opus-4-7",
+    }
+    assert all(hdr == source_id for _, _, _, hdr in seen)
+
+
+@pytest.mark.asyncio
+async def test_session_move_refuses_self_move_and_empty_args() -> None:
+    source_id = uuid4().hex
+    target_id = uuid4().hex
+
+    def unexpected(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("Refused sys_session_move call must not reach server")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(unexpected), base_url="http://server"
+    ) as client:
+        self_result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_move",
+                arguments=json.dumps({"session_id": source_id, "agent_id": "ag_native"}),
+                server_client=client,
+                conversation_id=source_id,
+                agent_spec=AgentSpec(spec_version=1),
+            )
+        )
+        empty_result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_move",
+                arguments=json.dumps({"session_id": target_id}),
+                server_client=client,
+                conversation_id=source_id,
+                agent_spec=AgentSpec(spec_version=1),
+            )
+        )
+
+    assert "cannot move itself" in self_result["error"]
+    assert "requires at least one" in empty_result["error"]

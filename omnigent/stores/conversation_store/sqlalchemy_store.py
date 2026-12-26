@@ -9739,6 +9739,132 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._invalidate_conv(conversation_id)
         return _to_conversation(ap_row, meta, labels)
 
+    def rebind_session_agent(
+        self,
+        conversation_id: str,
+        agent_id: str | None,
+        *,
+        model_override: str | None = None,
+        unset_model_override: bool = False,
+        harness_override: str | None = None,
+        unset_harness_override: bool = False,
+        clear_external_session_id: bool = False,
+        restore_external_session_id: str | None = None,
+        restore_external_session_id_set: bool = False,
+        terminal_launch_args: list[str] | None = None,
+        set_labels: dict[str, str] | None = None,
+        delete_labels: tuple[str, ...] = (),
+    ) -> Conversation | None:
+        """Rebind a session's agent and clear or restore harness-specific state."""
+        now = now_epoch()
+        encoded_terminal_launch_args = (
+            json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
+        )
+        delete_keys = tuple(
+            k for k in delete_labels if k and (not set_labels or k not in set_labels)
+        )
+
+        def update_ap(ap_sess: Session) -> SqlConversation | None:
+            row_query = select(SqlConversation).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                row_query = row_query.with_for_update()
+            row = ap_sess.scalar(row_query)
+            if row is None:
+                return None
+            changed = False
+            if row.agent_id != agent_id:
+                row.agent_id = agent_id
+                changed = True
+            overrides = _decode_session_overrides(row.session_overrides)
+            original_overrides = dict(overrides)
+            if unset_model_override:
+                overrides["model_override"] = None
+            elif model_override is not None:
+                overrides["model_override"] = model_override
+            if unset_harness_override:
+                overrides["harness_override"] = None
+            elif harness_override is not None:
+                overrides["harness_override"] = harness_override
+            if overrides != original_overrides:
+                row.session_overrides = _encode_session_overrides(overrides)
+                changed = True
+            if delete_keys:
+                ap_sess.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(delete_keys),
+                    )
+                )
+                changed = True
+            if set_labels:
+                _upsert_labels(ap_sess, conversation_id, set_labels, now)
+                changed = True
+            if changed:
+                row.updated_at = now
+            return row
+
+        ap_row = run_write_transaction(
+            self._conv_session_immediate,
+            "rebind_session_agent_ap",
+            update_ap,
+        )
+        if ap_row is None:
+            return None
+
+        meta: SqlConversationMetadata | None = None
+        needs_meta_write = (
+            clear_external_session_id
+            or restore_external_session_id_set
+            or terminal_launch_args is not None
+        )
+        try:
+            if needs_meta_write:
+                recreated_kind = encode_conversation_kind(
+                    "sub_agent" if ap_row.parent_conversation_id else "default"
+                )
+
+                def update_metadata(meta_sess: Session) -> SqlConversationMetadata:
+                    meta_row = meta_sess.get(
+                        SqlConversationMetadata, (current_workspace_id(), conversation_id)
+                    )
+                    if meta_row is None:
+                        meta_row = SqlConversationMetadata(
+                            id=conversation_id,
+                            kind=recreated_kind,
+                        )
+                        meta_sess.add(meta_row)
+                    if restore_external_session_id_set:
+                        meta_row.external_session_id = restore_external_session_id
+                    elif clear_external_session_id:
+                        meta_row.external_session_id = None
+                    if terminal_launch_args is not None:
+                        meta_row.terminal_launch_args = encoded_terminal_launch_args
+                    return meta_row
+
+                meta = run_write_transaction(
+                    self._session_immediate,
+                    "rebind_session_agent_metadata",
+                    update_metadata,
+                )
+        finally:
+            _invalidate_activity_context(conversation_id)
+            self._invalidate_conv(conversation_id, family=True)
+            if agent_id is not None:
+                invalidate_agent_cache_for_engine(self._engine, agent_id)
+
+        with (
+            shared_read_scope(),
+            self._conv_session("select_rebound_conversation_labels") as labels_session,
+        ):
+            labels = _fetch_labels(labels_session, conversation_id)
+            if meta is None:
+                meta = self._get_meta(conversation_id)
+        return _to_conversation(ap_row, meta, labels)
+
     def create_session_with_agent(
         self,
         *,
