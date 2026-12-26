@@ -12,6 +12,7 @@ from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import httpx
 import pytest
 from cachetools import TTLCache
@@ -318,7 +319,7 @@ def test_cache_key_stdio_and_http_do_not_collide() -> None:
             name="stdio",
             transport="stdio",
             command="/bin/true",
-            env={"SECRET_TOKEN": "secret-stdio-token"},
+            env={"SECRET_TOKEN": "secret-stdio-token"},  # pragma: allowlist secret
         ),
     ],
 )
@@ -978,6 +979,19 @@ def test_is_connection_error_connection_reset() -> None:
     classified as a connection error.
     """
     assert _is_connection_error(ConnectionResetError()) is True
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        anyio.ClosedResourceError(),
+        anyio.BrokenResourceError(),
+        anyio.EndOfStream(),
+    ],
+)
+def test_is_connection_error_anyio_stream_errors(exc: Exception) -> None:
+    """Anyio stream closure errors from exited stdio MCP servers are connection errors."""
+    assert _is_connection_error(exc) is True
 
 
 def test_is_connection_error_mcp_connection_closed() -> None:

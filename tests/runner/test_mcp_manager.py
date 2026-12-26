@@ -868,3 +868,215 @@ def test_strip_mcp_tool_prefix_preserves_bare_double_underscore() -> None:
     assert _strip_mcp_tool_prefix("bare_name") == "bare_name"
     # Looks-like-prefix but only two parts: preserved.
     assert _strip_mcp_tool_prefix("mcp__missing_third") == "mcp__missing_third"
+
+
+def _make_stdio_config(name: str) -> MCPServerConfig:
+    """Stdio MCPServerConfig for respawn tests."""
+    return MCPServerConfig(
+        name=name,
+        transport="stdio",
+        command="python",
+        args=["-m", f"fake_{name}"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dead_exc",
+    [
+        pytest.param(lambda: __import__("anyio").ClosedResourceError(), id="closed-resource"),
+        pytest.param(lambda: BrokenPipeError("broken pipe"), id="broken-pipe"),
+        pytest.param(lambda: EOFError("eof"), id="eof"),
+    ],
+)
+async def test_stdio_call_tool_respawns_after_transport_death(
+    monkeypatch: pytest.MonkeyPatch,
+    dead_exc: Any,
+) -> None:
+    """Dead stdio connection is closed, respawned, and retried once without reusing it."""
+    instances: list[Any] = []
+
+    class _RespawningConn:
+        def __init__(self, *, config: MCPServerConfig, **_kw: Any) -> None:
+            self.index = len(instances)
+            self.connect_calls = 0
+            self.close_calls = 0
+            self.call_count = 0
+            instances.append(self)
+
+        async def connect(self) -> list[McpToolDef]:
+            self.connect_calls += 1
+            return [_make_tool_def("read")]
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
+            self.call_count += 1
+            # First connection succeeds once, then dies on the second call.
+            if self.index == 0 and self.call_count >= 2:
+                raise dead_exc()
+            return f"conn-{self.index}:{name}:{arguments.get('id')}"
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _RespawningConn)
+    spec = _make_spec(_make_stdio_config("ops"))
+    manager = RunnerMcpManager()
+    try:
+        assert await manager.call_tool(spec, "ops__read", {"id": 1}) == "conn-0:read:1"
+        # Second call hits dead conn-0, respawns conn-1, and succeeds.
+        assert await manager.call_tool(spec, "ops__read", {"id": 2}) == "conn-1:read:2"
+        # Third call reuses healthy conn-1 without another respawn.
+        assert await manager.call_tool(spec, "ops__read", {"id": 3}) == "conn-1:read:3"
+    finally:
+        await manager.shutdown()
+
+    assert len(instances) == 2
+    assert instances[0].close_calls == 1
+    assert instances[1].connect_calls == 1
+    assert instances[1].call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_stdio_call_tool_respawn_is_bounded_when_respawned_server_also_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Respawn is bounded to 1 attempt per call; dead respawned connection is invalidated."""
+    import anyio
+
+    instances: list[Any] = []
+
+    class _AlwaysDeadConn:
+        def __init__(self, *, config: MCPServerConfig, **_kw: Any) -> None:
+            self.index = len(instances)
+            self.connect_calls = 0
+            self.close_calls = 0
+            instances.append(self)
+
+        async def connect(self) -> list[McpToolDef]:
+            self.connect_calls += 1
+            return [_make_tool_def("read")]
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
+            raise anyio.ClosedResourceError()
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _AlwaysDeadConn)
+    spec = _make_spec(_make_stdio_config("ops"))
+    manager = RunnerMcpManager()
+    try:
+        await manager.schemas_for(spec)
+        with pytest.raises(anyio.ClosedResourceError):
+            await manager.call_tool(spec, "ops__read", {})
+    finally:
+        await manager.shutdown()
+
+    # Initial connection + exactly 1 respawn attempt; both closed cleanly.
+    assert len(instances) == 2
+    assert instances[0].close_calls == 1
+    assert instances[1].close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stdio_call_tool_concurrent_respawn_shares_single_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent calls hitting a dead stdio connection share one respawn."""
+    import anyio
+
+    instances: list[Any] = []
+    both_failed = asyncio.Event()
+    fail_count = 0
+
+    class _ConcurrentConn:
+        def __init__(self, *, config: MCPServerConfig, **_kw: Any) -> None:
+            self.index = len(instances)
+            self.connect_calls = 0
+            self.close_calls = 0
+            instances.append(self)
+
+        async def connect(self) -> list[McpToolDef]:
+            self.connect_calls += 1
+            if self.index == 1:
+                await asyncio.sleep(0.02)
+            return [_make_tool_def("read")]
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
+            nonlocal fail_count
+            if self.index == 0:
+                fail_count += 1
+                if fail_count == 2:
+                    both_failed.set()
+                await both_failed.wait()
+                raise anyio.ClosedResourceError()
+            return f"ok:{self.index}:{arguments['n']}"
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _ConcurrentConn)
+    spec = _make_spec(_make_stdio_config("ops"))
+    manager = RunnerMcpManager()
+    try:
+        await manager.schemas_for(spec)
+        results = await asyncio.gather(
+            manager.call_tool(spec, "ops__read", {"n": 1}),
+            manager.call_tool(spec, "ops__read", {"n": 2}),
+        )
+    finally:
+        await manager.shutdown()
+
+    assert results == ["ok:1:1", "ok:1:2"]
+    assert len(instances) == 2
+    assert instances[0].close_calls == 1
+    assert instances[1].connect_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stdio_call_tool_normal_tool_errors_do_not_respawn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tool-level errors (invalid args, isError=True) must not trigger a stdio respawn."""
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    instances: list[Any] = []
+
+    class _ToolErrorConn:
+        def __init__(self, *, config: MCPServerConfig, **_kw: Any) -> None:
+            self.connect_calls = 0
+            self.close_calls = 0
+            instances.append(self)
+
+        async def connect(self) -> list[McpToolDef]:
+            self.connect_calls += 1
+            return [_make_tool_def("read")]
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
+            mode = arguments.get("mode")
+            if mode == "is_error":
+                return "Error: bad argument"
+            if mode == "mcp_invalid_params":
+                raise McpError(ErrorData(code=-32602, message="Invalid params"))
+            raise ValueError("invalid argument")
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _ToolErrorConn)
+    spec = _make_spec(_make_stdio_config("ops"))
+    manager = RunnerMcpManager()
+    try:
+        await manager.schemas_for(spec)
+        assert await manager.call_tool(spec, "ops__read", {"mode": "is_error"}) == (
+            "Error: bad argument"
+        )
+        with pytest.raises(McpError):
+            await manager.call_tool(spec, "ops__read", {"mode": "mcp_invalid_params"})
+        with pytest.raises(ValueError, match="invalid argument"):
+            await manager.call_tool(spec, "ops__read", {"mode": "value_error"})
+        assert len(instances) == 1
+        assert instances[0].close_calls == 0
+    finally:
+        await manager.shutdown()
