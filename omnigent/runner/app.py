@@ -1933,6 +1933,52 @@ def create_runner_app(
     # the active turn settles (a mid-turn switch queues in the composer).
     _model_dialog_watchers: set[asyncio.Task[None]] = set()
     _session_message_buffers: dict[str, list[dict[str, Any]]] = {}
+    _buffered_item_ids: dict[str, set[str]] = {}
+
+    def _remember_buffered_item_id(session_id: str, body: Mapping[str, Any]) -> None:
+        item_id = body.get("persisted_item_id")
+        if isinstance(item_id, str) and item_id:
+            _buffered_item_ids.setdefault(session_id, set()).add(item_id)
+
+    async def _ack_consumed_buffered_items(session_id: str, bodies: list[dict[str, Any]]) -> None:
+        tracked = _buffered_item_ids.get(session_id)
+        if not tracked:
+            return
+        to_clear = [
+            item_id
+            for body in bodies
+            if isinstance(item_id := body.get("persisted_item_id"), str) and item_id in tracked
+        ]
+        if not to_clear:
+            return
+        deduped = list(dict.fromkeys(to_clear))
+        for item_id in deduped:
+            tracked.discard(item_id)
+        if not tracked:
+            _buffered_item_ids.pop(session_id, None)
+        try:
+            resp = await server_client.post(
+                f"/v1/sessions/{session_id}/buffered_items/consume",
+                json={"item_ids": deduped},
+                timeout=5.0,
+            )
+            if resp.status_code >= 400:
+                _logger.warning(
+                    "Clearing buffered items returned %d for session=%s ids=%s",
+                    resp.status_code,
+                    session_id,
+                    deduped,
+                    extra={"session_id": session_id},
+                )
+        except (httpx.HTTPError, RuntimeError):
+            _logger.warning(
+                "Failed to clear buffered items for session=%s ids=%s",
+                session_id,
+                deduped,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+
     app.state.session_message_buffers = _session_message_buffers
     _claude_prompt_waiters: dict[str, asyncio.Task[None]] = {}
     app.state.claude_prompt_waiters = _claude_prompt_waiters
@@ -4342,8 +4388,18 @@ def create_runner_app(
                 or resource_registry.session_activity_epoch(session_id) != initial_native_activity
             )
 
+        init_buffered_ids = (
+            list(init_context.envelope.buffered_item_ids)
+            if init_context.envelope is not None
+            and not is_native_harness(harness_name)
+            and init_context.envelope.buffered_item_ids
+            else []
+        )
+        if init_buffered_ids:
+            _buffered_item_ids.setdefault(session_id, set()).update(init_buffered_ids)
         execution_seen = execution_observed()
         recovery_turn = "none"
+        buffered_to_ack: list[_JsonObject] = []
         if history and not execution_seen and session_id not in _active_turns:
             _session_histories[session_id] = history
             last = history[-1]
@@ -4359,7 +4415,77 @@ def create_runner_app(
                 or last_type == "function_call"
                 or last_type == "function_call_output"
             )
+            buffered_id_set = set(init_buffered_ids)
+            pending_buffered = (
+                [
+                    item
+                    for item in history
+                    if item.get("type") == "message"
+                    and item.get("role") == "user"
+                    and isinstance(item.get("id"), str)
+                    and item.get("id") in buffered_id_set
+                    and not is_cancellation_marker(item)
+                ]
+                if buffered_id_set
+                else []
+            )
             if (
+                pending_buffered
+                and recovery_id is None
+                and not _suppress_recovery
+                and session_id not in _active_turns
+            ):
+                recovery_turn = "history_resume"
+                first_item = pending_buffered[0]
+                msg_body: _JsonObject = {
+                    "agent_id": agent_id,
+                    "model": body.get("model", agent_id),
+                    "model_override": session_model,
+                    "browser_renderer_available": False,
+                    "persisted_item_id": first_item["id"],
+                    "content": first_item.get("content", []),
+                }
+                if first_item is not last:
+                    _session_histories[session_id].append(_history_message_from_body(msg_body))
+                for queued_item in pending_buffered[1:]:
+                    queued_body: _JsonObject = {
+                        "agent_id": agent_id,
+                        "model": body.get("model", agent_id),
+                        "model_override": session_model,
+                        "browser_renderer_available": False,
+                        "persisted_item_id": queued_item["id"],
+                        "content": queued_item.get("content", []),
+                    }
+                    _session_message_buffers.setdefault(session_id, []).append(queued_body)
+                if (
+                    needs_turn
+                    and last_type == "message"
+                    and last_role == "user"
+                    and last.get("id") not in buffered_id_set
+                ):
+                    trailing_body: _JsonObject = {
+                        "agent_id": agent_id,
+                        "model": body.get("model", agent_id),
+                        "model_override": session_model,
+                        "browser_renderer_available": False,
+                        "content": last.get("content", []),
+                    }
+                    if isinstance(last.get("id"), str):
+                        trailing_body["persisted_item_id"] = last["id"]
+                    _session_message_buffers.setdefault(session_id, []).append(trailing_body)
+                buffered_to_ack = [msg_body]
+                _begin_turn_slot(session_id, msg_body, inputs=[msg_body])
+                _publish_turn_status(session_id, "running")
+                _turn_task = asyncio.create_task(
+                    _run_turn_bg(msg_body, session_id),
+                    name=f"turn-recover-{session_id}",
+                )
+                _active_turns[session_id] = _turn_task
+                _turn_task.add_done_callback(
+                    _background_tasks.discard,
+                )
+                _background_tasks.add(_turn_task)
+            elif (
                 needs_turn
                 and recovery_id is None
                 and not _suppress_recovery
@@ -4384,6 +4510,8 @@ def create_runner_app(
                     _background_tasks.discard,
                 )
                 _background_tasks.add(_turn_task)
+        if buffered_to_ack:
+            await _ack_consumed_buffered_items(session_id, buffered_to_ack)
 
         recovery_prompt = (
             init_context.envelope.recovery_prompt if init_context.envelope is not None else None
@@ -5104,6 +5232,14 @@ def create_runner_app(
             capabilities is not None
             and capabilities.integration_mode is IntegrationMode.ACP_SUBPROCESS
         )
+
+    def _is_single_message_drain_harness(conv_id: str) -> bool:
+        # ACP, kimi, and hermes executors build the turn prompt from only the
+        # last user message, so coalescing buffered messages drops earlier ones.
+        return _is_acp_harness(conv_id) or (_session_harness_name(conv_id) or "") in {
+            "kimi",
+            "hermes",
+        }
 
     async def _codex_native_bridge_state_and_dir_for_session(
         conv_id: str,
@@ -6324,6 +6460,7 @@ def create_runner_app(
     ) -> None:
         """Remove buffered messages that expired or whose sender ended while they waited."""
         kept: list[dict[str, Any]] = []
+        dropped_bodies: list[dict[str, Any]] = []
         for body in buffered:
             expires_at = body.get("expires_at")
             sender = body.get("sender_session_id")
@@ -6360,7 +6497,11 @@ def create_runner_app(
                 dropped = "expired"
             if dropped is None:
                 kept.append(body)
+            else:
+                dropped_bodies.append(body)
         buffered[:] = kept
+        if dropped_bodies:
+            await _ack_consumed_buffered_items(session_id, dropped_bodies)
 
     async def _check_and_start_next_turn(session_id: str) -> None:
         with scheduled_run_scope(None, session_id=session_id):
@@ -6420,11 +6561,11 @@ def create_runner_app(
             # message and silently no-opping it (the runner already returned 200,
             # so the server won't fall back). Drain one at a time (like native)
             # whenever a /compact is buffered, so each lands as its own turn.
-            # An ACP agent is sent only a turn's last user message, so coalescing
-            # loses the others: it drains one at a time too.
+            # An ACP, kimi, or hermes agent is sent only a turn's last user
+            # message, so coalescing loses the others: drain one at a time.
             if (
                 _is_native_harness(session_id)
-                or _is_acp_harness(session_id)
+                or _is_single_message_drain_harness(session_id)
                 or any(_is_sdk_compact_body(b) for b in buf)
             ):
                 next_body = buf.pop(0)
@@ -6445,6 +6586,7 @@ def create_runner_app(
                     )
                 next_body = all_bodies[-1]
 
+            await _ack_consumed_buffered_items(session_id, all_bodies)
             with scheduled_run_scope(_shared_scheduled_run(all_bodies), session_id=session_id):
                 if _is_sdk_compact_body(next_body):
                     # This buffered /compact now dispatches as its own turn. Mirror the
@@ -9329,6 +9471,7 @@ def create_runner_app(
                             conversation_id,
                             [],
                         ).append(message_body)
+                        _remember_buffered_item_id(conversation_id, message_body)
                         if _can_forward and process_manager is not None:
                             try:
                                 _hc = await process_manager.get_client(conversation_id, "any")
@@ -9392,6 +9535,7 @@ def create_runner_app(
                             _session_message_buffers.setdefault(conversation_id, []).append(
                                 message_body
                             )
+                            _remember_buffered_item_id(conversation_id, message_body)
                             _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
                             _logger.info(
                                 "post_session_events: buffering message for pending Claude prompt "

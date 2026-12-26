@@ -1508,6 +1508,33 @@ def register_events_routes(
             )
         return {"dropped": reason}
 
+    @event_router.post(
+        "/sessions/{session_id}/buffered_items/consume",
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def consume_buffered_items(request: Request, session_id: str) -> dict[str, int]:
+        """Clear durable buffered markers once the bound runner consumes or drops them."""
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        if not _has_bound_runner_authority(request, conv):
+            raise OmnigentError(
+                "Only the session's runner may clear buffered items",
+                code=ErrorCode.FORBIDDEN,
+            )
+        payload = await request.json()
+        raw_ids = payload.get("item_ids") if isinstance(payload, dict) else None
+        if not isinstance(raw_ids, list):
+            raise OmnigentError("item_ids must be a list of strings", code=ErrorCode.INVALID_INPUT)
+        item_ids = [item_id for item_id in raw_ids if isinstance(item_id, str) and item_id]
+        from omnigent.server.buffered_items import clear_buffered_item_ids
+
+        cleared = await asyncio.to_thread(
+            clear_buffered_item_ids, conversation_store, session_id, item_ids
+        )
+        return {"cleared": cleared}
+
     router.include_router(event_router)
 
     async def ingest_runner_batch(
