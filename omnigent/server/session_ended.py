@@ -243,7 +243,13 @@ async def _end_remote_session(
         remote_session_id, has_items = await asyncio.to_thread(
             _inspect_cloud_transcript, conv, conversation_store, harness
         )
-    requires_remote_stop = is_cloud and (remote_session_id is not None or has_items)
+    # In-process sub-agents have transcript items without owning a remote cloud session.
+    is_child = getattr(conv, "kind", None) == "sub_agent" or (
+        getattr(conv, "parent_conversation_id", None) is not None
+    )
+    requires_remote_stop = is_cloud and (
+        remote_session_id is not None or (has_items and not is_child)
+    )
     remote_label = format_remote_session_label(remote_session_id, harness)
 
     try:
@@ -428,30 +434,40 @@ async def wake_runner(
     conv: Conversation, *, app_state: Any, runner_router: Any, conversation_store: Any
 ) -> tuple[httpx.AsyncClient, Conversation] | None:
     """Start the session's runner again, as ``/compact`` does; ``None`` if it can't be."""
+    from omnigent.runner.routing import routing_host_session
     from omnigent.server.routes.sessions import (
         _ensure_runner_session_initialized,
         ensure_runner_connected,
     )
 
     try:
-        client, conv = await ensure_runner_connected(
-            session_id=conv.id,
-            conv=conv,
+        owner = (
+            await asyncio.to_thread(routing_host_session, conv, conversation_store)
+            if conv.host_id is None and conversation_store is not None
+            else conv
+        )
+        if owner is None:
+            return None
+        client, woken_owner = await ensure_runner_connected(
+            session_id=owner.id,
+            conv=owner,
             app_state=app_state,
             conversation_store=conversation_store,
             runner_router=runner_router,
         )
         if client is not None:
+            target = woken_owner if owner.id == conv.id else conv
             # A new runner needs the session's spec before it can start a worker.
             await _ensure_runner_session_initialized(
-                conv.id,
-                conv,
+                target.id,
+                target,
                 client,
                 conversation_store,
                 initializer=getattr(app_state, "runner_session_initializer", None),
                 suppress_recovery_turn=True,
                 trigger="native_control",
             )
+            return client, target
     except Exception:
         _logger.warning(
             "Could not wake a runner for session %s",
@@ -460,7 +476,7 @@ async def wake_runner(
             extra={"session_id": conv.id},
         )
         return None
-    return (client, conv) if client is not None else None
+    return None
 
 
 async def stop_remote_session_or_raise(
