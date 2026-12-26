@@ -175,6 +175,9 @@ async def test_host_with_one_busy_session_waits(
 
     assert _sent_update(conn) is None
     assert registry.update_progress(_HOST) is None
+    if make_busy not in (_reported_background_work, _silent_runner):
+        # What the server knows already spares the runners a question at every check.
+        deps.runner_background_work.assert_not_awaited()  # type: ignore[attr-defined]
 
 
 async def test_turn_started_while_the_runners_answer_stops_the_update(

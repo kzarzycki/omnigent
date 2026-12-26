@@ -102,8 +102,6 @@ async def auto_update_host(
     # The runners took time to answer: a turn, a click or a disconnect may have come meanwhile.
     if (busy := await asyncio.to_thread(_busy_session, runner_ids, deps)) is not None:
         return busy
-    if host_registry.get(host_id) is not conn:
-        return "host_offline"
     target, reason = _due_target(host_registry, host_id, conn)
     if target is None:
         return reason

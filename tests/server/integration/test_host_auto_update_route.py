@@ -12,12 +12,15 @@ from asgiref.testing import ApplicationCommunicator
 
 from omnigent.host.frames import (
     CAP_SELF_UPDATE,
+    SERVER_CAP_REQUEST_UPDATE,
+    SERVER_CAPABILITIES_HEADER,
     HostFrame,
     HostHelloFrame,
     HostRequestUpdateFrame,
     HostUpdateFrame,
     decode_host_frame,
     encode_host_frame,
+    parse_server_capabilities,
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -78,7 +81,9 @@ async def test_busy_host_waits_and_is_updated_at_a_check_after_its_turn_ends(
     )
     comm = ApplicationCommunicator(app, websocket_scope(f"/v1/hosts/{_HOST_ID}/tunnel"))
     await comm.send_input({"type": "websocket.connect"})
-    assert (await comm.receive_output(timeout=budget(5.0)))["type"] == "websocket.accept"
+    accepted = await comm.receive_output(timeout=budget(5.0))
+    advertised = dict(accepted["headers"])[SERVER_CAPABILITIES_HEADER.lower().encode()].decode()
+    assert SERVER_CAP_REQUEST_UPDATE in parse_server_capabilities(advertised)
     await _send(
         comm,
         HostHelloFrame(
