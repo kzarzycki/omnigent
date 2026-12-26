@@ -14,6 +14,8 @@ from typing import Any
 
 BRIDGE_ID_LABEL_KEY = "omnigent.claude_native.bridge_id"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
+CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 _CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0

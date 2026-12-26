@@ -109,10 +109,13 @@ export interface TranscriptProps {
   /** Display-only "Working…" gate (edge-driven, from the parent). */
   showsWorking: boolean;
   agentsError: unknown;
+  canGreetOwner?: boolean;
   /** True while a managed-sandbox launch is in flight (cold-launch spinner). */
   sandboxLaunching: boolean;
   /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
   spacerMeasureRef: React.RefObject<(() => void) | null>;
+  /** Hides approval verdict actions on pending elicitations (read-only sessions). */
+  readOnly?: boolean;
 }
 
 function isHiddenSubagentWakeBubble(bubble: Bubble): boolean {
@@ -284,8 +287,10 @@ function TranscriptImpl({
   isMobileViewport,
   showsWorking,
   agentsError,
+  canGreetOwner,
   sandboxLaunching,
   spacerMeasureRef,
+  readOnly = false,
 }: TranscriptProps) {
   const blocks = useChatStore((s) => s.blocks);
   const loadedItemIds = useChatStore((s) => s.loadedItemIds);
@@ -550,6 +555,20 @@ function TranscriptImpl({
   const hostUpdate = useOutdatedHost(hostId);
   const outdatedHost = hostUpdate.outdated;
   const hasPinnedBanner = display.hasTasks || outdatedHost !== null;
+  const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
+  const emptyState =
+    empty && !sandboxLaunching && !sandboxFailed ? (
+      <ConversationEmptyState>
+        <div className="space-y-1.5">
+          <h3 className="text-2xl font-medium tracking-[-0.02em]">What should we work on?</h3>
+          <p className="text-muted-foreground text-ui">
+            {agentsError
+              ? `Failed to load agents: ${agentsError instanceof Error ? agentsError.message : String(agentsError)}`
+              : "Send a message to get started."}
+          </p>
+        </div>
+      </ConversationEmptyState>
+    ) : null;
   return (
     <TaskMarkersProvider value={taskMarkers}>
       {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
@@ -608,26 +627,17 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
-            {!hasMoreHistory && !loadingConversation && conversationId && (
-              <FactorySessionIdentity sessionId={conversationId} />
+            {!hasMoreHistory && !loadingConversation && conversationId ? (
+              <FactorySessionIdentity sessionId={conversationId} canGreetOwner={canGreetOwner}>
+                {emptyState}
+              </FactorySessionIdentity>
+            ) : (
+              emptyState
             )}
-            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
+            {empty ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
-              ) : (
-                <ConversationEmptyState>
-                  <div className="space-y-1.5">
-                    <h3 className="text-2xl font-medium tracking-[-0.02em]">
-                      What should we work on?
-                    </h3>
-                    <p className="text-muted-foreground text-ui">
-                      {agentsError
-                        ? `Failed to load agents: ${agentsError instanceof Error ? agentsError.message : String(agentsError)}`
-                        : "Send a message to get started."}
-                    </p>
-                  </div>
-                </ConversationEmptyState>
-              )
+              ) : null
             ) : (
               <>
                 {/* Older pages prepend here while their request is in flight. */}
@@ -659,7 +669,10 @@ function TranscriptImpl({
                     data-message-id={item.elicitationId}
                   >
                     <MessageContent className="w-full">
-                      <ElicitationCard item={item} />
+                      {/* Pending cards render ONLY here (stripPendingElicitations
+                          lifts them out of the inline stream), so gating this one
+                          callsite covers every actionable approval. */}
+                      <ElicitationCard item={item} readOnly={readOnly} />
                     </MessageContent>
                   </Message>
                 ))}

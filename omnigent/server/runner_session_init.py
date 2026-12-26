@@ -15,7 +15,14 @@ import httpx
 
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
-from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
+from omnigent.errors import (
+    SESSION_AGENT_MISSING_MESSAGE,
+    SUB_AGENT_UNRESOLVED_MESSAGE,
+    ErrorCategory,
+    ErrorCode,
+    ErrorImpact,
+    OmnigentError,
+)
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.server import session_revival, shared_runners
@@ -23,7 +30,7 @@ from omnigent.server.harness_telemetry import (
     harness_telemetry_decision,
     record_host_harness_telemetry,
 )
-from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_instructions import session_init_payload_with_window
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.update_check import _read_build_info
 
@@ -154,6 +161,9 @@ _BODY_SNIPPET_MAX = 500
 # Rejections that mean the runner or session is transiently gone, not a server bug.
 TRANSIENT_REJECTION_STATUSES = frozenset({404, 410, 503})
 
+# About twice the runner's 30 s harness spawn cap, so a slow but working setup is not cut off.
+SESSION_HANDSHAKE_DEADLINE_S = 60.0
+
 
 def runner_response_error_body(response: httpx.Response) -> str:
     """Return a bounded error snippet from a non-2xx runner response.
@@ -171,6 +181,52 @@ def runner_response_error_body(response: httpx.Response) -> str:
     except ValueError:
         pass
     return response.text[:_BODY_SNIPPET_MAX]
+
+
+# The runner's refusal names the requested sub-agent and the parent searched.
+_SUB_AGENT_UNRESOLVED_DETAIL_MAX = 500
+
+
+def runner_sub_agent_unresolved(
+    response: httpx.Response, sub_agent_name: str | None = None
+) -> OmnigentError | None:
+    """
+    Return the runner's refusal of an undeclared sub-agent as a typed error.
+
+    The runner's detail names the requested sub-agent and the parent spec it
+    searched, so it is kept when it is a short single line of text. Otherwise
+    the message names *sub_agent_name* from the session row, if known.
+
+    :param response: A runner ``POST /v1/sessions`` response.
+    :param sub_agent_name: The session's ``sub_agent_name``, e.g. ``"worker"``.
+    :returns: A ``SUB_AGENT_UNRESOLVED`` error, or ``None`` for any other
+        response.
+    """
+    if response.status_code != 410:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error") != ErrorCode.SUB_AGENT_UNRESOLVED:
+        return None
+    detail = payload.get("detail")
+    if (
+        isinstance(detail, str)
+        and detail.strip()
+        and len(detail) <= _SUB_AGENT_UNRESOLVED_DETAIL_MAX
+        and detail.isprintable()
+    ):
+        message = detail.strip()
+    elif sub_agent_name:
+        message = (
+            f"Sub-agent {sub_agent_name!r} is not declared in its parent agent: it was "
+            "renamed, removed or never declared. Restore its definition or dispatch a "
+            "declared sub-agent."
+        )
+    else:
+        message = SUB_AGENT_UNRESOLVED_MESSAGE
+    return OmnigentError(message, code=ErrorCode.SUB_AGENT_UNRESOLVED)
 
 
 def is_session_agent_removed(response: httpx.Response) -> bool:
@@ -205,6 +261,17 @@ async def _await_attempt(task: asyncio.Task[httpx.Response]) -> httpx.Response:
             # Retiring a shared attempt must not cancel its independent callers.
             raise ConnectionError("runner session initialization was cancelled") from None
         raise
+
+
+async def _within_handshake_deadline(
+    attempt: Coroutine[Any, Any, httpx.Response],
+) -> httpx.Response:
+    """Bound one shared setup attempt; an expired one fails as a lost connection."""
+    try:
+        async with asyncio.timeout(SESSION_HANDSHAKE_DEADLINE_S):
+            return await attempt
+    except TimeoutError:
+        raise ConnectionError("runner session initialization timed out") from None
 
 
 class RunnerSessionInitializer:
@@ -333,7 +400,9 @@ class RunnerSessionInitializer:
             conversation.sub_agent_name,
             False,
         )
-        task = asyncio.create_task(send, name=f"runner-session-init-{uuid4().hex}")
+        task = asyncio.create_task(
+            _within_handshake_deadline(send), name=f"runner-session-init-{uuid4().hex}"
+        )
         self._tasks[key] = task
         task.add_done_callback(functools.partial(self._drop_failed, key))
         return await _await_attempt(task)
@@ -514,7 +583,7 @@ class RunnerSessionInitializer:
                 async def post(payload: dict[str, object]) -> httpx.Response:
                     try:
                         session_payload = await with_execution_source(
-                            await with_session_instructions(
+                            await session_init_payload_with_window(
                                 payload, conversation, store_slots=store_slots
                             ),
                             conversation,
@@ -556,7 +625,7 @@ class RunnerSessionInitializer:
                 )
 
             task = asyncio.create_task(
-                post_session_init(),
+                _within_handshake_deadline(post_session_init()),
                 name=f"runner-session-init-{init_attempt_id}",
             )
             self._tasks[key] = task
@@ -575,7 +644,10 @@ class RunnerSessionInitializer:
                 self._tasks.pop(key, None)
             raise
         self.require_generation(runner_id, runner_client, generation)
-        if not runner_inference_verified(conversation, response):
+        if (
+            not runner_inference_verified(conversation, response)
+            and runner_sub_agent_unresolved(response) is None
+        ):
             response = httpx.Response(
                 409,
                 json={"error": "The runner did not accept this session's inference configuration"},

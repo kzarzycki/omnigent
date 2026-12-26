@@ -9,6 +9,7 @@ The evaluators run runner-side at tool dispatch
 
 from __future__ import annotations
 
+import ntpath
 import posixpath
 import re
 import shlex
@@ -29,6 +30,11 @@ from omnigent.policies.builtins._tools import (
     WRITE_TOOLS,
     extract_file_paths,
     extract_shell_commands,
+)
+from omnigent.policies.builtins.safety import (
+    ACP_FS_WRITE_TOOLS,
+    CODEX_NATIVE_WRITE_TOOLS,
+    apply_patch_targets,
 )
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
@@ -703,6 +709,40 @@ def headless_subagent_purpose_guard(
     return _evaluate
 
 
+# A drive-qualified Windows path such as ``C:\\work`` or ``C:/work``.
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\\\/]")
+
+
+def _relative_to_cwd(path: str, cwd: object) -> str:
+    """
+    Rewrite an absolute *path* inside the trusted *cwd* as a relative path.
+
+    :param path: A tool's target path, e.g. ``"/work/.worktrees/w1/a.py"``.
+    :param cwd: The session cwd from the event, e.g. ``"/work/.worktrees/w1"``,
+        or ``None`` when the caller forwarded none.
+    :returns: The path relative to *cwd* when it is absolute and lies inside an
+        absolute *cwd* (``"a.py"``), else *path* unchanged.
+    """
+    if not isinstance(cwd, str):
+        return path
+    if _WINDOWS_ABSOLUTE.match(cwd) and _WINDOWS_ABSOLUTE.match(path):
+        root = ntpath.normcase(ntpath.normpath(cwd)).rstrip("\\")
+        target = ntpath.normcase(ntpath.normpath(path))
+        # A drive root ("C:") vouches for nothing, as "/" doesn't below.
+        if root.endswith(":") or not target.startswith(root + "\\"):
+            return path
+        return target[len(root) + 1 :].replace("\\", "/")
+    if not posixpath.isabs(cwd) or not posixpath.isabs(path):
+        return path
+    if "\\" in path or "\\" in cwd:
+        return path
+    root = posixpath.normpath(cwd)
+    target = posixpath.normpath(path)
+    if root == "/" or not target.startswith(root + "/"):
+        return path
+    return posixpath.relpath(target, root)
+
+
 def worktree_guard(
     *,
     allowed_root: str = ".worktrees",
@@ -724,7 +764,9 @@ def worktree_guard(
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     """
 
-    _write_tools = WRITE_TOOLS
+    # Match every write tool in the shared taxonomy plus Codex's apply_patch and
+    # the ACP ``write_text_file`` goose and qwen delegate.
+    _write_tools = WRITE_TOOLS | CODEX_NATIVE_WRITE_TOOLS | ACP_FS_WRITE_TOOLS
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
         """
@@ -741,12 +783,30 @@ def worktree_guard(
         # in-tree ``path`` alongside an escaping ``notebook_path`` / ``file_path``
         # / ``TargetFile`` must still DENY.
         paths = extract_file_paths(args)
-        for path in paths:
+        if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS:
+            # A patch can touch several files: check each, so an in-tree first file
+            # cannot vouch for an escaping later one, and refuse one we cannot read.
+            paths = apply_patch_targets(event["data"].get("arguments"))
+            if not paths:
+                return _decision(
+                    "DENY", f"{deny_reason} (no readable file targets in apply_patch)"
+                )
+        # Codex and the ACP agents (goose, qwen) name files by absolute path. Their
+        # hook or executor forwards the session cwd, which the model cannot move, so
+        # an absolute path inside it is checked as the relative path it stands for.
+        # Claude's hook cwd follows a ``cd`` in Bash, so it is not used.
+        cwd = (
+            event["data"].get("cwd")
+            if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS | ACP_FS_WRITE_TOOLS
+            else None
+        )
+        for raw_path in paths:
+            path = _relative_to_cwd(raw_path, cwd)
             # Backslashes are not valid in POSIX paths and could confuse
             # downstream processing into treating them as separators, slipping a
             # ``..\\`` past the split-on-'/' traversal check.
             if "\\" in path:
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
+                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r})")
             # posixpath, NOT os.path: the tool contract is POSIX-shaped, and
             # ntpath.normpath rewrites "/" to "\", which makes the leading-"/" test
             # below inert on a Windows runner (absolute paths would ALLOW there).
@@ -755,7 +815,15 @@ def worktree_guard(
             # escape form (e.g. "a/../../escape" → "../../escape").
             normalized = posixpath.normpath(path)
             if normalized.startswith(("/", "~", "..")):
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
+                missing_cwd = (
+                    " (no session cwd was forwarded)"
+                    if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS | ACP_FS_WRITE_TOOLS
+                    and not isinstance(cwd, str)
+                    else ""
+                )
+                return _decision(
+                    "DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r}){missing_cwd}"
+                )
             # A drive-qualified path ("C:/Windows/x") is absolute on Windows but
             # reads as an ordinary relative dir named "C:" to posixpath, so the test
             # above misses it. Checked on the NORMALIZED path, not the raw one:
@@ -766,7 +834,7 @@ def worktree_guard(
             # Unicode-aware and would also reject a relative dir named e.g. "Ω:".
             drive = normalized[:1]
             if drive.isascii() and drive.isalpha() and normalized[1:2] == ":":
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
+                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r})")
         return _ALLOW
 
     return _evaluate
@@ -795,7 +863,8 @@ def read_only_os(
         write/edit tool call, ALLOW otherwise.
     """
 
-    write_tools = WRITE_TOOLS
+    # Same tool set worktree_guard gates, so the two write policies stay in lockstep.
+    write_tools = WRITE_TOOLS | CODEX_NATIVE_WRITE_TOOLS | ACP_FS_WRITE_TOOLS
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
         """

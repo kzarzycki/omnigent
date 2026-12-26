@@ -95,7 +95,7 @@ jobs:
           enable-cache: false
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -170,11 +170,13 @@ jobs:
             add_tag "latest"
           fi
 
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-          echo "host_tags=${HOST_TAGS}" >> "$GITHUB_OUTPUT"
-          echo "openshell_tags=${OPENSHELL_TAGS}" >> "$GITHUB_OUTPUT"
-          echo "kubernetes_tags=${KUBERNETES_TAGS}" >> "$GITHUB_OUTPUT"
-          echo "modal_tags=${MODAL_TAGS}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags=${TAGS}"
+            echo "host_tags=${HOST_TAGS}"
+            echo "openshell_tags=${OPENSHELL_TAGS}"
+            echo "kubernetes_tags=${KUBERNETES_TAGS}"
+            echo "modal_tags=${MODAL_TAGS}"
+          } >> "$GITHUB_OUTPUT"
 
       # No build-args: the Dockerfile ARGs default to public registries.
       # Multi-arch: each tag publishes as a manifest list spanning amd64 + arm64,
@@ -294,7 +296,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Log in to GHCR (read-only)
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -382,7 +384,7 @@ jobs:
           enable-cache: false
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4.6.0
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

@@ -62,6 +62,7 @@ from omnigent.server.schemas import (
     PermissionObject,
     PolicySummary,
     SkillSummary,
+    mcp_server_summary,
 )
 from omnigent.server.session_defaults import spec_names_harness
 from omnigent.server.session_sharing import (
@@ -483,16 +484,15 @@ def _to_agent_object(
             loads_user_settings = loaded.spec.loads_user_settings
             from omnigent.mcp_selection import selected_mcp_spec
 
+            # Only a caller who may edit this session's own agent sees full
+            # endpoints; READ viewers and operator agents get origins.
+            reveal_endpoint = (
+                mcp_servers_editable
+                and agent.session_id is not None
+                and not agent.operator_authored
+            )
             mcp_servers = [
-                MCPServerSummary(
-                    name=srv.name,
-                    transport=srv.transport,
-                    description=srv.description,
-                    url=srv.url,
-                    headers=dict.fromkeys(srv.headers, "[REDACTED]") if srv.headers else {},
-                    command=srv.command,
-                    args=srv.args,
-                )
+                mcp_server_summary(srv, reveal_endpoint=reveal_endpoint)
                 for srv in selected_mcp_spec(loaded.spec, mcp_selection or {}).mcp_servers
                 if not (
                     srv.name == "hindsight" and os.environ.get("OMNIGENT_HINDSIGHT_MCP_SCRIPT")

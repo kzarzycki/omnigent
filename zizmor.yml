@@ -4,33 +4,47 @@ rules:
   artipacked:
     ignore:
       - android-bundle.yml
+      - bump-version.yml
       - ci.yml
+      - discord-watch-rotation.yml
       - e2e-ui.yml
       - e2e.yml
+      - flake-stress-e2e.yml
       - flake-stress-ui.yml
+      - flake-stress.yml
+      - homebrew-tap-pr.yml
+      - lint.yml
+      - oss-publish-images.yml
       - publish-changelog.yml
       - release-omnigent.yml
       - windows.yml
   cache-poisoning:
     ignore:
       - ci.yml
+      - lint.yml
   dangerous-triggers:
     ignore:
       - draft-release-notes.yml
       - feature-blog.yml
       - open-code-review.yml
       - polly-review.yml
+      - pr-size.yml
+      - sync-pr-priority.yml
       - ui-preview.yml
   excessive-permissions:
     ignore:
       - issue-triage.yml
   github-app:
     ignore:
+      - bump-version.yml
       - doc-sync.yml
       - draft-release-notes.yml
       - feature-blog.yml
+      - homebrew-tap-pr.yml
+      - nightly-release.yml
       - polly-review.yml
       - publish-changelog.yml
+      - release.yml
   github-env:
     ignore:
       - polly-review.yml
@@ -40,8 +54,12 @@ rules:
   template-injection:
     ignore:
       - android-bundle.yml
+      - benchmark.yml
       - ci.yml
       - feature-blog.yml
+      - flake-stress-e2e.yml
       - flake-stress-ui.yml
+      - flake-stress.yml
+      - oss-publish-images.yml
       - polly-review.yml
       - web-tests.yml

@@ -1725,6 +1725,11 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # Not read from YAML: the runner clears it when the server's memory backend
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
+    # Server-derived runtime choice; never read from agent YAML.
+    memory_opted_out: bool = False
+    memory_preference_available: bool = False
+    # The authored group before a temporary preference suppression.
+    memory_authored: bool | None = None
     agent_session_sharing: SharePolicy = SharePolicy.NONE
     agent_elicitation_resolution: bool = False
     require_policy_enforcement: bool = False

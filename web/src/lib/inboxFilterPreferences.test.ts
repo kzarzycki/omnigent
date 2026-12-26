@@ -18,7 +18,7 @@ describe("inboxFilterPreferences", () => {
   });
 
   it("round-trips every filter value", () => {
-    for (const filter of ["all", "unread", "awaiting"] as const) {
+    for (const filter of ["all", "awaiting", "advisor"] as const) {
       writeInboxFilter(filter);
       expect(readInboxFilter()).toBe(filter);
     }
@@ -28,6 +28,11 @@ describe("inboxFilterPreferences", () => {
     // A tab this build doesn't render would leave the viewer on an empty list.
     localStorage.setItem("omnigent:inbox-filter", "mentions");
     expect(readInboxFilter()).toBe("awaiting");
+  });
+
+  it("falls back to the default for the removed Unread tab", () => {
+    localStorage.setItem("omnigent:inbox-filter", "unread");
+    expect(readInboxFilter()).toBe("all");
   });
 
   it("falls back to the default when storage throws", () => {

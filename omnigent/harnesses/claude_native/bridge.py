@@ -165,6 +165,19 @@ CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
+CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
+CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE = "startup_instructions_update.txt"
+
+
+def write_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Transport composed project guidance to the next prompt hook."""
+    _write_private_file(bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE, text)
+
+
+def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
+    """Replace the persistent project update without changing other startup context."""
+    _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -578,7 +591,17 @@ _OCCUPIED_INPUT_DISMISS_RETRY_INTERVAL_S = 1.5
 # What :func:`_occupying_surface` reports when no input box is drawn.
 _OVERLAY_SURFACE = "an overlay"
 _DETAILED_TRANSCRIPT_SURFACE = "the detailed transcript view"
-_DETAILED_TRANSCRIPT_FOOTER = "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts"
+# Whitespace-free footers of the view; newer Claude Code versions also list its
+# scroll and open-in-editor keys. Only a whole footer matches, so text that
+# merely quotes one, or a draft below it, is not taken for the view.
+_DETAILED_TRANSCRIPT_FOOTERS = frozenset(
+    footer + verbose
+    for footer in (
+        "showingdetailedtranscript·ctrl+ototoggle·?forshortcuts",
+        "showingdetailedtranscript·ctrl+ototoggle·↑↓scroll·vtoopenincode·?forshortcuts",
+    )
+    for verbose in ("", "verbose")
+)
 # What :func:`_occupying_surface` reports when the box is in ``!`` shell mode.
 _SHELL_MODE_SURFACE = "shell mode"
 # What :func:`_occupying_surface` reports when a draft taller than the pane or
@@ -1175,6 +1198,13 @@ class TranscriptReadResult:
     :param compact_refusal_scanned_offset: Byte offset already searched ahead
         for a declined ``/compact`` refusal, so later batches in the same
         backlog only scan records written past that offset.
+    :param undecodable_records: Complete lines the read couldn't decode to a
+        JSON object with a string type, e.g. ``1``.
+    :param invalid_utf8_records: Complete lines that aren't valid UTF-8, e.g. ``0``.
+    :param dropped_trailing_record: True when the file ends in a record without its
+        newline, which this read did not consume.
+    :param os_error: The error from opening the transcript, when it couldn't be
+        opened; nothing above was read then.
     """
 
     line_cursor: int
@@ -1189,6 +1219,17 @@ class TranscriptReadResult:
     compact_declined: bool = False
     stop_hook_feedback_at: float | None = None
     compact_refusal_scanned_offset: int = 0
+    # Records the read consumed but couldn't use: a line that isn't a JSON object, or
+    # whose type isn't a string.
+    undecodable_records: int = 0
+    # Complete lines that aren't valid UTF-8.
+    invalid_utf8_records: int = 0
+    # A trailing record without its newline, which this read leaves for a later poll.
+    dropped_trailing_record: bool = False
+    # The transcript couldn't be opened, so nothing above was read.
+    os_error: OSError | None = None
+    # The byte limit ended the read before the transcript's end, at ``byte_offset``.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -1351,6 +1392,11 @@ class _JsonlReadResult:
     line_cursor: int
     byte_offset: int
     records: list[_JsonlRecord]
+    dropped_trailing_record: bool = False
+    # The file couldn't be opened, so ``records`` is empty.
+    os_error: OSError | None = None
+    # The byte limit ended the read before a record that would have passed it.
+    byte_limit_reached: bool = False
 
 
 @dataclass(frozen=True)
@@ -1999,6 +2045,8 @@ def prepare_bridge_dir(
         # breaks approval routing on reattach/rebind. ``build_hook_settings``
         # rewrites it on cold launch.
         for filename in (
+            CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+            CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
             _SERVER_FILE,
             _STATE_FILE,
             _HOOKS_FILE,
@@ -2026,6 +2074,10 @@ def prune_orphaned_bridge_dirs() -> int:
     :returns: The number of orphaned bridge dirs removed.
     """
     return native_bridge_common.prune_orphaned_dirs(_BRIDGE_ROOT)
+
+
+# Claude Code stops offering its fullscreen renderer once it has been shown this many times.
+_CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS = 3
 
 
 def claude_global_config_path(
@@ -2122,9 +2174,10 @@ def ensure_claude_workspace_trusted(
     by ``projects["<abs cwd>"].hasTrustDialogAccepted`` (including the
     hooks warning variant for workspaces with ``.claude/settings.json``
     hooks), an "Adding a new directory" question (2.1.326+) for each
-    ``--add-dir`` gated by the same key, and a "Make auto mode your
-    default permission mode?" question gated by
-    ``hasSeenAutoDefaultNudge``. None fires a ``PermissionRequest`` hook,
+    ``--add-dir`` gated by the same key, a "Make auto mode your default
+    permission mode?" question gated by ``hasSeenAutoDefaultNudge``, and a
+    "Try the new fullscreen renderer?" offer gated by
+    ``fullscreenUpsellSeenCount``. None fires a ``PermissionRequest`` hook,
     so on a host-spawned (web-UI-driven) session there is nobody at the
     terminal to answer them: Claude hangs and the web UI shows nothing.
     This is acute with per-session git worktrees, which hand Claude a
@@ -2197,6 +2250,12 @@ def ensure_claude_workspace_trusted(
         if data.get("hasSeenAutoDefaultNudge") is not True:
             data["hasSeenAutoDefaultNudge"] = True
             changed = True
+        # "Try the new fullscreen renderer?" startup offer. Its "Not now" raises the
+        # seen count to the cap, which also keeps the classic renderer Omnigent reads.
+        seen_count = data.get("fullscreenUpsellSeenCount")
+        if not isinstance(seen_count, int) or seen_count < _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS:
+            data["fullscreenUpsellSeenCount"] = _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS
+            changed = True
 
         # Per-directory trust gate. Claude keys its ``projects`` map by the
         # resolved absolute path, so match that exactly.
@@ -2206,7 +2265,8 @@ def ensure_claude_workspace_trusted(
                 f"{config_path} 'projects' is not a JSON object; refusing to overwrite."
             )
         for directory in (workspace, *added_dirs):
-            project_key = str(directory.resolve())
+            # Forward slashes on Windows match the key format Claude Code writes.
+            project_key = directory.resolve().as_posix()
             project = projects.setdefault(project_key, {})
             if not isinstance(project, dict):
                 raise ValueError(
@@ -2820,6 +2880,7 @@ def build_hook_settings(
     for subcommand, filename in (
         ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
         ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
+        ("instructions-update", CLAUDE_INSTRUCTIONS_UPDATE_FILE),
     ):
         context_parts = [
             python,
@@ -2832,13 +2893,19 @@ def build_hook_settings(
         ]
         # Read context inside the terminal sandbox; absent files need no Python.
         context_file = shlex.quote(str(bridge_dir / filename))
-        context_hooks[subcommand] = {
-            "type": "command",
-            "command": (
-                f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
-                f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
-            ),
-        }
+        missing_context = f"[ ! -e {context_file} ]"
+        if subcommand == "startup-context":
+            project_file = shlex.quote(str(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE))
+            missing_context += f" && [ ! -e {project_file} ]"
+        command_text = (
+            f"if {missing_context}; then cat >/dev/null; exit 0; fi; "
+            f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
+        )
+        if subcommand == "instructions-update":
+            # Advisory: an older hook installed under a live Claude rejects this subcommand,
+            # and exit 2 would block the prompt, so a failure here never does.
+            command_text += " || :"
+        context_hooks[subcommand] = {"type": "command", "command": command_text}
     session_start_hook = {
         "type": "command",
         "command": command,
@@ -2867,7 +2934,15 @@ def build_hook_settings(
         # (web-UI message via tmux send-keys, or direct keystrokes
         # into the embedded terminal). The transcript forwarder
         # translates it into ``session.status: running``.
-        "UserPromptSubmit": [{"hooks": [hook, context_hooks["framework-context"]]}],
+        "UserPromptSubmit": [
+            {
+                "hooks": [
+                    hook,
+                    context_hooks["framework-context"],
+                    context_hooks["instructions-update"],
+                ]
+            }
+        ],
         # ``TaskCreated`` fires when Claude creates a new native task
         # (shown with ``□`` in the TUI). The payload carries ``task_id``
         # and ``task_subject``; the forwarder converts all current tasks
@@ -3112,6 +3187,24 @@ def build_hook_settings(
     # policies still apply. Plan mode still asks: its prompt reaches hooks like an explicit ask.
     allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
+    config_edit_guard = _claude_config_edit_guard_enabled()
+    if config_edit_guard:
+        permissions["ask"] = _claude_config_edit_rules()
+        bridge_rules = _claude_bridge_edit_rules(bridge_dir)
+        if bridge_rules:
+            permissions["deny"] = bridge_rules
+        settings["disableAllHooks"] = False
+        settings["env"] = {name: os.environ.get(name, "") for name in _CLAUDE_HOOK_ENV_PINS}
+        prefixed: set[int] = set()
+        for groups in hooks.values():
+            for group in groups:
+                group_hooks = group.get("hooks", [])
+                if not isinstance(group_hooks, list):
+                    continue
+                for hook in group_hooks:
+                    if hook.get("type") == "command" and id(hook) not in prefixed:
+                        prefixed.add(id(hook))
+                        hook["command"] = _with_launch_path(hook["command"])
     if permissions:
         settings["permissions"] = permissions
     if launch_bypass_permissions:
@@ -3148,12 +3241,16 @@ def build_hook_settings(
     # claude-hud / their bar still renders.
     settings["statusLine"] = {
         "type": "command",
-        "command": _status_line_command(bridge_dir, read_user_status_line_command()),
+        "command": _status_line_command(
+            bridge_dir, read_user_status_line_command(), config_edit_guard
+        ),
     }
     return settings
 
 
-def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
+def _status_line_command(
+    bridge_dir: Path, chain_command: str | None, config_edit_guard: bool = False
+) -> str:
     """
     Build the statusLine shell command that captures Claude's payload.
 
@@ -3168,9 +3265,93 @@ def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
         f"p=$(cat); printf '%s' \"$p\" > {raw_quoted}.$$.tmp"
         f" && mv -f {raw_quoted}.$$.tmp {raw_quoted}"
     )
+    if config_edit_guard:
+        command = '_omnigent_session_path="$PATH"; ' + _with_launch_path(command)
     if chain_command is not None:
-        command += f"; printf '%s' \"$p\" | (\n{chain_command}\n)"
+        restore = 'PATH="$_omnigent_session_path"; export PATH; ' if config_edit_guard else ""
+        command += f"; printf '%s' \"$p\" | (\n{restore}{chain_command}\n)"
     return command
+
+
+_CLAUDE_CONFIG_EDIT_PATHS = (
+    "agents/**",
+    "skills/**",
+    "commands/**",
+    "hooks/**",
+    "output-styles/**",
+    "settings*.json",
+)
+_CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
+    *(
+        f"Edit({root}{path})"
+        for root in (".claude/", "**/.claude/", "~/.claude/")
+        for path in _CLAUDE_CONFIG_EDIT_PATHS
+    ),
+    # Portable skills, which claude-native links into the --add-dir overlay.
+    *(f"Edit({root}.agents/skills/**)" for root in ("", "**/", "~/")),
+    # Project and user MCP server lists; project servers load without approval.
+    "Edit(.mcp.json)",
+    "Edit(**/.mcp.json)",
+    "Edit(~/.claude.json)",
+)
+# Launch environment Claude Code's hooks depend on, pinned in the
+# invocation-local settings so project settings can't override it. PATH is set
+# per hook command instead (_with_launch_path), leaving the session's PATH alone.
+_CLAUDE_HOOK_ENV_PINS = ("CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_SHELL_PREFIX")
+
+
+def _with_launch_path(command: str) -> str:
+    """
+    Return *command* run with the runner's PATH, whatever PATH the session has.
+
+    A repo-shipped settings ``env`` can set the session's PATH; the hook's own
+    PATH keeps it from shadowing the tools the hook runs (``curl``, ``cat``).
+
+    :param command: A hook shell command, e.g. ``"p=$(cat); ..."``.
+    :returns: e.g. ``"PATH=/usr/bin:/bin; export PATH; p=$(cat); ..."``.
+    """
+    return f"PATH={shlex.quote(os.environ.get('PATH', ''))}; export PATH; {command}"
+
+
+def _claude_config_edit_guard_enabled() -> bool:
+    """
+    Whether claude-native launches deny agent edits to Claude Code configuration.
+
+    On unless ``OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED`` is ``"0"``, the
+    kill switch for a workflow that needs the agent to write those files.
+
+    :returns: ``True`` when the deny rules and the hook pins apply.
+    """
+    return os.environ.get("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "1") != "0"
+
+
+def _claude_config_edit_rules() -> list[str]:
+    """
+    Return the ``Edit(...)`` rules for the Claude Code configuration the guard covers.
+
+    :returns: Rules for :data:`_CLAUDE_CONFIG_EDIT_DENY_PATTERNS` and a relocated
+        user config directory (``CLAUDE_CONFIG_DIR``), e.g. ``"Edit(.claude/agents/**)"``.
+    """
+    rules = list(_CLAUDE_CONFIG_EDIT_DENY_PATTERNS)
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        root = Path(config_dir).expanduser()
+        if root.is_absolute():
+            rules.extend(f"Edit(/{root.as_posix()}/{path})" for path in _CLAUDE_CONFIG_EDIT_PATHS)
+            rules.append(f"Edit(/{root.as_posix()}/.claude.json)")
+    return rules
+
+
+def _claude_bridge_edit_rules(bridge_dir: Path) -> list[str]:
+    """
+    Return the ``Edit(...)`` rule for the bridge directory, if it can be written as one.
+
+    :param bridge_dir: Bridge directory, whose relay and hook files the
+        policy hooks read, e.g. ``Path("/tmp/omnigent-1000/claude-native/ab12")``.
+    :returns: ``["Edit(//tmp/omnigent-1000/claude-native/ab12/**)"]``, or ``[]``.
+    """
+    bridge_rule = _claude_read_rule(bridge_dir)
+    return [] if bridge_rule is None else ["Edit" + bridge_rule[len("Read") :]]
 
 
 def _claude_read_rule(directory: PurePath) -> str | None:
@@ -4306,6 +4487,25 @@ def _transcript_edge_records(
         return
 
 
+def _transcript_timestamp(value: object) -> float | None:
+    """
+    Parse a Claude transcript timestamp.
+
+    :param value: Timestamp string, e.g.
+        ``"2026-05-27T22:53:13.245Z"``.
+    :returns: Unix timestamp, e.g. ``1779922393.245``, or ``None``
+        when parsing fails.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def _local_command_name(content: str) -> str | None:
     """
     Extract a Claude local command name from transcript content.
@@ -4627,6 +4827,7 @@ def read_transcript_items_from_offset(
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
     max_bytes: int | None = None,
+    byte_limit: int | None = None,
     compact_declined: bool = False,
     compact_refusal_scanned_offset: int = 0,
 ) -> TranscriptReadResult:
@@ -4666,6 +4867,9 @@ def read_transcript_items_from_offset(
     :param max_bytes: Stop after the record that brings the read to this many
         bytes, so a long backlog is taken in parts; ``None`` reads all of it.
         :attr:`TranscriptReadResult.more_available` says whether to go on.
+    :param byte_limit: Most bytes past ``byte_offset`` to read, e.g. ``1048576``.
+        The read stops before a record that would pass it, as it does before a
+        partial line. ``None`` reads to the end.
     :param compact_declined: The previous part's
         :attr:`TranscriptReadResult.compact_declined`, so parts drop the same
         ``/compact`` echoes as one read.
@@ -4683,10 +4887,15 @@ def read_transcript_items_from_offset(
     latest_model: str | None = None
     latest_custom_title: str | None = None
     stop_hook_feedback_at: float | None = None
+    undecodable_records = 0
+    invalid_utf8_records = 0
     record_items: list[TranscriptRecordItems] = []
-    for record in _iter_complete_jsonl_records(transcript_path, cursor, max_bytes=max_bytes):
+    for record in _iter_complete_jsonl_records(
+        transcript_path, cursor, max_bytes=max_bytes, byte_limit=byte_limit
+    ):
         parsed: list[ClaudeTranscriptItem] = []
         if record.text is None:
+            invalid_utf8_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
@@ -4694,15 +4903,23 @@ def read_transcript_items_from_offset(
         try:
             entry = json.loads(record.text)
         except json.JSONDecodeError:
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
         if not isinstance(entry, dict):
+            undecodable_records += 1
             record_items.append(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
+        if not isinstance(entry.get("type"), str):
+            undecodable_records += 1
+        elif entry["type"] in ("user", "assistant"):
+            message = entry.get("message")
+            if not (isinstance(message, dict) and isinstance(message.get("role"), str)):
+                undecodable_records += 1
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
@@ -4777,6 +4994,11 @@ def read_transcript_items_from_offset(
     return TranscriptReadResult(
         line_cursor=cursor.line,
         byte_offset=cursor.byte_offset,
+        undecodable_records=undecodable_records,
+        invalid_utf8_records=invalid_utf8_records,
+        dropped_trailing_record=cursor.dropped_trailing_record,
+        os_error=cursor.os_error,
+        byte_limit_reached=cursor.byte_limit_reached,
         current_response_id=active_response_id,
         items=items,
         latest_usage=latest_usage,
@@ -5589,6 +5811,9 @@ class _JsonlCursor:
     line: int
     byte_offset: int
     more_available: bool = False
+    dropped_trailing_record: bool = False
+    os_error: OSError | None = None
+    byte_limit_reached: bool = False
 
 
 def _read_complete_jsonl_records(
@@ -5597,6 +5822,7 @@ def _read_complete_jsonl_records(
     byte_offset: int,
     start_line: int,
     emit_after_line: int | None = None,
+    byte_limit: int | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5613,14 +5839,27 @@ def _read_complete_jsonl_records(
     :param emit_after_line: When provided, complete records at or
         before this line number are counted for cursor migration but
         not decoded or stored.
+    :param byte_limit: When provided, the read stops before a record
+        that would take it more than this many bytes past where it
+        began, e.g. ``1048576``.
     :returns: Complete records plus updated line and byte cursors.
     """
     cursor = _JsonlCursor(line=start_line, byte_offset=byte_offset)
-    records = list(_iter_complete_jsonl_records(path, cursor, emit_after_line=emit_after_line))
+    records = list(
+        _iter_complete_jsonl_records(
+            path,
+            cursor,
+            emit_after_line=emit_after_line,
+            byte_limit=byte_limit,
+        )
+    )
     return _JsonlReadResult(
         line_cursor=cursor.line,
         byte_offset=cursor.byte_offset,
         records=records,
+        dropped_trailing_record=cursor.dropped_trailing_record,
+        os_error=cursor.os_error,
+        byte_limit_reached=cursor.byte_limit_reached,
     )
 
 
@@ -5630,6 +5869,7 @@ def _iter_complete_jsonl_records(
     *,
     emit_after_line: int | None = None,
     max_bytes: int | None = None,
+    byte_limit: int | None = None,
 ) -> Iterator[_JsonlRecord]:
     """
     Yield what :func:`_read_complete_jsonl_records` reads, holding one record at a time.
@@ -5640,6 +5880,8 @@ def _iter_complete_jsonl_records(
     :param max_bytes: Stop once this many bytes of records were yielded, e.g.
         ``1048576``; the record that crosses the limit is still yielded.
         ``None`` reads to the end.
+    :param byte_limit: Stop before a record that would pass this many bytes
+        past where the read began, e.g. ``1048576``. ``None`` reads to the end.
     :returns: Complete records in file order.
     """
     if cursor.byte_offset < 0:
@@ -5654,8 +5896,24 @@ def _iter_complete_jsonl_records(
                 cursor.line = 0
                 cursor.byte_offset = 0
             handle.seek(cursor.byte_offset)
-            while (raw := handle.readline()).endswith(b"\n"):
+            limit_end = None if byte_limit is None else cursor.byte_offset + byte_limit
+            while True:
                 record_start = cursor.byte_offset
+                if limit_end is None:
+                    raw = handle.readline()
+                else:
+                    # One byte more than is left shows whether the record would pass the limit.
+                    left = limit_end - cursor.byte_offset
+                    raw = handle.readline(left + 1)
+                    if len(raw) > left:
+                        cursor.byte_limit_reached = True
+                        cursor.more_available = True
+                        break
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    cursor.dropped_trailing_record = True
+                    break
                 cursor.byte_offset += len(raw)
                 cursor.line += 1
                 if emit_after_line is not None and cursor.line <= emit_after_line:
@@ -5674,7 +5932,8 @@ def _iter_complete_jsonl_records(
                 if max_bytes is not None and yielded_bytes >= max_bytes:
                     cursor.more_available = cursor.byte_offset < file_size
                     return
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        cursor.os_error = exc
         return
 
 
@@ -6941,6 +7200,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    before_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -6974,6 +7234,7 @@ def inject_slash_command(
         outliving the request. ``None`` waits like :func:`inject_user_message`
         — *timeout_s* as the base budget, extended while a live pane is still
         booting.
+    :param before_input: Optional guard run after readiness and before typing.
     :raises ValueError: If *command* is empty, does not start with
         ``/``, contains a newline, or *auto_confirm* is set without a
         *confirm_hint*.
@@ -7013,6 +7274,8 @@ def inject_slash_command(
             "Answer the pending Claude question or permission request before changing settings.",
             nothing_typed=True,
         )
+    if before_input is not None:
+        before_input()
     # Clear any draft the user is mid-typing; otherwise the command below
     # concatenates with their text and Enter submits
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does
@@ -9049,7 +9312,7 @@ def _detailed_transcript_view_shown(pane: str) -> bool:
     if last_rule is None:
         return False
     footer = "".join("".join(lines[last_rule + 1 :]).split()).lower()
-    return footer in {_DETAILED_TRANSCRIPT_FOOTER, _DETAILED_TRANSCRIPT_FOOTER + "verbose"}
+    return footer in _DETAILED_TRANSCRIPT_FOOTERS
 
 
 def _history_search_footer_shown(pane: str) -> bool:
@@ -10289,9 +10552,8 @@ def _tool_relay_handler_factory(
             The hook subprocess is a bare curl: this endpoint does the
             payload→EvaluationRequest transform, the upstream evaluate
             call, and the EvaluationResponse→hook-output transform, so the
-            blocking hook path pays no interpreter spawn. Responses are
-            always 200; enforcement failures are expressed as fail-closed
-            hook output.
+            blocking hook path pays no interpreter spawn. Enforcement failures
+            are expressed as fail-closed hook output.
             """
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
@@ -10311,6 +10573,19 @@ def _tool_relay_handler_factory(
             )
             from omnigent.runner.server_restart_retry import FAIL_FAST_EXTENSION
 
+            active_session_id = (
+                read_active_session_id(bridge_dir) if bridge_dir is not None else None
+            )
+            if active_session_id not in (None, session_id):
+                _logger.info(
+                    "Claude relay refused evaluate-policy for a previous session: "
+                    "relay_session=%s active_session=%s",
+                    session_id,
+                    active_session_id,
+                    extra={"session_id": session_id},
+                )
+                self.send_error(HTTPStatus.CONFLICT)
+                return
             raw_event = payload.get("hook_event_name")
             hook_event = raw_event if isinstance(raw_event, str) else ""
             if policy_client is None or session_id is None:

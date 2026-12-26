@@ -19,6 +19,7 @@ import { FALLBACK_SERVER_INFO, setCachedServerInfoForTests } from "@/lib/capabil
 const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
   factoryEnabledMock: {
     value: false as boolean | null,
+    openLead: null as (() => boolean) | null,
     report: null as ((enabled: boolean) => void) | null,
   },
   serverInfoMock: {
@@ -33,14 +34,21 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
 vi.mock("@/projectHome/FactoryOptInField", async () => {
   const { createElement, useEffect } = await import("react");
   return {
-    FactoryOptInField: ({ onEnabledChange }: { onEnabledChange?: (enabled: boolean) => void }) => {
+    FactoryOptInField: ({
+      onEnabledChange,
+      onOpenLead,
+    }: {
+      onEnabledChange?: (enabled: boolean) => void;
+      onOpenLead: () => boolean;
+    }) => {
       useEffect(() => {
+        factoryEnabledMock.openLead = onOpenLead;
         factoryEnabledMock.report = onEnabledChange ?? null;
         if (factoryEnabledMock.value !== null) onEnabledChange?.(factoryEnabledMock.value);
         return () => {
           if (factoryEnabledMock.report === onEnabledChange) factoryEnabledMock.report = null;
         };
-      }, [onEnabledChange]);
+      }, [onEnabledChange, onOpenLead]);
       return createElement("div", { "data-testid": "factory-opt-in" });
     },
   };
@@ -500,6 +508,7 @@ describe("ProjectSettingsDialog", () => {
     chooseHost("Desktop");
     expect(screen.getByText("/old-host/repo")).toBeInTheDocument();
     act(() => factoryEnabledMock.report?.(true));
+    expect(factoryEnabledMock.openLead?.()).toBe(false);
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     expect(screen.getByRole("alert")).toHaveTextContent(
