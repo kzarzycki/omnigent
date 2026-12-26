@@ -297,6 +297,7 @@ repos:
         name: lint:detect-secrets
         entry: mise run lint:detect-secrets --
         language: system
+        require_serial: true
         stages: [pre-commit]
       - id: lint:actionlint
         name: lint:actionlint
