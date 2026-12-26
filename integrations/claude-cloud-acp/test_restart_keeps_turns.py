@@ -326,3 +326,63 @@ def test_the_detached_create_hands_back_what_the_api_said(
             bridge.create_outside("token", **request)
     finally:
         cloud.shutdown()
+
+
+def test_a_turn_that_ends_while_the_bridge_leaves_is_not_marked_seen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn ending after leave() started or the runner died must stay unseen."""
+    bridge = _bridge_module()
+    monkeypatch.setattr(bridge, "STATE_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr(bridge, "LEAVE_BOUND_S", 0)
+    sent: list[dict] = []
+    monkeypatch.setattr(bridge, "send", sent.append)
+    monkeypatch.setattr(bridge, "_posting", set())
+
+    in_turn = threading.Event()
+    finish_turn = threading.Event()
+    in_end_children = threading.Event()
+    release_children = threading.Event()
+
+    def slow_turn(acp_id: str, *_: object) -> str:
+        in_turn.set()
+        assert finish_turn.wait(10)
+        bridge.SESSIONS[acp_id].mirrored = 5
+        return "end_turn"
+
+    def slow_end_children(*_: object) -> None:
+        in_end_children.set()
+        assert release_children.wait(10)
+
+    monkeypatch.setattr(bridge, "run_turn", slow_turn)
+    monkeypatch.setattr(bridge, "end_children", slow_end_children)
+
+    session = bridge.SESSIONS["acp"] = bridge.Session(str(tmp_path), "acp")
+    session.cloud_id = "cse_leaving_turn"
+    session.running = True
+    params = {"sessionId": "acp", "prompt": [{"type": "text", "text": "go"}], "_meta": {}}
+    turn = threading.Thread(target=bridge.handle_prompt, args=({"id": 1, "params": params},))
+    turn.start()
+    assert in_turn.wait(10)
+
+    leaving = threading.Thread(target=bridge.leave)
+    leaving.start()
+    assert in_end_children.wait(10)
+
+    finish_turn.set()
+    turn.join(10)
+    assert not turn.is_alive()
+    release_children.set()
+    leaving.join(10)
+    assert not leaving.is_alive()
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()
+
+    # Also when the parent runner is already gone before watch_lifetime wakes up.
+    bridge._leaving = False
+    session.detached.clear()
+    session.mirrored = 0
+    monkeypatch.setattr(bridge, "_parent_pid", os.getppid() + 1)
+    bridge.handle_prompt({"id": 2, "params": params})
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()

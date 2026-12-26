@@ -102,6 +102,7 @@ def cloud(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Cloud]:
     monkeypatch.setattr(bridge, "interrupt", lambda s: fake.end(s))
     bridge.SESSIONS.clear()
     bridge._let_go.clear()
+    bridge._leaving = False
     yield fake
     for session in bridge.SESSIONS.values():
         session.detached.set()

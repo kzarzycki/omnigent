@@ -2852,7 +2852,7 @@ def handle_prompt(msg: dict) -> None:
             str(meta.get("ai.omnigent/inputItemId") or ""),
             str(meta.get("ai.omnigent/sessionId") or ""),
         )
-        if params["sessionId"] not in SESSIONS:
+        if _detaching(SESSIONS.get(params["sessionId"])):
             raise SessionDetached
         result: dict = {"stopReason": stop}
         tracker = session_for(params["sessionId"]).usage
@@ -2870,6 +2870,8 @@ def handle_prompt(msg: dict) -> None:
                     params["sessionId"],
                     {"sessionUpdate": "usage_update", "size": tracker.context_window},
                 )
+        if _detaching(SESSIONS.get(params["sessionId"])):
+            raise SessionDetached
         send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
     except SessionDetached:
         # Nobody has this turn's output, so nothing is recorded: the next session shows it.
@@ -2892,7 +2894,7 @@ def handle_prompt(msg: dict) -> None:
     # unseen, so a retry of its message mirrors it again and is not sent twice.
     session = SESSIONS.get(params["sessionId"])
     with contextlib.suppress(OSError):
-        if session is not None and session.mirrored:
+        if session is not None and session.mirrored and not _detaching(session):
             remember(f"seen:{session.cloud_id}", str(session.mirrored))
 
 
@@ -2902,6 +2904,17 @@ _last_activity = time.monotonic()
 _lifecycle = threading.Lock()
 _prompts_accepted = 0  # prompts read from Omnigent whose turn has not ended
 _leaving = False
+_parent_pid = 0
+
+
+def _detaching(session: Session | None) -> bool:
+    """Whether this bridge is leaving, its runner is gone, or *session* was detached."""
+    return (
+        session is None
+        or _leaving
+        or session.detached.is_set()
+        or bool(_parent_pid and os.getppid() != _parent_pid)
+    )
 
 
 def touch() -> None:
@@ -3097,11 +3110,13 @@ def leave() -> None:
     process after :data:`LEAVE_BOUND_S` whatever is stuck. A prompt being posted gets
     the time its call may take: cut off before its record, it would be posted again.
     """
+    global _leaving
+    _leaving = True
+    for session in list(SESSIONS.values()):
+        session.detached.set()  # the next bridge answers what the cloud asks from here on
     bound = LEAVE_BOUND_S
     if _posting:
         bound += API_CALL_TIMEOUT_S
-        for session in list(SESSIONS.values()):
-            session.detached.set()  # the next bridge answers what the cloud asks from here on
     if LEAVE_BOUND_S > 0:
         timer = threading.Timer(bound, os._exit, args=(0,))
         timer.daemon = True
@@ -3128,12 +3143,13 @@ def stop(*_: object) -> None:
 
 
 def serve() -> None:
-    global _create_outside
+    global _create_outside, _parent_pid
     _create_outside = True
+    _parent_pid = os.getppid()
     signal.signal(signal.SIGTERM, stop)
     forget_sent_answers()
     threading.Thread(
-        target=watch_lifetime, args=(os.getppid(),), name="lifetime", daemon=True
+        target=watch_lifetime, args=(_parent_pid,), name="lifetime", daemon=True
     ).start()
     reader = threading.Thread(target=read_requests, name="stdin", daemon=True)
     reader.start()
@@ -4156,6 +4172,7 @@ def self_check() -> None:
     stopping.cancelled.set()  # ``session/cancel`` came, and SIGTERM cut its POST short
     with contextlib.suppress(SystemExit):
         stop()
+    globals()["_leaving"] = False
     assert sent == ["session_stopping"], sent
     left.running = stopping.running = False
     # An interrupt the network drops is sent again: not lost, and not fatal to the bridge.
