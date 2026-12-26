@@ -654,13 +654,14 @@ class StreamScrubber:
     def flush_quiet(self) -> str:
         """Release what a stream that went quiet can show without cutting a secret in two.
 
-        That is a finished sentence, else the complete words of a line that names no
-        credential. The last word stays held: it may be the first half of a token.
+        Nothing, if the held line names a credential: ``Summer!`` of a password ends like
+        a sentence. Else a finished sentence, else the complete words. The last word stays
+        held: it may be the first half of a token.
         """
-        if ready := self.flush_if_sentence():
-            return ready
         if self._in_key or _SECRET_CONTEXT_RE.search(self._held):
             return ""
+        if ready := self.flush_if_sentence():
+            return ready
         cut = max(self._held.rfind(" "), self._held.rfind("\t")) + 1
         ready, self._held = self._held[:cut], self._held[cut:]
         return scrub_secret_text(ready)
