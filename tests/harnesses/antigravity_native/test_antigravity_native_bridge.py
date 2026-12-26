@@ -2540,6 +2540,65 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     assert (iso_gemini / "config" / ".migrated").is_file()
 
 
+def test_seed_isolated_agy_home_seeds_unified_credentials_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unified OAuth/session files are copied with 0600 mode when legacy token is absent."""
+    fake_home = tmp_path / "real-home"
+    real_gemini = fake_home / ".gemini"
+    (real_gemini / "antigravity-cli").mkdir(parents=True)
+    unified_token_rel = Path("antigravity-cli") / "antigravity-oauth-token-unified"
+    unified_session_rel = Path("antigravity-unified-session")
+    (real_gemini / unified_token_rel).write_text("unified-token", encoding="utf-8")
+    (real_gemini / unified_session_rel).write_text("unified-session", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    for rel, expected in (
+        (unified_token_rel, "unified-token"),
+        (unified_session_rel, "unified-session"),
+    ):
+        dst = iso_gemini / rel
+        assert dst.read_text(encoding="utf-8") == expected
+        assert (dst.stat().st_mode & 0o777) == 0o600
+        assert (real_gemini / rel).read_text(encoding="utf-8") == expected
+    assert not (iso_gemini / "antigravity-cli" / "antigravity-oauth-token").exists()
+    assert not (iso_gemini / "oauth_creds.json").exists()
+
+
+def test_seed_isolated_agy_home_seeds_legacy_and_unified_credentials_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When both legacy and unified auth files exist, all are copied with 0600 mode."""
+    fake_home = tmp_path / "real-home"
+    real_gemini = fake_home / ".gemini"
+    (real_gemini / "antigravity-cli").mkdir(parents=True)
+    files = {
+        Path("oauth_creds.json"): '{"access_token":"mac-token"}',
+        Path("antigravity-cli") / "antigravity-oauth-token": "linux-token",
+        Path("antigravity-cli") / "antigravity-oauth-token-unified": "unified-token",
+        Path("antigravity-unified-session"): "unified-session",
+    }
+    for rel, body in files.items():
+        (real_gemini / rel).write_text(body, encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_gemini = agy_gemini_dir(bridge_dir)
+    for rel, expected in files.items():
+        dst = iso_gemini / rel
+        assert dst.read_text(encoding="utf-8") == expected
+        assert (dst.stat().st_mode & 0o777) == 0o600
+        assert (real_gemini / rel).read_text(encoding="utf-8") == expected
+
+
 def test_seed_isolated_agy_home_trusts_workspace_in_isolated_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

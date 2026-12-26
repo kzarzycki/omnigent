@@ -420,6 +420,10 @@ _AGY_SEED_FILES = (
     # which reads as "not signed in" on a headless launch (#1477).
     Path("google_accounts.json"),
     Path("antigravity-cli") / "antigravity-oauth-token",
+    # Unified CLI auth/session files written by newer agy logins instead of or
+    # alongside antigravity-oauth-token.
+    Path("antigravity-cli") / "antigravity-oauth-token-unified",
+    Path("antigravity-unified-session"),
     Path("installation_id"),
     Path("antigravity-cli") / "installation_id",
 )
