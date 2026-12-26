@@ -110,6 +110,9 @@ def test_a_turn_outlives_a_stopped_runner_or_host(
         time.sleep(_INTERRUPT_WINDOW_S)
         assert cloud.interrupted == []
         host_id = host.host_id
+    # A killed runner is replaced at once, and the new one outlives its host for a moment: a
+    # message sent now would go to it and be cut off again.
+    stack.wait("the runner stayed", lambda: not stack.snapshot(session)["runner_online"])
 
     with restartable.host("second", host_id) as host:
         stack = restartable.stack(host)
