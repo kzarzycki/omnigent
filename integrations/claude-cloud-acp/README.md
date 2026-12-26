@@ -233,7 +233,8 @@ read-only, such as `Read` and `Grep`, never ask.
 - **Server restarts:** the bridge runs under the host's runner, not the server,
   so a server restart leaves a running turn running and its output reaches the
   session once the runner reconnects. A host restart does the same with
-  `host.keep_runners_on_restart: true`; without it the cloud session still works
+  `host.keep_runners_on_restart` on, the default for a host that runs as a
+  service; without it the cloud session still works
   on, and its output waits for the next message, as below.
 - **A turn Omnigent gives up on:** when a turn fails or times out on Omnigent's side, or its
   runner or host stops, the cloud session works on: the bridge declares

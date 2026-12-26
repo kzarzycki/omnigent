@@ -478,17 +478,17 @@ def test_export_configured_slice_key_defers_to_the_env_var(
 @pytest.mark.parametrize(
     ("config", "expected"),
     [
-        (None, False),
-        ({"host": {"name": "box"}}, False),
+        (None, None),
+        ({"host": {"name": "box"}}, None),
         ({"host": {"keep_runners_on_restart": True}}, True),
         ({"host": {"keep_runners_on_restart": False}}, False),
     ],
     ids=["no-config", "key-missing", "on", "off"],
 )
 def test_load_keep_runners_on_restart(
-    tmp_path: Path, config: dict[str, object] | None, expected: bool
+    tmp_path: Path, config: dict[str, object] | None, expected: bool | None
 ) -> None:
-    """A missing file or key reads as off; a boolean reads as itself."""
+    """A missing file or key reads as unset; a boolean reads as itself."""
     path = tmp_path / "config.yaml"
     if config is not None:
         path.write_text(yaml.safe_dump(config))

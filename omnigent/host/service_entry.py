@@ -54,6 +54,7 @@ def run(server: str) -> int:
             args=["host", "--server", server, "--non-interactive"],
             prog_name="omnigent",
             standalone_mode=False,
+            obj={"runs_as_service": True},
         )
     except click.ClickException as exc:
         exc.show()

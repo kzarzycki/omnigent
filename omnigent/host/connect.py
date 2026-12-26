@@ -1847,6 +1847,7 @@ class HostProcess:
                 host_id=self._identity.host_id,
                 server_url=self._server_url,
                 adopt_other_targets=True,
+                keeps_runners=keep_runners_on_restart,
             )
             if lifecycle_lock is not None
             else None
@@ -7541,6 +7542,7 @@ def run_host_process(
     lifecycle_lock: DaemonLifecycleLock | None = None,
     interactive_shells: list[str] | None = None,
     server_still_ours: Callable[[], bool] | None = None,
+    runs_as_service: bool = False,
 ) -> None:
     """Entry point for ``omnigent host``.
 
@@ -7561,6 +7563,8 @@ def run_host_process(
     :param interactive_shells: Optional shell inventory override for tests.
         By default the host discovers its installed shells once at startup.
     :param server_still_ours: Local-mode ownership check; see :class:`HostProcess`.
+    :param runs_as_service: Whether a service manager runs this host, which makes
+        ``host.keep_runners_on_restart`` default to on.
     :raises SystemExit: With :data:`HOST_FATAL_EXIT_CODE` when the tunnel
         fails permanently (auth / authorization / outdated server, or a
         loopback server that is gone). The actionable cause is printed
@@ -7606,6 +7610,7 @@ def run_host_process(
             lifecycle_lock=lifecycle_lock,
             interactive_shells=interactive_shells,
             server_still_ours=server_still_ours,
+            runs_as_service=runs_as_service,
         )
     except BaseException as exc:
         # A stop signal already being handled owns the exit: never returns then.
@@ -7656,6 +7661,7 @@ def _serve_host_until_exit(
     lifecycle_lock: DaemonLifecycleLock | None,
     interactive_shells: list[str] | None,
     server_still_ours: Callable[[], bool] | None = None,
+    runs_as_service: bool = False,
 ) -> bool:
     """Run the host until it exits; see :func:`run_host_process`.
 
@@ -7683,6 +7689,9 @@ def _serve_host_until_exit(
     try:
         identity = load_or_create_host_identity(path)
         keep_runners_on_restart = load_keep_runners_on_restart(path)
+        if keep_runners_on_restart is None:
+            # A service manager's restart is upkeep, not a request to end sessions.
+            keep_runners_on_restart = runs_as_service
         default_agent = load_default_agent(path)
         placement = load_host_placement(path)
         agent_wrapper = load_host_agent_wrapper(path)

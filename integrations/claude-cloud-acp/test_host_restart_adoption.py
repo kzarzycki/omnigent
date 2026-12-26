@@ -54,8 +54,15 @@ def _restarted(host: Host, command: list[str], log_path: Path) -> Iterator[Host]
             stop_registered_runners(registry)
 
 
-@pytest.mark.parametrize("shared", [True, False], ids=["shared-runner", "own-runner"])
-def test_a_turn_runs_on_through_a_host_service_restart(tmp_path: Path, shared: bool) -> None:
+@pytest.mark.parametrize(
+    ("shared", "host_settings"),
+    [(True, {}), (False, {}), (True, {"keep_runners_on_restart": False})],
+    ids=["shared-runner", "own-runner", "key-off"],
+)
+def test_a_turn_runs_on_through_a_host_service_restart(
+    tmp_path: Path, shared: bool, host_settings: dict[str, bool]
+) -> None:
+    """With nothing configured the runners are adopted; with the key off they end."""
     cloud = recovery._Cloud()
     threading.Thread(target=cloud.serve_forever, daemon=True).start()
     env = {
@@ -72,7 +79,7 @@ def test_a_turn_runs_on_through_a_host_service_restart(tmp_path: Path, shared: b
         "shared_worker": shared,
         "env_passthrough": names,
     }
-    config = {"acp": {"agents": [agent]}, "host": {"keep_runners_on_restart": True}}
+    config = {"acp": {"agents": [agent]}, "host": host_settings}
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     try:
@@ -96,6 +103,18 @@ def test_a_turn_runs_on_through_a_host_service_restart(tmp_path: Path, shared: b
                 before = {pid: process_start_stamp(pid) for pid in pids}
 
                 with _restarted(first, command, tmp_path / "second.log") as second:
+                    if host_settings:
+                        second.wait_online(client, timeout=60)
+                        assert " 0 live runner(s)" in second.log_path.read_text()
+                        stack.wait(
+                            "the runner stayed",
+                            lambda: not stack.snapshot(sessions[0])["runner_online"],
+                        )
+                        stack.wait(
+                            "a process stayed",
+                            lambda: all(process_start_stamp(pid) is None for pid in pids),
+                        )
+                        return
                     # Over the restart and past the watchdog of a runner nobody adopted.
                     watched_until = time.monotonic() + _WATCHDOG_S
                     connected = f"{len(runners)} live runner(s)"
