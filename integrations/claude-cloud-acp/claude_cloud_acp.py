@@ -57,6 +57,7 @@ import uuid
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 API_BASE = os.environ.get("CLAUDE_CLOUD_API_BASE", "https://api.anthropic.com")
 CLAUDE_CLI = os.environ.get("CLAUDE_CLOUD_CLI", "claude")
@@ -2214,25 +2215,79 @@ def same_message(posted: str, text: str, prompt: str) -> bool:
     return is_first and posted == replayed_first_prompt(prompt)
 
 
-def backlog(
-    s: Session, text: str, prompt: str, shown_from: int | None = None
-) -> tuple[int, bool, frozenset[str], int] | None:
+def stored_through(events: list[dict], first: int, prompt: str, own: str) -> int:
+    """The last of *events* after message *first* whose text Omnigent already has; 0 for none.
+
+    A turn that failed keeps what it said before its last tool call, and a bridge can die
+    between a turn's response and its ``seen:`` record. What is stored of the turns that are
+    behind is where the transcript replayed in *prompt* ends. Text that does not match it, as
+    in a transcript that was compacted, is shown again: twice beats lost. The transcript ends
+    before the message it was replayed for, *own*, so it has nothing of that one's turn.
+    """
+    _, found, history = prompt.partition(REPLAY_HEAD)
+    if not found:
+        return 0
+    history = "user: " + history.rsplit(REPLAY_TAIL, 1)[0]
+    entries = re.split(r"\n(?=(?:user|assistant|system|developer|tool): )", history)
+    payloads = {int(e["sequence_num"]): e.get("payload") or {} for e in events}
+    asked = _text_of((payloads.get(first, {}).get("message") or {}).get("content")).strip()
+    if own and asked == own.strip():
+        return 0
+    # Only from that message on, since an earlier turn may have ended on the same words. It is
+    # not there when Omnigent did not store it, or put more before it (the first message).
+    at = [n for n, entry in enumerate(entries) if entry.strip() == f"user: {asked}"]
+    kept = [
+        e.removeprefix("assistant: ")
+        for e in entries[at[-1] if at else 0 :]
+        if e.startswith("assistant: ")
+    ]
+    # Without spaces: the pieces are joined differently on the two sides.
+    have = "".join(MARKER_RE.sub("", "".join(kept)).split())
+    said, through = "", 0
+    for seq in sorted(seq for seq in payloads if seq > first):
+        if payloads[seq].get("type") == "assistant":
+            updates, _ = to_updates(payloads[seq], {})
+            said += "".join("".join(map(_shown_text, updates)).split())
+            if said and have.endswith(said):
+                through = seq
+    return through
+
+
+def _shown_text(upd: dict) -> str:
+    """The text that *upd* adds to the transcript."""
+    shown = upd["sessionUpdate"] == "agent_message_chunk"
+    return upd["content"]["text"] if shown else ""
+
+
+class Backlog(NamedTuple):
+    """The turns Omnigent never got; see :func:`backlog`."""
+
+    messages: list[int]
+    same: bool
+    settled: frozenset[str]
+    start: int
+    stored: int
+
+
+def backlog(s: Session, text: str, prompt: str, shown_from: int | None = None) -> Backlog | None:
     """What a bridge new to its cloud session mirrors before it sends *text*.
 
-    The session's last message is behind when Omnigent never got its turn: the
-    turn still runs, or it ended after the bridge that sent it was gone. Returns
-    that message's sequence number; whether it is *text* itself (a retry, which
-    sent again would run twice); the control requests already dealt with; and
-    where to read the stream from, which is earlier than the message when a
-    request from before it still waits for an answer. None when nothing is behind.
-    ponytail: without a ``seen:`` record (the session was created elsewhere), a
-    finished turn counts as behind only when its message is *text*.
+    A message is behind when Omnigent never got its turn: the turn still runs, or
+    it ended after the bridge that sent it was gone. Several are when one bridge
+    after another was. Returns those messages' sequence numbers, oldest first;
+    whether the last is *text* itself (a retry, which sent again would run twice);
+    the control requests already dealt with; where to read the stream from, which
+    is earlier than the first message when a request from before it still waits
+    for an answer; and :func:`stored_through`. None when nothing is behind.
+    ponytail: without a ``seen:`` record (the session was created elsewhere), only the
+    last message can be behind, and a finished turn only when its message is *text*.
 
     *shown_from* is the message a prompt that is picked up was mirrored from: it is behind,
-    whatever came after it.
+    and so is whatever came after it.
     """
     events, _ = fetch_events(s.cloud_id, None)
-    message = result = 0
+    messages: list[int] = []
+    result = 0
     posted = ""
     asked: dict[str, int] = {}
     settled: set[str] = set()
@@ -2256,18 +2311,24 @@ def backlog(
             if isinstance(content, str) or not any(
                 b.get("type") == "tool_result" for b in content or []
             ):
-                message = seq
+                messages.append(seq)
                 if _text_of(content) != CONTINUE_PROMPT:  # it continues the message before
                     posted = _text_of(content)
     same = same_message(posted, text, prompt)
     seen = recall().get(f"seen:{s.cloud_id}")
-    behind = message > int(seen) if seen else message > 0 and (result < message or same)
     if shown_from is not None:
-        message = shown_from
-    elif not behind:
+        behind = [shown_from, *(seq for seq in messages if seq > shown_from)]
+    elif seen:
+        behind = [seq for seq in messages if seq > int(seen)]
+    else:
+        behind = [seq for seq in messages[-1:] if result < seq or same]
+    if not behind:
         return None
     waiting = [seq - 1 for request_id, seq in asked.items() if request_id not in settled]
-    return message, same, frozenset(settled), min([message, *waiting])
+    start = min([behind[0], *waiting])
+    # A prompt with no item is the server's own, and not a message of the transcript.
+    stored = stored_through(events, behind[0], prompt, text if s.item_id else "")
+    return Backlog(behind, same, frozenset(settled), start, stored)
 
 
 def thought(acp_id: str, text: str, meta: dict | None = None) -> None:
@@ -2529,8 +2590,8 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         if record and own is None and "behind" in record:
             # Its post may have got through without its record.
             posted = backlog(s, text, prompt)
-            if posted and posted[1]:
-                own = record["after"] = posted[0]
+            if posted and posted.same:
+                own = record["after"] = posted.messages[-1]
                 remember_prompt(item_id, record)
         shown_from = record.get("behind", own) if record else None
         behind = None if s.caught_up else backlog(s, text, prompt, shown_from)
@@ -2542,24 +2603,30 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
             "announced": not s.marked,
             "usage": dict(s.usage.seen),
         }
-        if behind and not behind[1]:
-            record["behind"] = behind[0]
-        elif behind:
-            record["after"] = behind[0]
+        if behind:
+            if behind.same:
+                record["after"] = behind.messages[-1]
+            if not behind.same or len(behind.messages) > 1:
+                record["behind"] = behind.messages[0]
         remember_prompt(item_id, record)
     if behind:
         # Attach before sending: the cloud session did not stop when its bridge did,
         # nor when this bridge's last turn failed.
-        after, same, settled, start = behind
-        same = after == own or (same and "behind" not in record)
+        after = behind.messages[0]
+        same = after == own or (behind.same and own is None)
+        # This prompt's own turn, when it was posted before, is mirrored below.
+        earlier = [seq for seq in behind.messages if own is None or seq < own]
         log(f"{s.cloud_id}: mirroring from {after} before sending (same message: {same})")
         thought(
             acp_id,
             "[cloud] the session kept working without the bridge; showing what it did"
             + ("\n" if same else ", then sending this message\n"),
         )
-        s.follow(start, settled)
-        stop = _mirror(acp_id, s, after)
+        s.follow(behind.start, behind.settled)
+        stop = _mirror(acp_id, s, after, behind.stored)
+        while stop == "end_turn" and earlier and s.mirrored < earlier[-1]:
+            # From the last end, not the next message: one answer can cover several.
+            stop = _mirror(acp_id, s, s.mirrored, behind.stored)
         if stop == "cut off":
             if same:  # this message's one continuation
                 text, again, item_id = CONTINUE_PROMPT, False, ""
@@ -2615,7 +2682,7 @@ _NOT_TURN_LIFE = {
 }
 
 
-def _mirror(acp_id: str, s: Session, after: int) -> str:
+def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
     """Mirror the cloud session's events after *after* until its turn ends.
 
     A turn ends with a ``result``. One the cloud cut off has none: its sandbox was
@@ -2625,7 +2692,8 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
     with no answer of this host under way. Anything the turn itself sends after
     the new CLI's start (output, a tool's progress) shows it is alive.
 
-    Events an earlier, failed turn of this bridge took come first.
+    Events an earlier, failed turn of this bridge took come first. Text up to *stored* is
+    left out, since the transcript has it.
     """
     offline = False
     began, quiet = False, None  # the turn produced output; quiet seconds since a new CLI
@@ -2669,7 +2737,8 @@ def _mirror(acp_id: str, s: Session, after: int) -> str:
         s.usage.note(payload)
         updates, done = to_updates(payload, s.open_subagents)
         for upd in updates:
-            update(acp_id, upd)
+            if int(event["sequence_num"]) > stored or not _shown_text(upd):
+                update(acp_id, upd)
         if not done and (live_usage := s.usage.take_live_update()) is not None:
             update(acp_id, live_usage)
         if done:
@@ -4147,15 +4216,15 @@ def self_check() -> None:
     late.cloud_id = "session_late"
     # Its turn still runs: behind from the message on, whatever is sent now. The
     # request an earlier turn asked and the one already answered are settled.
-    assert backlog(late, "the brief", "") == (4, True, frozenset({"old", "done"}), 4)
-    assert backlog(late, "continue", "") == (4, False, frozenset({"old", "done"}), 4)
+    assert backlog(late, "the brief", "") == ([4], True, frozenset({"old", "done"}), 4, 0)
+    assert backlog(late, "continue", "") == ([4], False, frozenset({"old", "done"}), 4, 0)
     finished = cloud + cloud_log(*[ended] * 9)[8:]
     globals()["fetch_events"] = lambda *_: (finished, None)
     # A turn that ended with nobody mirroring it is behind for a retry of its message...
-    assert backlog(late, "the brief", "") == (4, True, frozenset({"old", "done", "open"}), 4)
+    assert backlog(late, "the brief", "")[:4] == ([4], True, {"old", "done", "open"}, 4)
     assert backlog(late, "continue", "") is None  # ...but not for another, without a record
     real_remember("seen:session_late", "3")  # Omnigent has the turns up to the first result
-    assert backlog(late, "continue", "")[:2] == (4, False)
+    assert backlog(late, "continue", "")[:2] == ([4], False)
     real_remember("seen:session_late", "9")
     assert backlog(late, "the brief", "") is None  # seen: the same text is a new message
     real_remember("seen:session_late", None)
@@ -4163,7 +4232,7 @@ def self_check() -> None:
     # stopped bridge never answered) is read again, from just before it.
     handshake = cloud_log(said("ready"), ended, asks("handshake"), said("go"))
     globals()["fetch_events"] = lambda *_: (handshake, None)
-    assert backlog(late, "go", "") == (4, True, frozenset(), 2)
+    assert backlog(late, "go", "") == ([4], True, frozenset(), 2, 0)
     # The whole turn: a bridge that comes while the cloud turn runs mirrors it to the
     # end, answers only the request still open, and sends nothing for a retry.
     nap = time.sleep

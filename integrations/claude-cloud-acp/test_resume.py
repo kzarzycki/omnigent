@@ -205,7 +205,12 @@ def test_first_turn_that_finished_without_its_bridge_is_shown_once(tmp_path, fak
     assert shown.count("the first turn's answer") == 1, shown
     assert shown[-1] == "ok", shown  # the new message's own answer comes last
 
-    # Delivered now: another bridge on this host shows only its own turn.
+    # Delivered now: another bridge on this host shows only its own turn, also when the kill
+    # came before the record of the delivery, since the transcript has the text.
+    text = "".join(shown[shown.index(f"{bridge.MARKER}{cloud_id}\n\n") :])
+    replay = (
+        f"{bridge.REPLAY_HEAD}{first}\nuser: and then\nassistant: {text}\n\n{bridge.REPLAY_TAIL}"
+    )
     later = BridgeProcess(tmp_path / "host", fake_cloud)
     later.prompt(f"{replay}and last")
     assert "the first turn's answer" not in later.shown()

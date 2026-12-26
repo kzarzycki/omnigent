@@ -426,4 +426,26 @@ Get a fingerprint with `keytool -list -v -keystore <keystore>` (or Play Console 
 Unset, the route 404s. For a self-hosted origin such as `https://omnigent.example.ts.net:6767`
 the file must be reachable at that origin's `/.well-known/assetlinks.json` over HTTPS. The passkey's
 RP ID is that hostname, so OIDC/SSO sign-in is unaffected (it uses the separate Auth Tab flow).
-Fallback: if the WebView is too old or no statement is configured, finish passkey enrolment in Chrome.
+
+### Adding a passkey
+
+So that it works on any port or private network, **Settings → Passkeys** in the app adds a passkey in a
+browser tab, as [Accounts sign-in](#accounts-sign-in) does, whatever the server's statement:
+
+- The settings page starts the enrolment in its own session, then asks the shell for a tab
+  (`omnigentNative.openBrowserTab(url, state)`), which opens only pages of the connected server.
+- The tab opens `<mount>/create-passkey`, which isn't signed in. It gets the server's options in the
+  URL's fragment, creates the passkey on a tap, and returns the credential through
+  `omnigent://auth/passkey?state=…`. The settings page saves it, so the server checks it like one made
+  in the page. The credential is no secret: only the account that started the enrolment can save it.
+- Confirming with an existing passkey, or by signing in again, opens `<mount>/auth/reauth` in a tab first.
+- A link whose `state` isn't the open tab's is dropped. Auth Tab returns the link straight to the app;
+  from a Custom Tab it reaches `DeepLinkActivity`. Closing the tab leaves the page as it was, to try again.
+  If Android stopped the app meanwhile, nothing is saved, and adding the passkey again replaces the
+  unsaved one.
+
+An app that predates this creates the passkey in the WebView. When Android refuses, the page says to add it
+in Chrome.
+
+To check it by hand, connect to an HTTPS server on a port other than 443 with the approval broker on, add a
+passkey, and see it listed. Repeat with a browser without Auth Tab, and once closing the tab instead.

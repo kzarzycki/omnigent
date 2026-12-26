@@ -136,6 +136,19 @@ object NativeBridgeScript {
             },
           });
 
+          // openBrowserTab waiters by `state`: native answers with the link the tab
+          // followed back to the app, or null when it closed or couldn't open.
+          const browserTabWaiters = new Map();
+          Object.defineProperty(window, "__omnigentNativeEmitBrowserTabResult", {
+            configurable: false, enumerable: false, writable: false,
+            value(state, link) {
+              const resolve = browserTabWaiters.get(state);
+              if (!resolve) return;
+              browserTabWaiters.delete(state);
+              try { resolve(typeof link === "string" ? link : null); } catch (_) {}
+            },
+          });
+
           const insetCallbacks = new Set();
           // Cache the last footprint so a subscriber that registers AFTER native
           // first emitted (the React app mounts later than document-start) still
@@ -297,6 +310,11 @@ object NativeBridgeScript {
             signOutOfServer() {
               const pending = new Promise((resolve) => { signOutWaiters.add(resolve); });
               post({ method: "signOutOfServer" });
+              return pending;
+            },
+            openBrowserTab(url, state) {
+              const pending = new Promise((resolve) => { browserTabWaiters.set(state, resolve); });
+              post({ method: "openBrowserTab", url, state });
               return pending;
             },
             openServerSetup() {

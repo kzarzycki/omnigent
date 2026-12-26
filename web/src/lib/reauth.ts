@@ -79,7 +79,7 @@ export async function readJsonOrThrow<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function post<T>(step: "begin" | "open" | "finish", body: object): Promise<T> {
+async function post<T>(step: "begin" | "open" | "finish" | "exchange", body: object): Promise<T> {
   const response = await hostFetch(`/auth/reauth/${step}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -168,6 +168,26 @@ export function forgetReturnedReauth(challengeId: string): void {
   if (url.searchParams.get("reauth") !== challengeId) return;
   url.searchParams.delete("reauth");
   window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+}
+
+// ── A mobile app's page sending the user to a browser tab ─────
+
+/** Start a re-authentication for a browser tab to answer; returns the page to open there. */
+export async function beginInTab(
+  action: ReauthAction,
+  handoff: { redirect_uri: string; code_challenge: string; code_challenge_method: "S256" },
+): Promise<string> {
+  const { url } = await post<{ url: string }>("begin", { ...action, ...handoff });
+  return url;
+}
+
+/** Trade the one-time code the tab came back with for the proof. */
+export async function exchangeTabCode(code: string, codeVerifier: string): Promise<string> {
+  const { proof } = await post<{ proof: string }>("exchange", {
+    code,
+    code_verifier: codeVerifier,
+  });
+  return proof;
 }
 
 // ── The page a mobile app opens in a browser tab ──────────────

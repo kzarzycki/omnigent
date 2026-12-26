@@ -487,20 +487,29 @@ _OFF_BY_DEFAULT_SWITCHES = pytest.mark.parametrize(
 )
 
 
-@_OFF_BY_DEFAULT_SWITCHES
 @pytest.mark.parametrize(
-    ("value", "expected"),
-    [("no-config", False), ("key-missing", False), (True, True), (False, False)],
+    ("load", "key", "unset"),
+    [
+        (load_keep_runners_on_restart, "keep_runners_on_restart", None),
+        (load_auto_update, "auto_update", False),
+    ],
+    ids=["keep-runners", "auto-update"],
 )
-def test_load_off_by_default_switch(
-    tmp_path: Path, load: Callable[[Path], bool], key: str, value: object, expected: bool
+@pytest.mark.parametrize("value", ["no-config", "key-missing", True, False])
+def test_load_host_switch(
+    tmp_path: Path,
+    load: Callable[[Path], bool | None],
+    key: str,
+    unset: bool | None,
+    value: object,
 ) -> None:
-    """A missing file or key reads as off; a boolean reads as itself."""
+    """A missing file or key reads as its default; a boolean reads as itself."""
     path = tmp_path / "config.yaml"
     if value == "key-missing":
         path.write_text(yaml.safe_dump({"host": {"name": "box"}}))
     elif value != "no-config":
         path.write_text(yaml.safe_dump({"host": {key: value}}))
+    expected = unset if value in ("no-config", "key-missing") else value
     assert load(path) is expected
 
 

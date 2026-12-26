@@ -427,7 +427,7 @@ export function isLoginRedirectPending(): boolean {
  * redirect to /login → reload → redirect → infinite loop. Same
  * for ``/register?invite=...`` — invitees redeeming an invite
  * arrive unauthed by design, and so does the browser tab a mobile app
- * opened on ``/auth/reauth``.
+ * opened on ``/auth/reauth`` or ``/create-passkey``.
  *
  * Matches both the SPA routes (``/login``, ``/register``) and the
  * OIDC server-side path (``/auth/login``) so the guard covers
@@ -442,6 +442,7 @@ function isOnLoginPath(): boolean {
     path === "/login" ||
     path === "/register" ||
     path === "/auth/reauth" ||
+    path === "/create-passkey" ||
     path.startsWith("/auth/login")
   );
 }

@@ -33,6 +33,8 @@ class OmnigentBridgeListener(
     private val onSignOut: (() -> Unit)? = null,
     /** Web asked to sign the server out; the shell answers whether it took over. */
     private val onSignOutOfServer: () -> Unit = {},
+    /** Web asked for one of its own pages in a browser tab: its URL, and the tab's `state`. */
+    private val onOpenBrowserTab: (url: String, state: String) -> Unit = { _, _ -> },
 ) : WebViewCompat.WebMessageListener {
     override fun onPostMessage(
         view: WebView,
@@ -124,6 +126,13 @@ class OmnigentBridgeListener(
 
             "signOutOfServer" -> {
                 onSignOutOfServer()
+            }
+
+            "openBrowserTab" -> {
+                onOpenBrowserTab(
+                    json.optString("url").ifEmpty { return },
+                    json.optString("state").ifEmpty { return },
+                )
             }
         }
     }

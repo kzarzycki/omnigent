@@ -76,6 +76,8 @@ class RegistryOwner:
     boot_id: str | None
     host_id: str | None = None
     server_url: str | None = None
+    # Whether a SIGTERM releases its runners; ``None`` from a build that did not record it.
+    keeps_runners: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,7 @@ class RunnerRegistry:
         host_id: str | None = None,
         server_url: str | None = None,
         adopt_other_targets: bool = False,
+        keeps_runners: bool = False,
     ) -> None:
         self.path = path
         self._lock = threading.Lock()
@@ -227,6 +230,7 @@ class RunnerRegistry:
             boot_id=current_boot_id(),
             host_id=host_id,
             server_url=self._server_url,
+            keeps_runners=keeps_runners,
         )
         self._runners: dict[str, RegisteredRunner] = {}
         # Runners adopted from other target registries, kept in sync so already-running

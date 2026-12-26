@@ -82,11 +82,12 @@ def export_configured_slice_key(path: Path) -> None:
         os.environ[HOST_SLICE_KEY_ENABLED_ENV_VAR] = "1" if enabled else "0"
 
 
-def load_keep_runners_on_restart(path: Path) -> bool:
+def load_keep_runners_on_restart(path: Path) -> bool | None:
     """Read ``host.keep_runners_on_restart``: whether runners outlive a ``SIGTERM``.
 
     :param path: The host's ``config.yaml``.
-    :returns: The configured value; ``False`` when the file or key is missing.
+    :returns: The configured value; ``None`` when the file or key is missing, which
+        reads as on for a host its service manager runs and as off for any other.
     :raises ValueError: If the value is not a boolean.
     """
     return _load_host_switch(path, "keep_runners_on_restart")
@@ -100,18 +101,18 @@ def load_auto_update(path: Path) -> bool:
         since only the owner of the machine turns automatic updates on.
     :raises ValueError: If the value is not a boolean.
     """
-    return _load_host_switch(path, "auto_update")
+    return bool(_load_host_switch(path, "auto_update"))
 
 
-def _load_host_switch(path: Path, key: str) -> bool:
-    """Read an off-by-default boolean of the ``host`` section, refusing any other type."""
+def _load_host_switch(path: Path, key: str) -> bool | None:
+    """Read a tri-state boolean of the ``host`` section, refusing any other type."""
     if not path.exists():
-        return False
+        return None
     with open(path) as f:
         cfg = yaml.safe_load(f) or {}
     host_section = cfg.get("host") if isinstance(cfg, dict) else None
     if not isinstance(host_section, dict) or key not in host_section:
-        return False
+        return None
     # An explicit null or blank value is invalid, not the same as a missing key.
     value = host_section[key]
     if not isinstance(value, bool):

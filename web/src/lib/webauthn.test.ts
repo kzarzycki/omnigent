@@ -110,6 +110,49 @@ describe("passkeyRecoveryHint", () => {
     e.name = "UnknownError";
     expect(passkeyRecoveryHint("create", e)).toMatch(/Passwords & passkeys/);
   });
+
+  const ANDROID_CHROME =
+    "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36";
+  const ANDROID_WEBVIEW = ANDROID_CHROME.replace("Pixel 9)", "Pixel 9 Build/BP3A; wv)").replace(
+    "Chrome/",
+    "Version/4.0 Chrome/",
+  );
+  const refused = (name: string, message = "Error connecting to Web Authentication service.") =>
+    Object.assign(new Error(message), { name });
+
+  it.each(["NotSupportedError", "UnknownError"])(
+    "sends an Android WebView that can't reach WebAuthn to Chrome (%s)",
+    (name) => {
+      vi.stubGlobal("navigator", { userAgent: ANDROID_WEBVIEW });
+      for (const step of ["create", "proof"] as const) {
+        const hint = passkeyRecoveryHint(step, refused(name));
+        expect(hint).toMatch(/Open this server in Chrome/);
+        expect(hint).not.toMatch(/Passwords & passkeys/);
+      }
+    },
+  );
+
+  it.each([
+    ["Chrome on Android", ANDROID_CHROME],
+    ["a desktop browser", "Mozilla/5.0 (X11; Linux x86_64) Chrome/143.0.0.0 Safari/537.36"],
+  ])("keeps the provider advice in %s", (_browser, userAgent) => {
+    vi.stubGlobal("navigator", { userAgent });
+    expect(passkeyRecoveryHint("create", refused("NotSupportedError"))).toMatch(
+      /Passwords & passkeys/,
+    );
+  });
+
+  it("keeps the other hints in an Android WebView", () => {
+    vi.stubGlobal("navigator", { userAgent: ANDROID_WEBVIEW });
+    expect(passkeyRecoveryHint("create", refused("NotAllowedError", "x"))).toMatch(/cancelled/);
+    expect(passkeyRecoveryHint("create", refused("InvalidStateError", "x"))).toMatch(
+      /already exists/,
+    );
+    expect(passkeyRecoveryHint("create", refused("NotSupportedError", "No algorithm"))).toMatch(
+      /Passwords & passkeys/,
+    );
+  });
+
   it("gives no hint for server steps", () => {
     expect(passkeyRecoveryHint("finish", new Error("x"))).toBeNull();
   });

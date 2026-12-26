@@ -116,7 +116,7 @@ CAP_VOICE_CONVERSATION = "voice_conversation"
 # Added to the hello only on a host whose owner configured an updater
 # (`OMNIGENT_HOST_UPDATER`): the host can run it when asked to update.
 CAP_SELF_UPDATE = "self_update"
-# Added to the hello only on a host with ``host.keep_runners_on_restart`` set: its
+# Added to the hello only on a host with ``host.keep_runners_on_restart`` on: its
 # runners keep serving while the daemon restarts (the service files it was
 # enabled with already leave them running).
 CAP_KEEPS_RUNNERS_ON_RESTART = "keeps_runners_on_restart"

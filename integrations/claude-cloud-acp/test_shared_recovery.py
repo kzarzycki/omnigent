@@ -63,6 +63,13 @@ class _Cloud(local_stack.Cloud):
         message["content"] = [{"type": "text", "text": text}]
         self.add(session, {"type": "assistant", "message": message})
 
+    def run_tool(self, session: str) -> None:
+        """Have the cloud agent run a tool of its own VM."""
+        call = {"type": "tool_use", "id": uuid.uuid4().hex, "name": "Bash", "input": {}}
+        done = {"type": "tool_result", "tool_use_id": call["id"], "content": "done"}
+        self.add(session, {"type": "assistant", "message": {"content": [call]}})
+        self.add(session, {"type": "user", "message": {"content": [done]}})
+
     def end(self, session: str) -> None:
         """End the turn, reporting what the cloud session spent since it started."""
         spent = {key: tokens * self.said.get(session, 0) for key, tokens in _USAGE.items()}

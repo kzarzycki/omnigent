@@ -16,8 +16,8 @@ import java.net.URI
  * named in a prompt first. Connecting gives a server's page the app's notifications, microphone
  * and file access, which a tapped link must not hand to a server of its author's choosing.
  *
- * The one other link it takes is the end of a sign-in this app started in a Custom Tab, which goes
- * on to [OAuthCallbackActivity].
+ * The other links it takes end something this app started in a Custom Tab: a sign-in's goes on to
+ * [OAuthCallbackActivity], and one the page is waiting for to [BrowserTabReturns].
  */
 class DeepLinkActivity : ComponentActivity() {
     private val store by lazy { ServerStore(this) }
@@ -25,11 +25,21 @@ class DeepLinkActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val callback = signInCallback()
-        if (callback != null) {
+        val signIn = callback(AccountsRedirect::matches)
+        if (signIn != null) {
             // A link with another sign-in's state, or with none in progress, changes nothing.
-            if (expectsSignIn(applicationContext, callback)) {
+            if (expectsSignIn(applicationContext, signIn)) {
                 completeSignIn()
+            } else {
+                bringAppForward()
+            }
+            return
+        }
+        val tabReturn = callback(BrowserTabRedirect::matches)
+        if (tabReturn != null) {
+            // Without new instructions the app returns to the page as it was, now answered.
+            if (BrowserTabReturns.complete(tabReturn)) {
+                showApp(Intent(this, MainActivity::class.java))
             } else {
                 bringAppForward()
             }
@@ -54,11 +64,11 @@ class DeepLinkActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun signInCallback(): URI? =
+    private fun callback(matches: (URI) -> Boolean): URI? =
         intent
             ?.dataString
             ?.let { runCatching { URI(it) }.getOrNull() }
-            ?.takeIf(AccountsRedirect::matches)
+            ?.takeIf(matches)
 
     private fun completeSignIn() {
         startActivity(
