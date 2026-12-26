@@ -143,7 +143,10 @@ def test_a_first_turn_moves_between_an_own_and_a_shared_runner(restartable: _Res
         cloud_id = stack.cloud_of[session]
         cloud.say(cloud_id, "one ")
         stack.wait("not streamed", lambda: "one " in stack.live_text(session))
+        bridges = stack.processes("bridge")
         host_id = host.host_id
+    # A bridge that outlives its host for a moment would take the turn's end for delivered.
+    stack.wait("the bridge stayed", lambda: not any(map(_alive, bridges)))
     cloud.say(cloud_id, "two ")
 
     restartable.agent["shared_worker"] = not restartable.agent["shared_worker"]
