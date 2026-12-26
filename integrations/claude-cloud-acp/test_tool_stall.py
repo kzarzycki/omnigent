@@ -219,12 +219,15 @@ def test_a_dropped_start_leaves_no_open_call_behind(play) -> None:
 
 def test_waiting_on_a_tool_ends_when_the_stream_was_silent_too_long(play) -> None:
     """Else a stream that never comes back would hold Omnigent's turn open for good."""
-    session, script = play((0, _use("t1")))
+    session, script = play((0, _TEXT), (900, _use("t1")))
+    events = session.events_while_alive()
+    next(events)
     assert not session.waits_on_tool()
-    next(session.events_while_alive())
-    script.now = TOOL_STALL
+    while next(events) is None:
+        pass
+    script.now = 900 + TOOL_STALL
     assert session.waits_on_tool()
-    script.now = TOOL_STALL + 1
+    script.now += 1
     assert not session.waits_on_tool()
 
 
