@@ -18,7 +18,7 @@ from mcp.types import Tool as McpToolDef
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
-from omnigent.tools.mcp import McpServerConnection
+from omnigent.tools.mcp import McpServerConnection, _is_connection_error
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -82,6 +82,7 @@ def _build_accept_content(
 
 
 _POOL_SPEC_CAPACITY = 8
+_SESSION_UNSET = object()
 
 
 @dataclass
@@ -533,18 +534,158 @@ class RunnerMcpManager:
             if route is None:
                 raise RuntimeError(f"runner has no live MCP serving tool {tool_name!r}")
             owning_server, bare_name = route
-            if owning_server.connection is None:
+            conn = owning_server.connection
+            if conn is None:
                 raise RuntimeError(f"runner has no live MCP serving tool {tool_name!r}")
 
-            return await owning_server.connection.call_tool(
-                bare_name,
-                arguments,
+            return await self._call_tool_with_stdio_respawn(
+                owning_server=owning_server,
+                conn=conn,
+                bare_name=bare_name,
+                arguments=arguments,
                 session_id=session_id,
+                spec_hash=spec_hash,
             )
         finally:
             if server_to_release is not None:
                 async with self._lock:
                     self._release_server_ref(server_to_release, spec_hash)
+
+    async def _call_tool_with_stdio_respawn(
+        self,
+        *,
+        owning_server: _SharedServerEntry,
+        conn: McpServerConnection,
+        bare_name: str,
+        arguments: _JsonObject,
+        session_id: str | None,
+        spec_hash: str,
+    ) -> str:
+        """Invoke *bare_name*, respawning a dead stdio MCP server at most once."""
+        if owning_server.config.transport != "stdio":
+            return await conn.call_tool(bare_name, arguments, session_id=session_id)
+
+        if getattr(conn, "_session", _SESSION_UNSET) is None:
+            _logger.warning(
+                "runner stdio MCP %r (%s) session already closed before %r; respawning",
+                owning_server.config.name,
+                owning_server.server_hash,
+                bare_name,
+                extra={"session_id": session_id or runner_primary_session_id()},
+            )
+            respawned = await self._respawn_server(owning_server, conn, spec_hash)
+            if respawned is None:
+                raise RuntimeError(
+                    f"MCP server {owning_server.config.name!r} failed to respawn: "
+                    f"{owning_server.error or 'no live connection'}"
+                )
+            return await self._call_after_stdio_respawn(
+                owning_server=owning_server,
+                respawned=respawned,
+                bare_name=bare_name,
+                arguments=arguments,
+                session_id=session_id,
+                spec_hash=spec_hash,
+            )
+
+        try:
+            return await conn.call_tool(bare_name, arguments, session_id=session_id)
+        except Exception as exc:
+            if not _is_connection_error(exc):
+                raise
+            _logger.warning(
+                "runner stdio MCP %r (%s) connection died during %r (%s); "
+                "respawning and retrying once",
+                owning_server.config.name,
+                owning_server.server_hash,
+                bare_name,
+                type(exc).__name__,
+                extra={"session_id": session_id or runner_primary_session_id()},
+            )
+            respawned = await self._respawn_server(owning_server, conn, spec_hash)
+            if respawned is None:
+                raise RuntimeError(
+                    f"MCP server {owning_server.config.name!r} failed to respawn: "
+                    f"{owning_server.error or 'no live connection'}"
+                ) from exc
+            return await self._call_after_stdio_respawn(
+                owning_server=owning_server,
+                respawned=respawned,
+                bare_name=bare_name,
+                arguments=arguments,
+                session_id=session_id,
+                spec_hash=spec_hash,
+            )
+
+    async def _call_after_stdio_respawn(
+        self,
+        *,
+        owning_server: _SharedServerEntry,
+        respawned: McpServerConnection,
+        bare_name: str,
+        arguments: _JsonObject,
+        session_id: str | None,
+        spec_hash: str,
+    ) -> str:
+        """Run the single post-respawn attempt, invalidating if it also dies."""
+        try:
+            return await respawned.call_tool(bare_name, arguments, session_id=session_id)
+        except Exception as retry_exc:
+            if _is_connection_error(retry_exc):
+                await self._invalidate_server_connection(owning_server, respawned, spec_hash)
+            raise
+
+    async def _respawn_server(
+        self,
+        server: _SharedServerEntry,
+        failed_conn: McpServerConnection,
+        spec_hash: str,
+    ) -> McpServerConnection | None:
+        """Invalidate *failed_conn* if still active, close it, and reconnect *server*."""
+        close_outside: McpServerConnection | None = None
+        async with self._lock:
+            close_first: McpServerConnection | None = None
+            if server.connection is failed_conn:
+                close_first = failed_conn
+                server.connection = None
+                server.tools = []
+                server.error = None
+            had_task = server.connect_task is not None and not server.connect_task.done()
+            connect_task = self._ensure_connect_task(
+                server,
+                spec_hash,
+                close_first=None if had_task else close_first,
+            )
+            if had_task and close_first is not None:
+                close_outside = close_first
+
+        if close_outside is not None:
+            await self._safe_close(close_outside, spec_hash, server.config.name)
+
+        if connect_task is not None:
+            await connect_task
+
+        async with self._lock:
+            if server.error is not None:
+                return None
+            return server.connection
+
+    async def _invalidate_server_connection(
+        self,
+        server: _SharedServerEntry,
+        failed_conn: McpServerConnection,
+        spec_hash: str,
+    ) -> None:
+        """Clear and close *failed_conn* if it is still the active entry."""
+        conn_to_close: McpServerConnection | None = None
+        async with self._lock:
+            if server.connection is failed_conn:
+                conn_to_close = failed_conn
+                server.connection = None
+                server.tools = []
+                server.error = None
+        if conn_to_close is not None:
+            await self._safe_close(conn_to_close, spec_hash, server.config.name)
 
     def _resolve_tool_route(
         self,
@@ -787,23 +928,37 @@ class RunnerMcpManager:
         self,
         server: _SharedServerEntry,
         spec_hash: str,
+        *,
+        close_first: McpServerConnection | None = None,
     ) -> asyncio.Task[None] | None:
         """Return an in-flight shared connect task, creating one if needed."""
         if server.connection is not None:
             return None
         if server.connect_task is None or server.connect_task.done():
             server.connect_task = asyncio.create_task(
-                self._connect_server(server, spec_hash),
+                self._connect_server(server, spec_hash, close_first=close_first),
                 name=f"runner-mcp-connect:{server.server_hash}",
             )
         return server.connect_task
 
-    async def _connect_server(self, server: _SharedServerEntry, spec_hash: str) -> None:
+    async def _connect_server(
+        self,
+        server: _SharedServerEntry,
+        spec_hash: str,
+        *,
+        close_first: McpServerConnection | None = None,
+    ) -> None:
         """Connect one shared MCP server if needed."""
         close_after_connect: McpServerConnection | None = None
+        pending_close = close_first
         current_task = asyncio.current_task()
         try:
             async with server.lock:
+                if pending_close is not None:
+                    conn_to_close = pending_close
+                    pending_close = None
+                    await self._safe_close(conn_to_close, spec_hash, server.config.name)
+
                 if server.connection is not None:
                     return
 
@@ -812,6 +967,9 @@ class RunnerMcpManager:
                     cwd=self._stdio_cwd,
                     elicitation_callback=self._build_elicitation_callback(),
                 )
+                # RunnerMcpManager owns bounded stdio invalidation and respawn.
+                if server.config.transport == "stdio" and hasattr(conn, "reconnect_on_call_error"):
+                    conn.reconnect_on_call_error = False
                 try:
                     tools = await conn.connect()
                 except asyncio.CancelledError:
@@ -851,6 +1009,8 @@ class RunnerMcpManager:
                     extra={"session_id": runner_primary_session_id()},
                 )
         finally:
+            if pending_close is not None:
+                await self._safe_close(pending_close, spec_hash, server.config.name)
             cleanup_conn: McpServerConnection | None = None
             async with self._lock:
                 if server.connect_task is current_task:
