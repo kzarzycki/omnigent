@@ -37,6 +37,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.PROJECT_REPOSITORY_CREATION,
             Feature.REDUCED_UI_POLLING,
             Feature.SCRIPTED_SESSIONS,
+            Feature.SESSION_AGENT_MOVE,
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
