@@ -113,7 +113,7 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_PASSWORD: omnigent
+          POSTGRES_PASSWORD: omnigent  # pragma: allowlist secret
           POSTGRES_DB: omnigent_root
         ports:
           - 5432:5432
@@ -145,7 +145,7 @@ jobs:
 
       - name: Run the PostgreSQL tests
         env:
-          OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
+          OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root  # pragma: allowlist secret
         run: |
           uv run --no-sync pytest tests/db/test_bulk_read_postgres.py tests/db/test_change_tracking.py \
             --timeout=300 -p tests._helpers.required_tests
