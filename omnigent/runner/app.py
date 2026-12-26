@@ -2378,10 +2378,26 @@ def create_runner_app(
             return False
         return any(tmux_client_attached(str(path), "main") for path in terminals.socket_paths())
 
+    def _has_non_repl_terminal() -> bool:
+        """Whether any terminal other than a session's own REPL view is registered."""
+        from omnigent.runner.resource_registry import OMNIGENT_REPL_TERMINAL_ROLE
+
+        terminals = resource_registry.terminal_registry
+        if terminals is None:
+            return False
+        return any(
+            resource_registry.terminal_resource_role(
+                session_id, terminal_resource_id(terminal_name, session_key)
+            )
+            != OMNIGENT_REPL_TERMINAL_ROLE
+            for session_id, terminal_name, session_key in terminals.registered_keys()
+        )
+
     app.state.served_session_ids = _served_session_ids
     app.state.native_pane_has_attached_client = _native_pane_has_attached_client
     app.state.released_by_agents = _released_by_agents
     app.state.terminal_has_attached_client = _terminal_has_attached_client
+    app.state.has_non_repl_terminal = _has_non_repl_terminal
 
     def _drain_session_streams() -> None:
         for queue in list(_session_event_queues.values()):
