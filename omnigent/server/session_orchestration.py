@@ -12,7 +12,8 @@ from omnigent.runner.identity import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature
-from omnigent.server.schemas import SessionStartupInput
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -21,7 +22,10 @@ from omnigent.stores.conversation_store import (
     ConversationStore,
 )
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
+from omnigent.tools.builtins.session_message import (
+    SESSION_MESSAGE_MAX_CHARS,
+    labelled_sender_session,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 
 
@@ -302,6 +306,43 @@ def require_orchestration_source(
         if source.id == target.id:
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
     return source
+
+
+def declared_message_sender(
+    event: SessionEventInput,
+    user_id: str | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+) -> str | None:
+    """
+    The session a plain message says sent it, when the caller may act for that session.
+
+    A relay posts through its user's login, so only the message tells it from that
+    user's own input: by a ``sender_session_id``, on the event or in its data, else by
+    the ``[Message from session <id>]`` line its text opens with.
+    """
+    content = event.data.get("content")
+    text = next(
+        (
+            block["text"]
+            for block in (content if isinstance(content, list) else [])
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        ),
+        "",
+    )
+    declared = (
+        event.sender_session_id
+        or event.data.get("sender_session_id")
+        or labelled_sender_session(text)
+    )
+    sender_id = normalize_uuid(declared) if isinstance(declared, str) else None
+    if sender_id is None or conversations.get_conversation(sender_id) is None:
+        return None
+    try:
+        require_access_and_level_sync(user_id, sender_id, LEVEL_EDIT, permissions, conversations)
+    except OmnigentError:
+        return None
+    return sender_id
 
 
 def orchestration_message(source_id: str, message: object) -> SessionStartupInput:

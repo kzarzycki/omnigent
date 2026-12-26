@@ -1511,7 +1511,8 @@ class SessionEventInput(BaseModel):
     :param sender_session_id: Optional id of the session that sent the
         message. A pending input whose sender has ended (closed, archived,
         failed or deleted) is dropped instead of delivered. Peer messages
-        (``session_message``) take it from the authenticated sender.
+        (``session_message``) take it from the authenticated sender. History
+        records it as the message's sender; in ``data`` it does only that.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
     :param delivery: How a message reaches a session that is mid-turn.
@@ -4262,9 +4263,8 @@ class SessionMessageItem(_SessionItemCommon):
         preserved user input; omitted when ``False``.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
-    :param sender_session_id: Verified source session ID populated
-        server-side on ``session_message`` orchestration events; omitted
-        when unset.
+    :param sender_session_id: Session that sent a user message, set by the
+        server only for a sender the poster may act for; omitted when unset.
     :param interrupted: ``True`` for a partial assistant response from an
         interrupted turn; omitted when ``False``.
     :param stream_message_id: Native live-preview stream finalized by this

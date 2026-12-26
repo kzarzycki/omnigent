@@ -7138,7 +7138,7 @@
                 "type": "null"
               }
             ],
-            "description": "Verified source session ID populated server-side exclusively on `session_message` orchestration events; omitted when `None`.",
+            "description": "Session that sent a user message, set by the server only for a sender the poster may act for; omitted when `None`.",
             "title": "Sender Session Id"
           },
           "startup_options": {
@@ -12575,7 +12575,7 @@
               }
             ],
             "default": null,
-            "description": "Optional id of the session that sent the message. A pending input whose sender has ended (closed, archived, failed or deleted) is dropped instead of delivered. Peer messages (`session_message`) take it from the authenticated sender.",
+            "description": "Optional id of the session that sent the message. A pending input whose sender has ended (closed, archived, failed or deleted) is dropped instead of delivered. Peer messages (`session_message`) take it from the authenticated sender. History records it as the message's sender; in `data` it does only that.",
             "title": "Sender Session Id"
           },
           "tools": {
@@ -14422,7 +14422,7 @@
                 "type": "null"
               }
             ],
-            "description": "Verified source session ID populated server-side on `session_message` orchestration events; omitted when unset.",
+            "description": "Session that sent a user message, set by the server only for a sender the poster may act for; omitted when unset.",
             "title": "Sender Session Id"
           },
           "startup_options": {

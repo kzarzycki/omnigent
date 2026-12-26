@@ -10775,6 +10775,9 @@ async def _forward_event_to_runner(
         runner_body["expires_at"] = body.expires_at
     if body.sender_session_id is not None:
         runner_body["sender_session_id"] = body.sender_session_id
+    else:
+        # Recorded provenance alone doesn't tie the message to its sender's lifetime.
+        runner_body.pop("sender_session_id", None)
     caller_user_id = created_by
     if caller_user_id is None and local_single_user_enabled():
         # Attribution drops the single-user identity; it is still the caller.

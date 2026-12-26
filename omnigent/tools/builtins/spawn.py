@@ -20,7 +20,11 @@ from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
 from omnigent.tools.base import Tool, ToolContext
-from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
+from omnigent.tools.builtins.session_message import (
+    SESSION_MESSAGE_MAX_CHARS,
+    has_automated_label,
+    labelled_sender_session,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -1353,16 +1357,22 @@ def classify_message_origin(
     is_meta: bool,
     sender_session_id: str | None,
     created_by: str | None,
+    text: str,
 ) -> str:
-    """Return authoritative message origin: assistant, session, human, or system."""
+    """
+    Return the message origin: assistant, session, human, or system.
+
+    Only the user's own input is ``human``. Relays and notices post through the user's
+    login, so text opening with their label is not, even without a verified sender.
+    """
     if role == "assistant":
         return "assistant"
     if role == "user":
         if is_meta:
             return "system"
-        if sender_session_id:
+        if sender_session_id or labelled_sender_session(text):
             return "session"
-        if created_by:
+        if created_by and not has_automated_label(text):
             return "human"
     return "system"
 
@@ -1462,6 +1472,7 @@ def _project_activity_item(
             is_meta=is_meta,
             sender_session_id=sender_session_id,
             created_by=created_by,
+            text="\n".join(text_parts),
         ),
         "content": _truncate(
             "\n".join(text_parts),
@@ -1909,7 +1920,9 @@ class SysSessionGetHistoryTool(Tool):
             "after, and/or order ('asc' or 'desc') to paginate with first_id, "
             "last_id, and has_more. Each item includes id and created_at, and "
             "messages include authoritative origin ('human', 'session', "
-            "'system', or 'assistant'). Returns session_not_found if "
+            "'system', or 'assistant'): 'human' is only the user's own input, and "
+            "'session' carries sender_session_id when the server verified the "
+            "sender. Returns session_not_found if "
             "conversation_id is unknown, or session_out_of_tree if the server "
             "denies read access."
         )

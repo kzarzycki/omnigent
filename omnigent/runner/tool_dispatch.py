@@ -1968,8 +1968,9 @@ async def _post_child_message_event(
     *,
     content: list[_JsonObject],
     created_by: str | None,
+    sender_session_id: str,
 ) -> httpx.Response:
-    """Post a child message, retrying once without best-effort attribution."""
+    """Post *sender_session_id*'s message to its child, retrying once without the actor."""
 
     def _payload(actor: str | None) -> _JsonObject:
         return {
@@ -1977,6 +1978,7 @@ async def _post_child_message_event(
             "data": {
                 "role": "user",
                 "content": content,
+                "sender_session_id": sender_session_id,
             },
             **({"created_by": actor} if actor is not None else {}),
         }
@@ -2078,6 +2080,7 @@ async def _send_to_in_flight_child(
             child_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            sender_session_id=conversation_id,
         )
     except httpx.HTTPError as exc:
         return (
@@ -3526,6 +3529,7 @@ async def _execute_subagent_tool(
             child_session_id,
             content=message_content,
             created_by=dispatch_created_by,
+            sender_session_id=conversation_id,
         )
     except httpx.HTTPError as exc:
         teardown_warning = await _teardown_failed_child(
@@ -3712,6 +3716,7 @@ async def _send_to_existing_session(
             target_session_id,
             content=[{"type": "input_text", "text": message}],
             created_by=created_by,
+            sender_session_id=conversation_id,
         )
     except httpx.HTTPError as exc:
         await _teardown_failed_child(server_client, target_session_id, created_child=False)
@@ -6769,6 +6774,7 @@ def _project_api_item(
                 is_meta=is_meta,
                 sender_session_id=sender_session_id,
                 created_by=created_by,
+                text=_text_from_api_content(item.get("content")),
             ),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
@@ -10843,6 +10849,7 @@ async def _execute_rest_tool(
                 "data": {
                     "role": "user",
                     "content": content,
+                    **({"sender_session_id": conversation_id} if conversation_id else {}),
                 },
             }
             event_resp = await server_client.post(
