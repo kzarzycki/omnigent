@@ -346,8 +346,8 @@ async def test_archive_tears_down_host_spawned_runner(
         assert mock_teardown.await_args is not None
         assert mock_teardown.await_args.args[:3] == (
             session_id,
-            "a1b2c3d4e5f61234567890abcdef0123",
-            "b1b2c3d4e5f61234567890abcdef0123",
+            "a1b2c3d4e5f61234567890abcdef0123",  # pragma: allowlist secret
+            "b1b2c3d4e5f61234567890abcdef0123",  # pragma: allowlist secret
         )
         assert mock_teardown.await_args.kwargs["reason"] == "archive"
     finally:
@@ -483,7 +483,7 @@ async def test_sharded_archive_requires_the_host_replica(
             agent_id=parent.agent_id,
             runner_id=runner_id
             if target == "inherited_host"
-            else "e1b2c3d4e5f61234567890abcdef0123",
+            else "e1b2c3d4e5f61234567890abcdef0123",  # pragma: allowlist secret
             sub_agent_name="worker",
         )
         assert child.host_id is None
