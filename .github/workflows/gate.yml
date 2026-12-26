@@ -102,6 +102,54 @@ jobs:
           # shellcheck disable=SC2086 # one path per word
           uv run --no-sync pytest -n 4 --dist=load --timeout=90 --durations=10 -p tests._helpers.required_tests $files
 
+  # The reads written for PostgreSQL: the shards run on SQLite, where these tests skip, and ci.yml's
+  # `stores-postgres` lane is off on this fork. On every PR push and Mergify draft. A skipped test fails it.
+  postgres-reads:
+    name: PostgreSQL reads
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: omnigent
+          POSTGRES_DB: omnigent_root
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        env:
+          OMNIGENT_SKIP_WEB_UI: "true"
+        run: uv sync --locked --extra all --group test --extra postgres
+
+      - name: Run the PostgreSQL tests
+        env:
+          OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
+        run: |
+          uv run --no-sync pytest tests/db/test_bulk_read_postgres.py tests/db/test_change_tracking.py \
+            --timeout=300 -p tests._helpers.required_tests
+
   tests:
     name: tests (shard ${{ matrix.shard }})
     # Open Mergify draft PRs only (head `mergify/merge-queue/<id>`); undo: drop this line.
@@ -337,20 +385,22 @@ jobs:
         if: steps.touched.outputs.run == 'true'
         run: uv run --no-sync pytest tests/e2e_ui/auth/test_passkey_login_e2e.py tests/e2e_ui/auth/test_reauth_e2e.py -v
 
-  # The one check the ruleset and Mergify require: green only if every shard, the guard and the browser test passed. `always()` keeps it
+  # The one check the ruleset and Mergify require: green only if every shard and every other job passed. `always()` keeps it
   # running when a shard failed or was cancelled (a skipped required check would count as passed); the
   # `if` skips it, like the shards, outside Mergify drafts.
   gate:
-    needs: [tests, native-guard, passkey-e2e]
+    needs: [tests, native-guard, passkey-e2e, postgres-reads]
     if: always() && startsWith(github.head_ref, 'mergify/merge-queue/') && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every shard, the guard and the browser test passed
+      - name: Every shard, the guard, the browser test and the PostgreSQL reads passed
         env:
+          POSTGRES_RESULT: ${{ needs.postgres-reads.result }}
           GUARD_RESULT: ${{ needs.native-guard.result }}
           SHARDS_RESULT: ${{ needs.tests.result }}
           PASSKEY_RESULT: ${{ needs.passkey-e2e.result }}
         run: |
-          echo "tests shards: $SHARDS_RESULT, native guard: $GUARD_RESULT, passkey sign-in: $PASSKEY_RESULT"
-          [ "$SHARDS_RESULT" = success ] && [ "$GUARD_RESULT" = success ] && [ "$PASSKEY_RESULT" = success ]
+          echo "tests shards: $SHARDS_RESULT, native guard: $GUARD_RESULT, passkey sign-in: $PASSKEY_RESULT, PostgreSQL reads: $POSTGRES_RESULT"
+          [ "$SHARDS_RESULT" = success ] && [ "$GUARD_RESULT" = success ] && [ "$PASSKEY_RESULT" = success ] &&
+            [ "$POSTGRES_RESULT" = success ]
