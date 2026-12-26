@@ -190,11 +190,14 @@ async def test_one_conversation_read_and_no_result_evaluation_without_policies(
 ) -> None:
     session_id = await _bound_session(client, db_uri, "server-side-reads")
     reads: list[str] = []
-    real_get = SqlAlchemyConversationStore.get_conversation
+    # What get_conversation and get_conversation_with_agent both read through.
+    real_read = SqlAlchemyConversationStore._read_conversation
 
-    def get_conversation(self: SqlAlchemyConversationStore, conversation_id: str) -> Any:
+    def read_conversation(
+        self: SqlAlchemyConversationStore, conversation_id: str, **kwargs: bool
+    ) -> Any:
         reads.append(conversation_id)
-        return real_get(self, conversation_id)
+        return real_read(self, conversation_id, **kwargs)
 
     phases: list[Phase] = []
     real_evaluate = orchestration._evaluate_policy_with_fresh_engine
@@ -203,7 +206,7 @@ async def test_one_conversation_read_and_no_result_evaluation_without_policies(
         phases.append(args[4].phase)
         return await real_evaluate(*args)
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", get_conversation)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "_read_conversation", read_conversation)
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
 
     await _call(client, session_id, "sys_os_shell", {})

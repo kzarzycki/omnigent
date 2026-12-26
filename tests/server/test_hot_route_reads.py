@@ -194,11 +194,13 @@ async def test_usage_events_publish_the_tree_as_it_is_now(
     session_id = await create_session(hot_client)
     store = SqlAlchemyConversationStore(db_uri)
     published: list[float | None] = []
+    models: list[dict[str, Any] | None] = []
     real_publish = session_stream.publish
 
     def _publish(conversation_id: str, event: dict[str, Any], *args: Any, **kwargs: Any) -> None:
         if event.get("type") == "session.usage" and conversation_id == session_id:
             published.append(event.get("total_cost_usd"))
+            models.append(event.get("usage_by_model"))
         real_publish(conversation_id, event, *args, **kwargs)
 
     monkeypatch.setattr(session_stream, "publish", _publish)
@@ -219,6 +221,14 @@ async def test_usage_events_publish_the_tree_as_it_is_now(
     await _report(4.0)
     await _report(3.0)
     assert published == [1.0, 1.0, 3.0, 6.0, 6.0]
+
+    # The cost repeats, but the tokens are new.
+    grown = usage_report(4.0)
+    grown["data"] |= {"cumulative_input_tokens": 500, "model": "example-model"}
+    response = await hot_client.post(f"/v1/sessions/{session_id}/events", json=grown)
+    assert response.status_code < 300, response.text
+    assert models[-1] is not None
+    assert models[-1]["example-model"]["input_tokens"] == 500
     stored = store.get_session_usage_raw(session_id, use_cache=False)
     assert stored["total_cost_usd"] == 4.0
 
