@@ -56,12 +56,13 @@ class _Restartable:
             "shared_worker": shared,
             "env_passthrough": names,
         }
+        self.host_settings: dict[str, object] = {}
         self.workspace = root / "workspace"
         self.workspace.mkdir()
 
     @contextmanager
     def host(self, name: str, host_id: str | None = None) -> Iterator[Host]:
-        config = {"acp": {"agents": [self.agent]}}
+        config = {"acp": {"agents": [self.agent]}, "host": self.host_settings}
         with isolated_host(
             self.root / name, self.url, env=self.env, config=config, host_id=host_id, name="cloud"
         ) as host:
@@ -127,6 +128,41 @@ def test_a_turn_outlives_a_stopped_runner_or_host(
         text = stack.stored_text(session)
         assert text.count("two ") == text.count("three") == text.count("next") == 1
         assert text.index("two ") < text.index("three") < text.index("next")
+
+
+@pytest.mark.parametrize(
+    "restartable", [False, True], ids=["own-to-shared", "shared-to-own"], indirect=True
+)
+def test_a_first_turn_moves_between_an_own_and_a_shared_runner(restartable: _Restartable) -> None:
+    """The restarted host's settings differ, and the server asks the session to continue."""
+    cloud = restartable.cloud
+    restartable.host_settings["recover_interrupted_sessions"] = True
+    with restartable.host("first") as host:
+        stack = restartable.stack(host)
+        (session,) = stack.start(1, model="opus")
+        cloud_id = stack.cloud_of[session]
+        cloud.say(cloud_id, "one ")
+        stack.wait("not streamed", lambda: "one " in stack.live_text(session))
+        bridges = stack.processes("bridge")
+        host_id = host.host_id
+    # A bridge that outlives its host for a moment would take the turn's end for delivered.
+    stack.wait("the bridge stayed", lambda: not any(map(_alive, bridges)))
+    cloud.say(cloud_id, "two ")
+
+    restartable.agent["shared_worker"] = not restartable.agent["shared_worker"]
+    with restartable.host("second", host_id) as host:
+        stack = restartable.stack(host)
+        stack.cloud_of[session] = cloud_id
+        stack.wait("not picked up", lambda: "two " in stack.live_text(session))
+        cloud.end(cloud_id)
+        stack.wait("not asked to continue", lambda: cloud.prompts(cloud_id) == 2)
+        stack.finish(session, "three ")
+        stack.send(session, "and then")
+        stack.wait("the next message was not posted", lambda: cloud.prompts(cloud_id) == 3)
+        stack.finish(session, "next")
+        assert stack.errors(session) == [] and list(cloud.events) == [cloud_id]
+        said = stack.stored_text(session).replace(f"{recovery._MARKER}{cloud_id}\n\n", "")
+        assert said == "one two three next"
 
 
 @pytest.mark.parametrize("restartable", [True], ids=["shared"], indirect=True)
