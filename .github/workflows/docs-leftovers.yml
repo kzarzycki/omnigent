@@ -71,6 +71,9 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: omnigent,omnigent-site
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
 
       - name: Sweep published docs branches
         env:

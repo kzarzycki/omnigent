@@ -98,6 +98,8 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: omnigent,omnigent-site
+          permission-contents: write
+          permission-pull-requests: read
 
       - name: Resolve the draft release
         id: draft
@@ -224,6 +226,7 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: omnigent
+          permission-contents: write
 
       - name: Publish the draft as Latest
         env:
