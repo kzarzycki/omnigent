@@ -90,6 +90,11 @@ CREATE_MAX_TIMEOUT_S = 300  # hard upper cap across active-PTY extensions
 LAUNCH_ATTEMPTS = 3
 PROMPT_IDLE_S = 15  # silence on an empty prompt box before the launch is retried
 EMPTY_PROMPT_RE = re.compile(r"─{8,} ?> ?─{8,}")
+ACTIVE_REMOTE_STATUS_RE = re.compile(
+    r"esc\s+to\s+cancel(?:\s+remote)?|[\u2801-\u28ff]",
+    re.IGNORECASE,
+)
+MAX_CONVERSATION_PAGES = 10
 GIT_REMOTE_TIMEOUT_S = 10
 PTY_TAIL_BYTES = 16384
 PTY_EXCERPT_CHARS = 400
@@ -780,12 +785,16 @@ def _pty_excerpt(raw: bytes, limit: int = PTY_EXCERPT_CHARS) -> str:
 def _at_empty_prompt(raw: bytes, launch_tag: str) -> bool:
     """True when the screen ends on an empty prompt box and never showed this prompt.
 
-    A submitted prompt is echoed above the box, tag included, so it is never retried.
+    A submitted prompt is echoed above the box, tag included, so it is never retried,
+    and an active remote status/spinner screen is never treated as an idle empty prompt.
     """
     text = _pty_text(raw)
     if launch_tag[1:-1].partition(":")[2] in text.replace(" ", ""):
         return False
-    return EMPTY_PROMPT_RE.search(text[-PTY_EXCERPT_CHARS * 2 :]) is not None
+    tail = text[-PTY_EXCERPT_CHARS * 2 :]
+    if ACTIVE_REMOTE_STATUS_RE.search(tail) is not None:
+        return False
+    return EMPTY_PROMPT_RE.search(tail) is not None
 
 
 def create_remote_conversation(
@@ -815,15 +824,29 @@ def create_remote_conversation(
     discovered_tids: list[str] = []
 
     def _inspect_candidate(tid: str) -> tuple[bool, str | None]:
-        try:
-            conv = get_conversation(tid)
-        except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
-            detail = " ".join(str(exc).split())
-            if len(detail) > 160:
-                detail = detail[:157] + "..."
-            summary = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
-            return False, summary
-        return launch_tag in json.dumps(conv), None
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        for _ in range(MAX_CONVERSATION_PAGES):
+            try:
+                conv = (
+                    get_conversation(tid)
+                    if page_token is None
+                    else get_conversation(tid, page_token=page_token)
+                )
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+                detail = " ".join(str(exc).split())
+                if len(detail) > 160:
+                    detail = detail[:157] + "..."
+                summary = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                return False, summary
+            if launch_tag in json.dumps(conv):
+                return True, None
+            next_token = conv.get("nextPageToken") if isinstance(conv, dict) else None
+            if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+                return False, None
+            seen_tokens.add(next_token)
+            page_token = next_token
+        return False, None
 
     def _find_new_tids(*, find_all: bool = False, log_misses: bool = True) -> list[str]:
         convs = call_api("remote:listConversations").get("conversations") or []
@@ -1062,9 +1085,12 @@ def send_turn(cascade_id: str, text: str, model: str | None = None) -> dict:
     return call_api("remote:sendUserCascadeMessage", body)
 
 
-def get_conversation(cascade_id: str) -> dict:
+def get_conversation(cascade_id: str, *, page_token: str | None = None) -> dict:
     encoded = urllib.parse.quote(cascade_id, safe="")
-    return call_api(f"remote:getConversation?conversationId={encoded}")
+    path = f"remote:getConversation?conversationId={encoded}"
+    if page_token:
+        path += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+    return call_api(path)
 
 
 def cancel_cascade(cascade_id: str) -> None:

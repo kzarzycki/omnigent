@@ -1794,3 +1794,145 @@ def test_create_remote_conversation_cleans_up_orphaned_tagged_conversation_on_fa
 
     assert cancelled == ["tid-orphan"]
     assert deleted == ["tid-orphan"]
+
+
+def test_get_conversation_appends_encoded_page_token_only_when_set(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``get_conversation`` appends an URL-encoded ``pageToken`` only when provided."""
+    seen: list[str] = []
+    monkeypatch.setattr(bridge, "call_api", lambda path, *_a, **_kw: seen.append(path) or {})
+
+    bridge.get_conversation("v1/conv/1")
+    bridge.get_conversation("v1/conv/1", page_token="tok/with+chars=1")
+
+    assert seen == [
+        "remote:getConversation?conversationId=v1%2Fconv%2F1",
+        "remote:getConversation?conversationId=v1%2Fconv%2F1&pageToken=tok%2Fwith%2Bchars%3D1",
+    ]
+
+
+def test_create_remote_conversation_follows_next_page_token_to_match_launch_tag(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``_inspect_candidate`` follows ``nextPageToken`` across pages and stops on first match."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 10)
+    created = tmp_path / "created"
+    requested_paths: list[str] = []
+
+    def _api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            return {"conversations": [{"trajectoryId": "tid-paged"}] if created.exists() else []}
+        requested_paths.append(path)
+        if "pageToken=" not in path:
+            return {"update": {"steps": ["recent-3"]}, "nextPageToken": "page-2"}
+        if "pageToken=page-2" in path:
+            return {"update": {"steps": ["recent-2"]}, "nextPageToken": "page-3"}
+        if "pageToken=page-3" in path:
+            return {"prompt": created.read_text(), "nextPageToken": "page-4-unused"}
+        raise AssertionError(f"unexpected extra page fetch: {path}")
+
+    monkeypatch.setattr(bridge, "call_api", _api)
+
+    assert bridge.create_remote_conversation("long brief", project_id="proj-1") == "tid-paged"
+    assert requested_paths == [
+        "remote:getConversation?conversationId=tid-paged",
+        "remote:getConversation?conversationId=tid-paged&pageToken=page-2",
+        "remote:getConversation?conversationId=tid-paged&pageToken=page-3",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["exhausted", "cycle", "capped"])
+def test_create_remote_conversation_stops_pagination_cleanly_when_tag_absent(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    """Pagination stops on missing token, token cycle, or ``MAX_CONVERSATION_PAGES``."""
+    _fake_agy(bridge, monkeypatch, tmp_path)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 10)
+    monkeypatch.setattr(bridge, "MAX_CONVERSATION_PAGES", 4)
+    created = tmp_path / "created"
+    other_calls: list[str] = []
+
+    def _api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            if not created.exists():
+                return {"conversations": []}
+            return {
+                "conversations": [
+                    {"trajectoryId": "tid-other"},
+                    {"trajectoryId": "tid-mine"},
+                ]
+            }
+        if "tid-mine" in path:
+            return {"prompt": created.read_text()}
+        other_calls.append(path)
+        if mode == "exhausted":
+            if "pageToken=" not in path:
+                return {"update": {}, "nextPageToken": "p2"}
+            return {"update": {}, "nextPageToken": None}
+        if mode == "cycle":
+            if "pageToken=" not in path:
+                return {"update": {}, "nextPageToken": "loop-tok"}
+            return {"update": {}, "nextPageToken": "loop-tok"}
+        # mode == "capped": always returns a fresh token.
+        return {"update": {}, "nextPageToken": f"p-{len(other_calls) + 1}"}
+
+    monkeypatch.setattr(bridge, "call_api", _api)
+
+    assert bridge.create_remote_conversation("work", project_id="proj-1") == "tid-mine"
+    expected_pages = {"exhausted": 2, "cycle": 2, "capped": 4}[mode]
+    assert len(other_calls) == expected_pages
+
+
+def test_at_empty_prompt_ignores_active_remote_spinner_and_extends_deadline(
+    bridge: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Active remote status box with rules and spinner is not treated as an empty prompt."""
+    rule = "\u2500" * 40
+    launch_tag = f"[omnigent-launch:{'a' * 32}]"
+    active_screen = (
+        f"{rule}\n> \n{rule}\nesc to cancel remote · Omnigent Cloud · ⣽ Targeting...\n"
+    ).encode()
+    idle_screen = f"{rule}\n> \n{rule}\n? for shortcuts\n".encode()
+
+    assert bridge._at_empty_prompt(active_screen, launch_tag) is False
+    assert bridge._at_empty_prompt(idle_screen, launch_tag) is True
+
+    script = tmp_path / "agy-spinner"
+    created = tmp_path / "created"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, time\n"
+        f"rule = {rule!r}\n"
+        "frames = ['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷']\n"
+        "for step in range(10):\n"
+        "    frame = frames[step % len(frames)]\n"
+        "    status = f'esc to cancel remote · Omnigent Cloud · {frame} Working'\n"
+        "    print(f'{rule}\\n> \\n{rule}\\n{status}', flush=True)\n"
+        "    if step == 5:\n"
+        f"        pathlib.Path({str(created)!r}).write_text(sys.argv[-1])\n"
+        "    time.sleep(0.35)\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(bridge, "AGY_CLI", str(script))
+    monkeypatch.setattr(bridge, "resolve_cli_model", lambda _m: None)
+    monkeypatch.setattr(bridge, "CREATE_TIMEOUT_S", 1.2)
+    monkeypatch.setattr(bridge, "CREATE_ACTIVE_WINDOW_S", 1.0)
+    monkeypatch.setattr(bridge, "CREATE_ACTIVE_EXTEND_S", 1.5)
+    monkeypatch.setattr(bridge, "CREATE_MAX_TIMEOUT_S", 8.0)
+
+    logs: list[str] = []
+    monkeypatch.setattr(bridge, "log", logs.append)
+
+    def _api(path: str, *_a: object, **_kw: object) -> dict:
+        if path == "remote:listConversations":
+            return {"conversations": [{"trajectoryId": "tid-spinner"}] if created.exists() else []}
+        return {"prompt": created.read_text()}
+
+    monkeypatch.setattr(bridge, "call_api", _api)
+
+    assert bridge.create_remote_conversation("spinner task", project_id="proj-1") == "tid-spinner"
+    assert any(
+        "PTY active during launch" in line and "extending create deadline" in line for line in logs
+    )
