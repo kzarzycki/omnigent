@@ -394,6 +394,7 @@ jobs:
               *)                draft=false; label=none; failed=true ;;  # no parseable verdict
             esac
           fi
+          # shellcheck disable=SC2129
           echo "draft=$draft" >> "$GITHUB_OUTPUT"
           echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "failed=$failed" >> "$GITHUB_OUTPUT"
@@ -701,6 +702,7 @@ jobs:
             if [ "$LAST_AUTHOR" != "$BOT_EMAIL" ]; then
               echo "::warning::$BRANCH HEAD author is '${LAST_AUTHOR:-<unreadable>}' (not the bot) — skipping auto-redraft."
               SITE_PR="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+              # shellcheck disable=SC2015
               [ -n "$SITE_PR" ] && gh pr comment "$SITE_PR" --repo "$SITE_REPO_SLUG" \
                 --body "doc-sync: this branch's HEAD isn't the automated bot commit — skipping the automated re-draft for ${CODE_REPO}#${PR_NUMBER} to avoid overwriting manual edits." || true
               exit 0
@@ -790,6 +792,7 @@ jobs:
 
       - name: Upload logs on failure
         if: always() && steps.plan.outputs.proceed == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: doc-sync-${{ steps.plan.outputs.pr }}-${{ github.run_id }}

@@ -107,6 +107,7 @@ def register_mcp_routes(
     spec_resolver: SpecResolver | None,
     terminal_registry: TerminalRegistry | None,
     wake_on_async_result: AsyncResultWake | None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
 ) -> None:
     """Register ``/mcp/execute``, ``/v1/summarize``, and ``/v1/elicitations`` on *app*.
 
@@ -343,6 +344,14 @@ def register_mcp_routes(
                 if spec is not None:
                     apply_spec_session_limits(session_id, spec)
                 _agent_id_local = _session_agent_ids.get(session_id)
+
+                def request_origin_compaction(target: str) -> _JsonObject:
+                    if not mcp_execution_registry.current_operation_can_execute(target):
+                        return {"error": "The requesting turn is no longer active."}
+                    if request_compaction is None:
+                        return {"error": "sys_session_compact is unavailable on this runner"}
+                    return request_compaction(target)
+
                 try:
                     dispatch_workspace = await _session_runtime_cwd(session_id)
                     output = await execute_tool(
@@ -366,6 +375,7 @@ def register_mcp_routes(
                         filesystem_registry=filesystem_registry,
                         effective_harness=_session_harness_name(session_id),
                         wake_on_async_result=wake_on_async_result,
+                        request_compaction=request_origin_compaction,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

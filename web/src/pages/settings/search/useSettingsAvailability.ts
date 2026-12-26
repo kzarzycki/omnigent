@@ -14,6 +14,7 @@ import {
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 
 import type { SettingsAvailability } from "./catalog/types";
 
@@ -39,6 +40,7 @@ export function useSettingsAvailability(): SettingsAvailability {
     globalShortcut && floatingComposerFlag && shellTakesPanelShortcut;
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const inAppBrowser = supportsBrowser();
+  const chromeBrowser = isFeatureEnabled(info, "chrome_browser");
   const desktopAppHandoff = desktopAppHandoffSupported();
   const adminView = useAdminViewSwitchShown();
   const accountsEnabled = loaded?.accounts_enabled === true;
@@ -53,12 +55,14 @@ export function useSettingsAvailability(): SettingsAvailability {
   const thinkingSummaries = loaded?.thinking_summaries === true;
   const inboxBadge = loaded?.inbox_badge_setting === true;
   const floatingPanes = usePaneCorners().available;
+  const pullRequestsV2 = usePullRequestsV2();
   return useMemo(
     () => ({
       globalShortcut,
       floatingComposerShortcut,
       widenWindowForRightSidebar,
       inAppBrowser,
+      chromeBrowser,
       desktopAppHandoff,
       adminView,
       accountsEnabled,
@@ -72,12 +76,14 @@ export function useSettingsAvailability(): SettingsAvailability {
       thinkingSummaries,
       inboxBadge,
       floatingPanes,
+      pullRequestsV2,
     }),
     [
       globalShortcut,
       floatingComposerShortcut,
       widenWindowForRightSidebar,
       inAppBrowser,
+      chromeBrowser,
       desktopAppHandoff,
       adminView,
       accountsEnabled,
@@ -92,6 +98,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       thinkingSummaries,
       inboxBadge,
       floatingPanes,
+      pullRequestsV2,
     ],
   );
 }

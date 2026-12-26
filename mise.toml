@@ -478,11 +478,13 @@ gitleaks git --log-opts="$range" --redact --no-banner
 # ones) it lints those, given none the whole repo. scripts/files-or-repo picks the files.
 [tasks."lint:eof"]
 description = "Ends each text file with exactly one newline; fixes in place."
-run = 'scripts/files-or-repo --text --skip "${APM_MANAGED:-}" end-of-file-fixer --'
+# Generated protobuf bindings and Apple AppIcon.icon/ must stay byte-identical to their generators.
+run = 'scripts/files-or-repo --text --skip "${APM_MANAGED:+${APM_MANAGED}|}^web/src/gen/|/AppIcon\.icon/" end-of-file-fixer --'
 
 [tasks."lint:whitespace"]
 description = "Strips trailing whitespace; fixes in place."
-run = 'scripts/files-or-repo --text --skip "${APM_MANAGED:-}" trailing-whitespace-fixer --'
+# Generated Connect stubs must stay byte-identical to the generator's output.
+run = 'scripts/files-or-repo --text --skip "${APM_MANAGED:+${APM_MANAGED}|}^omnigent/api/.*_connect\.py$" trailing-whitespace-fixer --'
 
 [tasks."lint:yaml"]
 description = "Fails on a YAML file that doesn't parse."
@@ -508,7 +510,8 @@ description = "Fails on a file over the size limit (1 MiB)."
 # --enforce-all: without it only staged files count, and CI has none.
 # openapi.json is a committed >1 MiB generated FastAPI schema verified by test_openapi_drift.py.
 # uv.lock is generated too, past 1 MiB, and `uv sync --locked` verifies it.
-run = 'scripts/files-or-repo --skip "^(openapi\.json|uv\.lock)$" check-added-large-files --maxkb=1024 --enforce-all --'
+# CHANGELOG.md is upstream's release history and grew past 1 MiB.
+run = 'scripts/files-or-repo --skip "^(openapi\.json|uv\.lock|CHANGELOG\.md)$" check-added-large-files --maxkb=1024 --enforce-all --'
 
 [tasks."lint:env"]
 description = "Fails when .env is tracked."

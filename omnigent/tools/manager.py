@@ -50,6 +50,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskProposeBatchTool,
     SysScheduledTaskUpdateTool,
     SysSessionCloseTool,
+    SysSessionCompactTool,
     SysSessionCreateTool,
     SysSessionGetHistoryTool,
     SysSessionGetInfoTool,
@@ -619,6 +620,7 @@ class ToolManager:
             self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
         if not self._spec.tool_groups.session_control:
             return
+        self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         for tool in (
             SysAskUserQuestionTool(),

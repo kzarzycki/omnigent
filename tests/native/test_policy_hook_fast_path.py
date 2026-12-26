@@ -114,6 +114,7 @@ def test_hook_state_matches_the_bridge(tmp_path: Path) -> None:
         "BRIDGE_ID_LABEL_KEY",
         "CLAUDE_STARTUP_CONTEXT_FILE",
         "CLAUDE_FRAMEWORK_CONTEXT_FILE",
+        "_CLAUDE_POLICY_HOOK_TIMEOUT_S",
         "_CONFIG_FILE",
         "_CONTEXT_FILE",
         "_PERMISSION_HOOK_FILE",

@@ -955,3 +955,22 @@ def test_send_text_to_host_connected_without_generation(
         else:
             registry.send_text(conn, "{}")
             assert conn.outbound_queue.get_nowait().data == "{}"
+
+
+async def test_registration_signal_is_set_when_the_host_registers() -> None:
+    """A subscriber sees the registration and is released when it leaves."""
+    registry = HostRegistry()
+    with registry.registration_signal("host_wait") as registered:
+        registry.register("host_wait", FakeWebSocket(), _make_hello(), owner="alice")
+        await asyncio.wait_for(registered.wait(), timeout=1.0)
+    assert registry._registration_waiters == {}
+
+
+async def test_registration_signal_ignores_other_hosts() -> None:
+    """Another host's registration does not set the signal."""
+    registry = HostRegistry()
+    with registry.registration_signal("host_wait") as registered:
+        registry.register("host_other", FakeWebSocket(), _make_hello(), owner="alice")
+        await asyncio.sleep(0)
+        assert not registered.is_set()
+    assert registry._registration_waiters == {}

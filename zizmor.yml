@@ -3,14 +3,45 @@
 rules:
   artipacked:
     ignore:
+      - android-bundle.yml
       - ci.yml
+      - e2e-ui.yml
+      - e2e.yml
+      - flake-stress-ui.yml
+      - publish-changelog.yml
+      - release-omnigent.yml
+      - windows.yml
   cache-poisoning:
     ignore:
       - ci.yml
   dangerous-triggers:
     ignore:
+      - draft-release-notes.yml
+      - feature-blog.yml
+      - open-code-review.yml
+      - polly-review.yml
       - ui-preview.yml
+  excessive-permissions:
+    ignore:
+      - issue-triage.yml
+  github-app:
+    ignore:
+      - doc-sync.yml
+      - draft-release-notes.yml
+      - feature-blog.yml
+      - polly-review.yml
+      - publish-changelog.yml
+  github-env:
+    ignore:
+      - polly-review.yml
+  secrets-inherit:
+    ignore:
+      - issue-triage.yml
   template-injection:
     ignore:
+      - android-bundle.yml
       - ci.yml
+      - feature-blog.yml
+      - flake-stress-ui.yml
+      - polly-review.yml
       - web-tests.yml

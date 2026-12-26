@@ -17,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_PROFILE_SETUP,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_KEEPS_RUNNERS_ON_RESTART,
@@ -25,6 +26,9 @@ from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_RESOURCES_INTERVAL_S,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileSetupSettingsFrame,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostHelloFrame,
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
@@ -34,6 +38,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
@@ -115,6 +120,7 @@ def _build_host_api_app(
     db_uri: str,
     *,
     harness_install: bool | Callable[[], bool] | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
     """Build one replica's app over *db_uri*.
 
@@ -124,6 +130,7 @@ def _build_host_api_app(
 
     :param db_uri: SQLite URI from the shared fixture.
     :param harness_install: Optional harness-repair feature override.
+    :param chrome_profile_setup: Chrome browser profile setup sent to capable hosts.
     :returns: Tuple of (app, registry, host_store, conv_store).
     """
     registry = HostRegistry()
@@ -136,6 +143,7 @@ def _build_host_api_app(
             registry,
             host_store,
             harness_install=False if harness_install is None else harness_install,
+            chrome_profile_setup=chrome_profile_setup,
         ),
         prefix="/v1",
     )
@@ -668,6 +676,41 @@ async def test_connect_requests_accounts_only_when_enabled_and_supported(
         assert isinstance(decode_host_frame(output["text"]), HostProbeAccountsFrame)
 
 
+@pytest.mark.parametrize(
+    ("capabilities", "has_setting", "expects_settings"),
+    [
+        ([CAP_CHROME_PROFILE_SETUP], True, True),
+        ([], True, False),
+        ([CAP_CHROME_PROFILE_SETUP], False, False),
+    ],
+    ids=["current-host", "older-host", "no-server-setting"],
+)
+async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
+    db_uri: str, capabilities: list[str], has_setting: bool, expects_settings: bool
+) -> None:
+    """An older host, or a server without a setting, sends no frame; hosts keep their own."""
+    setting = (
+        ChromeBrowserProfileSetup(
+            setup_start_url="https://sso.example.com/start",
+            needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+        )
+        if has_setting
+        else None
+    )
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri, chrome_profile_setup=setting
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    if expects_settings:
+        output = await comm.receive_output(timeout=1)
+        frame = decode_host_frame(output["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
+    else:
+        assert await comm.receive_nothing(timeout=0.2)
+
+
 async def test_hosts_api_surfaces_gateway_inference(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:
@@ -982,7 +1025,7 @@ async def test_list_and_get_host_report_online_from_other_replica(
     """
     app, registry_b, _hs, _cs = host_api_app
     # Replica B owns the WebSocket connection.
-    _comm = await _connect_host(app, registry_b)
+    comm = await _connect_host(app, registry_b)
 
     # Replica A: fresh app, fresh registry, same DB. It never sees
     # the host's WebSocket — only the persisted row.
@@ -1018,6 +1061,37 @@ async def test_list_and_get_host_report_online_from_other_replica(
         "GET /v1/hosts/{id} reported offline for a host connected to "
         "replica B — same bug as list_hosts."
     )
+
+    # A list can land on A; the edge routes host-scoped detail reads to B.
+    # This guards warnings disappearing when the list replica has no disk report.
+    try:
+        async with (
+            AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as any_replica,
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as host_routed,
+        ):
+            for free_gib, level in [(1, "critical"), (30, "normal")]:
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(
+                                [HostDiskVolume("/work", free_gib * 1024**3, 100 * 1024**3)]
+                            )
+                        ),
+                    }
+                )
+                async with asyncio.timeout(budget(5)):
+                    while True:
+                        detail = (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if detail["disk_status"] and detail["disk_status"]["level"] == level:
+                            break
+                        await asyncio.sleep(0.01)
+                assert detail["disk_status"]["volumes"][0]["level"] == level
+                listed = (await any_replica.get("/v1/hosts")).json()["hosts"][0]
+                assert listed["disk_status"] is None
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)
 
 
 async def test_list_hosts_reports_offline_after_disconnect(
@@ -2591,3 +2665,58 @@ async def test_update_progress_failure_names_the_hosts_release_version(
     assert "still runs v0.24.0-mine.79" in update["progress"]["message"]
     assert update["current"] == "1a2b3c4d5"  # pragma: allowlist secret
     assert update["current_label"] == "v0.24.0-mine.79"
+
+
+async def test_disk_warning_clears_after_host_reports_recovery(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # A real tunnel-to-REST journey guards stale warnings and old-host compatibility.
+    import shutil
+
+    from omnigent.host.disk_status import read_disk_volumes
+    from omnigent.host.frames import HostDiskStatusFrame
+
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(app, registry)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get(f"/v1/hosts/{_HOST_ID}")).json()["disk_status"] is None
+            assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] is None
+            before = time.time()
+            for free_gib, level in [(5, "low"), (1, "critical"), (30, "normal")]:
+                usage = shutil._ntuple_diskusage(
+                    100 * 1024**3, (100 - free_gib) * 1024**3, free_gib * 1024**3
+                )
+                monkeypatch.setattr(shutil, "disk_usage", lambda _path, usage=usage: usage)
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(read_disk_volumes([tmp_path]))
+                        ),
+                    }
+                )
+                async with asyncio.timeout(5):
+                    while True:
+                        view = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if (
+                            view["disk_status"] is not None
+                            and view["disk_status"]["level"] == level
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                status = view["disk_status"]
+                assert before <= status["checked_at"] <= time.time()
+                assert len(status["volumes"]) == 1
+                assert status["volumes"][0] == {
+                    "path": read_disk_volumes([tmp_path])[0].path,
+                    "free_bytes": free_gib * 1024**3,
+                    "total_bytes": 100 * 1024**3,
+                    "level": level,
+                }
+                assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] == status
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)

@@ -263,6 +263,11 @@ class WorkspaceScopedCache(Generic[K, V]):
         if self._on_mutate is not None:
             self._on_mutate()
 
+    def all_items(self) -> list[tuple[tuple[int, K], V]]:
+        """Snapshot every workspace's entries for a context-free background sweep."""
+        with self._lock:
+            return list(self._backing.items())
+
     def all_values(self) -> list[V]:
         """Every workspace's values — the cross-workspace escape hatch.
 

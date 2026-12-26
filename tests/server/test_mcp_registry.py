@@ -980,3 +980,27 @@ def test_forward_caller_requires_a_secret(monkeypatch):
     with pytest.raises(ValueError, match="OMNIGENT_MCP_CALLER_SECRET"):
         McpRegistry(config, None)
     McpRegistry(McpRegistryConfig(services=[service(auth="none")]), None)
+
+
+async def test_tls_context_reuses_the_bundle_and_rereads_an_operator_ca(monkeypatch):
+    from omnigent.server import mcp_registry
+
+    built: list[object] = []
+
+    def build(**_kwargs):
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(mcp_registry.httpx, "create_ssl_context", build)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    mcp_registry._bundled_tls_context.cache_clear()
+    try:
+        assert await mcp_registry._tls_context() is await mcp_registry._tls_context()
+        assert len(built) == 1
+        monkeypatch.setenv("SSL_CERT_DIR", "/opt/work/operator-ca")
+        first, second = await mcp_registry._tls_context(), await mcp_registry._tls_context()
+        assert first is not second
+        assert len(built) == 3
+    finally:
+        mcp_registry._bundled_tls_context.cache_clear()

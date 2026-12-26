@@ -35,6 +35,7 @@ from omnigent.debug_logging import (
     current_session_id,
 )
 from omnigent.runner.identity import (
+    EXECUTION_SOURCE_ENV_VAR,
     OMNIGENT_SESSION_ENV_VAR,
     RUNNER_AUTH_SECRET_ENV_VARS,
     RUNNER_SESSION_ENV_NAMES_ENV_VAR,
@@ -98,6 +99,7 @@ BASE_ALLOW_EXACT: frozenset[str] = frozenset(
         # The session's own identity (never user-forwardable: see session_env).
         SESSION_ID_ENV_VAR,
         SESSION_URL_ENV_VAR,
+        EXECUTION_SOURCE_ENV_VAR,  # server-derived provenance, set per launch
         # Windows system / profile constants (SYSTEMROOT is mandatory for
         # Winsock init, USERPROFILE for Path.home(), etc.); no-ops on POSIX
         # because these names don't exist there. See omnigent._platform.

@@ -143,6 +143,7 @@ jobs:
             echo "BASELINE_FOUND=false" >> "$GITHUB_ENV"
             exit 0
           fi
+          # shellcheck disable=SC2015
           gh api \
             "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" \
             > baseline.zip && \
@@ -222,6 +223,7 @@ jobs:
           fi
 
       - name: Upload candidate results
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

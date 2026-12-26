@@ -44,6 +44,7 @@ class UvicornTunnelKwargs(TypedDict):
     ws_ping_interval: float
     ws_ping_timeout: float
     ws_per_message_deflate: bool
+    timeout_keep_alive: int
 
 
 def _ws_per_message_deflate_enabled() -> bool:
@@ -68,11 +69,14 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
 
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
         ``{"ws_max_size": 104857600, "ws_ping_interval": 30.0,
-        "ws_ping_timeout": 90.0, "ws_per_message_deflate": False}``.
+        "ws_ping_timeout": 90.0, "ws_per_message_deflate": False,
+        "timeout_keep_alive": 75}``.
     """
     return UvicornTunnelKwargs(
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         ws_ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
         ws_per_message_deflate=_ws_per_message_deflate_enabled(),
+        # Outlast httpx's 5 s idle expiry so pooled requests do not race a server close.
+        timeout_keep_alive=75,
     )

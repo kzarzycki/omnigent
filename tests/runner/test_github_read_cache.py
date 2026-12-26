@@ -40,15 +40,15 @@ def gh_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[list[str]]
 
 def test_auth_status_is_read_once_without_hosts_file(gh_calls: list[list[str]]) -> None:
     for _ in range(5):
-        github._cached_accounts("/root")
+        github._cached_accounts_for_root("/root")
     assert [c for c in gh_calls if c[:2] == ["auth", "status"]] == [gh_calls[0]]
 
 
 def test_creating_hosts_file_is_seen_at_once(gh_calls: list[list[str]], tmp_path: Path) -> None:
-    github._cached_accounts("/root")
+    github._cached_accounts_for_root("/root")
     (tmp_path / "gh").mkdir()
     (tmp_path / "gh" / "hosts.yml").write_text("github.com:\n  user: me\n")
-    github._cached_accounts("/root")
+    github._cached_accounts_for_root("/root")
     assert len([c for c in gh_calls if c[:2] == ["auth", "status"]]) == 2
 
 
@@ -57,9 +57,9 @@ def test_failed_auth_status_is_not_kept_for_minutes(
 ) -> None:
     monkeypatch.setattr(github, "_FAILED_READ_TTL_SECONDS", -1.0)
     monkeypatch.setattr(github, "_gh", lambda args, **_: (1, "", "offline"))
-    assert github._cached_accounts("/root") == (False, [])
+    assert github._cached_accounts_for_root("/root") == (False, [])
     monkeypatch.setattr(github, "_gh", lambda args, **_: (0, json.dumps({"hosts": {}}), ""))
-    assert github._cached_accounts("/root") == (False, [])
+    assert github._cached_accounts_for_root("/root") == (False, [])
 
 
 def _pr_views(calls: list[list[str]]) -> int:
@@ -105,7 +105,7 @@ def test_unbound_reads_are_not_shared_between_environment_tokens(
 def test_accounts_are_not_shared_between_environment_tokens(
     gh_calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    github._cached_accounts("/root")
+    github._cached_accounts_for_root("/root")
     monkeypatch.setenv("GH_TOKEN", "another-token")
-    github._cached_accounts("/root")
+    github._cached_accounts_for_root("/root")
     assert len([c for c in gh_calls if c[:2] == ["auth", "status"]]) == 2

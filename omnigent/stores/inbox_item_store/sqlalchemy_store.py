@@ -33,6 +33,7 @@ from omnigent.stores.inbox_item_store import (
     InboxItemTooLargeError,
     InboxSessionCapError,
     NewInboxItem,
+    is_server_card_key,
 )
 
 _OPEN_STATUS_CODES = frozenset(encode_inbox_item_status(status) for status in ("unread", "read"))
@@ -232,6 +233,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             require_active_account(session, item.user_id)
             if (
                 not server_posted
+                and not is_server_card_key(item.dedupe_key)
                 and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
             ):
                 raise InboxSessionCapError(item.source_session_id)

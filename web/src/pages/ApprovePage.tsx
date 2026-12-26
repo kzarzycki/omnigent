@@ -247,7 +247,6 @@ export function ApprovePage() {
           fileEdit={fileEdit}
           askUserQuestion={state.data.ask_user_question}
           onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
-          keyboardActive
         />
       )}
       {state.kind === "pending" && !usesApprovalCard && (

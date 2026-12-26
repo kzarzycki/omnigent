@@ -189,7 +189,7 @@ def register_agent_routes(
         )
         conv = access.conversation
         if conv is None:
-            conv = conversation_store.get_conversation(session_id)
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise OmnigentError(
                     f"Session not found: {session_id!r}",
@@ -237,7 +237,9 @@ def register_agent_routes(
                     runner_router=runner_router or get_server_runner_router(),
                 )
                 terminals_override = normalized or None
-        result = _to_agent_object(
+        # On a cache miss the spec load reads the bundle from the artifact store.
+        result = await asyncio.to_thread(
+            _to_agent_object,
             agent,
             agent_cache,
             terminals_override=terminals_override,
@@ -318,7 +320,7 @@ def register_agent_routes(
                     conversation=conv,
                 )
         if conv is None:
-            conv = conversation_store.get_conversation(session_id)
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise OmnigentError(
                     f"Session not found: {session_id!r}",
@@ -337,7 +339,7 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        bundle_bytes = artifact_store.get(agent.bundle_location)
+        bundle_bytes = await asyncio.to_thread(artifact_store.get, agent.bundle_location)
         if bundle_bytes is None:
             raise OmnigentError(
                 "Agent bundle not found in artifact store",
@@ -502,7 +504,7 @@ def register_agent_routes(
         )
         conv = access.conversation
         if conv is None:
-            conv = conversation_store.get_conversation(session_id)
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise OmnigentError(
                     f"Session not found: {session_id!r}",
@@ -564,6 +566,7 @@ def register_agent_routes(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:
             raise OmnigentError("spec missing name", code=ErrorCode.INVALID_INPUT)
@@ -605,7 +608,8 @@ def register_agent_routes(
 
         # Idempotency: same bundle content = no-op
         if new_loc == agent.bundle_location:
-            return _to_agent_object(
+            return await asyncio.to_thread(
+                _to_agent_object,
                 agent,
                 agent_cache,
                 mcp_servers_editable=True,
@@ -638,7 +642,8 @@ def register_agent_routes(
                 agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
             )
 
-        return _to_agent_object(
+        return await asyncio.to_thread(
+            _to_agent_object,
             updated,
             agent_cache,
             mcp_servers_editable=True,
