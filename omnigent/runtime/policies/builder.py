@@ -105,6 +105,7 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
     ),
 )
 
+
 def _spec_tool_restriction_specs(spec: AgentSpec) -> list[PolicySpec]:
     """The deny policy for the tools an agent spec forbids (the harness flag's backstop)."""
     denied = policy_denied_tools(spec)
@@ -133,6 +134,7 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
         arguments=None,
     ),
 )
+
 
 def _resolve_session_permission_mode(
     conv: Conversation | None,

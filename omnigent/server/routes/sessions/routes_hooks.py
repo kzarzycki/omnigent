@@ -1044,6 +1044,7 @@ def register_hooks_routes(
         # expires. The caches expire every 30 s and start empty after a restart,
         # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
+
         def policies_apply() -> bool:
             return any_policies_apply(
                 spec=loaded.spec,

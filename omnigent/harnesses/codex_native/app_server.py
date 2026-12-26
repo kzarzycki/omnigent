@@ -1562,7 +1562,9 @@ class CodexAppServerClient:
     def discard_transport(self) -> None:
         """Abort this client's failed transport without waiting for a close handshake."""
         if self._ws is not None:
-            self._ws.transport.abort()
+            transport = getattr(self._ws, "transport", None)
+            if transport is not None:
+                transport.abort()
 
     async def close(self) -> None:
         """

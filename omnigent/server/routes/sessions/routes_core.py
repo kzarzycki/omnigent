@@ -5153,7 +5153,9 @@ def register_core_routes(
                         admin_view=admin_view_enabled(),
                         watched_ids=watched,
                         poll_interval_s=_sf._SESSION_UPDATES_RESCAN_INTERVAL_S,
-                        fetcher=lambda ids: _fetch_watched_items(ids, user_id, connection=websocket),
+                        fetcher=lambda ids: _fetch_watched_items(
+                            ids, user_id, connection=websocket
+                        ),
                         fresh=False,
                         state_generation=state_gen,
                         incremental=_incremental_source(user_id),
@@ -5300,7 +5302,9 @@ def register_core_routes(
                     async with emit_lock:
                         try:
                             updates_hub.invalidate_session(current_workspace_id(), sid)
-                            items = await _fetch_watched_items([sid], user_id, connection=websocket)
+                            items = await _fetch_watched_items(
+                                [sid], user_id, connection=websocket
+                            )
                             if items and sid in watched:
                                 # The interval diff covers the row, but a grant
                                 # that leaves the row unchanged (e.g. a direct

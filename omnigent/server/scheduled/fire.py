@@ -1620,6 +1620,7 @@ def session_approval_skipping_mode(conv: Conversation) -> str | None:
         return "bypass"
     return _launch_args_approval_skipping_mode(getattr(conv, "terminal_launch_args", None) or ())
 
+
 def _asks_for_approval(task: ScheduledTask) -> bool:
     """Whether *task* selects a permission mode that keeps approval."""
     return (
