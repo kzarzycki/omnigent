@@ -344,6 +344,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
+    ConsumeBufferedItemsRequest,
     ConversationDeleted,
     ElicitationRequestEvent,
     ElicitationRequestParams,
@@ -1507,6 +1508,31 @@ def register_events_routes(
                 reason,
             )
         return {"dropped": reason}
+
+    @event_router.post(
+        "/sessions/{session_id}/buffered_items/consume",
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def consume_buffered_items(
+        request: Request, session_id: str, body: ConsumeBufferedItemsRequest
+    ) -> dict[str, int]:
+        """Clear durable buffered markers once the bound runner consumes or drops them."""
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        if not _has_bound_runner_authority(request, conv):
+            raise OmnigentError(
+                "Only the session's runner may clear buffered items",
+                code=ErrorCode.FORBIDDEN,
+            )
+        item_ids = [item_id for item_id in body.item_ids if item_id]
+        from omnigent.server.buffered_items import clear_buffered_item_ids
+
+        cleared = await asyncio.to_thread(
+            clear_buffered_item_ids, conversation_store, session_id, item_ids
+        )
+        return {"cleared": cleared}
 
     router.include_router(event_router)
 

@@ -267,6 +267,9 @@ KEEP_LABEL_KEY = "omnigent.keep"
 # A finding the session reported or closed that is not stored on its Inbox card yet: the
 # finding's key follows, or nothing for an unnamed one. Deleted once stored.
 FINDING_LABEL_PREFIX = "omnigent.finding."
+# Server-owned: a stored user message the runner answered ``buffered`` and has not yet
+# consumed in a turn; the item id follows. Deleted once consumed or dropped.
+BUFFERED_ITEM_LABEL_PREFIX = "omnigent.buffered_item."
 
 # Server-owned: marks the copy an automation starts each run from (its source
 # session). The value is the task id; runs never inherit it.
