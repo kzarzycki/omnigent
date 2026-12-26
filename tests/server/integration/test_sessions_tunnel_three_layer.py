@@ -1744,25 +1744,33 @@ async def test_runner_disconnect_rechecks_tunnel_after_session_lookup(
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
     sessions_module._session_status_cache[session_id] = "running"
 
-    lookup_started = threading.Event()
-    release_lookup = threading.Event()
+    lookup_started = asyncio.Event()
+    release_lookup = asyncio.Event()
     real_lookup = store.list_conversations_by_runner_id
+    real_to_thread = asyncio.to_thread
 
-    def delayed_lookup(lookup_runner_id: str):  # type: ignore[no-untyped-def]
-        rows = real_lookup(lookup_runner_id)
-        # Hold only the disconnect read; the real reconnect hook may read too.
-        if lookup_runner_id == runner_id and not lookup_started.is_set():
+    async def gated_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        task = asyncio.current_task()
+        # Hold only the disconnect-grace read; connect hooks and offline telemetry may read too.
+        if (
+            func == real_lookup
+            and args == (runner_id,)
+            and task is not None
+            and task.get_name() == f"runner-disconnect-grace-{runner_id}"
+            and not lookup_started.is_set()
+        ):
+            rows = await real_to_thread(func, *args, **kwargs)
             lookup_started.set()
-            if not release_lookup.wait(timeout=budget(10.0)):
-                raise TimeoutError("offline lookup was never released")
-        return rows
+            await asyncio.wait_for(release_lookup.wait(), timeout=budget(10.0))
+            return rows
+        return await real_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr(store, "list_conversations_by_runner_id", delayed_lookup)
+    monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
     reconnect: ApplicationCommunicator | None = None
     try:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1006})
         await communicator.wait(timeout=budget(2.0))
-        assert await asyncio.to_thread(lookup_started.wait, budget(5.0))
+        await asyncio.wait_for(lookup_started.wait(), timeout=budget(5.0))
         grace_task = next(
             task
             for task in asyncio.all_tasks()
