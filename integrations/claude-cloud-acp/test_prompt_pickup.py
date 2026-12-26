@@ -518,3 +518,167 @@ def test_a_bridge_that_is_told_to_leave_finishes_the_post_it_is_in(
     assert timers == [bridge.LEAVE_BOUND_S + bridge.API_CALL_TIMEOUT_S]
     bridge.leave()
     assert timers[1:] == [bridge.LEAVE_BOUND_S]
+
+
+def _transcript(*entries: str, latest: str) -> str:
+    """The prompt of a fresh ACP session, as Omnigent's ACP executor writes it."""
+    history = "\n".join(entries).removeprefix("user: ")
+    return f"{bridge.REPLAY_HEAD}{history}\n\n{bridge.REPLAY_TAIL}{latest}"
+
+
+_CONTINUE = "Your runner was interrupted while this task was active."
+
+
+def _cut_off_twice(cloud: Cloud) -> str:
+    """A session whose bridge died under its first turn, and the next one under its second."""
+    Turn(cloud, "a", "go", "item-1").shows("\n\n")
+    (cloud_id,) = cloud.logs
+    cloud.say(cloud_id, "one ")
+    _dies("a")
+    cloud.say(cloud_id, "two ")
+    cloud.end(cloud_id)
+    second = Turn(cloud, "b", _transcript("user: go", latest="more"), "item-2")
+    _until(lambda: cloud.posts(cloud_id) == ["go", "more"])
+    second.shows("one two ")
+    _dies("b")
+    cloud.say(cloud_id, "three ")
+    cloud.end(cloud_id)
+    return cloud_id
+
+
+def _continues(cloud: Cloud, cloud_id: str, *entries: str) -> str:
+    """What the turn shows with which Omnigent continues the session on a new runner."""
+    turn = Turn(cloud, "c", _transcript(*entries, latest=_CONTINUE), None)
+    _until(lambda: cloud.posts(cloud_id)[-1] == _CONTINUE)
+    cloud.say(cloud_id, "last")
+    cloud.end(cloud_id)
+    assert turn.answer()["result"]["stopReason"] == "end_turn"
+    _until(lambda: bridge.recall()[f"seen:{cloud_id}"] == str(len(cloud.logs[cloud_id])))
+    return turn.text.removeprefix(_marker(cloud_id))
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        ((), "one two three last"),
+        (("assistant: {marker}one ",), "two three last"),
+        (("assistant: {marker}one", "assistant: two", "user: more"), "three last"),
+        (("user: more", "assistant: {marker}one two", "assistant: three "), "last"),
+        (("assistant: {marker}one ", "user: more", "assistant: {marker}two "), "three last"),
+        # Not where the turns' text would leave off: shown again, since twice beats lost.
+        (("assistant: {marker}one ", "assistant: something else"), "one two three last"),
+        # Only what the assistant said counts.
+        (("user: one ",), "one two three last"),
+    ],
+    ids=["nothing", "start", "first-turn", "both-turns", "two-markers", "no-match", "a-persons"],
+)
+def test_a_session_cut_off_twice_shows_what_omnigent_lacks_of_both_turns(
+    cloud: Cloud, stored: tuple[str, ...], shown: str
+) -> None:
+    cloud_id = _cut_off_twice(cloud)
+    entries = [entry.format(marker=_marker(cloud_id)) for entry in stored]
+    assert _continues(cloud, cloud_id, "user: go", *entries) == shown
+    assert cloud.posts(cloud_id) == ["go", "more", _CONTINUE]
+
+
+def test_the_same_words_in_an_earlier_turn_do_not_hide_a_lost_one(cloud: Cloud) -> None:
+    cloud_id = _finished_first_turn(cloud)
+    Turn(cloud, "a", "more", "item-2")
+    _until(lambda: len(cloud.posts(cloud_id)) == 2)
+    _dies("a")
+    cloud.say(cloud_id, "first")
+    cloud.end(cloud_id)
+    delivered = f"assistant: {_marker(cloud_id)}first"
+    assert _continues(cloud, cloud_id, "user: go", delivered, "user: more") == "firstlast"
+
+
+@pytest.mark.parametrize("latest", ["more", "go"])
+def test_a_picked_up_turn_shows_words_the_turn_before_ended_on(cloud: Cloud, latest: str) -> None:
+    """The transcript ends before the prompt itself, so it never has what its turn said."""
+    cloud_id = _finished_first_turn(cloud)
+    Turn(cloud, "a", latest, "item-2")
+    _until(lambda: len(cloud.posts(cloud_id)) == 2)
+    _dies("a")
+    cloud.say(cloud_id, "first")
+    cloud.end(cloud_id)
+    delivered = f"assistant: {_marker(cloud_id)}first"
+    again = Turn(cloud, "b", _transcript("user: go", delivered, latest=latest), "item-2")
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    assert again.text == "first"
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_the_servers_own_prompt_leaves_out_what_its_cut_off_turn_stored(
+    cloud: Cloud, stored: bool
+) -> None:
+    """That prompt is no message of the transcript, and is the same each time."""
+    cloud_id = _finished_first_turn(cloud)
+    history = ["user: go", f"assistant: {_marker(cloud_id)}first"]
+    turn = Turn(cloud, "b", _transcript(*history, latest=_CONTINUE), None)
+    _until(lambda: len(cloud.posts(cloud_id)) == 2)
+    cloud.say(cloud_id, "second ")
+    turn.shows("second ")
+    _dies("b")
+    cloud.say(cloud_id, "third")
+    cloud.end(cloud_id)
+    history += [f"assistant: {_marker(cloud_id)}second "] if stored else []
+    again = Turn(cloud, "c", _transcript(*history, latest=_CONTINUE), None)
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    assert again.text == _marker(cloud_id) + ("third" if stored else "second third")
+    assert cloud.posts(cloud_id) == ["go", _CONTINUE]
+
+
+@pytest.mark.parametrize("item", ["item-2", "item-3", None], ids=["same", "new", "none"])
+def test_a_retry_after_two_cuts_shows_both_turns_and_posts_nothing(
+    cloud: Cloud, item: str | None
+) -> None:
+    cloud_id = _cut_off_twice(cloud)
+    turn = Turn(cloud, "c", _transcript("user: go", latest="more"), item)
+    assert turn.answer()["result"]["stopReason"] == "end_turn"
+    assert turn.text == f"{_marker(cloud_id)}one two three "
+    assert cloud.posts(cloud_id) == ["go", "more"]
+
+
+def test_a_retry_that_is_cut_off_too_is_picked_up_with_both_turns(cloud: Cloud) -> None:
+    cloud_id = _cut_off_twice(cloud)
+    prompt = _transcript("user: go", latest="more")
+    cloud.logs[cloud_id].pop()  # the second turn still runs
+    Turn(cloud, "c", prompt, "item-3").shows("three ")
+    _dies("c")
+    again = Turn(cloud, "d", prompt, "item-3")
+    again.shows("three ")
+    cloud.end(cloud_id)
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    assert again.text == f"{_marker(cloud_id)}one two three "
+    assert cloud.posts(cloud_id) == ["go", "more"]
+
+
+def test_a_picked_up_turn_whose_sandbox_restarted_is_shown_once(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bridge, "CUT_OFF_GRACE_S", 1)
+    cloud_id = _cut_off_twice(cloud)
+    cloud.logs[cloud_id].pop()
+    cloud.add(cloud_id, {"type": "system", "subtype": "turn_handoff_available"})
+    again = Turn(cloud, "c", _transcript("user: go", latest="more"), "item-2")
+    _until(lambda: cloud.posts(cloud_id)[-1] == bridge.CONTINUE_PROMPT)
+    cloud.say(cloud_id, "last")
+    cloud.end(cloud_id)
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    assert again.text == f"{_marker(cloud_id)}one two three last"
+
+
+def test_a_prompt_picked_up_after_three_cuts_shows_every_turn_once(cloud: Cloud) -> None:
+    cloud_id = _cut_off_twice(cloud)
+    prompt = _transcript("user: go", "user: more", latest="and more")
+    third = Turn(cloud, "c", prompt, "item-3")
+    _until(lambda: len(cloud.posts(cloud_id)) == 3)
+    cloud.say(cloud_id, "four ")
+    third.shows("four ")
+    _dies("c")
+    again = Turn(cloud, "d", prompt, "item-3")
+    again.shows("four ")
+    cloud.end(cloud_id)
+    assert again.answer()["result"]["stopReason"] == "end_turn"
+    assert again.text == third.text == f"{_marker(cloud_id)}one two three four "
+    assert cloud.posts(cloud_id) == ["go", "more", "and more"]
