@@ -1980,6 +1980,7 @@ def create_runner_app(
             )
 
     app.state.session_message_buffers = _session_message_buffers
+    app.state.buffered_item_ids = _buffered_item_ids
     _claude_prompt_waiters: dict[str, asyncio.Task[None]] = {}
     app.state.claude_prompt_waiters = _claude_prompt_waiters
     # Sessions whose queued Claude message waits for a launcher sign-in.
@@ -4897,6 +4898,7 @@ def create_runner_app(
         self_control.cancel_for_session(session_id)
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
+        _buffered_item_ids.pop(session_id, None)
         _undelivered_input_reports.pop(session_id, None)
         # Stop initialization before it can recreate resources during teardown.
         init_tasks = [
@@ -8628,6 +8630,8 @@ def create_runner_app(
                                                     "content": _m.get("content", []),
                                                 }
                                             )
+                                        if _consumed:
+                                            await _ack_consumed_buffered_items(conv_id, _consumed)
                                     continue
                                 if _evt_type == "response.output_text.delta":
                                     delta = event.get("delta")

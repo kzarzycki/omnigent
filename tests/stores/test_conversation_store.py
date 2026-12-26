@@ -7160,6 +7160,8 @@ def test_fork_conversation_drops_instance_scoped_labels(
     re-confirmation would violate the "impossible to enable accidentally"
     contract (#657). It must be dropped so the clone opts in afresh.
     """
+    from omnigent.stores.conversation_store import BUFFERED_ITEM_LABEL_PREFIX
+
     agent_store.create(
         agent_id="f88a23d7428c44557a974c2e07787713",
         name="fork-instance",
@@ -7177,6 +7179,8 @@ def test_fork_conversation_drops_instance_scoped_labels(
             "omnigent.codex_native.bypass_sandbox": "1",
             # Creation origin belongs to the source, not the fork.
             "omnigent.created_by_session_id": "original-manager",
+            # Unconsumed buffered-item markers belong only to the source's runner.
+            f"{BUFFERED_ITEM_LABEL_PREFIX}msg_buffered": "12345",
             # An ordinary, non-instance label that SHOULD carry over.
             "omnigent.wrapper": "claude-code-native-ui",
         },

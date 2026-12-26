@@ -344,6 +344,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
+    ConsumeBufferedItemsRequest,
     ConversationDeleted,
     ElicitationRequestEvent,
     ElicitationRequestParams,
@@ -1513,7 +1514,9 @@ def register_events_routes(
         include_in_schema=False,
         response_model=None,
     )
-    async def consume_buffered_items(request: Request, session_id: str) -> dict[str, int]:
+    async def consume_buffered_items(
+        request: Request, session_id: str, body: ConsumeBufferedItemsRequest
+    ) -> dict[str, int]:
         """Clear durable buffered markers once the bound runner consumes or drops them."""
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
@@ -1523,11 +1526,7 @@ def register_events_routes(
                 "Only the session's runner may clear buffered items",
                 code=ErrorCode.FORBIDDEN,
             )
-        payload = await request.json()
-        raw_ids = payload.get("item_ids") if isinstance(payload, dict) else None
-        if not isinstance(raw_ids, list):
-            raise OmnigentError("item_ids must be a list of strings", code=ErrorCode.INVALID_INPUT)
-        item_ids = [item_id for item_id in raw_ids if isinstance(item_id, str) and item_id]
+        item_ids = [item_id for item_id in body.item_ids if item_id]
         from omnigent.server.buffered_items import clear_buffered_item_ids
 
         cleared = await asyncio.to_thread(

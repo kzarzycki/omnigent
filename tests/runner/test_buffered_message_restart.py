@@ -262,3 +262,249 @@ def test_server_buffered_item_label_helpers_round_trip() -> None:
     assert is_buffered_forward_response(_MockResp(202, {"status": "buffered"})) is True
     assert is_buffered_forward_response(_MockResp(202, {"status": "accepted"})) is False
     assert is_buffered_forward_response(_MockResp(200, {"status": "buffered"})) is False
+
+
+class _InjectingHarnessClient:
+    """Non-native harness stub that consumes a mid-turn injected message via injection.consumed."""
+
+    def __init__(self) -> None:
+        self.turn_inputs: list[str] = []
+        self.turn1_started = asyncio.Event()
+        self.injected_event = asyncio.Event()
+        self.injected_id: str | None = None
+
+    async def post(self, url: str, **kwargs: Any) -> _MockResp:
+        body = kwargs.get("json") or {}
+        if url.endswith("/events"):
+            self.injected_id = body.get("injection_id")
+            self.injected_event.set()
+            return _MockResp(202, {"status": "injected"})
+        return _MockResp(200, {})
+
+    def stream(self, method: str, url: str, **kwargs: Any) -> Any:
+        del method, url
+        body = kwargs.get("json") or {}
+        messages = body.get("input") or body.get("messages") or []
+        last_user = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                content = msg.get("content") or []
+                if isinstance(content, list) and content:
+                    last_user = content[0].get("text", "")
+                break
+        self.turn_inputs.append(last_user)
+        harness = self
+        turn_num = len(self.turn_inputs)
+
+        class _StreamCtx:
+            status_code = 200
+
+            async def __aenter__(self) -> _StreamCtx:
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def aiter_text(self) -> Any:
+                yield (
+                    'data: {"type":"response.created",'
+                    f'"response":{{"id":"resp_{turn_num}"}}}}\n\n'
+                )
+                if turn_num == 1:
+                    harness.turn1_started.set()
+                    await asyncio.wait_for(harness.injected_event.wait(), timeout=budget(5))
+                    yield (
+                        'data: {"type":"injection.consumed",'
+                        f'"injection_id":"{harness.injected_id}"}}\n\n'
+                    )
+                yield (
+                    f'data: {{"type":"response.output_item.done","item":{{"id":"asst_{turn_num}",'
+                    f'"type":"message","role":"assistant",'
+                    f'"content":[{{"type":"output_text","text":"ok"}}]}}}}\n\n'
+                )
+                yield (
+                    f'data: {{"type":"response.completed",'
+                    f'"response":{{"id":"resp_{turn_num}","status":"completed"}}}}\n\n'
+                )
+
+        return _StreamCtx()
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_injection_consumed_acks_buffered_item_and_does_not_replay_on_restart() -> (
+    None
+):
+    class _LabelStore:
+        def __init__(self) -> None:
+            self.labels: dict[str, str] = {}
+
+        def set_labels(self, conversation_id: str, updates: dict[str, str]) -> None:
+            del conversation_id
+            self.labels.update(updates)
+
+        def delete_label(self, conversation_id: str, key: str) -> None:
+            del conversation_id
+            self.labels.pop(key, None)
+
+    class _LabelAwareServerClient(_BufferedHistoryServerClient):
+        def __init__(self, label_store: _LabelStore, items: list[dict[str, Any]]) -> None:
+            super().__init__(items)
+            self._label_store = label_store
+
+        async def post(self, url: str, **kwargs: Any) -> _MockResp:
+            if url.rstrip("/").endswith("/buffered_items/consume"):
+                body = kwargs.get("json") or {}
+                item_ids = list(body.get("item_ids") or [])
+                self.consumed_calls.append(item_ids)
+                cleared = clear_buffered_item_ids(
+                    self._label_store,
+                    SESSION_ID,
+                    item_ids,  # type: ignore[arg-type]
+                )
+                return _MockResp(200, {"cleared": cleared})
+            return _MockResp(200, {})
+
+    label_store = _LabelStore()
+    items = [
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "first"}],
+        },
+    ]
+    server_client = _LabelAwareServerClient(label_store, items)
+    harness1 = _InjectingHarnessClient()
+    spec = AgentSpec(
+        spec_version=1,
+        name="sdk-injection-test",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    def _make_init() -> dict[str, Any]:
+        conv = Conversation(
+            id=SESSION_ID,
+            agent_id=AGENT_ID,
+            runner_id="runner_test",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id=SESSION_ID,
+            labels=dict(label_store.labels),
+        )
+        return build_runner_session_init_payload(conv, server_version="0.0.0-test")
+
+    app1 = create_runner_app(
+        process_manager=_FakeProcessManager(harness1),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app1) as client:
+        resp = await client.post("/v1/sessions", json=_make_init())
+        assert resp.status_code == 201, resp.text
+        await asyncio.wait_for(harness1.turn1_started.wait(), timeout=budget(5))
+
+        items.append(
+            {
+                "id": "msg_2",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "mid-turn msg"}],
+            }
+        )
+        ev_resp = await client.post(
+            f"/v1/sessions/{SESSION_ID}/events",
+            json={
+                "type": "message",
+                "agent_id": AGENT_ID,
+                "model": AGENT_ID,
+                "persisted_item_id": "msg_2",
+                "content": [{"type": "input_text", "text": "mid-turn msg"}],
+            },
+        )
+        assert ev_resp.status_code == 202 and ev_resp.json()["status"] == "buffered"
+        record_buffered_item_id(label_store, SESSION_ID, "msg_2")  # type: ignore[arg-type]
+
+        await poll_until_async(lambda: not app1.state.active_turns, timeout_s=budget(5))
+
+    assert server_client.consumed_calls == [["msg_2"]]
+    assert buffered_item_ids_from_labels(label_store.labels) == []
+
+    # Runner restarts after turn 1 finishes; already-consumed msg_2 must not replay.
+    items.append(
+        {
+            "id": "asst_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}],
+        }
+    )
+    harness2 = _InjectingHarnessClient()
+    harness2.injected_event.set()
+    app2 = create_runner_app(
+        process_manager=_FakeProcessManager(harness2),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app2) as client:
+        resp = await client.post("/v1/sessions", json=_make_init())
+        assert resp.status_code == 201, resp.text
+        await asyncio.sleep(0.05)
+
+    assert harness2.turn_inputs == []
+
+
+@pytest.mark.asyncio
+async def test_delete_session_clears_buffered_item_tracking() -> None:
+    gate = asyncio.Event()
+    harness_client = _NativeBlockingHarnessClient(gate)
+    spec = AgentSpec(
+        spec_version=1,
+        name="delete-buffered-test",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "kimi"}),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    items = [
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "first"}],
+        },
+    ]
+    server_client = _BufferedHistoryServerClient(items)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        resp = await client.post("/v1/sessions", json=_init_payload([]))
+        assert resp.status_code == 201, resp.text
+        await poll_until_async(lambda: SESSION_ID in app.state.active_turns, timeout_s=budget(5))
+
+        ev_resp = await client.post(
+            f"/v1/sessions/{SESSION_ID}/events",
+            json={
+                "type": "message",
+                "agent_id": AGENT_ID,
+                "model": AGENT_ID,
+                "persisted_item_id": "msg_stale",
+                "content": [{"type": "input_text", "text": "stale buffered"}],
+            },
+        )
+        assert ev_resp.status_code == 202 and ev_resp.json()["status"] == "buffered"
+        assert app.state.buffered_item_ids.get(SESSION_ID) == {"msg_stale"}
+
+        del_resp = await client.delete(f"/v1/sessions/{SESSION_ID}")
+        assert del_resp.status_code == 200, del_resp.text
+        assert SESSION_ID not in app.state.buffered_item_ids
+        assert SESSION_ID not in app.state.session_message_buffers
