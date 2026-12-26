@@ -50,6 +50,7 @@ from omnigent.inner.executor import (
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
+    ToolWait,
     TurnCancelled,
     TurnComplete,
     UsageDelta,
@@ -1359,6 +1360,9 @@ class ExecutorAdapter(HarnessApp):
         if isinstance(event, ExecutorWait):
             if ctx._hold_idle_watchdog is not None:
                 ctx._hold_idle_watchdog()
+        elif isinstance(event, ToolWait):
+            if ctx._reset_idle_watchdog is not None:
+                ctx._reset_idle_watchdog()
         elif isinstance(event, TextChunk):
             ctx.emit(
                 OutputTextDeltaEvent(

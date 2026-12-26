@@ -212,13 +212,20 @@ read-only, such as `Read` and `Grep`, never ask.
 - **Long tool calls:** while a turn waits on the cloud, the bridge sends an
   empty thought every 60 s, so Omnigent's 300 s idle timeout
   (`HARNESS_ACP_PROMPT_TIMEOUT_S`) never ends a turn whose tool call runs
-  longer.
+  longer. While a tool call is open that thought carries
+  `_meta["omnigent/toolWait"]`, which also holds off Omnigent's turn watchdogs
+  (`HARNESS_TURN_TIMEOUT_S`, `HARNESS_TURN_ABSOLUTE_TIMEOUT_S`); the bridge
+  leaves it out once the stream has been silent for
+  `OMNIGENT_CLOUD_TOOL_STALL_TIMEOUT_S`.
 - **Stalled sessions:** a turn has no time limit while its cloud session shows
   life: any event on its stream (a `tool_progress` heartbeat comes every 90 s
   during a long `Bash` call), or a control request the bridge is still
   answering, such as a long Omnigent tool call or an approval card. After
   `CLAUDE_CLOUD_STALL_TIMEOUT_S` (30 minutes) with neither, the turn fails and
-  names the cloud session, which is left as it is. Only time the session could
+  names the cloud session, which is left as it is. While a tool call has no
+  result yet the limit is `OMNIGENT_CLOUD_TOOL_STALL_TIMEOUT_S` instead (90
+  minutes, never below the other one), since a long call may send nothing until
+  it ends; the error then names the open calls. Only time the session could
   be reached counts: while this host sleeps or has no network the turn waits,
   says so in a thought, and catches up from the stream when the network is
   back. A stream the API refuses (an expired login) does count, and the error
@@ -263,4 +270,6 @@ read-only, such as `Read` and `Grep`, never ask.
   fails the next send or stream reconnect.
 
 Environment overrides: `CLAUDE_CLOUD_CLI`,
-`CLAUDE_CLOUD_STALL_TIMEOUT_S`, `CLAUDE_CLOUD_TOKEN`, `CLAUDE_CLOUD_API_BASE`.
+`CLAUDE_CLOUD_STALL_TIMEOUT_S`, `OMNIGENT_CLOUD_TOOL_STALL_TIMEOUT_S`,
+`CLAUDE_CLOUD_TOKEN`, `CLAUDE_CLOUD_API_BASE`. One set on the host reaches the
+bridge only when the agent's `env_passthrough` names it.

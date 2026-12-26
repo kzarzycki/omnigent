@@ -129,6 +129,15 @@ class ExecutorWait(ExecutorEvent):
 
 
 @dataclass
+class ToolWait(ExecutorEvent):
+    """The agent reported that it is alive and waits on a tool call it has open.
+
+    Refreshes the turn's watchdogs as the tool's own output would, with nothing shown to the
+    user. The agent bounds the wait: one that stops reporting is failed by the idle watchdog.
+    """
+
+
+@dataclass
 class TextChunk(ExecutorEvent):
     """Streaming text output.
 
