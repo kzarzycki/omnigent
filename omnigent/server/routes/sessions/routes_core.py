@@ -4379,7 +4379,13 @@ def register_core_routes(
                         ),
                         family=conv.family_id is not None,
                         # Sampled before the row is built below.
-                        volatile=_volatile_state(conv.id, liveness),
+                        volatile=_volatile_state(
+                            conv.id,
+                            liveness,
+                            user_id,
+                            perms_by_conv.get(conv.id, []),
+                            user_is_admin,
+                        ),
                     )
 
             for conv in convs:
@@ -4429,17 +4435,49 @@ def register_core_routes(
                 pull_request_refresher.request(conv_id)
         return dumped_items
 
-    def _volatile_state(conv_id: str, liveness: Mapping[str, SessionLiveness] | None) -> Hashable:
-        """What a watched row shows that can change with no write."""
+    def _volatile_state(
+        conv_id: str,
+        liveness: Mapping[str, SessionLiveness] | None,
+        user_id: str | None,
+        grants: list[SessionPermission],
+        user_is_admin: bool,
+    ) -> Hashable:
+        """What a watched row shows that can change with no write seen here.
+
+        The grants are read each tick, so a revocation made by another server
+        process drops the row at once rather than when it ages out.
+        """
         live = liveness.get(conv_id) if liveness is not None else None
         return (
             (live.runner_online, live.host_online) if live is not None else None,
             _session_is_starting(conv_id),
+            # Only a row without a grant of the user's own depends on admin status.
+            user_is_admin
+            if _permission_level_from_grants(user_id, grants, False) is None
+            else None,
+            tuple(sorted((grant.user_id, grant.level) for grant in grants)),
         )
 
-    def _volatile_state_sync(conv_ids: list[str]) -> dict[str, Hashable]:
-        liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
-        return {cid: _volatile_state(cid, liveness) for cid in conv_ids}
+    def _volatile_state_sync(conv_ids: list[str], user_id: str | None) -> dict[str, Hashable]:
+        with shared_read_scope():
+            grants: dict[str, list[SessionPermission]] = {}
+            user_is_admin = False
+            if permission_store is not None:
+                grants = permission_store.list_for_sessions(conv_ids)
+                # Admin status decides only rows the user holds no grant on.
+                user_is_admin = (
+                    user_id is not None
+                    and any(
+                        _permission_level_from_grants(user_id, grants.get(cid, []), False) is None
+                        for cid in conv_ids
+                    )
+                    and permission_store.is_admin(user_id)
+                )
+            liveness = liveness_lookup(conv_ids) if liveness_lookup is not None else None
+        return {
+            cid: _volatile_state(cid, liveness, user_id, grants.get(cid, []), user_is_admin)
+            for cid in conv_ids
+        }
 
     def _incremental_source(user_id: str | None) -> IncrementalSource | None:
         """Per-row invalidation for the updates hub, or ``None`` to re-read every row."""
@@ -4451,7 +4489,7 @@ def register_core_routes(
             return await _fetch_watched_items(ids, user_id, deps), deps
 
         async def volatile(ids: list[str]) -> dict[str, Hashable]:
-            return await asyncio.to_thread(_volatile_state_sync, ids)
+            return await asyncio.to_thread(_volatile_state_sync, ids, user_id)
 
         return IncrementalSource(fetch=fetch, volatile=volatile)
 

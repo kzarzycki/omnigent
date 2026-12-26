@@ -6,7 +6,9 @@ is then ticked with a fake clock, recording which ids it fetched.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import sqlite3
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -158,6 +160,21 @@ async def test_revoked_and_deleted_sessions_leave_the_stream(watch: _Watch, db_u
     rows = await watch.tick()
     assert second in watch.fetched
     assert rows[second] is None
+
+
+@pytest.mark.asyncio
+async def test_a_revocation_by_another_process_drops_the_row_next_tick(
+    watch: _Watch, db_uri: str
+) -> None:
+    """A write this process never sees must still not leave a revoked row on the stream."""
+    first = watch.ids[0]
+    with contextlib.closing(sqlite3.connect(db_uri.removeprefix("sqlite:///"))) as raw, raw:
+        deleted = raw.execute(
+            "DELETE FROM session_permissions WHERE conversation_id = ?", (bytes.fromhex(first),)
+        )
+        assert deleted.rowcount == 1
+    rows = await _assert_refetched(watch, [first])
+    assert rows[first] is None
 
 
 @pytest.mark.asyncio
