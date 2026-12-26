@@ -254,3 +254,176 @@ async def test_stop_remote_session_or_raise_fails_naming_cloud_session_on_api_er
         await session_ended.stop_remote_session_or_raise(conv, conversation_store=conversations)
     assert "session_01ApiError500" in str(exc_info.value)
     assert "HTTP 500 from sessions API" in str(exc_info.value)
+
+
+def _create_cloud_child_with_parent(
+    db_uri: str,
+    conversations: SqlAlchemyConversationStore,
+    *,
+    parent_archived: bool = False,
+    child_text: str = "cloud session: https://claude.ai/code/cse_01ChildCloud99\n\nhello",
+) -> tuple[Any, Any, str]:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.stores.host_store import HostStore
+
+    host_id = uuid.uuid4().hex
+    HostStore(db_uri).upsert_on_connect(host_id=host_id, user_id="test-user", name="ancestor")
+    parent = conversations.create_conversation(
+        workspace="/workspace",
+        host_id=host_id,
+        runner_id=uuid.uuid4().hex,
+    )
+    if parent_archived:
+        parent = conversations.update_conversation(parent.id, archived=True)
+    child = conversations.create_conversation(
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
+        runner_id=parent.runner_id,
+    )
+    conversations.append(
+        child.id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data=MessageData(
+                    role="assistant",
+                    agent="claude-cloud",
+                    content=[{"type": "output_text", "text": child_text}],
+                ),
+            )
+        ],
+    )
+    return parent, child, host_id
+
+
+@pytest.mark.parametrize("parent_archived", [False, True])
+async def test_child_cloud_session_wakes_ancestor_host_runner_and_stops(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, parent_archived: bool
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    parent, child, host_id = _create_cloud_child_with_parent(
+        db_uri, conversations, parent_archived=parent_archived
+    )
+    assert child.host_id is None
+
+    fake = _Runner()
+    woke_sessions: list[str] = []
+    initialized_sessions: list[str] = []
+
+    async def gone(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def fake_ensure_runner_connected(
+        *, session_id: str, conv: Any, **_kwargs: object
+    ) -> tuple[_Runner | None, Any]:
+        woke_sessions.append(session_id)
+        if conv.host_id == host_id:
+            return fake, conv
+        return None, conv
+
+    async def fake_init(
+        session_id: str, conv: Any, client: Any, *_args: object, **_kwargs: object
+    ) -> bool:
+        initialized_sessions.append(session_id)
+        assert conv.id == child.id
+        assert client is fake
+        return True
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", gone)
+    monkeypatch.setattr(sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(sessions_facade, "ensure_runner_connected", fake_ensure_runner_connected)
+    monkeypatch.setattr(sessions_facade, "_ensure_runner_session_initialized", fake_init)
+
+    delivered = await session_ended.stop_remote_session_or_raise(
+        child,
+        conversation_store=conversations,
+        app_state=SimpleNamespace(runner_session_initializer=None),
+    )
+
+    assert delivered is True
+    assert woke_sessions == [parent.id]
+    assert initialized_sessions == [child.id]
+    assert fake.posts == [
+        (
+            f"/v1/sessions/{child.id}/events",
+            {
+                "type": "session_ended",
+                "remote_session_id": "cse_01ChildCloud99",
+                "require_stop": True,
+            },
+        )
+    ]
+
+
+async def test_sub_agent_without_cloud_session_archives_with_no_runner(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _, child, _ = _create_cloud_child_with_parent(
+        db_uri,
+        conversations,
+        child_text="Finished checking files inside the parent cloud session.",
+    )
+    wake_called = False
+
+    async def gone(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def fake_ensure_runner_connected(**_kwargs: object) -> tuple[None, Any]:
+        nonlocal wake_called
+        wake_called = True
+        return None, None
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", gone)
+    monkeypatch.setattr(sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(sessions_facade, "ensure_runner_connected", fake_ensure_runner_connected)
+
+    delivered = await session_ended.stop_remote_session_or_raise(
+        child,
+        conversation_store=conversations,
+        app_state=SimpleNamespace(runner_session_initializer=None),
+    )
+
+    assert delivered is False
+    assert wake_called is False
+
+
+async def test_child_cloud_session_fails_when_ancestor_host_is_offline(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    parent, child, _ = _create_cloud_child_with_parent(db_uri, conversations)
+    woke_sessions: list[str] = []
+
+    async def gone(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def offline_ensure_runner_connected(
+        *, session_id: str, conv: Any, **_kwargs: object
+    ) -> tuple[None, Any]:
+        woke_sessions.append(session_id)
+        return None, conv
+
+    monkeypatch.setattr(sessions_facade, "_get_runner_client", gone)
+    monkeypatch.setattr(sessions_facade, "_resolve_harness", lambda *a, **k: "acp:claude-cloud")
+    monkeypatch.setattr(
+        sessions_facade, "ensure_runner_connected", offline_ensure_runner_connected
+    )
+
+    with pytest.raises(OmnigentError) as exc_info:
+        await session_ended.stop_remote_session_or_raise(
+            child,
+            conversation_store=conversations,
+            app_state=SimpleNamespace(runner_session_initializer=None),
+        )
+
+    assert woke_sessions == [parent.id]
+    assert exc_info.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert "cse_01ChildCloud99" in str(exc_info.value)
+    assert "bridge runner is offline; the remote session may still be running" in str(
+        exc_info.value
+    )
