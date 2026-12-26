@@ -106,11 +106,16 @@ class SharedRunners:
             return False
         return self.is_online(runner_id) or self.starting(runner_id)
 
+    def has_connected(self, runner_id: str) -> bool:
+        """Whether *runner_id* is connected here, or ever was."""
+        return (
+            self.is_online(runner_id)
+            or session_live_state.last_liveness_stamp(runner_id) is not None
+        )
+
     def starting(self, runner_id: str) -> bool:
         """Whether *runner_id* was started here lately and has never connected."""
-        if self.is_online(runner_id):
-            return False
-        return session_live_state.last_liveness_stamp(runner_id) is None and any(
+        return not self.has_connected(runner_id) and any(
             started.runner_id == runner_id and time.monotonic() - started.at < _BOOT_WINDOW_S
             for started in self._current.values()
         )
@@ -288,6 +293,23 @@ async def _key_for(
     return _Key(slug, digest.hexdigest()[:32])
 
 
+def give_up(host_registry: Any, runner_id: str) -> bool:
+    """Have no more sessions join *runner_id*, a shared runner its session waited for in vain.
+
+    A runner can be alive and stuck, which the host reports like one that is booting. Its age
+    does not matter, nor whether another session gave up on it first: each session that waited
+    for it launches again, and they meet on the runner that replaces it.
+
+    :param runner_id: A runner :func:`still_starting` named before the wait.
+    :returns: Whether it has still never connected, so the caller should launch again.
+    """
+    registry = _registry(host_registry)
+    if registry is None or registry.has_connected(runner_id):
+        return False
+    registry.ended.add(runner_id)
+    return True
+
+
 class Placement:
     """Where one launch puts its session; a runner of its own unless the agent opts in.
 
@@ -296,10 +318,15 @@ class Placement:
 
     :param starting: The session's own runner, if it was still starting when this launch was
         asked for. The session stays on it: the others would keep it beside a new one.
+    :param rejoin_own: The session stays on its own runner if that has connected: the launch
+        is for a runner found missing, not to replace one.
     """
 
-    def __init__(self, host_registry: Any, *, starting: str | None = None) -> None:
+    def __init__(
+        self, host_registry: Any, *, starting: str | None = None, rejoin_own: bool = False
+    ) -> None:
         self._starting = starting
+        self._rejoin_own = rejoin_own
         self._host_registry = host_registry
         self._registry = _registry(host_registry)
         self._store: ConversationStore | None = None
@@ -341,8 +368,13 @@ class Placement:
         await lock.acquire()
         self._lock = lock
         running = await registry.running(key, host_conn, store)
-        # Unless it is starting, the session's own runner was found gone or leaving.
-        may_join = running != conv.runner_id or running == self._starting
+        # The session's own runner was found missing: it is joined again only if it is
+        # still starting, or has connected since. ``usable`` rules out one that is leaving.
+        may_join = (
+            running != conv.runner_id
+            or running == self._starting
+            or (self._rejoin_own and running is not None and registry.is_online(running))
+        )
         if running is not None and may_join and registry.usable(running):
             registry.joining[running] += 1
             registry.joined[running] += 1

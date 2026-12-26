@@ -4261,8 +4261,13 @@ def register_events_routes(
                 and relaunched_runner_id is not None
                 and not relaunched_launch_refused
             ):
+                # A shared runner that had not connected when this launch rejoined it
+                # has had the message's earlier wait too, so it gets no extension.
+                rejoined_starting = relaunched_runner_id == shared_runners.still_starting(
+                    _host_reg, conv.runner_id
+                )
                 relaunch_connect_timeout_s = _relaunch_connect_timeout_s(
-                    acknowledged=relaunched_launch_acknowledged
+                    acknowledged=relaunched_launch_acknowledged and not rejoined_starting
                 )
                 _logger.info(
                     "Waiting up to %.0fs for host %s to spawn a runner for session %s",
@@ -4282,6 +4287,44 @@ def register_events_routes(
                     host_registry=_host_reg,
                     conversation_store=conversation_store,
                 )
+                # Alive but never connecting: start another for this message.
+                if (
+                    runner_client is None
+                    and rejoined_starting
+                    and (
+                        runner_exit_reports is None
+                        or runner_exit_reports.get(relaunched_runner_id) is None
+                    )
+                    and shared_runners.give_up(_host_reg, relaunched_runner_id)
+                ):
+                    launch_attempt = await _launch_runner_on_host(
+                        conv, conversation_store, _host_reg, _host_conn
+                    )
+                    relaunched_runner_id = launch_attempt.runner_id
+                    relaunched_launch_acknowledged = launch_attempt.acknowledged
+                    if launch_attempt.error or launch_attempt.error_code:
+                        relaunched_launch_refused = True
+                        relaunch_refusal_reason = launch_attempt.error
+                        relaunch_refusal_visible = (
+                            user_id is None
+                            or _host_conn.owner is None
+                            or _host_conn.owner == user_id
+                        )
+                    else:
+                        relaunch_connect_timeout_s = _relaunch_connect_timeout_s(
+                            acknowledged=relaunched_launch_acknowledged
+                        )
+                        runner_client = await _wait_for_host_bound_runner_client(
+                            session_id,
+                            runner_router,
+                            _tunnel_registry,
+                            runner_id=relaunched_runner_id,
+                            timeout_s=relaunch_connect_timeout_s,
+                            runner_exit_reports=runner_exit_reports,
+                            host_conn=_host_conn,
+                            host_registry=_host_reg,
+                            conversation_store=conversation_store,
+                        )
             if runner_client is None:
                 _runner_needs_session_init = False
             else:

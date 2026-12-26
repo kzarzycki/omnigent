@@ -6,6 +6,7 @@ the others running, and each works in its own directory.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -164,6 +165,98 @@ def test_a_runner_slower_than_a_message_waits_for_it_stays_the_only_one(stack: S
         stack.wait("no answer", lambda s=session: stack.replies(s) >= 1)
         assert stack.cloud.heard(stack.cloud.session_of(f"to {session}"), f"to {session}") == 1
     assert stack.host.log_path.read_text().count("Forked runner via zygote") == 1
+
+
+def _stuck_runner(stack: Stack) -> tuple[str, int]:
+    """A session, and its runner stopped before it could connect."""
+
+    def freeze() -> int:
+        # From before the launch: a runner can connect within one poll of ``stack.wait``.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            for runner in stack.runner_pids():
+                os.kill(runner, signal.SIGSTOP)
+                return runner
+        raise AssertionError("no runner")
+
+    with ThreadPoolExecutor(1) as pool:
+        frozen = pool.submit(freeze)
+        session = stack.create()
+        stuck = frozen.result()
+    assert not stack.snapshot(session)["runner_online"], "the runner connected before it stopped"
+    return session, stuck
+
+
+def test_a_runner_that_connects_while_the_host_is_asked_stays_the_only_one(stack: Stack) -> None:
+    session, runner = _stuck_runner(stack)
+    host = stack.host.proc.pid
+
+    def thaw() -> None:
+        # The message waits 10 s for the runner, then up to 3 s for the host's word on it.
+        time.sleep(9)
+        os.kill(host, signal.SIGSTOP)
+        time.sleep(2)
+        os.kill(runner, signal.SIGCONT)
+        time.sleep(3)
+        os.kill(host, signal.SIGCONT)
+
+    with ThreadPoolExecutor(1) as pool:
+        thawed = pool.submit(thaw)
+        stack.send(session, "hello")
+        thawed.result()
+    stack.wait("no answer", lambda: stack.replies(session) == 1)
+    assert stack.host.log_path.read_text().count("Forked runner via zygote") == 1
+
+
+def test_a_runner_that_never_connects_is_replaced_for_the_first_message(stack: Stack) -> None:
+    session, stuck = _stuck_runner(stack)
+    try:
+        sent = time.monotonic()
+        stack.send(session, "hello")
+        # 10 s for the runner and 30 s more once rejoined, then a new one; not the 60 s
+        # a runner the host has just started gets.
+        assert time.monotonic() - sent < 65
+        stack.wait("no answer", lambda: stack.replies(session) == 1)
+        assert stack.cloud.heard(stack.cloud.session_of("hello"), "hello") == 1
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stuck, signal.SIGKILL)
+
+
+def _answered_once(stack: Stack, session: str, text: str) -> None:
+    stack.wait("no answer", lambda: stack.replies(session) == 1)
+    assert stack.cloud.heard(stack.cloud.session_of(text), text) == 1
+
+
+def test_a_stuck_runner_is_replaced_for_a_message_sent_well_after_its_start(stack: Stack) -> None:
+    session, stuck = _stuck_runner(stack)
+    try:
+        # The message's wait then ends after the runner's time to boot.
+        time.sleep(25)
+        stack.send(session, "sent after 25 s")
+        _answered_once(stack, session, "sent after 25 s")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stuck, signal.SIGKILL)
+
+
+def test_every_session_waiting_on_a_stuck_runner_moves_to_the_same_new_one(stack: Stack) -> None:
+    first, stuck = _stuck_runner(stack)
+    second = stack.create()
+    assert stack.runner_pids() == [stuck]
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            sends = [pool.submit(stack.send, first, "from first")]
+            time.sleep(5)  # the first session's wait ends while the second still waits
+            sends.append(pool.submit(stack.send, second, "from second"))
+            for send in sends:
+                send.result()
+        _answered_once(stack, first, "from first")
+        _answered_once(stack, second, "from second")
+        assert stack.host.log_path.read_text().count("Forked runner via zygote") == 2
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stuck, signal.SIGKILL)
 
 
 def test_sessions_woken_together_after_an_idle_exit_end_on_one_runner(stack: Stack) -> None:
