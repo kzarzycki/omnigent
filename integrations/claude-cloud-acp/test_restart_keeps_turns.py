@@ -161,3 +161,113 @@ def test_stop_before_the_cloud_session_exists_ends_its_turn(restartable: _Restar
         time.sleep(_INTERRUPT_WINDOW_S)
         assert cloud.interrupted == list(cloud.events)
         print("cloud sessions made:", len(cloud.events))
+
+
+@pytest.mark.parametrize(
+    ("restartable", "ending", "when", "post_s"),
+    [
+        (False, "stop_session", "starting", 1.5),
+        (False, "stop_session", "posted", 1.5),
+        (False, "stop_session", "posted", 8),
+        (False, "archive", "posted", 1.5),
+        (False, "archive", "posted", 8),
+        (False, "delete", "starting", 1.5),
+        (False, "delete", "posted", 8),
+        (True, "stop_session", "posted", 8),
+        (True, "archive", "posted", 8),
+    ],
+    indirect=["restartable"],
+)
+def test_ending_a_session_being_created_leaves_no_turn_running(
+    restartable: _Restartable, ending: str, when: str, post_s: float
+) -> None:
+    """Ended while the bridge starts, or while a POST that outlasts the bridge is out."""
+    cloud = restartable.cloud
+    posted = threading.Event()
+    archived: list[str] = []
+    answers = cloud.RequestHandlerClass
+
+    class SlowToCreate(answers):
+        def do_POST(self) -> None:
+            if self.path.rstrip("/").endswith("/sessions"):
+                posted.set()
+                time.sleep(post_s)
+            elif self.path.endswith("/archive"):
+                archived.append(self.path.split("/")[-2])
+            super().do_POST()
+
+    cloud.RequestHandlerClass = SlowToCreate
+    with restartable.host("first") as host:
+        stack = restartable.stack(host)
+        session = stack.create()
+        stack.send(session, "work on it")
+        if when == "starting":
+            stack.wait("no bridge", lambda: stack.processes("bridge"))
+        else:
+            assert posted.wait(60), "no cloud session was asked for"
+        url = f"/v1/sessions/{session}"
+        if ending == "stop_session":
+            event = {"type": "stop_session", "data": {}}
+            stack.client.post(f"{url}/events", json=event).raise_for_status()
+        elif ending == "archive":
+            stack.client.patch(url, json={"archived": True}).raise_for_status()
+        else:
+            stack.client.delete(url).raise_for_status()
+        time.sleep(post_s + _INTERRUPT_WINDOW_S)
+        # A bridge stopped before it asked for a cloud session leaves none behind.
+        made = list(cloud.events)
+        assert len(made) == 1 or when == "starting"
+        assert cloud.interrupted == made
+        if ending != "stop_session":
+            assert archived == made
+
+
+def _bridge_module():
+    spec = importlib.util.spec_from_file_location("bridge", _HERE / "claude_cloud_acp.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_turn_cancelled_before_its_create_asks_for_no_cloud_session(tmp_path: Path) -> None:
+    """A cancel can be read before the turn's thread gets to the create call."""
+    bridge = _bridge_module()
+    asked: list[object] = []
+    bridge.create_cloud_session = lambda *args, **_: asked.append(args)
+    session = bridge.Session(str(tmp_path), "acp")
+    session.cancelled.set()
+    assert bridge._create("acp", session, "go") is True
+    assert asked == [] and session.cloud_id is None
+
+
+def test_the_detached_create_hands_back_what_the_api_said(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cloud = recovery._Cloud()
+    status = [429]
+    answers = cloud.RequestHandlerClass
+
+    class Refusing(answers):
+        def do_POST(self) -> None:
+            self.send_response(status[0])
+            self.send_header("Retry-After", "7")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    cloud.RequestHandlerClass = Refusing
+    threading.Thread(target=cloud.serve_forever, daemon=True).start()
+    monkeypatch.setenv("CLAUDE_CLOUD_API_BASE", f"http://127.0.0.1:{cloud.server_address[1]}")
+    monkeypatch.setenv("CLAUDE_CLOUD_TOKEN", "test")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    bridge = _bridge_module()
+    source = {"remote_url": "https://github.com/example/repo"}
+    request = {"text": "go", "cwd": str(tmp_path), "source": source, "servers": []}
+    try:
+        with pytest.raises(bridge.RemoteCapacityRefused) as refused:
+            bridge.create_outside("token", **request)
+        assert refused.value.retry_after == 7
+        status[0] = 500
+        with pytest.raises(RuntimeError, match=r"could not create the cloud session.*500"):
+            bridge.create_outside("token", **request)
+    finally:
+        cloud.shutdown()

@@ -856,6 +856,83 @@ def create_cloud_session(
     return session_id
 
 
+# A Stop, archive or delete can arrive while the sessions API is still creating the cloud
+# session: there is no id to name yet, and Omnigent kills this bridge seconds later, whether
+# or not the API has answered. So a serving bridge runs the create call in its own process,
+# outside its process tree, which outlives that kill and delivers what was asked meanwhile.
+CREATE_COMMAND = "--create"
+# State-file key of what was asked of a cloud session while it was being created.
+STOP_KEY = "stop:"
+# One try a second: an interrupt the network drops is sent again.
+STOP_ATTEMPTS = 30
+_create_outside = False  # set by serve(); the self-check fakes the create call in-process
+
+
+def create_outside(stop_token: str, **request: object) -> tuple[str, bool]:
+    """:func:`create_cloud_session` in a detached process (:func:`run_create`).
+
+    Returns the new session's id, and whether a stop asked for under *stop_token* was
+    already delivered to it.
+    """
+    child = subprocess.Popen(
+        [sys.executable, __file__, CREATE_COMMAND],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out, err = child.communicate(json.dumps({**request, "stop_token": stop_token}))
+    try:
+        reply = json.loads(out)
+    except ValueError:
+        raise RuntimeError(f"could not create the cloud session: {err.strip()[-300:]}") from None
+    sys.stderr.write(reply["log"])
+    if "refused" in reply:
+        raise RemoteCapacityRefused(reply["refused"], retry_after=reply["retry_after"])
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply["id"], reply["stopped"]
+
+
+def deliver_stop(cloud_id: str, how: str) -> bool:
+    """Interrupt *cloud_id*, and archive it too when its Omnigent session ended."""
+    for _ in range(STOP_ATTEMPTS):
+        try:
+            interrupt(cloud_id)
+            if how == "archive":
+                archive(cloud_id)
+            return True
+        except (OSError, http.client.HTTPException, RuntimeError) as exc:
+            log(f"stopping {cloud_id} failed, retrying: {exc}")
+            time.sleep(1)
+    return False
+
+
+def run_create(stdin: io.TextIOBase) -> None:
+    """Create the cloud session that *stdin* asks for, stop it if asked to, and reply."""
+    request = json.load(stdin)
+    # Reparented and in a session of its own, so ending the bridge's tree does not end it.
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    key = STOP_KEY + request.pop("stop_token")
+    # Logs go back with the reply: writing them to a bridge that is gone would fail the call.
+    logged = io.StringIO()
+    with contextlib.redirect_stderr(logged):
+        try:
+            reply: dict = {"id": create_cloud_session(**request), "stopped": False}
+        except RemoteCapacityRefused as exc:
+            reply = {"refused": exc.detail, "retry_after": exc.retry_after}
+        except Exception as exc:  # noqa: BLE001 — every failure goes back to the bridge
+            reply = {"error": str(exc)}
+        if how := recall().get(key):
+            if "id" in reply:
+                reply["stopped"] = deliver_stop(reply["id"], how)
+            remember(key, None)
+    with contextlib.suppress(OSError):  # the bridge may be gone
+        print(json.dumps({**reply, "log": logged.getvalue()}), flush=True)
+
+
 # Omnigent's host tools act on this machine, not the VM, which has its own shell and files.
 HIDDEN_TOOL_PREFIX = "sys_os_"
 
@@ -1716,6 +1793,9 @@ class Session:
         # Why the stream's last connection failed; None while it delivers.
         self.stream_error: Exception | None = None
         self.cancelled = threading.Event()
+        # Set while the cloud session is being created: names what is asked of it meanwhile.
+        self.creating = ""
+        self.ended = False  # Omnigent archived or deleted the session
         self.running = False
         self.interrupted = False
         # A turn of this bridge that carried the marker has completed.
@@ -1878,6 +1958,7 @@ class Session:
         if first is None:
             first = not self.cancelled.is_set()
         self.cancelled.set()
+        self.note_stop()
         with self.lock:
             if self.running and self.cloud_id and not self.interrupted:
                 try:
@@ -1891,6 +1972,11 @@ class Session:
                 # Only once delivered: a SIGTERM during the POST aborts it, and
                 # the handler re-entering here sends it again.
                 self.interrupted = True
+
+    def note_stop(self) -> None:
+        """Write down a stop that has no cloud session to go to yet (:func:`run_create`)."""
+        if token := self.creating:
+            remember(STOP_KEY + token, "archive" if self.ended else "interrupt")
 
 
 SESSIONS: dict[str, Session] = {}
@@ -2159,7 +2245,6 @@ def run_turn(acp_id: str, text: str, item_id: str = "", conversation: str = "") 
     s.item_id, s.conversation = item_id, conversation
     if s.cloud_id and not s.usage.loaded:
         s.usage.load(s.cloud_id)
-    s.cancelled.clear()
     s.interrupted = False
     s.usage.begin_turn()
     s.running = True
@@ -2188,6 +2273,7 @@ def run_turn(acp_id: str, text: str, item_id: str = "", conversation: str = "") 
             ) from exc
         raise
     finally:
+        s.cancelled.clear()  # a cancel is for one turn; the reader clears a late one
         # Joined before the prompt's response goes out, so no update follows it.
         s.created_here = False  # only the turn that created the cloud session is a first turn
         turn_done.set()
@@ -2212,8 +2298,10 @@ def announce(acp_id: str, s: Session) -> None:
         update(acp_id, mode_not_set(s.unsent_mode, "the bridge does not send this mode"))
 
 
-def _create(acp_id: str, s: Session, prompt: str) -> None:
+def _create(acp_id: str, s: Session, prompt: str) -> bool:
     """Start the cloud session with *prompt* as its own first prompt, and record it.
+
+    True when the turn was stopped first, so that there is none to make.
 
     Never sent as a later message instead: the cloud shows that as another session's,
     not the user's, and the session may refuse it.
@@ -2222,7 +2310,26 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     extra = {"source": s.source} if s.source else {}
     if s.mcp:
         extra["servers"] = s.mcp
-    s.cloud_id = create_cloud_session(prompt, s.cwd, s.model, s.effort, **extra)
+    # Named before the look at `cancelled`, so a stop from another thread is seen here or
+    # written down there.
+    s.creating = uuid.uuid4().hex
+    try:
+        if s.cancelled.is_set():
+            return True
+        if _create_outside:
+            s.cloud_id, s.interrupted = create_outside(
+                s.creating,
+                text=prompt,
+                cwd=s.cwd,
+                model=s.model,
+                effort=s.effort,
+                source=s.source or None,
+                servers=list(s.mcp),
+            )
+        else:
+            s.cloud_id = create_cloud_session(prompt, s.cwd, s.model, s.effort, **extra)
+    finally:
+        s.creating = ""
     s.started_model = s.model or ""
     s.started_effort = s.effort or ""
     mode = source_value(s.source, "permission_mode")
@@ -2237,6 +2344,7 @@ def _create(acp_id: str, s: Session, prompt: str) -> None:
     )
     log(f"created {s.cloud_id}")
     announce(acp_id, s)
+    return False
 
 
 def _sleep_retry(s: Session, delay: float) -> None:
@@ -2275,7 +2383,8 @@ def _create_and_mirror(
                 raise initial_refusal
             if s.cloud_id is None:
                 with posting(s.item_id):
-                    _create(acp_id, s, text)
+                    if _create(acp_id, s, text):
+                        return "cancelled"
             s.follow(0)
             return _continued(acp_id, s, _mirror(acp_id, s, 0))
         except RemoteCapacityRefused as exc:
@@ -2337,7 +2446,8 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
                 s.cloud_id, text = record["cloud"], latest_message(text)
             if new := s.cloud_id is None:
                 try:
-                    _create(acp_id, s, text)
+                    if _create(acp_id, s, text):
+                        return "cancelled"
                 except RemoteCapacityRefused as exc:
                     initial_refusal = exc
         if new:
@@ -2806,6 +2916,10 @@ def archive_ended_sessions(
     targets: list[tuple[Session | None, str]] = []
     for held_as, session in list(SESSIONS.items()):
         named = acp_id is None or held_as == acp_id or session.cloud_id in (extra_cloud_ids or [])
+        if named and session.cloud_id is None:
+            session.ended = True
+            session.cancelled.set()
+            session.note_stop()
         if session.cloud_id is None or not named:
             continue
         seen_cloud_ids.add(session.cloud_id)
@@ -2897,6 +3011,8 @@ def stop(*_: object) -> None:
 
 
 def serve() -> None:
+    global _create_outside
+    _create_outside = True
     signal.signal(signal.SIGTERM, stop)
     forget_sent_answers()
     threading.Thread(
@@ -2962,6 +3078,10 @@ def read_requests() -> None:
             set_model(params)
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
         elif method == "session/prompt":
+            # Cleared here, not by the turn's thread: a cancel that follows is this turn's.
+            if session := SESSIONS.get(params.get("sessionId", "")):
+                session.cancelled.clear()
+                session.ended = False
             if accept_prompt():
                 threading.Thread(target=handle_accepted, args=(msg,), daemon=True).start()
         elif method == SESSION_ENDED_METHOD:
@@ -4484,6 +4604,8 @@ def command(argv: list[str], stdin: io.TextIOBase = sys.stdin) -> int:
 if __name__ == "__main__":
     if "--self-check" in sys.argv:
         self_check()
+    elif sys.argv[1:] == [CREATE_COMMAND]:
+        run_create(sys.stdin)
     elif {"--archive", "--title"} & set(sys.argv):
         sys.exit(command(sys.argv[1:]))
     else:
