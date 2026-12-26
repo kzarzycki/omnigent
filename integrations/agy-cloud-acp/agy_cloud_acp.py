@@ -83,10 +83,18 @@ API_CALL_TIMEOUT_S = 30
 STREAM_IDLE_S = 90
 RECONNECT_MAX_S = 30
 CREATE_TIMEOUT_S = 90
+CREATE_ACTIVE_WINDOW_S = 15  # recent PTY output window treated as active remote progress
+CREATE_ACTIVE_EXTEND_S = 30  # deadline extension granted while PTY output stays active
+CREATE_MAX_TIMEOUT_S = 300  # hard upper cap across active-PTY extensions
 # agy's TUI sometimes opens with an empty prompt box and never submits ``-i``.
 LAUNCH_ATTEMPTS = 3
 PROMPT_IDLE_S = 15  # silence on an empty prompt box before the launch is retried
 EMPTY_PROMPT_RE = re.compile(r"─{8,} ?> ?─{8,}")
+ACTIVE_REMOTE_STATUS_RE = re.compile(
+    r"esc\s+to\s+cancel(?:\s+remote)?|[\u2801-\u28ff]",
+    re.IGNORECASE,
+)
+MAX_CONVERSATION_PAGES = 10
 GIT_REMOTE_TIMEOUT_S = 10
 PTY_TAIL_BYTES = 16384
 PTY_EXCERPT_CHARS = 400
@@ -777,12 +785,16 @@ def _pty_excerpt(raw: bytes, limit: int = PTY_EXCERPT_CHARS) -> str:
 def _at_empty_prompt(raw: bytes, launch_tag: str) -> bool:
     """True when the screen ends on an empty prompt box and never showed this prompt.
 
-    A submitted prompt is echoed above the box, tag included, so it is never retried.
+    A submitted prompt is echoed above the box, tag included, so it is never retried,
+    and an active remote status/spinner screen is never treated as an idle empty prompt.
     """
     text = _pty_text(raw)
     if launch_tag[1:-1].partition(":")[2] in text.replace(" ", ""):
         return False
-    return EMPTY_PROMPT_RE.search(text[-PTY_EXCERPT_CHARS * 2 :]) is not None
+    tail = text[-PTY_EXCERPT_CHARS * 2 :]
+    if ACTIVE_REMOTE_STATUS_RE.search(tail) is not None:
+        return False
+    return EMPTY_PROMPT_RE.search(tail) is not None
 
 
 def create_remote_conversation(
@@ -799,48 +811,138 @@ def create_remote_conversation(
     """
     launch_tag = f"[omnigent-launch:{uuid.uuid4().hex}]"
     before = {
-        c.get("trajectoryId")
+        str(tid)
         for c in (call_api("remote:listConversations").get("conversations") or [])
-        if isinstance(c, dict)
+        if isinstance(c, dict) and (tid := c.get("trajectoryId"))
     }
     cmd = [AGY_CLI, "--remote-agent", f"--project={project_id}"]
     if cli_model := resolve_cli_model(model):
         cmd.extend(["--model", cli_model])
-    cmd.extend(["-i", f"{prompt}\n\n{launch_tag}"])
+    # Put the launch tag on a leading header line so it stays visible even for long prompts.
+    cmd.extend(["-i", f"{launch_tag}\n\n{prompt}"])
     launch_dir = _prepare_launch_dir()
+    discovered_tids: list[str] = []
 
-    def _holds_tag(tid: str) -> bool:
-        try:
-            return launch_tag in json.dumps(get_conversation(tid))
-        except (RuntimeError, OSError, ValueError, http.client.HTTPException):
-            return False  # not readable yet; the next poll asks again
+    def _inspect_candidate(tid: str) -> tuple[bool, str | None]:
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        for _ in range(MAX_CONVERSATION_PAGES):
+            try:
+                conv = (
+                    get_conversation(tid)
+                    if page_token is None
+                    else get_conversation(tid, page_token=page_token)
+                )
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+                detail = " ".join(str(exc).split())
+                if len(detail) > 160:
+                    detail = detail[:157] + "..."
+                summary = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                return False, summary
+            if launch_tag in json.dumps(conv):
+                return True, None
+            next_token = conv.get("nextPageToken") if isinstance(conv, dict) else None
+            if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+                return False, None
+            seen_tokens.add(next_token)
+            page_token = next_token
+        return False, None
+
+    def _find_new_tids(*, find_all: bool = False, log_misses: bool = True) -> list[str]:
+        convs = call_api("remote:listConversations").get("conversations") or []
+        candidates = [
+            str(tid)
+            for conv in convs
+            if isinstance(conv, dict)
+            and (tid := conv.get("trajectoryId"))
+            and str(tid) not in before
+        ]
+        matched: list[str] = []
+        no_tag = 0
+        errors: list[str] = []
+        for tid in candidates:
+            has_tag, err = _inspect_candidate(tid)
+            if has_tag:
+                matched.append(tid)
+                if tid not in discovered_tids:
+                    discovered_tids.append(tid)
+                if not find_all:
+                    return matched
+            elif err is not None:
+                errors.append(f"{tid} ({err})")
+            else:
+                no_tag += 1
+        if matched:
+            return matched
+        if log_misses:
+            if not candidates:
+                log("_find_new_tid: 0 new candidate trajectoryId(s)")
+            elif errors:
+                log(
+                    f"_find_new_tid: {len(candidates)} new candidate trajectoryId(s), "
+                    f"0 matched (no_tag={no_tag}, errors={len(errors)}: {'; '.join(errors)})"
+                )
+            else:
+                log(
+                    f"_find_new_tid: {len(candidates)} new candidate trajectoryId(s), "
+                    f"0 matched (no_tag={no_tag}, errors=0)"
+                )
+        return []
 
     def _find_new_tid() -> str | None:
-        convs = call_api("remote:listConversations").get("conversations") or []
-        for conv in convs:
-            tid = conv.get("trajectoryId") if isinstance(conv, dict) else None
-            if tid and tid not in before and _holds_tag(str(tid)):
-                return str(tid)
-        return None
+        matched = _find_new_tids(find_all=False, log_misses=True)
+        return matched[0] if matched else None
+
+    def _cleanup_orphaned_conversations() -> None:
+        # Cancel and delete any tagged conversation left behind by a failed launch
+        # so it does not consume an account environment slot.
+        orphans = list(discovered_tids)
+        try:
+            for tid in _find_new_tids(find_all=True, log_misses=False):
+                if tid not in orphans:
+                    orphans.append(tid)
+        except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+            log(f"orphan cleanup: listConversations failed ({type(exc).__name__}: {exc})")
+        for tid in orphans:
+            log(f"orphan cleanup: cancelling and deleting orphaned remote conversation {tid}")
+            try:
+                cancel_cascade(tid)
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+                log(f"orphan cleanup: cancel_cascade({tid}) failed ({type(exc).__name__}: {exc})")
+            try:
+                delete_conversation(tid)
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException) as exc:
+                log(
+                    f"orphan cleanup: delete_conversation({tid}) failed "
+                    f"({type(exc).__name__}: {exc})"
+                )
 
     # One deadline and one tag for all attempts: a conversation that an earlier
     # attempt did create, only late, is still found and adopted.
-    deadline = time.monotonic() + CREATE_TIMEOUT_S
-    for attempt in range(1, LAUNCH_ATTEMPTS + 1):
-        if tid := _run_launch(
-            cmd,
-            launch_dir,
-            launch_tag,
-            _find_new_tid,
-            deadline,
-            retry_if_idle=attempt < LAUNCH_ATTEMPTS,
-        ):
-            return tid
-        # The stalled process is dead now; look once more before launching another.
-        if tid := _find_new_tid():
-            return tid
-        log(f"agy left its prompt box empty (launch {attempt}/{LAUNCH_ATTEMPTS}); retrying")
-    raise AssertionError("the last launch returns or raises")
+    started_at = time.monotonic()
+    deadline = started_at + CREATE_TIMEOUT_S
+    max_deadline = started_at + max(CREATE_TIMEOUT_S, CREATE_MAX_TIMEOUT_S)
+    try:
+        for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+            if tid := _run_launch(
+                cmd,
+                launch_dir,
+                launch_tag,
+                _find_new_tid,
+                deadline,
+                retry_if_idle=attempt < LAUNCH_ATTEMPTS,
+                max_deadline=max_deadline,
+                started_at=started_at,
+            ):
+                return tid
+            # The stalled process is dead now; look once more before launching another.
+            if tid := _find_new_tid():
+                return tid
+            log(f"agy left its prompt box empty (launch {attempt}/{LAUNCH_ATTEMPTS}); retrying")
+        raise AssertionError("the last launch returns or raises")
+    except BaseException:
+        _cleanup_orphaned_conversations()
+        raise
 
 
 def _run_launch(
@@ -851,10 +953,13 @@ def _run_launch(
     deadline: float,
     *,
     retry_if_idle: bool,
+    max_deadline: float | None = None,
+    started_at: float | None = None,
 ) -> str | None:
     """Run one ``agy`` launch on a PTY until its conversation shows up, then kill it.
 
     Returns ``None`` when *retry_if_idle* and agy sits silent on an empty prompt box.
+    Extends *deadline* up to *max_deadline* while the PTY keeps showing active output.
     """
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
@@ -876,15 +981,47 @@ def _run_launch(
     os.close(slave)
     pty_tail = bytearray()
 
+    start = time.monotonic() if started_at is None else started_at
+    hard_deadline = deadline if max_deadline is None else max(deadline, max_deadline)
+    active_window = min(CREATE_ACTIVE_WINDOW_S, CREATE_TIMEOUT_S / 2)
+    extend_step = min(CREATE_ACTIVE_EXTEND_S, max(CREATE_TIMEOUT_S, 1.0))
+    extended = False
+    last_extension_output = 0.0
+
     try:
         next_poll = 0.0
         last_output = time.monotonic()
-        while time.monotonic() < deadline:
+        last_chunk_at: float | None = None
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                if (
+                    deadline < hard_deadline
+                    and last_chunk_at is not None
+                    and last_chunk_at > last_extension_output
+                    and now - last_chunk_at <= active_window
+                    and not _at_empty_prompt(bytes(pty_tail), launch_tag)
+                ):
+                    new_deadline = min(hard_deadline, now + extend_step)
+                    if new_deadline > deadline:
+                        added = new_deadline - deadline
+                        deadline = new_deadline
+                        extended = True
+                        last_extension_output = last_chunk_at
+                        log(
+                            f"PTY active during launch (last output "
+                            f"{now - last_chunk_at:.1f}s ago); "
+                            f"extending create deadline by {added:.1f}s "
+                            f"(elapsed {now - start:.1f}s/{hard_deadline - start:.1f}s)"
+                        )
+                        continue
+                break
             if select.select([master], [], [], 0.25)[0]:
                 with contextlib.suppress(OSError):
                     chunk = os.read(master, 16384)
                     if chunk:
                         last_output = time.monotonic()
+                        last_chunk_at = last_output
                         pty_tail.extend(chunk)
                         if len(pty_tail) > PTY_TAIL_BYTES:
                             del pty_tail[:-PTY_TAIL_BYTES]
@@ -914,9 +1051,12 @@ def _run_launch(
             return tid
         detail = _pty_excerpt(bytes(pty_tail))
         suffix = f": {detail}" if detail else ""
-        raise RuntimeError(
-            f"timed out after {CREATE_TIMEOUT_S}s waiting for remote conversation{suffix}"
+        waited = (
+            max(CREATE_TIMEOUT_S, round(time.monotonic() - start))
+            if extended
+            else CREATE_TIMEOUT_S
         )
+        raise RuntimeError(f"timed out after {waited}s waiting for remote conversation{suffix}")
     finally:
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(proc.pid, signal.SIGTERM)
@@ -945,9 +1085,12 @@ def send_turn(cascade_id: str, text: str, model: str | None = None) -> dict:
     return call_api("remote:sendUserCascadeMessage", body)
 
 
-def get_conversation(cascade_id: str) -> dict:
+def get_conversation(cascade_id: str, *, page_token: str | None = None) -> dict:
     encoded = urllib.parse.quote(cascade_id, safe="")
-    return call_api(f"remote:getConversation?conversationId={encoded}")
+    path = f"remote:getConversation?conversationId={encoded}"
+    if page_token:
+        path += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+    return call_api(path)
 
 
 def cancel_cascade(cascade_id: str) -> None:

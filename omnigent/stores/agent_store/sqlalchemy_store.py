@@ -5,9 +5,9 @@ from __future__ import annotations
 import builtins
 import threading
 import weakref
-from typing import cast
+from typing import Any, cast
 
-from sqlalchemy import CursorResult, Engine, and_, asc, case, desc, select, update
+from sqlalchemy import CursorResult, Engine, Select, and_, asc, case, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -33,6 +33,19 @@ from omnigent.entities import Agent, PagedList
 from omnigent.errors import StaleCursorError
 from omnigent.server.hot_read_cache import TtlLruCache
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
+
+
+def _root_using_agent(workspace_id: Any, agent_id: Any) -> Select[tuple[str]]:
+    """Select the root of any one conversation bound to an agent."""
+    return (
+        select(SqlConversation.root_conversation_id)
+        .where(
+            SqlConversation.workspace_id == workspace_id,
+            SqlConversation.agent_id == agent_id,
+        )
+        .limit(1)
+    )
+
 
 _LIVE_AGENT_STORES_LOCK = threading.Lock()
 _LIVE_AGENT_STORES: weakref.WeakSet[SqlAlchemyAgentStore] = weakref.WeakSet()
@@ -173,12 +186,7 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         with self._conv_session("select_session_id_for_agent") as conv_sess:
             return conv_sess.execute(
-                select(SqlConversation.root_conversation_id)
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.agent_id == agent_id,
-                )
-                .limit(1)
+                _root_using_agent(current_workspace_id(), agent_id)
             ).scalar_one_or_none()
 
     def create(
@@ -263,19 +271,34 @@ class SqlAlchemyAgentStore(AgentStore):
                 return cached
         gen = self._agent_cache.generation() if not include_project else 0
         with shared_read_scope():
-            with self._session("select_agent_by_id") as session:
-                row = session.get(
-                    SqlAgent,
-                    key,
-                    options=[undefer(SqlAgent.project_id)] if include_project else [],
-                )
-                if row is None:
-                    return None
             # For session-scoped agents, derive the owning conversation id
             # from the forward pointer so callers can use agent.session_id.
-            # Runs outside the Omnigent session: the lookup targets the AP DB.
             session_id: str | None = None
-            if row.kind == encode_agent_kind("user"):
+            one_engine = self._engine is self._conv_engine
+            load_options = [undefer(SqlAgent.project_id)] if include_project else []
+            with self._session("select_agent_by_id") as session:
+                if one_engine:
+                    owner = _root_using_agent(SqlAgent.workspace_id, SqlAgent.id)
+                    stmt = select(
+                        SqlAgent,
+                        case(
+                            (
+                                SqlAgent.kind == encode_agent_kind("user"),
+                                owner.scalar_subquery(),
+                            ),
+                            else_=None,
+                        ),
+                    ).where(SqlAgent.workspace_id == ws_id, SqlAgent.id == agent_id)
+                    if load_options:
+                        stmt = stmt.options(*load_options)
+                    found = session.execute(stmt).one_or_none()
+                    row, session_id = found if found is not None else (None, None)
+                else:
+                    row = session.get(SqlAgent, key, options=load_options)
+                if row is None:
+                    return None
+            # Runs outside the Omnigent session: the lookup targets the AP DB.
+            if not one_engine and row.kind == encode_agent_kind("user"):
                 session_id = self._session_id_for_agent(agent_id)
             entity = sql_agent_to_entity(row, session_id=session_id)
             if not include_project:

@@ -62,13 +62,13 @@ from omnigent.server.auth import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
+    authorize_session_with_agent as _authorize_session_with_agent,
+)
+from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
-)
-from omnigent.server.routes._auth_helpers import (
-    require_access_and_level as _require_access_and_level,
 )
 from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
 from omnigent.server.routes._content_type import (
@@ -841,8 +841,17 @@ def register_hooks_routes(
         from omnigent.server.routes import sessions as _sf
 
         user_id = _sf._get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+        if user_id is not None or permission_store is None:
+            # Starlette keeps the body, so a slow upload can't age the rows below.
+            await request.body()
+        access, loaded_session = await asyncio.to_thread(
+            _authorize_session_with_agent,
+            user_id,
+            session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+            agent_store,
         )
         is_read_only = permission_store is not None and (
             access.level is None or access.level < LEVEL_EDIT
@@ -985,14 +994,8 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-        # Reuse the row the ACL check already fetched — same point in the
-        # request, so no less fresh than reading it again here, one query
-        # fewer on the blocking PreToolUse path. Absent for admin callers
-        # (who bypass the conversation lookup) and when permissions are
-        # disabled, which fall back to their own read.
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        # Read with the ACL check, once the request had fully arrived.
+        conv = loaded_session.conversation
         if conv is None:
             raise OmnigentError(
                 f"Session {session_id!r} not found.",
@@ -1014,9 +1017,7 @@ def register_hooks_routes(
                 content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
                 media_type="application/json",
             )
-        # A native harness calls this hook once per tool call. Keep the
-        # synchronous store reads below off the event loop shared by all sessions.
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+        agent = loaded_session.agent
         if agent is None:
             # No agent — no policies. Return unspecified (pass-through).
             return Response(

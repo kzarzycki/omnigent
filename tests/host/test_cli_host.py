@@ -632,6 +632,90 @@ def test_host_enable_keep_runners_on_restart(
     assert events == expected_events
 
 
+@pytest.mark.parametrize(
+    ("configured", "recorded", "recorded_pid", "expected_events"),
+    [
+        (None, True, 4242, ["terminate_process", "enable"]),
+        (None, False, 4242, ["wait", "terminate_process", "stop_runners", "enable"]),
+        (None, None, 4242, ["wait", "terminate_process", "stop_runners", "enable"]),
+        (None, True, 4243, ["wait", "terminate_process", "stop_runners", "enable"]),
+        (False, True, 4242, ["wait", "terminate_process", "stop_runners", "enable"]),
+    ],
+    ids=["service", "started-by-hand", "older-build", "another-daemons-registry", "key-off"],
+)
+def test_host_enable_without_the_key_asks_what_the_running_daemon_does(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: bool | None,
+    recorded: bool | None,
+    recorded_pid: int,
+    expected_events: list[str],
+) -> None:
+    """Only a daemon that said it keeps its runners is replaced without waiting for turns."""
+    from omnigent.host.identity import host_config_path
+    from omnigent.host.service import HostService
+
+    target = "https://server.example.com"
+    if configured is not None:
+        config_path = host_config_path()
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(f"host:\n  keep_runners_on_restart: {str(configured).lower()}\n")
+    owner: dict[str, object] = {
+        "pid": recorded_pid,
+        "started_at": 1.0,
+        "released": False,
+        "boot_id": None,
+    }
+    if recorded is not None:
+        owner["keeps_runners"] = recorded
+    registry = runner_registry_path(target)
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({"daemon": owner, "runners": {}}))
+
+    host_service = HostService(
+        kind="systemd_user",
+        path=tmp_path / "omnigent-host.service",
+        label="omnigent-host.service",
+        log_path=None,
+    )
+    events: list[str] = []
+
+    def _terminate_process(record: cli_module._HostDaemonRecord, *, force: bool) -> str:
+        del record, force
+        events.append("terminate_process")
+        return cli_module._STOP_TERMINATED
+
+    def _enable(server_url: str | None, *, environment: dict[str, str]) -> HostService:
+        del server_url, environment
+        events.append("enable")
+        return host_service
+
+    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: target)
+    monkeypatch.setattr("omnigent.cli._ensure_databricks_server_auth", lambda *a, **k: None)
+    monkeypatch.setattr("omnigent.cli._find_daemon_record", _record_for)
+    monkeypatch.setattr("omnigent.cli._daemon_owner_is_live", lambda record: True)
+    monkeypatch.setattr(
+        "omnigent.cli._wait_for_running_sessions", lambda *a, **k: events.append("wait")
+    )
+    monkeypatch.setattr("omnigent.cli._terminate_daemon_process", _terminate_process)
+    monkeypatch.setattr(
+        "omnigent.cli._stop_daemon_runners", lambda *a, **k: events.append("stop_runners")
+    )
+    monkeypatch.setattr(
+        "omnigent.cli._build_host_daemon_env", lambda *, server_url: {"HOME": str(tmp_path)}
+    )
+    monkeypatch.setattr(
+        "omnigent.host.service._service_for_current_platform", lambda: host_service
+    )
+    monkeypatch.setattr("omnigent.host.service.installed_user_host_service", lambda: None)
+    monkeypatch.setattr("omnigent.host.service.enable_user_host_service", _enable)
+
+    result = CliRunner().invoke(cli, ["host", "enable", "--server", target])
+
+    assert result.exit_code == 0, result.output
+    assert events == expected_events
+
+
 @pytest.mark.parametrize("previous_server", ["https://old.example.com", None])
 @pytest.mark.parametrize("keep_runners", [True, False])
 def test_host_enable_stops_previous_service_target_on_server_url_change(

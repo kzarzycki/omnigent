@@ -116,7 +116,7 @@ CAP_VOICE_CONVERSATION = "voice_conversation"
 # Added to the hello only on a host whose owner configured an updater
 # (`OMNIGENT_HOST_UPDATER`): the host can run it when asked to update.
 CAP_SELF_UPDATE = "self_update"
-# Added to the hello only on a host with ``host.keep_runners_on_restart`` set: its
+# Added to the hello only on a host with ``host.keep_runners_on_restart`` on: its
 # runners keep serving while the daemon restarts (the service files it was
 # enabled with already leave them running).
 CAP_KEEPS_RUNNERS_ON_RESTART = "keeps_runners_on_restart"
@@ -160,7 +160,13 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
 # The server answers ``host.replace_runner`` requests.
 SERVER_CAP_REPLACE_RUNNER = "replace_runner"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_REPLACE_RUNNER]
+# The server answers ``host.request_update`` by starting the update when the host is idle.
+SERVER_CAP_REQUEST_UPDATE = "request_update"
+SERVER_CAPABILITIES: list[str] = [
+    SERVER_CAP_TMUX_READINESS,
+    SERVER_CAP_REPLACE_RUNNER,
+    SERVER_CAP_REQUEST_UPDATE,
+]
 
 
 def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
@@ -306,6 +312,7 @@ class HostFrameKind(str, Enum):
     DETECT_CREDENTIALS_RESULT = "host.detect_credentials_result"
     UPDATE = "host.update"
     UPDATE_RESULT = "host.update_result"
+    REQUEST_UPDATE = "host.request_update"
     FS_REQUEST = "host.fs_request"
     FS_RESULT = "host.fs_result"
     WORKSPACE_CALL = "host.workspace_call"
@@ -1442,6 +1449,20 @@ class HostUpdateResultFrame:
 
 
 @dataclass
+class HostRequestUpdateFrame:
+    """Host → server: start my update if I am outdated and none of my sessions is busy.
+
+    Sent only by a host whose owner turned on ``host.auto_update``. The server
+    answers with a :class:`HostUpdateFrame`, as for a click on "Update now", or
+    with nothing when it is not time: the host asks again at its next check.
+
+    :param runners: Runners alive on the host, whose sessions must be idle.
+    """
+
+    runners: list[str] = field(default_factory=list)
+
+
+@dataclass
 class HostFsRequestFrame:
     """Server → host: read-only workspace filesystem request.
 
@@ -2015,6 +2036,7 @@ HostFrame = (
     | HostDetectCredentialsResultFrame
     | HostUpdateFrame
     | HostUpdateResultFrame
+    | HostRequestUpdateFrame
     | HostFsRequestFrame
     | HostFsResultFrame
     | HostWorkspaceCallFrame
@@ -2630,6 +2652,10 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "target": frame.target,
             }
+        )
+    if isinstance(frame, HostRequestUpdateFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.REQUEST_UPDATE.value, "runners": frame.runners}
         )
     if isinstance(frame, HostUpdateResultFrame):
         return _encode_payload(
@@ -3387,6 +3413,8 @@ def _decode_known_host_frame(
                 request_id=_required_str(msg, "request_id"),
                 target=_required_str(msg, "target"),
             )
+        case HostFrameKind.REQUEST_UPDATE:
+            return HostRequestUpdateFrame(runners=_optional_str_list(msg, "runners"))
         case HostFrameKind.UPDATE_RESULT:
             return _decode_update_result(msg)
         case HostFrameKind.FS_REQUEST:

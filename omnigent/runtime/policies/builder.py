@@ -1047,6 +1047,7 @@ def build_policy_engine(
         conversation_title=conv.title if conv is not None else None,
         initial_labels=initial_labels,
         initial_session_state=initial_session_state,
+        stored_state_document=policy_tree.state_document,
         initial_usage=initial_usage,
         initial_subtree_usage=initial_subtree_usage,
         initial_user_daily_cost=initial_user_daily_cost,
@@ -1678,16 +1679,46 @@ class _PolicyTree:
 
     :param usage_rows: Every member's id, parent and usage, archived included.
     :param root_conversation_id: The root *usage_rows* were loaded from.
-    :param conversation: The evaluated session's full row, read after
+    :param conversation: The evaluated session's full row, read with or after
         *usage_rows*; ``None`` when it no longer exists.
     :param root: The root's full row from the same read, the session's own row
         when it is the root; ``None`` when the root no longer exists.
+    :param state_document: The stored JSON of the session's state, when read.
     """
 
     usage_rows: Sequence[SpawnTreeUsage]
     root_conversation_id: str
     conversation: Conversation | None
     root: Conversation | None
+    state_document: str | None = None
+
+
+def _read_policy_tree(
+    conversation_id: str,
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> _PolicyTree:
+    """Read the tree under *root_conversation_id*, in one statement if the store can."""
+    read_once = getattr(conversation_store, "read_policy_tree", None)
+    with shared_read_scope():
+        if read_once is not None:
+            tree = read_once(conversation_id, root_conversation_id, limit=_SUBTREE_USAGE_PAGE_SIZE)
+            if tree is not None:
+                return _PolicyTree(
+                    tree.usage_rows,
+                    root_conversation_id,
+                    tree.conversation,
+                    tree.root,
+                    tree.state_document,
+                )
+        usage_rows = _load_usage_tree_pages(root_conversation_id, conversation_store)
+        rows = conversation_store.get_conversations([conversation_id, root_conversation_id])
+    return _PolicyTree(
+        usage_rows,
+        root_conversation_id,
+        rows.get(conversation_id),
+        rows.get(root_conversation_id),
+    )
 
 
 def _load_policy_tree(
@@ -1712,14 +1743,10 @@ def _load_policy_tree(
         during the reload.
     """
     for _attempt in range(2):
-        with shared_read_scope():
-            usage_rows = _load_usage_tree_pages(root_conversation_id, conversation_store)
-            rows = conversation_store.get_conversations([conversation_id, root_conversation_id])
-        conversation = rows.get(conversation_id)
+        tree = _read_policy_tree(conversation_id, root_conversation_id, conversation_store)
+        conversation = tree.conversation
         if conversation is None or conversation.root_conversation_id == root_conversation_id:
-            return _PolicyTree(
-                usage_rows, root_conversation_id, conversation, rows.get(root_conversation_id)
-            )
+            return tree
         # Deleted and recreated under another root since the caller's read.
         root_conversation_id = conversation.root_conversation_id
     raise OmnigentError(

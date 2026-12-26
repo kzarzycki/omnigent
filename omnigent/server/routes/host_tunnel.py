@@ -70,6 +70,7 @@ from omnigent.host.frames import (
     HostRemoveWorktreeResultFrame,
     HostReplaceRunnerFrame,
     HostReplaceRunnerResultFrame,
+    HostRequestUpdateFrame,
     HostResourcesFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusResultFrame,
@@ -130,6 +131,8 @@ RunnerExitedCallback = Callable[[str, str, str], Awaitable[None]]
 ReplaceRunnerCallback = Callable[
     [str, HostReplaceRunnerFrame], Awaitable[HostReplaceRunnerResultFrame]
 ]
+# ``(host_id, request)``: starts the host's update when it is due.
+RequestUpdateCallback = Callable[[str, HostRequestUpdateFrame], Awaitable[None]]
 """Async ``(host_id, runner_id, error)`` hook for a ``host.runner_exited`` report."""
 
 
@@ -181,6 +184,7 @@ def create_host_tunnel_router(
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_runner_exited: RunnerExitedCallback | None = None,
     on_replace_runner: ReplaceRunnerCallback | None = None,
+    on_request_update: RequestUpdateCallback | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
     local_single_user: bool | None = None,
@@ -218,6 +222,8 @@ def create_host_tunnel_router(
         :func:`log_runner_exited`) so rows carry the bound session.
     :param on_replace_runner: Optional async callback answering a host's
         ``host.replace_runner`` request; ``None`` answers ``failed``.
+    :param on_request_update: Optional async callback for a host's
+        ``host.request_update``; ``None`` ignores it.
     :param on_host_disconnect: Optional async callback fired when
         a host's tunnel closes. Receives the ``host_id``.
     :param on_host_update: Optional async callback fired when a connected
@@ -580,6 +586,7 @@ def create_host_tunnel_router(
                         on_host_update,
                         on_replace_runner,
                         on_session_recovery,
+                        on_request_update,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -880,9 +887,9 @@ def _import_session_queue_payload(total: int, session: HostImportedLocalSession)
     }
 
 
-# Retained replacement tasks, so none is collected mid-flight.
+# Retained tasks answering a host's request, so none is collected mid-flight.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_replace_runner_tasks: set[asyncio.Task[None]] = set()
+_host_request_tasks: set[asyncio.Task[None]] = set()
 
 
 async def _answer_replace_runner(
@@ -905,6 +912,15 @@ async def _answer_replace_runner(
             result = HostReplaceRunnerResultFrame(frame.request_id, "failed", str(exc))
     with contextlib.suppress(ConnectionError):
         host_registry.send_text(conn, encode_host_frame(result))
+
+
+async def _run_requested_update(
+    host_id: str, frame: HostRequestUpdateFrame, on_request_update: RequestUpdateCallback
+) -> None:
+    try:
+        await on_request_update(host_id, frame)
+    except Exception:
+        _logger.exception("Automatic update check failed for host %s", host_id)
 
 
 async def _recover_sessions(
@@ -930,6 +946,7 @@ async def _receive_loop(
     on_replace_runner: ReplaceRunnerCallback | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
+    on_request_update: RequestUpdateCallback | None = None,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -949,6 +966,7 @@ async def _receive_loop(
     :param on_host_update: Callback fired after readiness changes persist;
         ``None`` skips it.
     :param on_replace_runner: Answers ``host.replace_runner``; ``None`` fails it.
+    :param on_request_update: Handles ``host.request_update``; ``None`` ignores it.
     """
     # Per-request reassembly of chunked import sessions; buffers die with the
     # connection, so a tunnel drop can never leak a partial session.
@@ -1073,8 +1091,19 @@ async def _receive_loop(
                 _answer_replace_runner(host_registry, conn, host_id, frame, on_replace_runner),
                 name=f"host-replace-runner:{host_id}",
             )
-            _replace_runner_tasks.add(task)
-            task.add_done_callback(_replace_runner_tasks.discard)
+            _host_request_tasks.add(task)
+            task.add_done_callback(_host_request_tasks.discard)
+            continue
+
+        if isinstance(frame, HostRequestUpdateFrame):
+            if on_request_update is not None:
+                # The check asks runners over the network; keep reading meanwhile.
+                task = asyncio.create_task(
+                    _run_requested_update(host_id, frame, on_request_update),
+                    name=f"host-request-update:{host_id}",
+                )
+                _host_request_tasks.add(task)
+                task.add_done_callback(_host_request_tasks.discard)
             continue
 
         if isinstance(frame, HostRunnerExitedFrame):

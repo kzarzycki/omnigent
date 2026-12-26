@@ -80,6 +80,7 @@ from omnigent.host.frames import (
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
     SERVER_CAP_REPLACE_RUNNER,
+    SERVER_CAP_REQUEST_UPDATE,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCloneRepositoryFrame,
@@ -135,6 +136,7 @@ from omnigent.host.frames import (
     HostRemoveWorktreeResultFrame,
     HostReplaceRunnerFrame,
     HostReplaceRunnerResultFrame,
+    HostRequestUpdateFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -176,6 +178,7 @@ from omnigent.host.git_worktree import (
 from omnigent.host.identity import (
     HostIdentity,
     host_config_path,
+    load_auto_update,
     load_or_create_host_identity,
     load_stale_runner_replacement,
 )
@@ -1647,6 +1650,8 @@ class HostProcess:
         self._pending_replacements: dict[str, asyncio.Future[HostReplaceRunnerResultFrame]] = {}
         self._replacement_task: asyncio.Task[None] | None = None
         self._replacement_settings_error: str | None = None
+        self._updater_running = False
+        self._auto_update_settings_error: str | None = None
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
@@ -1849,6 +1854,7 @@ class HostProcess:
                 host_id=self._identity.host_id,
                 server_url=self._server_url,
                 adopt_other_targets=True,
+                keeps_runners=keep_runners_on_restart,
             )
             if lifecycle_lock is not None
             else None
@@ -6957,10 +6963,39 @@ class HostProcess:
                 report.stale_adopted_runners = self._stale_adopted_runner_count()
                 await self._send_text(ws, encode_host_frame(report))
             try:
+                await self._check_auto_update(ws)
+            except Exception:
+                _logger.exception("Automatic update check failed")
+            try:
                 await self._check_stale_runners(ws)
             except Exception:
                 _logger.exception("Stale runner check failed")
             await asyncio.sleep(HOST_RESOURCES_INTERVAL_S)
+
+    async def _check_auto_update(self, ws: websockets.asyncio.client.ClientConnection) -> None:
+        """Ask the server to update this host, if its owner turned automatic updates on.
+
+        The server starts the update only when the host is outdated and its sessions
+        are idle. Re-reads ``host.auto_update`` each time, so a change needs no restart.
+        """
+        if (
+            SERVER_CAP_REQUEST_UPDATE not in self._server_capabilities
+            or self._updater_running
+            or configured_updater_argv() is None
+        ):
+            return
+        try:
+            enabled = await asyncio.to_thread(load_auto_update, self._config_path)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            if str(exc) != self._auto_update_settings_error:
+                _logger.warning("Not updating automatically: %s", exc)
+            self._auto_update_settings_error = str(exc)
+            return
+        self._auto_update_settings_error = None
+        if enabled:
+            await self._send_text(
+                ws, self._encode_frame(HostRequestUpdateFrame(runners=self._alive_runner_ids()))
+            )
 
     async def _check_stale_runners(self, ws: websockets.asyncio.client.ClientConnection) -> None:
         """Offer one idle-able adopted runner on another build to the server for replacement.
@@ -7365,8 +7400,12 @@ class HostProcess:
             # new build is the answer).
             # The updater is an unregistered child: keep the orphan reaper from
             # stealing its exit status while it runs.
-            with self._host_subprocess_op():
-                updater_result = await run_updater(frame)
+            self._updater_running = True
+            try:
+                with self._host_subprocess_op():
+                    updater_result = await run_updater(frame)
+            finally:
+                self._updater_running = False
             await self._send_text(ws, self._encode_frame(updater_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(
@@ -7543,6 +7582,7 @@ def run_host_process(
     lifecycle_lock: DaemonLifecycleLock | None = None,
     interactive_shells: list[str] | None = None,
     server_still_ours: Callable[[], bool] | None = None,
+    runs_as_service: bool = False,
 ) -> None:
     """Entry point for ``omnigent host``.
 
@@ -7563,6 +7603,8 @@ def run_host_process(
     :param interactive_shells: Optional shell inventory override for tests.
         By default the host discovers its installed shells once at startup.
     :param server_still_ours: Local-mode ownership check; see :class:`HostProcess`.
+    :param runs_as_service: Whether a service manager runs this host, which makes
+        ``host.keep_runners_on_restart`` default to on.
     :raises SystemExit: With :data:`HOST_FATAL_EXIT_CODE` when the tunnel
         fails permanently (auth / authorization / outdated server, or a
         loopback server that is gone). The actionable cause is printed
@@ -7608,6 +7650,7 @@ def run_host_process(
             lifecycle_lock=lifecycle_lock,
             interactive_shells=interactive_shells,
             server_still_ours=server_still_ours,
+            runs_as_service=runs_as_service,
         )
     except BaseException as exc:
         # A stop signal already being handled owns the exit: never returns then.
@@ -7658,6 +7701,7 @@ def _serve_host_until_exit(
     lifecycle_lock: DaemonLifecycleLock | None,
     interactive_shells: list[str] | None,
     server_still_ours: Callable[[], bool] | None = None,
+    runs_as_service: bool = False,
 ) -> bool:
     """Run the host until it exits; see :func:`run_host_process`.
 
@@ -7685,6 +7729,9 @@ def _serve_host_until_exit(
     try:
         identity = load_or_create_host_identity(path)
         keep_runners_on_restart = load_keep_runners_on_restart(path)
+        if keep_runners_on_restart is None:
+            # A service manager's restart is upkeep, not a request to end sessions.
+            keep_runners_on_restart = runs_as_service
         default_agent = load_default_agent(path)
         placement = load_host_placement(path)
         agent_wrapper = load_host_agent_wrapper(path)

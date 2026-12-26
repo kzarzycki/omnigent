@@ -6973,7 +6973,12 @@ def create_app(
     # except (a hidden failure). No host_store = host support is simply
     # not enabled (host connects get 404), rather than silently broken.
     if host_store is not None:
-        from omnigent.host.frames import HostReplaceRunnerFrame, HostReplaceRunnerResultFrame
+        from omnigent.host.frames import (
+            HostReplaceRunnerFrame,
+            HostReplaceRunnerResultFrame,
+            HostRequestUpdateFrame,
+        )
+        from omnigent.server.host_auto_update import auto_update_host
         from omnigent.server.routes.harness_startup import create_harness_startup_router
         from omnigent.server.routes.host_tunnel import create_host_tunnel_router
         from omnigent.server.routes.hosts import create_hosts_router
@@ -7000,6 +7005,19 @@ def create_app(
             if factory_inputs is not None:
                 factory_inputs.host_changed(app, _host_id)
 
+        async def _on_request_update(host_id: str, frame: HostRequestUpdateFrame) -> None:
+            deps = server_replacement_deps(
+                app, conversation_store, permission_store, host_registry, tunnel_registry
+            )
+            reason = await auto_update_host(host_registry, host_id, frame.runners, deps)
+            if reason is not None:
+                _logger.debug("Not updating host %s yet: %s", host_id, reason)
+                return
+            connection = host_registry.get(host_id)
+            if connection is not None:
+                # Open pages show the update without waiting for their next refresh.
+                await _on_hosts_changed(host_id, connection.owner)
+
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
             await _on_hosts_changed(host_id, owner)
             connection = host_registry.get(host_id)
@@ -7016,6 +7034,7 @@ def create_app(
                 runner_exit_reports=runner_exit_reports,
                 on_runner_exited=_on_runner_exited,
                 on_replace_runner=_on_replace_runner,
+                on_request_update=_on_request_update,
                 on_session_recovery=(
                     host_session_recoverer.recover if host_session_recoverer is not None else None
                 ),
