@@ -31,6 +31,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from tests.server.test_hot_route_reads import (
     cold_caches,
     hot_client,
+    test_a_low_report_never_undoes_spend_a_warm_cache_missed,
     test_a_revoked_guest_is_refused_on_the_next_request,
     test_a_session_agent_reports_a_session_that_uses_it,
     test_a_state_write_keeps_what_was_stored_beside_the_policy_state,
@@ -45,6 +46,7 @@ from tests.server.test_hot_route_reads import (
 __all__ = [
     "cold_caches",
     "hot_client",
+    "test_a_low_report_never_undoes_spend_a_warm_cache_missed",
     "test_a_revoked_guest_is_refused_on_the_next_request",
     "test_a_session_agent_reports_a_session_that_uses_it",
     "test_a_state_write_keeps_what_was_stored_beside_the_policy_state",
@@ -219,7 +221,9 @@ def test_one_statement_policy_tree_matches_the_stepwise_read(
     assert builder._load_policy_tree(missing, root, store).conversation is None
 
 
-def test_a_session_read_with_its_agent_matches_the_separate_reads(db_uri: str) -> None:
+def test_a_session_read_with_its_agent_matches_the_separate_reads(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     agents = SqlAlchemyAgentStore(db_uri)
     template = agents.create(uuid.UUID(int=11).hex, "template", "bundles/template")
@@ -242,3 +246,9 @@ def test_a_session_read_with_its_agent_matches_the_separate_reads(db_uri: str) -
         assert loaded.agent == expected
     assert store.get_conversation_with_agent(own.id).agent.session_id == own.id
     assert store.get_conversation_with_agent(uuid.UUID(int=4).hex).conversation is None
+
+    # A cached row says so: its runner and host may be older than a liveness read's.
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "60")
+    warm = SqlAlchemyConversationStore(db_uri)
+    assert warm.get_conversation_with_agent(own.id).from_database
+    assert not warm.get_conversation_with_agent(own.id).from_database

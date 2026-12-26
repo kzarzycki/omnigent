@@ -19,7 +19,7 @@ import httpx
 import pytest
 
 from omnigent.db.db_models import SqlConversationMetadata
-from omnigent.runtime import session_stream
+from omnigent.runtime import get_conversation_store, session_stream
 from omnigent.runtime.policies.builder import _load_policy_tree
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -221,6 +221,30 @@ async def test_usage_events_publish_the_tree_as_it_is_now(
     assert published == [1.0, 1.0, 3.0, 6.0, 6.0]
     stored = store.get_session_usage_raw(session_id, use_cache=False)
     assert stored["total_cost_usd"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_a_low_report_never_undoes_spend_a_warm_cache_missed(
+    hot_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The spend a report is clamped against comes from the row, not this process's cache."""
+    server_store = get_conversation_store()
+    monkeypatch.setattr(server_store._conv_cache, "_ttl_s", 60.0)
+    session_id = await create_session(hot_client)
+    store = SqlAlchemyConversationStore(db_uri)
+    route = Route("POST", f"/v1/sessions/{session_id}/events", usage_report(1.0))
+    assert (await hot_client.post(route.url, json=route.body)).status_code < 300
+    assert (await hot_client.get(f"/v1/sessions/{session_id}")).status_code == 200
+    # Another server process: the write reaches none of this one's caches.
+    with store._session("another_replica") as session:
+        row = session.get(SqlConversationMetadata, (0, session_id))
+        row.session_usage = json.dumps({"total_cost_usd": 9.0})
+    cached = server_store.try_get_conversation_cached(session_id)
+    assert cached is not None and cached.session_usage["total_cost_usd"] == 1.0
+
+    assert (await hot_client.post(route.url, json=usage_report(5.0))).status_code < 300
+    stored = store.get_session_usage_raw(session_id, use_cache=False)
+    assert stored["total_cost_usd"] == 9.0
 
 
 def test_a_state_write_keeps_what_was_stored_beside_the_policy_state(db_uri: str) -> None:
