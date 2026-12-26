@@ -6335,7 +6335,7 @@ async def test_a_session_moves_to_the_runner_another_one_replaced_their_stuck_on
 
     shared_host.on_launch = on_launch
     sends = [asyncio.create_task(_post_hello(client, first))]
-    await asyncio.sleep(0.25)
+    await asyncio.sleep(0.25)  # custom-lint: disable=sleep-then-assert -- the gap is the case
     sends.append(asyncio.create_task(_post_hello(client, second)))
     responses = await asyncio.gather(*sends)
 
