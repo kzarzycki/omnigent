@@ -106,11 +106,16 @@ class SharedRunners:
             return False
         return self.is_online(runner_id) or self.starting(runner_id)
 
+    def has_connected(self, runner_id: str) -> bool:
+        """Whether *runner_id* is connected here, or ever was."""
+        return (
+            self.is_online(runner_id)
+            or session_live_state.last_liveness_stamp(runner_id) is not None
+        )
+
     def starting(self, runner_id: str) -> bool:
         """Whether *runner_id* was started here lately and has never connected."""
-        if self.is_online(runner_id):
-            return False
-        return session_live_state.last_liveness_stamp(runner_id) is None and any(
+        return not self.has_connected(runner_id) and any(
             started.runner_id == runner_id and time.monotonic() - started.at < _BOOT_WINDOW_S
             for started in self._current.values()
         )
@@ -288,16 +293,19 @@ async def _key_for(
     return _Key(slug, digest.hexdigest()[:32])
 
 
-def give_up(host_registry: Any, runner_id: str | None) -> bool:
-    """Have no more sessions join *runner_id*, a shared runner that still has not connected.
+def give_up(host_registry: Any, runner_id: str) -> bool:
+    """Have no more sessions join *runner_id*, a shared runner its session waited for in vain.
 
-    A runner can be alive and stuck, which the host reports like one that is booting.
-    Returns whether the caller should start another in its place.
+    A runner can be alive and stuck, which the host reports like one that is booting. Its age
+    does not matter, nor whether another session gave up on it first: each session that waited
+    for it launches again, and they meet on the runner that replaces it.
+
+    :param runner_id: A runner :func:`still_starting` named before the wait.
+    :returns: Whether it has still never connected, so the caller should launch again.
     """
     registry = _registry(host_registry)
-    if registry is None or still_starting(host_registry, runner_id) is None:
+    if registry is None or registry.has_connected(runner_id):
         return False
-    assert runner_id is not None
     registry.ended.add(runner_id)
     return True
 

@@ -372,21 +372,50 @@ async def test_a_session_rejoins_its_own_runner_that_has_connected(
     assert await _launch(store, hosts, conv, "runner-3", rejoin_own=True) == "runner-3"
 
 
-async def test_only_a_runner_still_starting_is_given_up_on(
-    store: SqlAlchemyConversationStore, hosts: _Hosts
+async def test_only_a_runner_that_never_connected_is_given_up_on(
+    store: SqlAlchemyConversationStore, hosts: _Hosts, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conv = _session(store)
     await _launch(store, hosts, conv, "runner-1")
     hosts.online.add("runner-1")
     assert not give_up(hosts, "runner-1")
-    assert not give_up(hosts, "runner-never-started-here")
     assert not give_up(None, "runner-1")
 
+    # One that connected and dropped comes back by itself.
     hosts.online.clear()
+    with monkeypatch.context() as connected:
+        connected.setattr(session_live_state, "last_liveness_stamp", lambda _runner: 1)
+        assert not give_up(hosts, "runner-1")
+    assert "runner-1" not in hosts.shared_runners.ended
+
     assert give_up(hosts, "runner-1")
     bound = store.get_conversation(conv.id)
     assert await _launch(store, hosts, bound, "runner-2", rejoin_own=True) == "runner-2"
     assert await _launch(store, hosts, _session(store), "runner-3") == "runner-2"
+
+
+async def test_a_stuck_runner_is_given_up_on_whatever_its_age(
+    store: SqlAlchemyConversationStore, hosts: _Hosts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wait for it can end long after its time to boot has passed."""
+    conv = _session(store)
+    await _launch(store, hosts, conv, "runner-1")
+    monkeypatch.setattr(shared_runners, "_BOOT_WINDOW_S", 0.0)
+    assert still_starting(hosts, "runner-1") is None
+    assert give_up(hosts, "runner-1")
+
+
+async def test_each_session_that_waited_for_a_stuck_runner_moves_to_the_one_replacing_it(
+    store: SqlAlchemyConversationStore, hosts: _Hosts
+) -> None:
+    waiting = [_session(store) for _ in range(3)]
+    for conv in waiting:
+        await _launch(store, hosts, conv, "runner-1")
+    for number, conv in enumerate(waiting, start=2):
+        assert give_up(hosts, "runner-1")
+        bound = store.get_conversation(conv.id)
+        launched = await _launch(store, hosts, bound, f"runner-{number}", rejoin_own=True)
+        assert launched == "runner-2"
 
 
 async def test_a_starting_runner_the_host_lost_is_replaced(

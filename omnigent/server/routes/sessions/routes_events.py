@@ -4186,6 +4186,8 @@ def register_events_routes(
                         if runner_client is not None:
                             conv = fresh_conv
                 if runner_client is None and _host_conn is not None:
+                    # Read before the launch, which may outlast the runner's time to boot.
+                    starting_runner_id = shared_runners.still_starting(_host_reg, conv.runner_id)
                     launch_attempt = await _launch_runner_on_host(
                         conv,
                         conversation_store,
@@ -4263,9 +4265,7 @@ def register_events_routes(
             ):
                 # A shared runner that had not connected when this launch rejoined it
                 # has had the message's earlier wait too, so it gets no extension.
-                rejoined_starting = relaunched_runner_id == shared_runners.still_starting(
-                    _host_reg, conv.runner_id
-                )
+                rejoined_starting = relaunched_runner_id == starting_runner_id
                 relaunch_connect_timeout_s = _relaunch_connect_timeout_s(
                     acknowledged=relaunched_launch_acknowledged and not rejoined_starting
                 )

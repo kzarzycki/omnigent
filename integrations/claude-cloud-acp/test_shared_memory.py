@@ -209,6 +209,51 @@ def test_a_runner_that_never_connects_is_replaced_for_the_first_message(stack: S
             os.kill(stuck, signal.SIGKILL)
 
 
+def _stuck_runner(stack: Stack) -> tuple[str, int]:
+    """A session, and its runner stopped before it could connect."""
+    session = stack.create()
+    stack.wait("no runner", stack.runner_pids)
+    [stuck] = stack.runner_pids()
+    os.kill(stuck, signal.SIGSTOP)
+    return session, stuck
+
+
+def _answered_once(stack: Stack, session: str, text: str) -> None:
+    stack.wait("no answer", lambda: stack.replies(session) == 1)
+    assert stack.cloud.heard(stack.cloud.session_of(text), text) == 1
+
+
+def test_a_stuck_runner_is_replaced_for_a_message_sent_well_after_its_start(stack: Stack) -> None:
+    session, stuck = _stuck_runner(stack)
+    try:
+        # The message's wait then ends after the runner's time to boot.
+        time.sleep(25)
+        stack.send(session, "late")
+        _answered_once(stack, session, "late")
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stuck, signal.SIGKILL)
+
+
+def test_every_session_waiting_on_a_stuck_runner_moves_to_the_same_new_one(stack: Stack) -> None:
+    first, stuck = _stuck_runner(stack)
+    second = stack.create()
+    assert stack.runner_pids() == [stuck]
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            sends = [pool.submit(stack.send, first, "from first")]
+            time.sleep(5)  # the first session's wait ends while the second still waits
+            sends.append(pool.submit(stack.send, second, "from second"))
+            for send in sends:
+                send.result()
+        _answered_once(stack, first, "from first")
+        _answered_once(stack, second, "from second")
+        assert stack.host.log_path.read_text().count("Forked runner via zygote") == 2
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(stuck, signal.SIGKILL)
+
+
 def test_sessions_woken_together_after_an_idle_exit_end_on_one_runner(stack: Stack) -> None:
     sessions = [stack.create() for _ in range(4)]
     for number, session in enumerate(sessions):

@@ -23,7 +23,7 @@ import logging
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -5332,14 +5332,17 @@ class _HostFrameResponder:
                 reply = HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
             elif isinstance(frame, HostLaunchRunnerFrame):
                 self.launch_frames.append(frame)
-                reply = HostLaunchRunnerResultFrame(
-                    request_id=frame.request_id, status="launched", runner_id="runner_from_host"
-                )
+                reply = self.launch_reply(frame)
             else:
                 continue
             await self._comm.send_input(
                 {"type": "websocket.receive", "text": encode_host_frame(reply)}
             )
+
+    def launch_reply(self, frame: HostLaunchRunnerFrame) -> HostLaunchRunnerResultFrame:
+        return HostLaunchRunnerResultFrame(
+            request_id=frame.request_id, status="launched", runner_id="runner_from_host"
+        )
 
 
 async def _inline_child_session(client: httpx.AsyncClient, parent_id: str) -> dict[str, str]:
@@ -6211,3 +6214,181 @@ async def test_a_pr_watch_wake_relaunches_an_idle_reaped_host_session(
     rows = PrWatchStore(db_uri).list_deliveries(session_id)
     assert len(rows) == 1 and rows[0].state == "delivered"
     assert PrWatchStore(db_uri).list_deliveries(session_id, state="pending") == []
+
+
+# ── A message whose shared runner is alive but never connects ────────────────
+
+
+class _SharedHost(_HostFrameResponder):
+    """Answers launches as a host that shares runners does, refusing those told to."""
+
+    def __init__(self, comm: ApplicationCommunicator) -> None:
+        super().__init__(comm)
+        self.runner_ids: list[str] = []
+        self.on_launch: Callable[[int], str | None] = lambda _number: None
+
+    async def report_exit(self, runner_id: str, error: str) -> None:
+        frame = HostRunnerExitedFrame(runner_id=runner_id, error=error)
+        await self._comm.send_input(
+            {"type": "websocket.receive", "text": encode_host_frame(frame)}
+        )
+
+    def launch_reply(self, frame: HostLaunchRunnerFrame) -> HostLaunchRunnerResultFrame:
+        runner_id = frame.join_runner_id or token_bound_runner_id(frame.binding_token)
+        self.runner_ids.append(runner_id)
+        error = self.on_launch(len(self.runner_ids))
+        return HostLaunchRunnerResultFrame(
+            request_id=frame.request_id,
+            status="failed" if error else "launched",
+            runner_id=None if error else runner_id,
+            error=error,
+        )
+
+
+@pytest.fixture
+async def shared_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_SharedHost]:
+    """A host whose sessions all share a runner, with a server that waits briefly for it."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server import shared_runners
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.sessions import routes_events
+
+    key = shared_runners._Key("cloud", "settings")
+    monkeypatch.setattr(shared_runners, "_key_for", AsyncMock(return_value=key))
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+    set_runner_client(None)
+
+    def _accept(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(202 if request.url.path.endswith("/events") else 200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_accept), base_url="http://runner"
+    ) as runner:
+
+        async def _get_runner(
+            session_id: str, *_args: object, **_kwargs: object
+        ) -> httpx.AsyncClient | None:
+            conv = await asyncio.to_thread(
+                app.state.conversation_store.get_conversation, session_id
+            )
+            online = app.state.tunnel_registry.get(conv.runner_id or "") is not None
+            return runner if online else None
+
+        monkeypatch.setattr(sessions_module, "_get_runner_client", _get_runner)
+        comm = await _connect_host(app)
+        async with _SharedHost(comm) as host:
+            yield host
+
+
+async def _shared_session(client: httpx.AsyncClient) -> str:
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+def _connect_runner(app: FastAPI, runner_id: str) -> None:
+    app.state.tunnel_registry.register(runner_id, _NoopRunnerWS(), _runner_hello())
+
+
+async def test_a_stuck_shared_runner_is_replaced_after_its_time_to_boot(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    shared_host: _SharedHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import shared_runners
+
+    session_id = await _shared_session(client)
+
+    def on_launch(number: int) -> None:
+        if number == 2:  # the message rejoins the stuck runner, whose time then runs out
+            monkeypatch.setattr(shared_runners, "_BOOT_WINDOW_S", 0.0)
+        elif number == 3:
+            _connect_runner(app, shared_host.runner_ids[-1])
+
+    shared_host.on_launch = on_launch
+    response = await _post_hello(client, session_id)
+
+    assert response.status_code == 202, response.text
+    stuck, rejoined, replacement = shared_host.runner_ids
+    assert stuck == rejoined != replacement
+
+
+async def test_a_session_moves_to_the_runner_another_one_replaced_their_stuck_one_with(
+    client: httpx.AsyncClient, app: FastAPI, shared_host: _SharedHost
+) -> None:
+    first, second = await _shared_session(client), await _shared_session(client)
+    [stuck] = set(shared_host.runner_ids)
+
+    def on_launch(_number: int) -> None:
+        if shared_host.runner_ids[-1] != stuck:
+            _connect_runner(app, shared_host.runner_ids[-1])
+
+    shared_host.on_launch = on_launch
+    sends = [asyncio.create_task(_post_hello(client, first))]
+    await asyncio.sleep(0.25)
+    sends.append(asyncio.create_task(_post_hello(client, second)))
+    responses = await asyncio.gather(*sends)
+
+    assert [response.status_code for response in responses] == [202, 202]
+    assert len(set(shared_host.runner_ids)) == 2
+
+
+async def test_a_shared_runner_that_exited_before_connecting_is_not_given_up_on(
+    client: httpx.AsyncClient, app: FastAPI, shared_host: _SharedHost
+) -> None:
+    """The send reports why it exited instead of starting one that would exit too."""
+    session_id = await _shared_session(client)
+
+    [runner_id] = shared_host.runner_ids
+    post = asyncio.create_task(_post_hello(client, session_id))
+    await _wait_for_runner_connect_waiter(app, runner_id)
+    await shared_host.report_exit(runner_id, "bad token")
+    response = await post
+
+    assert response.status_code == 503, response.text
+    assert "exited before connecting: bad token" in response.json()["error"]["message"]
+    assert len(shared_host.runner_ids) == 2
+
+
+async def test_a_refused_replacement_for_a_stuck_shared_runner_fails_the_send_at_once(
+    client: httpx.AsyncClient,
+    shared_host: _SharedHost,
+) -> None:
+    session_id = await _shared_session(client)
+    shared_host.on_launch = lambda number: "no memory left" if number == 3 else None
+    response = await _post_hello(client, session_id)
+
+    assert response.status_code == 503, response.text
+    assert (
+        "the host reported the launch failed: no memory left"
+        in (response.json()["error"]["message"])
+    )
+
+
+@pytest.mark.parametrize("stop_superseded", [True, False])
+async def test_only_a_launch_that_replaces_a_runner_leaves_a_connected_shared_one(
+    client: httpx.AsyncClient, app: FastAPI, shared_host: _SharedHost, stop_superseded: bool
+) -> None:
+    """A stale runner's replacement keeps the old one up until the new one has connected."""
+    from omnigent.server.routes._sessions.helpers import _launch_runner_on_host
+
+    session_id = await _shared_session(client)
+    [current] = shared_host.runner_ids
+    _connect_runner(app, current)
+    store, hosts = app.state.conversation_store, app.state.host_registry
+    attempt = await _launch_runner_on_host(
+        store.get_conversation(session_id),
+        store,
+        hosts,
+        hosts.get(_HOST_ID),
+        stop_superseded=stop_superseded,
+    )
+    assert (attempt.runner_id == current) is stop_superseded
