@@ -28,7 +28,7 @@ import { cn } from "@/lib/utils";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
-import { terminalSurfaceStyle } from "@/lib/terminalPalette";
+import { terminalSurfaceProps } from "@/lib/terminalPalette";
 import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { iconForTool } from "@/lib/toolIcon";
 import { mcpServerDisplayName } from "@/lib/mcpServerName";
@@ -51,7 +51,16 @@ import {
   toolErrorMessage,
 } from "@/lib/toolValue";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
-import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { absoluteWorkspacePath } from "@/lib/composerContext";
+import {
+  useChatLinkWorkspacePaths,
+  useFileViewer,
+  useWorkspacePaths,
+} from "@/shell/FileViewerContext";
+import {
+  FilePathContextMenu,
+  useOutputFilePathMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
 import {
   DIFF_TONE_CLASS,
   CodePanel,
@@ -146,6 +155,7 @@ interface ToolCardProps {
   /** Tool output, or null if not yet available / never produced. */
   output: string | null;
   state: ToolState;
+  explicitlyCancelled?: boolean;
   /** Seconds from the page's performance clock when the tool call rendered. */
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
@@ -160,6 +170,7 @@ export function ToolCard({
   arguments: args,
   output,
   state,
+  explicitlyCancelled = false,
   startedAt,
   duration,
   findReveal,
@@ -197,11 +208,13 @@ export function ToolCard({
     markBodyMounted(next);
     collapsible.onOpenChange(next);
   };
+  const outputPathMenu = useOutputFilePathMenu();
   return (
     <Collapsible
       {...collapsible}
       onOpenChange={handleOpenChange}
       className="group not-prose w-full"
+      onContextMenu={outputPathMenu.onContextMenu}
     >
       <ToolTriggerRow
         title={title}
@@ -209,6 +222,7 @@ export function ToolCard({
         name={name}
         nativeToolType={nativeToolType}
         state={state}
+        explicitlyCancelled={explicitlyCancelled}
         duration={displayDuration}
         lineCounts={lineCounts}
         agentRequestStatus={agentRequestStatus}
@@ -225,6 +239,7 @@ export function ToolCard({
           </ToolFindRevealedContext.Provider>
         </CollapsibleContent>
       )}
+      {outputPathMenu.menu}
     </Collapsible>
   );
 }
@@ -483,7 +498,14 @@ export function ToolGroupSummary({
   tools: RenderItem[];
   findReveals?: ReadonlyMap<RenderItem, FindReveal>;
 }) {
-  const label = formatToolRunLabel(tools.map(toolRunCall));
+  const completed = tools.filter((item) => item.kind !== "tool" || !item.explicitlyCancelled);
+  const cancelled = tools.length - completed.length;
+  const completedLabel = completed.length > 0 ? formatToolRunLabel(completed.map(toolRunCall)) : "";
+  const cancelledLabel =
+    cancelled > 0 ? `cancelled ${cancelled} tool${cancelled === 1 ? "" : "s"}` : "";
+  const label = completedLabel
+    ? [completedLabel, cancelledLabel].filter(Boolean).join(", ")
+    : cancelledLabel.charAt(0).toUpperCase() + cancelledLabel.slice(1);
   const collapsible = useRevealedCollapsible(tools.some((item) => findReveals?.has(item)));
   const [bodyMounted, markBodyMounted, bodyRef] = useMountOnFirstOpen(collapsible.open);
   const handleOpenChange = (next: boolean) => {
@@ -519,6 +541,7 @@ export function ToolGroupSummary({
                   arguments={item.execution.arguments}
                   output={item.output}
                   state={item.state}
+                  explicitlyCancelled={item.explicitlyCancelled}
                   startedAt={item.startedAt}
                   duration={item.duration}
                   findReveal={findReveals?.get(item)}
@@ -566,6 +589,7 @@ function ToolTriggerRow({
   name,
   nativeToolType,
   state,
+  explicitlyCancelled,
   duration,
   lineCounts,
   agentRequestStatus,
@@ -577,6 +601,7 @@ function ToolTriggerRow({
   name: string;
   nativeToolType: string | undefined;
   state: ToolState;
+  explicitlyCancelled: boolean;
   duration: number | undefined;
   lineCounts: LineCounts | null;
   agentRequestStatus: "pending" | "blocked" | null;
@@ -635,6 +660,7 @@ function ToolTriggerRow({
             {agentRequestStatus === "pending" ? "Request pending" : "Launch blocked"}
           </span>
         )}
+        {explicitlyCancelled && <span className="shrink-0 text-sm">cancelled</span>}
         {duration !== undefined && (
           <span
             className="shrink-0 tabular-nums opacity-70"
@@ -678,9 +704,10 @@ function ToolTitleBody({
   displayPath: string | null;
   onBodyClick?: () => void;
 }) {
+  // Copies against the pending root too, like a chat link, while the environment loads.
+  const { root } = useChatLinkWorkspacePaths();
   if (title.isShellCommand === true) return <ShellCommandLine command={title.body} />;
-  if (!onBodyClick) return displayPath ?? title.body;
-  return (
+  const body = onBodyClick ? (
     // Use <span role="link"> instead of <button> to avoid nesting
     // interactive elements — CollapsibleTrigger already renders as
     // a <button>, and nested buttons are invalid HTML.
@@ -702,6 +729,20 @@ function ToolTitleBody({
     >
       <span className="mobile-app:truncate">{displayPath ?? title.body}</span>
     </span>
+  ) : (
+    <span>{displayPath ?? title.body}</span>
+  );
+  if (title.filePath === undefined) return body;
+  return (
+    <FilePathContextMenu
+      copyPath={
+        displayPath === null
+          ? title.filePath
+          : (absoluteWorkspacePath(displayPath, root) ?? displayPath)
+      }
+    >
+      {body}
+    </FilePathContextMenu>
   );
 }
 
@@ -790,11 +831,9 @@ function ShellTerminalPanel({
         data-testid="shell-tool-terminal"
         data-terminal-theme={terminalIsDark ? "dark" : "light"}
         className="@container/shell"
-        style={
-          pinnedScheme === undefined
-            ? undefined
-            : terminalSurfaceStyle(terminalColors, terminalIsDark)
-        }
+        {...(pinnedScheme === undefined
+          ? {}
+          : terminalSurfaceProps(terminalColors, terminalIsDark))}
       >
         {cwd !== null && (
           // On a narrow card the folder takes its own line and the actions wrap below

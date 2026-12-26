@@ -63,6 +63,23 @@ const assistantBubble: Extract<Bubble, { kind: "assistant" }> = {
   items: [{ kind: "text", itemId: "assistant-1", text: "hello back", final: true }],
 };
 
+const failedAssistantBubble: Extract<Bubble, { kind: "assistant" }> = {
+  kind: "assistant",
+  responseId: "response-failed",
+  stableId: "response-failed",
+  lifecycle: "failed",
+  error: null,
+  items: [
+    {
+      kind: "error",
+      itemId: "error-failed",
+      message: "Required terminal exited unexpectedly",
+      source: "execution",
+      code: "required_terminal_exited",
+    },
+  ],
+};
+
 it("omits hidden sub-agent wakes from visible row geometry", () => {
   const wake: Bubble = {
     kind: "user",
@@ -209,6 +226,28 @@ function messageList(bubbles: Bubble[], showsWorking: boolean, sessionIdle: bool
           hasTasks={false}
           loadingMoreHistory={false}
           disableVirtualization
+          onGeometryChange={vi.fn()}
+        />
+      </ConversationContent>
+    </Conversation>
+  );
+}
+
+function recoveryList(disableVirtualization: boolean, recoveryDisabled: boolean) {
+  return (
+    <Conversation>
+      <ConversationContent>
+        <VirtualBubbleList
+          bubbles={[failedAssistantBubble]}
+          scrollEl={document.createElement("div")}
+          lastAssistantIndex={0}
+          showsWorking={false}
+          sessionIdle
+          conversationId="conv-retry"
+          hasTasks={false}
+          disableVirtualization={disableVirtualization}
+          recoveryDisabled={recoveryDisabled}
+          loadingMoreHistory={false}
           onGeometryChange={vi.fn()}
         />
       </ConversationContent>
@@ -491,6 +530,23 @@ it("renders every bubble in normal flow after native find, keeping the selected 
     vi.mocked(useVirtualizer).mockImplementation(passThrough);
   }
 });
+
+it.each([
+  { path: "non-virtualized", disableVirtualization: true },
+  { path: "virtualized", disableVirtualization: false },
+])(
+  "hides recovery actions on the $path bubble-list path when read-only",
+  async ({ disableVirtualization }) => {
+    const view = render(recoveryList(disableVirtualization, true));
+
+    await screen.findByRole("button", { name: /terminal exited unexpectedly/i });
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
+
+    view.rerender(recoveryList(disableVirtualization, false));
+
+    expect(await screen.findByRole("button", { name: "Resume session" })).toBeInTheDocument();
+  },
+);
 
 it("keeps actions visible only on a final assistant message while idle", () => {
   const bubbles: Bubble[] = [bubble, assistantBubble, { kind: "compaction", itemId: "compact-1" }];

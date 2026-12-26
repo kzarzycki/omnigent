@@ -667,25 +667,9 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
     if move_at == "read":
         read_items = forwarder._read_transcript_items_for_state
 
-        def _read_then_move(
-            read_state: forwarder.TranscriptForwardState,
-            agent_name: str,
-            settled_response_id: str | None,
-            pending_settled_response_id: str | None = None,
-            pending_settled_at: float | None = None,
-            compact_declined: bool = False,
-            compact_refusal_scanned_offset: int = 0,
-        ) -> TranscriptReadResult:
+        def _read_then_move(*args: Any, **kwargs: Any) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
-            result = read_items(
-                read_state,
-                agent_name,
-                settled_response_id,
-                pending_settled_response_id,
-                pending_settled_at,
-                compact_declined,
-                compact_refusal_scanned_offset,
-            )
+            result = read_items(*args, **kwargs)
             _relocate()
             return result
 

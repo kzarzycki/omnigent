@@ -57,12 +57,25 @@ CREDENTIAL_CIPHER_ENV_VAR = "OMNIGENT_CREDENTIAL_CIPHER"
 #: (AccessDenied, disabled key, throttling) is operational and propagates.
 _SOFT_FAIL_KMS_CODES = frozenset({"InvalidCiphertextException", "IncorrectKeyException"})
 
-#: Maximum plaintext size accepted by direct ``kms:Encrypt``; larger payloads
-#: transparently use envelope encryption (``oskmsv2:``).
-_KMS_DIRECT_LIMIT_BYTES = 4096
-_KMS_ENVELOPE_PREFIX = "oskmsv2"
-_ENVELOPE_NONCE_BYTES = 12
+#: Largest plaintext ``kms:Encrypt`` accepts. Secrets up to this size keep the
+#: direct single-call path; larger ones are envelope-encrypted.
+_KMS_DIRECT_ENCRYPT_LIMIT = 4096
+
+#: Marker on envelope ciphertexts. Direct ciphertexts are plain base64, which
+#: never contains ``:``, so the two formats can't be confused on decrypt.
+_ENVELOPE_PREFIX = "kms-envelope-v1:"
+
+#: Legacy fork envelope prefix accepted on decrypt for backward compatibility.
+_LEGACY_KMS_ENVELOPE_PREFIX = "oskmsv2"
 _ENVELOPE_DEK_BYTES = 32
+
+#: Reserved encryption-context entry carried only by envelope data keys. No
+#: :data:`SecretContext` field uses this name.
+_DATA_KEY_PURPOSE_KEY = "omnigent_kms_purpose"
+_DATA_KEY_PURPOSE = "envelope-data-key-v1"
+
+#: AES-GCM nonce length (bytes), as recommended for GCM.
+_ENVELOPE_NONCE_BYTES = 12
 
 
 class SecretTooLargeError(ValueError):
@@ -124,8 +137,12 @@ def build_kms_secret_cipher() -> KmsSecretCipher | None:
     boto3 stays lazy: this only reads env and constructs (no SDK import and no AWS
     call until the first encrypt/decrypt).
     """
+    from omnigent.server.feature_flags import kms_envelope_writes_enabled
+
     key_id = os.environ.get(CREDENTIAL_KMS_KEY_ENV_VAR, "").strip()
-    return KmsSecretCipher(key_id) if key_id else None
+    if not key_id:
+        return None
+    return KmsSecretCipher(key_id, envelope_writes_enabled=kms_envelope_writes_enabled)
 
 
 def cipher_missing_hint() -> str:
@@ -156,6 +173,8 @@ def build_secret_cipher() -> SecretCipher | None:
     precedence), and configuring none disables the store (``None`` — the caller
     decides how to surface that). Adding a backend is a new registry entry, not
     a new branch. See ``designs/CREDENTIAL_STORE.md``.
+
+    KMS envelope writes follow the serving process's live feature gate.
     """
     # hvac / boto3 stay optional: each builder only reads env and constructs, so
     # importing and calling them here pulls no SDK and makes no network call.
@@ -205,28 +224,49 @@ def _kms_context(context: SecretContext) -> dict[str, str]:
     return {k: v for k, v in context.items() if v != ""}
 
 
+def _data_key_context(context: SecretContext) -> dict[str, str]:
+    """Encryption context for an envelope's data key, never for a direct secret.
+
+    The reserved entry keeps KMS from releasing a directly encrypted secret of
+    the same row as a data key, whatever its length.
+    """
+    return {**_kms_context(context), _DATA_KEY_PURPOSE_KEY: _DATA_KEY_PURPOSE}
+
+
+def _envelope_aad(context: SecretContext) -> bytes:
+    """AES-GCM associated data binding an envelope to its row identity.
+
+    The data key is already bound to the identity by the KMS encryption
+    context; repeating the (canonical) context here also binds the local
+    ciphertext, so an envelope can't be re-paired with another row's data key.
+    """
+    canonical = json.dumps(_kms_context(context), sort_keys=True, separators=(",", ":"))
+    return _ENVELOPE_PREFIX.encode("ascii") + canonical.encode("utf-8")
+
+
 class KmsSecretCipher:
-    """:class:`SecretCipher` backed by AWS KMS with transparent envelope encryption.
+    """:class:`SecretCipher` backed by AWS KMS.
 
-    Secrets up to 4,096 UTF-8 bytes use a single direct ``kms:Encrypt`` call
-    (stored as standard base64 for backward compatibility). Larger secrets
-    (such as Codex ``auth.json`` at ~4.35 KB) transparently switch to envelope
-    encryption via ``kms:GenerateDataKey`` (``AES_256``) + local AES-256-GCM::
-
-        oskmsv2:<b64url(wrapped_dek)>:<b64url(nonce_12B)>:<b64url(ct_and_tag)>
-
-    Both formats bind the row identity as KMS ``EncryptionContext`` (and, for
-    envelope ciphertexts, additionally as AES-GCM AAD). :meth:`decrypt` reads
-    both formats transparently. The KMS client is created lazily so importing
-    this module never requires boto3 or AWS credentials.
+    Up to 4096 serialized bytes, store the base64 ``kms:Encrypt`` result.
+    Larger secrets require the write gate and a fresh ``kms:GenerateDataKey``
+    for AES-256-GCM. Reads always accept both formats. Both bind the secret
+    to its row identity. The boto3 client is created on first use.
 
     :param key_id: KMS key id, ARN, or ``alias/…``.
     :param client: Optional pre-built boto3 KMS client (tests inject a fake).
+    :param envelope_writes_enabled: Live gate for envelope writes; omitted means off.
     """
 
-    def __init__(self, key_id: str, *, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        key_id: str,
+        *,
+        client: Any | None = None,
+        envelope_writes_enabled: Callable[[], bool] | None = None,
+    ) -> None:
         self._key_id = key_id
         self._client = client
+        self._envelope_writes_enabled = envelope_writes_enabled
 
     @property
     def _kms(self) -> Any:
@@ -242,38 +282,11 @@ class KmsSecretCipher:
             self._client = boto3.client("kms")
         return self._client
 
-    def _encrypt_envelope(self, encoded: bytes, *, context: SecretContext) -> str:
-        response = self._kms.generate_data_key(
-            KeyId=self._key_id,
-            KeySpec="AES_256",
-            EncryptionContext=_kms_context(context),
-        )
-        plaintext_dek = response["Plaintext"]
-        wrapped_dek = response["CiphertextBlob"]
-        if (
-            not isinstance(plaintext_dek, (bytes, bytearray))
-            or len(plaintext_dek) != _ENVELOPE_DEK_BYTES
-        ):
-            raise ValueError("KMS GenerateDataKey did not return a 32-byte AES-256 data key.")
-        if not isinstance(wrapped_dek, (bytes, bytearray)) or not wrapped_dek:
-            raise ValueError("KMS GenerateDataKey did not return a wrapped data key.")
-        nonce = os.urandom(_ENVELOPE_NONCE_BYTES)
-        aad = canonical_context_bytes(context)
-        ct_bytes = AESGCM(bytes(plaintext_dek)).encrypt(nonce, encoded, aad)
-        return ":".join(
-            (
-                _KMS_ENVELOPE_PREFIX,
-                b64u_encode(bytes(wrapped_dek)),
-                b64u_encode(nonce),
-                b64u_encode(ct_bytes),
-            )
-        )
-
-    def _decrypt_envelope(self, ciphertext: str, *, context: SecretContext) -> str | None:
+    def _decrypt_legacy_envelope(self, ciphertext: str, *, context: SecretContext) -> str | None:
         from botocore.exceptions import ClientError
 
         parts = ciphertext.split(":", 3)
-        if len(parts) != 4 or parts[0] != _KMS_ENVELOPE_PREFIX:
+        if len(parts) != 4 or parts[0] != _LEGACY_KMS_ENVELOPE_PREFIX:
             _logger.warning("secretbox: malformed KMS envelope ciphertext")
             return None
         try:
@@ -323,7 +336,13 @@ class KmsSecretCipher:
 
     def encrypt(self, plaintext: str, *, context: SecretContext) -> str:
         encoded = plaintext.encode("utf-8")
-        if len(encoded) > _KMS_DIRECT_LIMIT_BYTES:
+        if len(encoded) > _KMS_DIRECT_ENCRYPT_LIMIT:
+            if self._envelope_writes_enabled is None or not self._envelope_writes_enabled():
+                raise SecretTooLargeError(
+                    "Credential exceeds the KMS limit of 4096 serialized bytes. "
+                    "Ask your administrator to enable KMS envelope encryption or "
+                    "configure Vault Transit for larger credentials."
+                )
             return self._encrypt_envelope(encoded, context=context)
         response = self._kms.encrypt(
             KeyId=self._key_id,
@@ -341,11 +360,10 @@ class KmsSecretCipher:
         corrupt, so a rotated key degrades to "reconnect" instead of a 500.
         Operational failures (access denied, disabled key, throttling) propagate.
         """
-        if ciphertext.startswith(f"{_KMS_ENVELOPE_PREFIX}:"):
+        if ciphertext.startswith(_ENVELOPE_PREFIX):
             return self._decrypt_envelope(ciphertext, context=context)
-
-        from botocore.exceptions import ClientError
-
+        if ciphertext.startswith(f"{_LEGACY_KMS_ENVELOPE_PREFIX}:"):
+            return self._decrypt_legacy_envelope(ciphertext, context=context)
         try:
             blob = base64.b64decode(ciphertext.encode("ascii"), validate=True)
         except ValueError:
@@ -356,11 +374,21 @@ class KmsSecretCipher:
             return None
         if not blob:
             return None
+        plaintext = self._decrypt_blob(blob, _kms_context(context))
+        if plaintext is None:
+            return None
+        try:
+            return plaintext.decode("utf-8")
+        except UnicodeDecodeError:
+            _logger.warning("secretbox: decrypted KMS plaintext is not valid UTF-8")
+            return None
+
+    def _decrypt_blob(self, blob: bytes, context: dict[str, str]) -> bytes | None:
+        from botocore.exceptions import ClientError
+
         try:
             response = self._kms.decrypt(
-                CiphertextBlob=blob,
-                EncryptionContext=_kms_context(context),
-                KeyId=self._key_id,
+                CiphertextBlob=blob, EncryptionContext=context, KeyId=self._key_id
             )
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "")
@@ -373,8 +401,66 @@ class KmsSecretCipher:
                 )
                 return None
             raise
+        return response["Plaintext"]
+
+    def _encrypt_envelope(self, encoded: bytes, *, context: SecretContext) -> str:
+        """Seal *encoded* under a fresh KMS data key bound to *context*."""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        response = self._kms.generate_data_key(
+            KeyId=self._key_id,
+            KeySpec="AES_256",
+            EncryptionContext=_data_key_context(context),
+        )
+        nonce = os.urandom(_ENVELOPE_NONCE_BYTES)
+        sealed = AESGCM(response["Plaintext"]).encrypt(nonce, encoded, _envelope_aad(context))
+        parts = (response["CiphertextBlob"], nonce, sealed)
+        return _ENVELOPE_PREFIX + ":".join(
+            base64.b64encode(part).decode("ascii") for part in parts
+        )
+
+    def _decrypt_envelope(self, ciphertext: str, *, context: SecretContext) -> str | None:
+        """Open an envelope written by :meth:`_encrypt_envelope`, or ``None``.
+
+        Same soft-fail contract as :meth:`decrypt`: a malformed envelope, a data
+        key KMS won't release under this identity, or a failed GCM tag check
+        reads as "reconnect"; operational KMS errors propagate.
+        """
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        fields = ciphertext[len(_ENVELOPE_PREFIX) :].split(":", 3)
         try:
-            return response["Plaintext"].decode("utf-8")
-        except UnicodeDecodeError:
-            _logger.warning("secretbox: decrypted KMS plaintext is not valid UTF-8")
+            if len(fields) != 3:
+                raise ValueError("expected three envelope fields")
+            data_key_blob, nonce, sealed = (
+                base64.b64decode(field, validate=True) for field in fields
+            )
+            if not 1 <= len(data_key_blob) <= 6144:
+                raise ValueError("invalid KMS ciphertext length")
+            if len(nonce) != _ENVELOPE_NONCE_BYTES or len(sealed) < 16:
+                raise ValueError("invalid nonce or missing GCM tag")
+        except ValueError:
+            _logger.warning(
+                "secretbox: stored KMS envelope is malformed (corrupt) — the affected "
+                "integration will read as disconnected until reconnected"
+            )
+            return None
+        data_key = self._decrypt_blob(data_key_blob, _data_key_context(context))
+        if data_key is None:
+            return None
+        if len(data_key) != 32:
+            _logger.warning(
+                "secretbox: stored KMS envelope is malformed (data key is not 32 bytes), "
+                "the affected integration will read as disconnected until reconnected"
+            )
+            return None
+        try:
+            plaintext = AESGCM(data_key).decrypt(nonce, sealed, _envelope_aad(context))
+            return plaintext.decode("utf-8")
+        except (InvalidTag, UnicodeDecodeError):
+            _logger.warning(
+                "secretbox: invalid KMS envelope payload — the affected integration "
+                "will read as disconnected until reconnected"
+            )
             return None

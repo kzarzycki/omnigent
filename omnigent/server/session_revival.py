@@ -222,7 +222,7 @@ def is_auto_revive_coordinator(conv: Conversation, store: ConversationStore) -> 
     """
     if (
         conv.archived
-        or is_session_closed(conv.labels, conv.title)
+        or is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         or not conv.host_id
         or not conv.runner_id
         or _stopped(conv.id, conv.runner_id, labels=conv.labels)

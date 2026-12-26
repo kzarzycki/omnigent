@@ -783,6 +783,11 @@ def worktree_guard(
         # in-tree ``path`` alongside an escaping ``notebook_path`` / ``file_path``
         # / ``TargetFile`` must still DENY.
         paths = extract_file_paths(args)
+        # An ACP edit or move can name several filesystem targets; the executor
+        # collects them all into ``paths``, and each must pass.
+        normalized_paths = args.get("paths")
+        if isinstance(normalized_paths, list):
+            paths.extend(path for path in normalized_paths if isinstance(path, str))
         if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS:
             # A patch can touch several files: check each, so an in-tree first file
             # cannot vouch for an escaping later one, and refuse one we cannot read.

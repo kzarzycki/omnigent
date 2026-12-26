@@ -74,7 +74,7 @@ import {
 import { askUserQuestionSignature } from "@/lib/askUserQuestionDrafts";
 import { NON_BLOCKING_QUESTION_POLICY } from "@/lib/blocks";
 import { splitSentSessionMentions } from "@/lib/composerMentions";
-import { isNativePolicyName, nativeCodingAgentForPolicyName } from "@/lib/nativeCodingAgents";
+import { isNativePolicyName, nativePolicyDisplayName } from "@/lib/nativeCodingAgents";
 import { type BashCommandSubject, bashCommandOf } from "@/lib/approvalSubject";
 import { formatPreview } from "@/lib/previewFormat";
 import type { RenderItem } from "@/lib/renderItems";
@@ -110,6 +110,7 @@ const AUTO_RESOLVED_DETAIL =
 
 const QUESTION_TITLES = [
   ["agy_", "Antigravity needs your input"],
+  ["genie_", "Genie needs input"],
   ["codex_", "Codex needs input"],
   ["cursor_", "Cursor has questions"],
   ["pi_", "Pi needs your input"],
@@ -672,9 +673,7 @@ export function ApprovalCard({
   // that asked — and show nothing when the stamp names no vendor. A real policy
   // name renders verbatim so users can tell which of their policies asked.
   const isNativePolicy = isNativePolicyName(policyName);
-  const policyLabel = isNativePolicy
-    ? (nativeCodingAgentForPolicyName(policyName)?.displayName ?? "")
-    : policyName;
+  const policyLabel = isNativePolicy ? (nativePolicyDisplayName(policyName) ?? "") : policyName;
   // Native prompts also stamp a constant, internal-sounding phase
   // ("pre_tool_use", "codex_command_approval", ...). It carries no
   // information the card doesn't already show, so hide it for them.
@@ -1261,7 +1260,7 @@ export function ApprovalCard({
           )
         ) : isCodexCommandApproval ? (
           <>
-            <span>Codex wants to run this command.</span>
+            <span>{`${nativePolicyDisplayName(policyName) ?? "Codex"} wants to run this command.`}</span>
             {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
             <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
               {codexCommand.command}

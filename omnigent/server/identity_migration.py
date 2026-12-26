@@ -78,7 +78,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.enum_codecs import encode_memory_actor_type
 from omnigent.db.query_context import query_name_scope
-from omnigent.server.auth import _RESERVED_USERS
+from omnigent.server.auth import _RESERVED_USERS, level_rank
 from omnigent.stores.conversation_store import (
     TURN_ACTOR_LABEL_KEY,
     family_pinned_label_key,
@@ -566,7 +566,7 @@ def remap_identities(
                     SqlSessionPermission, (current_workspace_id(), new_id, grant.conversation_id)
                 )
                 if existing is not None:
-                    if grant.level > existing.level:
+                    if level_rank(grant.level) > level_rank(existing.level):
                         existing.level = grant.level
                     session.delete(grant)
                 else:

@@ -95,6 +95,13 @@ _MCP_SOCKET_SUFFIX = ".sock"
 
 _TOOL_RELAY_FILE = "tool_relay.json"
 
+_LOST_CONNECTION_MESSAGE = (
+    "Omnigent tools aren't available: this session's connection files are missing. "
+    "If this doesn't clear within a few seconds, restart the session."
+)
+_connection_warning_lock = threading.Lock()
+_connection_warning_folders: dict[Path, None] = {}
+
 _MCP_SERVER_NAME = "omnigent"
 
 _MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -964,6 +971,37 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     }
 
 
+def _warn_lost_connection(
+    bridge_dir: Path, missing_path: Path, session_id: str | None = None
+) -> None:
+    """Warn once per folder, retaining the most recent 256 folders in memory."""
+    try:
+        if (bridge_dir / _CONFIG_FILE).is_file():
+            return
+    except OSError:
+        return
+    with _connection_warning_lock:
+        if bridge_dir in _connection_warning_folders:
+            return
+        if len(_connection_warning_folders) >= 256:
+            del _connection_warning_folders[next(iter(_connection_warning_folders))]
+        _connection_warning_folders[bridge_dir] = None
+    # Imported lazily so the happy serve-mcp path stays within its import allow-list.
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "%s session=%s missing=%s",
+        _LOST_CONNECTION_MESSAGE,
+        session_id or bridge_dir.name,
+        missing_path,
+    )
+
+
+def warn_if_connection_files_missing(bridge_dir: Path, session_id: str) -> None:
+    """Diagnose lost bridge config without mistaking relay startup for file loss."""
+    _warn_lost_connection(bridge_dir, bridge_dir / _CONFIG_FILE, session_id)
+
+
 def _call_mcp_tool(
     params: object,
     bridge_dir: Path,
@@ -982,10 +1020,20 @@ def _call_mcp_tool(
     name = params.get("name")
     arguments = params.get("arguments")
     if not isinstance(name, str) or name not in _read_relay_tool_names(bridge_dir):
+        relay = _read_tool_relay(bridge_dir)
+        if not isinstance(relay.get("token"), str) or not isinstance(relay.get("url"), str):
+            return _mcp_error(_LOST_CONNECTION_MESSAGE)
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
-    return _call_relay_tool(bridge_dir, name, arguments)
+    meta = params.get("_meta")
+    thread_id = meta.get("threadId") if isinstance(meta, dict) else None
+    return _call_relay_tool(
+        bridge_dir,
+        name,
+        arguments,
+        caller_thread_id=thread_id if isinstance(thread_id, str) and thread_id else None,
+    )
 
 
 def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
@@ -1014,6 +1062,8 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
         relay files return an empty list.
     """
     relay = _read_tool_relay(bridge_dir)
+    if not relay:
+        _warn_lost_connection(bridge_dir, bridge_dir / _TOOL_RELAY_FILE)
     raw_tools = relay.get("tools") if isinstance(relay, dict) else None
     if not isinstance(raw_tools, list):
         return []
@@ -1100,6 +1150,8 @@ def _call_relay_tool(
     bridge_dir: Path,
     name: str,
     arguments: _JsonObject,
+    *,
+    caller_thread_id: str | None = None,
 ) -> _JsonObject:
     """
     Call the active harness turn's tool relay.
@@ -1108,14 +1160,19 @@ def _call_relay_tool(
         ``tool_relay.json``.
     :param name: Tool name, e.g. ``"sys_terminal_launch"``.
     :param arguments: Decoded tool arguments.
+    :param caller_thread_id: Codex thread that made the call, e.g. a side
+        chat's forked thread; ``None`` when the harness sent none.
     :returns: MCP tool-call result.
     """
     relay = _read_tool_relay(bridge_dir)
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
-        return _mcp_error("active Omnigent tool relay is missing url/token")
-    payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
+        return _mcp_error(_LOST_CONNECTION_MESSAGE)
+    body: _JsonObject = {"name": name, "arguments": arguments}
+    if caller_thread_id is not None:
+        body["caller_thread_id"] = caller_thread_id
+    payload = json.dumps(body).encode("utf-8")
     first_connection = False
     try:
         cancelled = _MCP_CALL_CANCEL_EVENT.get()

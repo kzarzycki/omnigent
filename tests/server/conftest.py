@@ -47,6 +47,7 @@ from omnigent.server import (
     presence,
     session_subscriptions,
 )
+from omnigent.server.activity_logging import install_server_activity_observer
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -487,6 +488,18 @@ def _reset_elicitation_state() -> Iterator[None]:
     # create_app configures managed_host_keepalive globally; leaving it enabled
     # makes _ping_loop emit an immediate PingFrame in later route-only tests.
     managed_host_keepalive.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _reset_server_activity_observer() -> Iterator[None]:
+    """Remove the server activity observer after every test.
+
+    The observer is process-wide, and ``create_app(activity_observer=...)``
+    installs it, so one a test passed would otherwise see every later test's
+    logs in the same worker.
+    """
+    yield
+    install_server_activity_observer(None)
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.

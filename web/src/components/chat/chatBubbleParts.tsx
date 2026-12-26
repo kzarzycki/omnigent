@@ -26,6 +26,7 @@ import {
   FileTextIcon,
   Link2Icon,
   Loader2Icon,
+  MessageSquarePlusIcon,
   PencilIcon,
   RepeatIcon,
   SplitIcon,
@@ -109,6 +110,7 @@ import {
 } from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
 import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
+import { SideChatAnchorLink, useSideChatAnchors } from "./sideChatAnchors";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
@@ -205,10 +207,13 @@ function SessionMessageOriginLine({
   sourceId,
   senderLabel,
   currentSessionId,
+  className,
 }: {
   sourceId: string | null;
   senderLabel: string | null;
   currentSessionId: string | null;
+  /** Label classes that let a long sender title truncate, as on the To row. */
+  className: string;
 }) {
   return sourceId === null ? (
     <div
@@ -226,6 +231,8 @@ function SessionMessageOriginLine({
       verb="From"
       icon={CornerDownRightIcon}
       testId="message-origin"
+      className={className}
+      pillClassName="min-w-0"
     />
   );
 }
@@ -254,14 +261,17 @@ function CollapsedSessionMessage({
       data-message-id={bubble.itemId}
       className="max-w-[640px]"
     >
+      {/* The sender keeps its width while it fits; the preview gives way first, down to the chevron. */}
       <div
         data-testid="collapsed-session-message"
-        className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
+        className="ml-auto grid w-fit max-w-full grid-cols-[minmax(0,max-content)_minmax(1rem,1fr)] items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
       >
+        {/* Capped beside the preview, so a short sender stays whole and the preview truncates. */}
         <SessionMessageOriginLine
           sourceId={origin.sourceId}
           senderLabel={origin.label}
           currentSessionId={currentSessionId}
+          className="min-w-0 max-w-64"
         />
         <button
           type="button"
@@ -1707,6 +1717,7 @@ function UserBubble({
                       sourceId={origin.sourceId}
                       senderLabel={origin.label}
                       currentSessionId={sessionId ?? null}
+                      className="min-w-0 shrink"
                     />
                     {collapsesOrigin && (
                       <button
@@ -1851,6 +1862,16 @@ function AssistantBubble({
   // null outside AppShell's provider (isolated tests) → hide the action.
   const forkDialog = useForkDialog();
   const forkAvailability = forkFromResponseAvailability(forkDialog, bubble.lifecycle);
+  // Side chats hang off the main transcript only; a side chat's own bubbles offer neither.
+  const sideChatAnchors = useSideChatAnchors();
+  const startSideChatFromHere =
+    scopedConversationId === null && bubble.lifecycle !== "streaming"
+      ? sideChatAnchors?.startFromResponse
+      : undefined;
+  const sideChatLinks =
+    scopedConversationId === null
+      ? (sideChatAnchors?.linksByResponse.get(bubble.responseId) ?? [])
+      : [];
   const queryClient = useContext(QueryClientContext);
   const handleRetryError = useCallback(
     async (item: Extract<RenderItem, { kind: "error" }>) => {
@@ -2049,6 +2070,20 @@ function AssistantBubble({
                     </MessageAction>
                   </DisabledActionTooltip>
                 )}
+                {/* Side chat from this response: a private fork whose transcript
+                    ends here, opened in the Workspace rail. */}
+                {startSideChatFromHere && (
+                  <MessageAction
+                    tooltip="Side chat from here"
+                    label="Side chat from here"
+                    size="icon-xxs"
+                    data-testid="side-chat-from-response"
+                    onClick={() => void startSideChatFromHere(bubble.responseId)}
+                    componentId="chat.message.side_chat"
+                  >
+                    <MessageSquarePlusIcon size={14} />
+                  </MessageAction>
+                )}
                 <MessageAction
                   tooltip={isLinkCopied ? "Copied!" : "Copy link"}
                   size="icon-xxs"
@@ -2067,6 +2102,7 @@ function AssistantBubble({
                 </span>
               )}
             </div>
+            <SideChatAnchorLink links={sideChatLinks} />
           </>
         )}
         {trailingNotices.map((notice, index) =>

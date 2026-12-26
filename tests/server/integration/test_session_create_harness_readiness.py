@@ -461,3 +461,20 @@ async def test_acp_agent_missing_from_host_report_is_refused_by_name(
         configured_harnesses={"acp": True, "acp:other": True, "acp:claude-cloud": True},
     )
     await validate_create_harness_readiness(**arguments)
+
+
+@pytest.mark.parametrize(
+    ("harness", "shipped"),
+    [("native-pi", ("pi-native",)), ("pi-native", ("native-pi",))],
+)
+async def test_sandbox_profile_harness_check_folds_aliases(
+    harness: str, shipped: tuple[str, ...]
+) -> None:
+    from omnigent.server.routes._session_harness_readiness import (
+        validate_sandbox_profile_harness,
+    )
+
+    validate_sandbox_profile_harness(
+        harness=harness,
+        sandbox_profile={"id": "build", "name": "Build image", "harnesses": shipped},
+    )

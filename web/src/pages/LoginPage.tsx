@@ -29,6 +29,7 @@
  * signing this browser in (see mobileHandoff.ts).
  */
 
+import { joinTitle, useDocumentTitle, useTabAppName } from "@/lib/documentTitle";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { KeyRoundIcon } from "lucide-react";
 import { useSearchParams } from "@/lib/routing";
@@ -76,6 +77,7 @@ function rememberUsername(value: string): void {
 
 export function LoginPage() {
   const appName = useAppName();
+  useDocumentTitle(joinTitle("Sign in", useTabAppName()));
   const loginV2 = useLoginV2();
   const [params] = useSearchParams();
   // `return_to` is set by both identity.ts (on 401 redirect) and the
