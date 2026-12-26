@@ -538,7 +538,18 @@ description = "Fails on a secret not in the baseline."
 # apm.lock.yaml (resolved SHAs and content hashes) and .copier-answers.yml (the template's ref
 # and source) read as high-entropy strings and are generated, so they can't carry an inline
 # allowlist pragma. lint:gitleaks still scans both.
-run = 'scripts/files-or-repo --text --skip "^(apm\.lock\.yaml|\.copier-answers\.yml|pnpm-lock\.yaml|uv\.lock|.*Cargo\.lock|\.secrets\.baseline)$" detect-secrets-hook --baseline .secrets.baseline --'
+run = '''
+check() {
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  cp .secrets.baseline "$tmp"
+  # detect-secrets-hook exits 1 on any new/unbaselined secret, 3 only when no new secrets were found
+  # and it merely refreshed line numbers in the baseline copy.
+  scripts/files-or-repo --text --skip "^(apm\.lock\.yaml|\.copier-answers\.yml|pnpm-lock\.yaml|uv\.lock|.*Cargo\.lock|\.secrets\.baseline)$" \
+    sh -c 'b="$1"; shift; detect-secrets-hook --baseline "$b" "$@"; rc=$?; [ "$rc" -eq 3 ] && exit 0; exit "$rc"' _ "$tmp" -- "$@"
+}
+check "$@"
+'''
 
 [tasks."lint:commit-msg"]
 description = "Fails on a commit message that isn't a Conventional Commit; given none, checks the branch's commits since base."
