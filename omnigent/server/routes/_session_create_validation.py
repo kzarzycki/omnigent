@@ -34,7 +34,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.spec import AgentSpec
 
@@ -54,6 +54,8 @@ class ProjectCreateResolution:
     project_config: dict[str, Any] = dataclass_field(default_factory=dict)
     project_identity_id: str | None = None
     project_identity_active_session_id: str | None = None
+    project: Project | None = None
+    factory_active: bool | None = None
 
 
 class IdentitySessionTaken(OmnigentError):
@@ -128,7 +130,7 @@ async def resolve_project_session_create(
         # Scope-derived filing must not opt into saved launch defaults.
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-        return ProjectCreateResolution(body=body, project_id=project_id)
+        return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
     config = {} if getattr(body, "sibling_source_id", None) else project.config
@@ -137,10 +139,11 @@ async def resolve_project_session_create(
         getattr(body, "host_type", None) == "managed"
         and getattr(body, "parent_session_id", None) is None
     )
-    repository = _saved_managed_repository(config) if managed else None
+    repository = saved_managed_repository(config) if managed else None
     identity_id = getattr(body, "project_identity_id", None)
     identity_updates: dict[str, Any] = {}
     identity_active: str | None = None
+    factory_active = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
@@ -155,6 +158,7 @@ async def resolve_project_session_create(
             from_agent=from_agent,
             managed=managed,
         )
+        factory_active = True
         identity_id, identity_updates = start.identity_id, start.fields
         identity_active = start.active_session_id
         from omnigent.factory.role_launch import require_role_launch_flags
@@ -251,6 +255,8 @@ async def resolve_project_session_create(
         project_config=dict(config),
         project_identity_id=identity_id,
         project_identity_active_session_id=identity_active,
+        project=project,
+        factory_active=factory_active,
     )
 
 
@@ -475,7 +481,7 @@ async def authorize_role_continuation(
     return source
 
 
-def _saved_managed_repository(config: dict[str, Any]) -> str | None:
+def saved_managed_repository(config: dict[str, Any]) -> str | None:
     """The project's saved repository as a managed workspace, or ``None``.
 
     A malformed saved value is ignored rather than failing the create, since

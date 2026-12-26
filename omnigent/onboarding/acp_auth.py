@@ -68,6 +68,9 @@ class AcpAgentEntry:
     :param shared_worker: Let this agent's sessions on a host share one runner, one harness
         worker and one agent process. The agent must hold many ACP sessions at once, and take
         what differs per session from ``session/new``. A sandboxed session never shares.
+    :param workspace_file_mentions: Whether the agent opens workspace-relative
+        ``[Attached: <path>]`` markers in user messages with its own file tools.
+        Enables ``@``-file mentions and "Attach to agent" in the web UI.
     :param env_passthrough: Environment variable *names* the agent may read at
         spawn, e.g. ``("XAI_API_KEY",)``. The spawn env is deny-by-default and
         the executor cannot know which variable an arbitrary agent
@@ -92,6 +95,7 @@ class AcpAgentEntry:
     shared_worker: bool = False
     env_passthrough: tuple[str, ...] = ()
     permission_mode: str | None = None
+    workspace_file_mentions: bool = False
 
 
 def slugify(name: str) -> str:
@@ -208,6 +212,7 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
                 cancel_on_abandon=cancel_on_abandon,
                 cancel_on_abandon_set="cancel_on_abandon" in raw,
                 shared_worker=shared_worker,
+                workspace_file_mentions=raw.get("workspace_file_mentions") is True,
                 env_passthrough=parse_env_passthrough(raw.get("env_passthrough")),
                 permission_mode=permission_mode,
             )
@@ -276,12 +281,19 @@ def acp_agents_settings(entries: list[AcpAgentEntry]) -> dict[str, object]:
             item["cancel_on_abandon"] = e.cancel_on_abandon
         if e.shared_worker:
             item["shared_worker"] = True
+        if e.workspace_file_mentions:
+            item["workspace_file_mentions"] = True
         if e.env_passthrough:
             item["env_passthrough"] = list(e.env_passthrough)
         if e.permission_mode:
             item["permission_mode"] = e.permission_mode
         agents.append(item)
     return {ACP_CONFIG_KEY: {_AGENTS_FIELD: agents}}
+
+
+def acp_file_mentions_map(config: dict[str, object]) -> dict[str, bool]:
+    """Return per-ACP-agent ``workspace_file_mentions`` flags keyed by ``acp:<slug>``."""
+    return {f"acp:{entry.slug}": entry.workspace_file_mentions for entry in acp_agents(config)}
 
 
 def command_binary_on_path(command: str) -> bool:

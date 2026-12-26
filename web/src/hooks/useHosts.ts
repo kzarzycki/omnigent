@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { authenticatedFetch } from "@/lib/identity";
-import { getOmnigentServerIdentity } from "@/lib/host";
+import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
@@ -50,6 +50,7 @@ export interface Host {
    * configured on the host or updated by its owner.
    */
   default_agent?: string | null;
+  workspace_file_mentions?: Record<string, boolean> | null;
   /** Non-secret account metadata reported by newer hosts. */
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
@@ -166,6 +167,37 @@ export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null)
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
 const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
 
+export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export function useHostFileMentions(hostId: string | null) {
+  const query = useQuery({
+    queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.timeout(5_000);
+      const host = await fetchHostDetail(
+        hostId!,
+        AbortSignal.any?.([signal, deadline]) ?? deadline,
+      );
+      return host.host_id === hostId && host.status === "online"
+        ? (host.workspace_file_mentions ?? null)
+        : null;
+    },
+    enabled: !!hostId,
+    staleTime: 60_000,
+    refetchInterval: ({ state }) =>
+      state.status === "success" && Object.values(state.data ?? {}).includes(true) ? 60_000 : false,
+    retry: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+  return hostId && query.isSuccess ? query.data : null;
+}
+
 /**
  * Fetch the host list now and store it where every `useHosts` consumer reads it,
  * so a host the caller just found shows in the pickers without another poll.
@@ -201,6 +233,11 @@ export function useHosts(options: UseHostsOptions = {}) {
     (hosts: Host[]) => withoutSandboxHosts(hosts, sourceHostId),
     [sourceHostId],
   );
+  // Fallback poll cadence behind the WS hosts_changed push: an embedding host
+  // can tune it via OmnigentHostConfig; standalone, or the value unset, keeps
+  // the built-in default (60s).
+  const hostsPollSeconds = getOmnigentPollIntervals()?.hosts;
+  const pollMs = hostsPollSeconds && hostsPollSeconds > 0 ? hostsPollSeconds * 1000 : 60_000;
   return useQuery({
     // Every consumer shares the one unfiltered list, so a page mixing pickers
     // and badges polls /v1/hosts once; pickers filter it in `select`.
@@ -220,7 +257,7 @@ export function useHosts(options: UseHostsOptions = {}) {
     // interval remains the in-tab fallback.
     staleTime: refetchOnFocus ? 0 : 30_000,
     refetchOnWindowFocus: refetchOnFocus,
-    refetchInterval: enabled ? (options.fastPoll ? 3_000 : 60_000) : false,
+    refetchInterval: enabled ? (options.fastPoll ? 3_000 : pollMs) : false,
   });
 }
 

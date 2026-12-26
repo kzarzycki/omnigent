@@ -48,6 +48,7 @@ import {
 } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { inboxBadgeCount, sumPendingApprovals } from "@/lib/inbox";
+import { useInterruptedRuns } from "./useInterruptedRuns";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
@@ -256,6 +257,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
+  const interruptedRuns = useInterruptedRuns(inboxRows);
   const proactiveInbox = useProactiveInbox(identityReady);
   const hardApprovals = useHardApprovals(identityReady);
   // Pending approvals: session prompts plus approval-broker cards. The Inbox
@@ -266,6 +268,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     pendingApprovalCount +
     comments.items.length +
     automationInbox.items.length +
+    interruptedRuns.items.length +
     proactiveInbox.unreadCount;
   const inboxCount = inboxBadgeCount(inboxBadgeMode, pendingApprovalCount, allInboxCount);
   // The server stops counting unread suggestions at its limit.
@@ -421,6 +424,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     hardApprovals: hardApprovals.data,
     comments,
     automationInbox,
+    interruptedRuns,
     proactiveInbox,
     watchedIds,
     registerFolder,

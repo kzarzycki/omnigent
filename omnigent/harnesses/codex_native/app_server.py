@@ -13,7 +13,6 @@ import os
 import re
 import shlex
 import socket
-import sqlite3
 import sys
 import tempfile
 import uuid
@@ -141,6 +140,7 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     data_dir,
@@ -352,15 +352,13 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 
 
 #: Relay tools codex withholds from pre-approval even in a Smart Routing
-#: session, mapped to each exclusion's reason. Codex only pre-approves the
-#: minimal framework, read-only session/agent discovery, question-card, and
+#: session, mapped to each exclusion's reason. Codex pre-approves the
+#: minimal framework, unprompted Omnigent tools, question-card, and
 #: server-gated schedule-upsert tools; every shell-running, policy-changing,
 #: destructive, cross-session, browser, mutation, or non-framework tool still
 #: requires approval in codex.
 CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
-    "sys_files_download": "Reads workspace files into the file store; requires approval in codex.",
-    "sys_files_list": "Reads workspace files into the file store; requires approval in codex.",
-    "sys_files_upload": "Reads workspace files into the file store; requires approval in codex.",
+    "sys_files_upload": "Uploads workspace files into the file store; requires approval in codex.",
     # Desktop browser control
     "browser_check": "Drives the user's desktop browser; requires approval in codex.",
     "browser_click": "Drives the user's desktop browser; requires approval in codex.",
@@ -381,11 +379,8 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_terminal_launch": "Shell-running tool; requires interactive approval in codex.",
     "sys_terminal_send": "Sends shell input to a running terminal; requires approval in codex.",
     "sys_terminal_close": "Destructive terminal termination; requires approval in codex.",
-    "sys_terminal_read": "Reads terminal output; outside codex's framework pre-approval set.",
-    "sys_terminal_list": "Lists terminals; outside codex's framework pre-approval set.",
     # Policy management
     "sys_add_policy": "Policy-changing tool; requires interactive approval in codex.",
-    "sys_policy_registry": "Inspects policy registry; outside codex's framework pre-approval set.",
     # Destructive, permission, cross-session, and metadata mutations/reads
     "sys_session_close": "Destructive session close requires interactive approval in codex.",
     "sys_session_stop": "Interrupts or stops another session; requires approval in codex.",
@@ -398,7 +393,6 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_session_share": "Changes session access permissions; requires approval in codex.",
     "sys_session_message": "Dispatches a turn to another session; requires approval in codex.",
     "sys_session_update": "Mutates session organization metadata; requires approval in codex.",
-    "sys_session_link_pr": "Mutates session PR metadata; requires approval in codex.",
     "sys_session_subscribe": "Subscribes to another session's events; requires approval in codex.",
     "sys_session_unsubscribe": "Mutates session event subscriptions; requires approval in codex.",
     "sys_session_subscriptions": (
@@ -407,24 +401,13 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_pr_watch": "Subscribes to PR events; requires approval in codex.",
     "sys_pr_unwatch": "Mutates PR event watches; requires approval in codex.",
     "sys_pr_watches": "Lists PR event watches; outside codex's framework pre-approval set.",
-    "sys_project_update": "Mutates project metadata; requires approval in codex.",
     "sys_project_list": "Lists projects; outside codex's framework pre-approval set.",
     "sys_scheduled_task_delete": (
         "Destructive scheduled-task deletion; requires approval in codex."
     ),
-    "sys_scheduled_task_list": (
-        "Lists scheduled tasks; outside codex's framework pre-approval set."
-    ),
-    "sys_reminder_set": "Schedules a future session continuation; requires approval in codex.",
-    "update_comment": "Mutates review comments; requires approval in codex.",
-    "list_comments": "Reads review comments; outside codex's framework pre-approval set.",
-    # Async execution, task cancellation, workspace writes, model discovery, desktop UI
+    # Async execution, workspace writes, and host inspection
     "sys_call_async": "Dispatches asynchronous tool execution; requires approval in codex.",
-    "sys_cancel_async": "Destructively cancels running async work; requires approval in codex.",
-    "sys_cancel_task": "Destructively cancels running tasks; requires approval in codex.",
     "sys_agent_download": "Writes an agent bundle to the workspace; requires approval in codex.",
-    "sys_list_models": "Reads host model catalog; outside codex's framework pre-approval set.",
-    "sys_advise_models": "Queries model advisor; outside codex's framework pre-approval set.",
     "sys_host_list": "Lists owned hosts; outside codex's framework pre-approval set.",
     "sys_host_inspect_workspace": (
         "Inspects host workspace metadata; outside codex's framework pre-approval set."
@@ -432,10 +415,6 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_host_read_file": (
         "Reads files from an owned host or session; outside codex's framework pre-approval set."
     ),
-    "ui_open_file": "Opens a file in the desktop UI; requires approval in codex.",
-    # Owner inbox
-    "sys_user_inbox_post": "Posts directly to the owner's inbox; requires approval in codex.",
-    "sys_user_inbox_list": "Reads owner inbox items; outside codex's framework pre-approval set.",
     # Long-term memory & Hindsight
     "memory_delete": "Destructive long-term memory deletion; requires approval in codex.",
     "memory_write": "Mutates persistent long-term memory; requires approval in codex.",
@@ -447,34 +426,21 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "hindsight_reflect": (
         "Queries Hindsight reflection; outside codex's framework pre-approval set."
     ),
-    # Session journal & workflows
-    "sys_journal_write_note": "Mutates the session journal; requires approval in codex.",
-    "sys_journal_write_plan": "Mutates the session journal plan; requires approval in codex.",
-    "sys_journal_write_status": "Mutates session journal status; requires approval in codex.",
-    "sys_journal_read": "Reads session journal; outside codex's framework pre-approval set.",
-    "sys_workflow_save": "Mutates persisted workflows; requires approval in codex.",
-    "sys_workflow_request_input": "Requests workflow input; requires approval in codex.",
-    "sys_workflow_load": "Loads workflow definitions; outside codex's framework pre-approval set.",
-    "sys_workflow_list": "Lists workflow definitions; outside codex's framework pre-approval set.",
-    # Host skills
-    "load_skill": "Loads host skills; outside codex's framework pre-approval set.",
-    "read_skill_file": "Reads host skill files; outside codex's framework pre-approval set.",
-    # Spaces
+    # Spaces (mutating space tools; read-only space tools are in UNPROMPTED_OMNIGENT_TOOLS)
     **dict.fromkeys(
-        sorted(SPACE_TOOL_NAMES),
+        sorted(SPACE_TOOL_NAMES - set(UNPROMPTED_OMNIGENT_TOOLS)),
         "Space tools create, edit and publish spaces; requires approval in codex.",
     ),
 }
 
 #: Relay tools a plain (non-routed) codex session withholds from pre-approval,
 #: mapped to each exclusion's reason. Smart Routing sessions pre-approve the
-#: cross-harness redirect tools (create/send/read_inbox) so routed spawns do
+#: cross-harness redirect tools (create/send) so routed spawns do
 #: not stall on an interactive prompt nobody is watching.
 CODEX_PLAIN_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     **CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS,
     "sys_session_create": "Plain codex sessions prompt before spawning a child session.",
     "sys_session_send": "Plain codex sessions prompt before dispatching a child turn.",
-    "sys_read_inbox": "Marks inbox messages read, so plain codex sessions prompt.",
 }
 
 
@@ -487,7 +453,7 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
 
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which also pre-approves the cross-harness redirect toolkit.
-    :returns: Tool names, in the order their approval tables are written.
+    :returns: Tool names, each once, in the order their approval tables are written.
     """
     from omnigent.runner.tool_dispatch import native_relay_auto_approve_tools
 
@@ -499,11 +465,34 @@ def framework_approved_tools(*, routed_spawns: bool) -> tuple[str, ...]:
     return native_relay_auto_approve_tools(exclude=excluded)
 
 
+def _user_prompted_tools(mcp_servers: _JsonObject) -> frozenset[str]:
+    """
+    Return the unprompted Omnigent tools the user's Codex config sets to ``prompt``.
+
+    No Omnigent release wrote such a setting into the user's config, so it is the user's
+    own choice rather than a stale generated table, which the generated config replaces.
+
+    :param mcp_servers: Source MCP inventory, e.g. ``{"omnigent": {"tools":
+        {"sys_timer_set": {"approval_mode": "prompt"}}}}``.
+    :returns: Tool names, e.g. ``frozenset({"sys_timer_set"})``.
+    """
+    server = mcp_servers.get("omnigent")
+    tools = server.get("tools") if isinstance(server, dict) else None
+    if not isinstance(tools, dict):
+        return frozenset()
+    return frozenset(
+        name
+        for name in UNPROMPTED_OMNIGENT_TOOLS
+        if isinstance(tools.get(name), dict) and tools[name].get("approval_mode") == "prompt"
+    )
+
+
 def _codex_mcp_server_config_section(
     bridge_dir: Path,
     python_executable: str | None = None,
     *,
     routed_spawns: bool = False,
+    prompted: Collection[str] = (),
 ) -> str:
     """
     Build the generated Codex MCP server TOML section.
@@ -515,6 +504,7 @@ def _codex_mcp_server_config_section(
         :data:`sys.executable`.
     :param routed_spawns: ``True`` for an auto-harness Smart Routing session,
         which pre-approves the cross-harness redirect tools too.
+    :param prompted: Tools to keep at ``prompt``, from :func:`_user_prompted_tools`.
     :returns: TOML text for ``[mcp_servers.omnigent]`` and its
         framework-managed tool approvals.
     """
@@ -529,7 +519,8 @@ def _codex_mcp_server_config_section(
     ]
     args_toml = ", ".join(json.dumps(a) for a in args)
     approvals = "\n".join(
-        f'[mcp_servers.omnigent.tools.{tool}]\napproval_mode = "approve"\n'
+        f"[mcp_servers.omnigent.tools.{tool}]\n"
+        f'approval_mode = "{"prompt" if tool in prompted else "approve"}"\n'
         for tool in framework_approved_tools(routed_spawns=routed_spawns)
     )
     relay_data_dir = native_bridge_common.native_bridge_data_dir()
@@ -1180,7 +1171,10 @@ def _inject_mcp_server_config(
         document["mcp_servers"] = servers
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
-        bridge_dir, python_executable, routed_spawns=routed_spawns
+        bridge_dir,
+        python_executable,
+        routed_spawns=routed_spawns,
+        prompted=_user_prompted_tools(mcp_servers),
     )
     rendered = f"{updated}\n\n{section}" if updated else section
     _write_private_config(config_path, rendered)
@@ -2698,6 +2692,12 @@ def _backfill_lease_is_running(db_path: Path) -> bool:
         proceeds unchanged.
     """
     try:
+        # Lazy import: some Python builds lack ``_sqlite3``, and the host still
+        # imports this module; without it the lease check is skipped.
+        import sqlite3
+    except ImportError:
+        return False
+    try:
         with contextlib.closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
             row = conn.execute(
                 "select count(*) from backfill_state where status = 'running'"
@@ -2742,6 +2742,8 @@ def _recover_orphaned_codex_backfill_lease(codex_home: Path, state_dir: Path) ->
         return False
     if not leased:
         return False
+    import sqlite3  # Importable: the lease check above needed it.
+
     if codex_native_process_alive_for_state_dir(state_dir):
         _logger.info(
             "Codex state-db backfill lease in %s is held by a live app-server; leaving it",
@@ -5834,10 +5836,13 @@ def codex_reasoning_summary_overrides(terminal_launch_args: Sequence[str] | None
     return overrides
 
 
+_OMNIGENT_TOOL_APPROVAL_KEY = re.compile(r"mcp_servers\.omnigent\.tools\.([a-z_]+)\.approval_mode")
+
+
 def codex_mcp_tool_approval_overrides(
     terminal_launch_args: Sequence[str] | None,
 ) -> list[str]:
-    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` tools.
+    """Return the launch args' explicit approval modes for Omnigent ``sys_*`` and unprompted tools.
 
     These ``mcp_servers.omnigent.tools.<tool>.approval_mode`` assignments must
     also reach the app-server that runs web-chat turns. Other MCP servers,
@@ -5851,7 +5856,8 @@ def codex_mcp_tool_approval_overrides(
         # Codex applies overrides in order: a later key or parent-table assignment wins.
         for tracked_key in [tracked for tracked in modes if tracked.startswith(f"{key}.")]:
             del modes[tracked_key]
-        if re.fullmatch(r"mcp_servers\.omnigent\.tools\.sys_[a-z_]+\.approval_mode", key):
+        match = _OMNIGENT_TOOL_APPROVAL_KEY.fullmatch(key)
+        if match and (match[1].startswith("sys_") or match[1] in UNPROMPTED_OMNIGENT_TOOLS):
             modes[key] = _codex_config_string(raw_value)
     # Only explicit grants and prompts are carried; Codex rejects "deny" at startup.
     return [

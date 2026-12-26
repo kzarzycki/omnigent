@@ -332,6 +332,9 @@ describe("scopeCss highlight selectors", () => {
     expect([...highlights].sort()).toEqual([
       "::highlight(chat-find)",
       "::highlight(diff-review-find-current)",
+      "::highlight(md-preview-comment)",
+      "::highlight(md-preview-comment-active)",
+      "::highlight(md-preview-comment-pending)",
       "::highlight(md-preview-search)",
       "::highlight(md-preview-search-current)",
     ]);

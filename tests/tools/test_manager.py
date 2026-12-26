@@ -117,6 +117,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_scheduled_task_propose_batch",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
         # Timers register unless the spec sets ``timers: false``, so a workflow
         # run can keep its progress timer.
         "sys_timer_set",
@@ -1861,6 +1862,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
             "sys_scheduled_task_propose_batch",
             "sys_scheduled_task_delete",
             "sys_reminder_set",
+            "sys_trigger_subscription_update",
         }
     ),
     "comments": frozenset({"list_comments", "update_comment"}),

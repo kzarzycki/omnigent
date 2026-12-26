@@ -41,4 +41,6 @@ regexes = [
   '''ya29\.missing-expiry''',
   '''(alice|replacement|explicit|second|mallory)-pw-(1234|12345|67890)''',
   '''password": "anything12345"''',
+  '''sentinel-interrupt-6d1f''',
+  '''probe0123abcd''',
 ]

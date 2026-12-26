@@ -27,32 +27,22 @@ from tests.harnesses.codex_native.app_server._support import (
     _test_app_server,
 )
 
-# Spell out expected routed approvals; deriving them from the production helper
-# would hide an unintended expansion of the approved tool surface.
+# The redirect toolkit's discovery and inbox tools are approved for every session already.
 _ROUTED_TOOL_APPROVALS = {
-    "sys_agent_get": {"approval_mode": "approve"},
-    "sys_agent_list": {"approval_mode": "approve"},
-    "sys_ask_user_question": {"approval_mode": "approve"},
-    "sys_read_answer": {"approval_mode": "approve"},
-    "sys_read_inbox": {"approval_mode": "approve"},
-    "sys_resolve_question": {"approval_mode": "approve"},
-    "sys_scheduled_task_create": {"approval_mode": "approve"},
-    "sys_scheduled_task_propose_batch": {"approval_mode": "approve"},
-    "sys_scheduled_task_update": {"approval_mode": "approve"},
-    "sys_session_compact": {"approval_mode": "approve"},
+    **_PLAIN_TOOL_APPROVALS,
     "sys_session_create": {"approval_mode": "approve"},
-    "sys_session_get_history": {"approval_mode": "approve"},
-    "sys_session_get_info": {"approval_mode": "approve"},
-    "sys_session_keep": {"approval_mode": "approve"},
-    "sys_session_list": {"approval_mode": "approve"},
-    "sys_session_rename": {"approval_mode": "approve"},
     "sys_session_send": {"approval_mode": "approve"},
 }
 
 
 def test_the_framework_tool_approvals_are_scoped_to_the_session_class() -> None:
-    assert set(framework_approved_tools(routed_spawns=False)) == set(_PLAIN_TOOL_APPROVALS)
-    assert set(framework_approved_tools(routed_spawns=True)) == set(_ROUTED_TOOL_APPROVALS)
+    plain = framework_approved_tools(routed_spawns=False)
+    routed = framework_approved_tools(routed_spawns=True)
+    assert set(plain) == set(_PLAIN_TOOL_APPROVALS)
+    assert set(routed) == set(_ROUTED_TOOL_APPROVALS)
+    # Codex refuses a config that defines one tool's table twice.
+    assert len(plain) == len(set(plain))
+    assert len(routed) == len(set(routed))
     # The base set is a subset of the routed one, so a routed session never
     # loses an approval a plain session has.
     assert set(framework_approved_tools(routed_spawns=False)) <= set(_ROUTED_TOOL_APPROVALS)

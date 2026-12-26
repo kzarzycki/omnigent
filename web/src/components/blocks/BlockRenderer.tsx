@@ -1168,6 +1168,9 @@ function renderItem(
           attempt={item.attempt}
           maxAttempts={item.maxAttempts}
           delaySeconds={item.delaySeconds}
+          toolName={item.toolName}
+          errorCode={item.errorCode}
+          errorMessage={item.errorMessage}
         />
       );
     case "elicitation":

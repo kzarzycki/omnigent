@@ -619,6 +619,7 @@ class MainActivity : AppCompatActivity() {
                     removeBridge()
                     installBridge()
                     connectionOverlay.visibility = View.GONE
+                    (webView.webViewClient as? OmnigentWebViewClient)?.resetWorkspaceRootBounce()
                     webView.loadUrl(session.pageUri.toString())
                     return@runOnUiThread
                 }
@@ -695,6 +696,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleWorkspaceSessionInvalid(status: Int?) {
+        if (isFinishing || isDestroyed) return
         if (status == 403) {
             returnToSetup(
                 workspaceContext?.pageUri?.toString(),
@@ -705,17 +707,23 @@ class MainActivity : AppCompatActivity() {
         val context = workspaceContext ?: return
         val profile = workspaceProfile ?: return
         val session = workspaceSession ?: return
+        // The fallback is the last remembered non-root page, not necessarily the latest route.
         val page =
-            runCatching { webView.url?.let(::URI)?.let(session::navigationUri) }.getOrNull()
-                ?: lastWorkspacePageUri
+            runCatching {
+                webView.url
+                    ?.takeIf { databricksWorkspaceUiUrl(it) == null }
+                    ?.let(::URI)
+                    ?.let(session::navigationUri)
+            }.getOrNull() ?: lastWorkspacePageUri
                 ?: session.pageUri
         if (!workspaceRecoveryPolicy.begin()) {
             returnToSetup(context.pageUri.toString(), getString(R.string.oauth_recovery_exhausted))
             return
         }
+        val recoveryPage = databricksWorkspaceUiUrl(page.toString())?.let(::URI) ?: page
         val recovery =
             try {
-                context.navigatingTo(page)
+                context.navigatingTo(recoveryPage)
             } catch (error: Throwable) {
                 returnToSetup(context.pageUri.toString(), error.message)
                 return
@@ -764,6 +772,7 @@ class MainActivity : AppCompatActivity() {
         serverUrl: String?,
         error: String?,
     ) {
+        if (isFinishing || isDestroyed) return
         ServerStore(this).clearCurrent()
         startActivity(
             Intent(this, ConnectActivity::class.java).apply {
@@ -977,6 +986,7 @@ class MainActivity : AppCompatActivity() {
                     onMainFrameHttpError = { recoverFromMainFrameHttpError() },
                     workspaceSession = { workspaceSession },
                     onWorkspaceSessionInvalid = ::handleWorkspaceSessionInvalid,
+                    onWorkspaceRootExhausted = ::revealServerSwitcherNow,
                     onWorkspaceSignOut = ::requestWorkspaceSignOut,
                     bridgeScript = { NativeBridgeScript.source(workspaceSession != null) },
                 )
@@ -1659,7 +1669,7 @@ class MainActivity : AppCompatActivity() {
             webView.clearHistory()
         }
         pageLoaded = true
-        workspaceSession?.let { session ->
+        workspaceSession?.takeIf { databricksWorkspaceUiUrl(url) == null }?.let { session ->
             runCatching { url?.let(::URI)?.let(session::navigationUri) }.getOrNull()?.let {
                 lastWorkspacePageUri = it
                 workspaceRecoveryPolicy.markReady()

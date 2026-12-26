@@ -345,7 +345,10 @@ describe("TasksPage list", () => {
     // Paused → the toggle item reads "Resume".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Resume");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_2", input: { state: "active" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_2", input: { state: "active" } },
+      expect.anything(),
+    );
   });
 
   it("shows the empty state when there are no tasks", () => {
@@ -836,7 +839,10 @@ describe("row actions", () => {
     // Active → the toggle item reads "Pause".
     expect(screen.getByTestId("task-pause-toggle")).toHaveTextContent("Pause");
     fireEvent.click(screen.getByTestId("task-pause-toggle"));
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("deletes a task via the row menu", () => {
@@ -844,7 +850,7 @@ describe("row actions", () => {
     renderPage();
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
     fireEvent.click(screen.getByTestId("task-delete"));
-    expect(deleteMutate).toHaveBeenCalledWith("st_1");
+    expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
   });
 });
 
@@ -1213,7 +1219,10 @@ describe("the list's actions in ⌘K", () => {
     setTasks([task()]);
     renderPage("/tasks", "", withQuickPick(true));
     act(() => command("Pause “Nightly triage”")!.run());
-    expect(mutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(mutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     expect(command("Delete “Nightly triage”")).toBeUndefined();
     act(() => command("New automation…")!.run());
     expect(screen.getByTestId("manual-dialog-open")).toBeInTheDocument();
