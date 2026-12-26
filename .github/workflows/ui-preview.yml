@@ -374,7 +374,7 @@ jobs:
               APP_STATE=$(jq -er '.compute_status.state' <<< "$APP_JSON")
               if [ "$APP_STATE" = "STOPPING" ]; then
                 echo "App compute is STOPPING; waiting before starting $APP_NAME"
-                for poll in $(seq 1 40); do
+                for _ in $(seq 1 40); do
                   refresh_app
                   if [ "$APP_STATE" != "STOPPING" ]; then
                     break
@@ -391,7 +391,7 @@ jobs:
                 APP_STATE="STARTING"
               fi
               if [ "$APP_STATE" = "STARTING" ] || [ "$APP_STATE" = "UPDATING" ]; then
-                for poll in $(seq 1 40); do
+                for _ in $(seq 1 40); do
                   refresh_app
                   if [ "$APP_STATE" = "ACTIVE" ] || [ "$APP_STATE" = "ERROR" ] || [ "$APP_STATE" = "DELETING" ]; then
                     break
@@ -409,7 +409,7 @@ jobs:
               break
             fi
 
-            for poll in $(seq 1 40); do
+            for _ in $(seq 1 40); do
               refresh_app
               if [ "$APP_STATE" = "ACTIVE" ]; then
                 break
