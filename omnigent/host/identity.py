@@ -46,7 +46,7 @@ class HostIdentity:
     """Identity of a host machine.
 
     :param host_id: Stable identifier, e.g.
-        ``"a1b2c3d4e5f67890abcdef1234567890"``.
+        ``"a1b2c3d4e5f67890abcdef1234567890"``.  # pragma: allowlist secret
         Format: bare 32-char uuid4 hex.
     :param name: Human-readable name displayed in the Web UI
         host picker, e.g. ``"corey-laptop"``.
@@ -89,19 +89,33 @@ def load_keep_runners_on_restart(path: Path) -> bool:
     :returns: The configured value; ``False`` when the file or key is missing.
     :raises ValueError: If the value is not a boolean.
     """
+    return _load_host_switch(path, "keep_runners_on_restart")
+
+
+def load_auto_update(path: Path) -> bool:
+    """Read ``host.auto_update``: whether an idle outdated host updates itself.
+
+    :param path: The host's ``config.yaml``.
+    :returns: The configured value; ``False`` when the file or key is missing,
+        since only the owner of the machine turns automatic updates on.
+    :raises ValueError: If the value is not a boolean.
+    """
+    return _load_host_switch(path, "auto_update")
+
+
+def _load_host_switch(path: Path, key: str) -> bool:
+    """Read an off-by-default boolean of the ``host`` section, refusing any other type."""
     if not path.exists():
         return False
     with open(path) as f:
         cfg = yaml.safe_load(f) or {}
     host_section = cfg.get("host") if isinstance(cfg, dict) else None
-    if not isinstance(host_section, dict) or "keep_runners_on_restart" not in host_section:
+    if not isinstance(host_section, dict) or key not in host_section:
         return False
     # An explicit null or blank value is invalid, not the same as a missing key.
-    value = host_section["keep_runners_on_restart"]
+    value = host_section[key]
     if not isinstance(value, bool):
-        raise ValueError(
-            f"host.keep_runners_on_restart in {path} must be true or false, got {value!r}."
-        )
+        raise ValueError(f"host.{key} in {path} must be true or false, got {value!r}.")
     return value
 
 
