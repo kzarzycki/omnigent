@@ -85,7 +85,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
-        "session_agent_move": False,
+        "session_agent_move": True,
     }
 
 
@@ -107,6 +107,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "project_repository_creation",
         "reduced_ui_polling",
         "scripted_sessions",
+        "session_agent_move",
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
@@ -139,6 +140,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "project_repository_creation",
         "reduced_ui_polling",
         "scripted_sessions",
+        "session_agent_move",
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
@@ -164,6 +166,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "project_repository_creation",
         "reduced_ui_polling",
         "scripted_sessions",
+        "session_agent_move",
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
@@ -191,6 +194,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "project_repository_creation",
         "reduced_ui_polling",
         "scripted_sessions",
+        "session_agent_move",
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
@@ -256,6 +260,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "project_repository_creation",
         "reduced_ui_polling",
         "scripted_sessions",
+        "session_agent_move",
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
