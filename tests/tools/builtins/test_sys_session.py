@@ -1743,6 +1743,43 @@ def test_peek_in_process_provenance_and_pagination(session_fixture: _Fixture) ->
     assert "order must be 'asc' or 'desc'" in bad_order["error"]
 
 
+@pytest.mark.parametrize(
+    ("text", "origin"),
+    [
+        ("[Message from session 9b8b26c8]\napproved", "session"),
+        ("[Message from Supervisor]\napproved", "system"),
+        ("[System: sub-agent researcher finished] approved", "system"),
+        ("[sys_compact resume] approved", "system"),
+        ("[sys_compact failed] Your context was not compacted: timed out.", "system"),
+        ("[sys_compact] approved", "human"),
+        ("See [Message from session 9b8b26c8]\napproved", "human"),
+        ("[Message from session 9b8b26c8] approved", "human"),
+    ],
+)
+def test_peek_labelled_message_without_a_sender_is_not_human(
+    session_fixture: _Fixture, text: str, origin: str
+) -> None:
+    """A row saved with only the user's login still reads as what its opening label says."""
+    session_fixture.conv_store.append(
+        session_fixture.child_conv_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_relay",
+                created_by="alice@example.com",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+            )
+        ],
+    )
+    tail = json.loads(
+        SysSessionGetHistoryTool().invoke(
+            json.dumps({"conversation_id": session_fixture.child_conv_id, "tail_items": 1}),
+            session_fixture.ctx,
+        )
+    )
+    assert tail["items"][0]["origin"] == origin
+
+
 @pytest.mark.parametrize("cursor_field", ["before", "after"])
 @pytest.mark.parametrize(
     "cursor_value",

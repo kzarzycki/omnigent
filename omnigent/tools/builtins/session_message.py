@@ -1,5 +1,6 @@
 """Ordinary messages between independent sessions owned by the same user."""
 
+import re
 from typing import Any
 
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -9,6 +10,25 @@ from omnigent.tools.base import Tool
 SESSION_MESSAGE_MAX_CHARS = 32_000
 # Servers that don't advertise session_message_max_chars deliver at most this.
 LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
+
+# The first line a relayed message opens with; the web's sessionMessageOrigin.ts reads the same.
+_SESSION_LABEL_RE = re.compile(r"\[Message from session ([A-Za-z0-9_-]+)\]\r?\n")
+# Any relay's first line, a server or runner notice, or what sys_compact posts for its agent
+# (runner/session_compact.py's prefixes).
+_NOT_TYPED_RE = re.compile(
+    r"\[(?:Message from [^\]\[\r\n]{1,80}\]\r?\n|System: |sys_compact (?:resume|failed)\] )"
+)
+
+
+def labelled_sender_session(text: str) -> str | None:
+    """The session id a relayed message's first line names; a claim, not proof of the sender."""
+    match = _SESSION_LABEL_RE.match(text)
+    return match[1] if match else None
+
+
+def has_automated_label(text: str) -> bool:
+    """Whether *text* opens as a relay, a ``[System: …]`` notice or a ``[sys_compact …]`` post."""
+    return _NOT_TYPED_RE.match(text) is not None
 
 
 def peer_session_messaging_enabled() -> bool:

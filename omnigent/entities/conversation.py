@@ -405,9 +405,8 @@ class MessageData(BaseModel):
         client-settable by convention, not a trust signal. Also exempts the
         message from legacy markup cleanup on import.
     :param subagent_return_id: Native task id of an explicitly completed child.
-    :param sender_session_id: Verified source session ID populated server-side
-        exclusively on ``session_message`` orchestration events; omitted when
-        ``None``.
+    :param sender_session_id: Session that sent a user message, set by the server
+        only for a sender the poster may act for; omitted when ``None``.
     :param phase: Assistant-only harness label for the message, e.g. Codex
         ``"commentary"`` (progress), ``"partial_answer"`` or ``"final_answer"``.
         Stored as given so clients can act on values added later; ``None``

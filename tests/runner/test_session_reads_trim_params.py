@@ -61,6 +61,7 @@ class _RecordingClient:
 
     def __init__(self) -> None:
         self.get_calls: list[tuple[str, dict[str, str] | None]] = []
+        self.post_bodies: list[Any] = []
 
     async def get(
         self,
@@ -72,6 +73,7 @@ class _RecordingClient:
         return SimpleNamespace(status_code=200, json=dict)
 
     async def post(self, url: str, json: object = None, timeout: float | None = None) -> Any:
+        self.post_bodies.append(json)
         return SimpleNamespace(status_code=201, json=lambda: {"id": "conv_new"}, text="")
 
 
@@ -234,3 +236,12 @@ def test_session_metadata_params_includes_live_status() -> None:
         "_SESSION_METADATA_PARAMS is missing include_live_status=false; "
         "runner-owned reads will trigger a circular live-status probe"
     )
+
+
+@pytest.mark.asyncio
+async def test_async_call_message_names_the_calling_session() -> None:
+    client = _RecordingClient()
+    await tool_dispatch._execute_rest_tool(
+        "sys_call_async", {"prompt": "go"}, client, "ag_parent", _SESSION_ID
+    )
+    assert client.post_bodies[-1]["data"]["sender_session_id"] == _SESSION_ID

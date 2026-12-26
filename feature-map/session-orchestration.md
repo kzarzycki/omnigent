@@ -18,6 +18,12 @@ MCP independent creation.
   the prefix. The title comes from sessions the sidebar, the viewed session's
   subagents or the session cache already hold, else one lookup; an unreadable
   sender reads "From another session". The prefix is a label, not proof of origin.
+- `message-origin`: `sys_session_get_history` gives each message an `origin`. A message a
+  session sent (`sys_session_message`, `sys_session_send`, or a plain message naming a
+  `sender_session_id` or opening with the session label) reads `session`, with the sender's
+  id when the poster may act for that session. A sessionless `[Message from <label>]`,
+  a `[System: …]` notice and the `[sys_compact resume]` or `[sys_compact failed]` text
+  `sys_compact` posts read `system`. Only the user's own input reads `human`.
 - `recipient-attribution`: the sender's Chat shows each `sys_session_message`, and the first
   task of a same-host, host or managed `sys_session_create`, as a collapsed "To @<destination>"
   row in place of its tool row. The row never folds into the turn's steps; it expands to the
@@ -483,7 +489,7 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   per-event model/tool overrides or a caller-supplied delivery ID.
   The textual source prefix is a display hint, not an authorization credential
   or authenticated provenance. Other users can copy it into ordinary messages.
-  V1 deliberately keeps this advisory text instead of adding structured provenance.
+  It can only lower trust: labelled text never reads `origin: "human"` in history.
 - Admission is the final source check before delivery or saving a startup task.
   A queued result means acceptance, not execution; destination policy may still
   deny the task during startup replay. Successfully queued tasks can finish after

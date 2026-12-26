@@ -1881,15 +1881,23 @@ def register_events_routes(
                 if refreshed is None:
                     raise _session_not_found()
                 conv = refreshed
-        elif (
-            isinstance(request, Request)
-            and body.type == "message"
-            and "sender_session_id" in body.data
-        ):
-            # Provenance is server-stamped on verified session_message events only.
-            body = body.model_copy(
-                update={"data": {k: v for k, v in body.data.items() if k != "sender_session_id"}}
+        elif isinstance(request, Request) and body.type == "message":
+            from omnigent.server.session_orchestration import declared_message_sender
+
+            # A relay or a parent session posts as its user; record the sender it names,
+            # once verified, so the text is never read back as the user's own words.
+            sender_id = (
+                await asyncio.to_thread(
+                    declared_message_sender, body, user_id, conversation_store, permission_store
+                )
+                if body.data.get("role", "user") == "user"
+                else None
             )
+            if sender_id is not None or "sender_session_id" in body.data:
+                data = {k: v for k, v in body.data.items() if k != "sender_session_id"}
+                if sender_id is not None:
+                    data["sender_session_id"] = sender_id
+                body = body.model_copy(update={"data": data})
         native_shell_authorized = False
         if (
             body.type == "message"
