@@ -683,8 +683,8 @@ _SYMBOLS = "p!" + "Q$w;e(R)t<Y>u|9z#Kd"
 _LETTERS = "qWeRtY" + "uIoPaSdFgHjK"
 _DIGITS = "4815" + "16234299"
 # Secrets whose first part ends like a sentence.
-_SENTENCE_PASSWORD = "Summer!" + "2026xyzAB"
-_DOTTED_TOKEN = "abcdefgh." + _OPAQUE
+_SENTENCE_VALUE = "Summer!" + "2026xyzAB"
+_DOTTED_VALUE = "abcdefgh." + _OPAQUE
 
 
 @pytest.mark.parametrize("value", [_SYMBOLS, _LETTERS, _DIGITS])
@@ -808,8 +808,8 @@ def test_executor_shows_whole_words_of_a_quiet_answer_or_thought(kind: str) -> N
         f"tool --password {_SYMBOLS}",
         f"GITHUB_PAT={_LETTERS}",
         f"GITHUB_PAT=two {_LETTERS}",
-        f"DB_PASSWORD: {_SENTENCE_PASSWORD}",
-        f"Authorization: Bearer {_DOTTED_TOKEN}",
+        f"DB_PASSWORD: {_SENTENCE_VALUE}",
+        f"Authorization: Bearer {_DOTTED_VALUE}",
         f"Authorization: Bearer {_LETTERS}",
         f"API_KEY=two {_LETTERS}",
         f"CLIENT_SECRET=two {_LETTERS}",
@@ -824,7 +824,7 @@ def test_executor_shows_whole_words_of_a_quiet_answer_or_thought(kind: str) -> N
 )
 def test_a_stream_quiet_at_any_point_never_shows_part_of_a_secret(secret: str) -> None:
     full = f"{secret}\n"
-    values = (_SYMBOLS, _LETTERS, _PREFIXED, _OPAQUE, _SENTENCE_PASSWORD, _DOTTED_TOKEN)
+    values = (_SYMBOLS, _LETTERS, _PREFIXED, _OPAQUE, _SENTENCE_VALUE, _DOTTED_VALUE)
     pieces = {v[i : i + 6] for v in values for i in range(len(v) - 5)}
     assert not [p for p in pieces if p in scrub_secret_text(full)]
     for cut in range(len(full) + 1):
