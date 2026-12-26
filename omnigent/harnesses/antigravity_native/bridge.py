@@ -408,11 +408,13 @@ _AGY_MCP_ALLOW_RULES: tuple[str, ...] = tuple(
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
 # plus installation markers. Keep the OAuth credential paths in sync with
 # ``omnigent.onboarding.gemini_auth``: macOS writes ``oauth_creds.json`` while
-# Linux writes ``antigravity-cli/antigravity-oauth-token``. The OAuth credential
-# is the only secret; it is COPIED (the real file is never moved or modified).
-# Missing files are skipped (agy regenerates onboarding/migration state, and a
-# missing credential only means agy re-auths in that session — never corruption
-# of the real tree).
+# Linux writes ``antigravity-cli/antigravity-oauth-token``, and newer agy logins
+# also write ``antigravity-cli/antigravity-oauth-token-unified`` and
+# ``antigravity-unified-session`` instead of or alongside the legacy token. The
+# OAuth credentials are the only secrets; they are COPIED (real files are never
+# moved or modified). Missing files are skipped (agy regenerates
+# onboarding/migration state, and a missing credential only means agy re-auths
+# in that session — never corruption of the real tree).
 _AGY_SEED_FILES = (
     Path("oauth_creds.json"),
     # Account identity agy writes beside the credential. Without it agy can hold a
