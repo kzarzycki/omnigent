@@ -17,14 +17,21 @@ const reauth = vi.hoisted(() => ({
   returnedReauth: vi.fn(),
   startSignIn: vi.fn(),
 }));
+const tab = vi.hoisted(() => ({ createPasskeyInTab: vi.fn(), proveInTab: vi.fn() }));
+const canOpenBrowserTab = vi.hoisted(() => vi.fn());
+const webauthn = vi.hoisted(() => ({
+  createPasskeyCredential: vi.fn(),
+  isWebAuthnSupported: vi.fn(),
+}));
+vi.mock("@/lib/passkeyTab", () => tab);
+vi.mock("@/lib/nativeBridge", () => ({ canOpenBrowserTab }));
 vi.mock("@/lib/approvalsApi", () => api);
 vi.mock("@/lib/reauth", () => reauth);
 vi.mock("@/lib/routing", () => ({
   Link: ({ children }: { children: React.ReactNode }) => <a href="/grants">{children}</a>,
 }));
 vi.mock("@/lib/webauthn", () => ({
-  createPasskeyCredential: vi.fn().mockResolvedValue({ id: "new" }),
-  isWebAuthnSupported: () => true,
+  ...webauthn,
   passkeyRecoveryHint: () => null,
   PasskeyStepError: class extends Error {},
 }));
@@ -39,7 +46,12 @@ const EXISTING = {
 };
 
 beforeEach(() => {
-  [...Object.values(api), ...Object.values(reauth)].forEach((m) => m.mockReset());
+  [api, reauth, tab, webauthn, { canOpenBrowserTab }]
+    .flatMap((mocks) => Object.values(mocks))
+    .forEach((m) => m.mockReset());
+  canOpenBrowserTab.mockReturnValue(false);
+  webauthn.createPasskeyCredential.mockResolvedValue({ id: "new" });
+  webauthn.isWebAuthnSupported.mockReturnValue(true);
   reauth.returnedReauth.mockReturnValue(null);
   reauth.proveWithPasskey.mockResolvedValue("proof_passkey");
   reauth.proveWithPassword.mockResolvedValue("proof_password");
@@ -143,5 +155,76 @@ describe("SettingsPasskeysSection SSO step-up", () => {
       reauth_proof: "proof_sign_in",
     });
     expect(reauth.proveWithSignIn).toHaveBeenCalledWith("reauth_9");
+  });
+});
+
+describe("SettingsPasskeysSection in the Android app", () => {
+  beforeEach(() => {
+    canOpenBrowserTab.mockReturnValue(true);
+    // A WebView without WebAuthn can still add one, since the browser makes it.
+    webauthn.isWebAuthnSupported.mockReturnValue(false);
+    tab.createPasskeyInTab.mockResolvedValue({ id: "from-tab" });
+    tab.proveInTab.mockResolvedValue("proof_tab");
+  });
+
+  const enrol = () => fireEvent.click(screen.getByRole("button", { name: /Enrol passkey/ }));
+
+  it("creates the passkey in the browser and saves it from the app's page", async () => {
+    render(<SettingsPasskeysSection />);
+    const pw = await screen.findByLabelText("Account password");
+    fireEvent.change(pw, { target: { value: "hunter2" } });
+    enrol();
+
+    expect(await screen.findByText('Enrolled passkey "Pixel".')).toBeTruthy();
+    expect(screen.getByTestId("passkey-row-pk2")).toBeTruthy();
+    expect(tab.createPasskeyInTab).toHaveBeenCalledExactlyOnceWith({});
+    expect(api.finishPasskeyEnrolment).toHaveBeenCalledWith({
+      challenge_id: "c",
+      name: "Passkey",
+      credential: { id: "from-tab" },
+    });
+    // The password is asked for here, so only one tab opens.
+    expect(tab.proveInTab).not.toHaveBeenCalled();
+    expect(webauthn.createPasskeyCredential).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Existing passkey", false],
+    ["Sign in again", true],
+  ])("confirms with %s in the browser too", async (method, oidc) => {
+    api.listPasskeys.mockResolvedValue({
+      data: [EXISTING],
+      first_enrolment_method: "password",
+      additional_password_allowed: true,
+      oidc_step_up_allowed: oidc,
+    });
+    render(<SettingsPasskeysSection />);
+    await screen.findByLabelText("Account password");
+    fireEvent.click(screen.getByRole("radio", { name: method }));
+    enrol();
+
+    await waitFor(() => expect(api.finishPasskeyEnrolment).toHaveBeenCalled());
+    expect(tab.proveInTab).toHaveBeenCalledExactlyOnceWith(ENROL);
+    expect(api.beginPasskeyEnrolment).toHaveBeenCalledWith({
+      name: "Passkey",
+      reauth_proof: "proof_tab",
+    });
+    expect(reauth.proveWithPasskey).not.toHaveBeenCalled();
+    expect(reauth.startSignIn).not.toHaveBeenCalled();
+  });
+
+  it("saves nothing when the browser is closed, and can try again", async () => {
+    tab.createPasskeyInTab.mockRejectedValue(new Error("The browser closed"));
+    render(<SettingsPasskeysSection />);
+    fireEvent.change(await screen.findByLabelText("Account password"), {
+      target: { value: "hunter2" },
+    });
+    enrol();
+
+    await screen.findByRole("alert");
+    expect(api.finishPasskeyEnrolment).not.toHaveBeenCalled();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /Enrol passkey/ }).disabled).toBe(
+      false,
+    );
   });
 });

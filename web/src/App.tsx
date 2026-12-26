@@ -70,6 +70,10 @@ const ReauthPage = withPageView(
   "reauth",
   lazy(() => import("@/pages/ReauthPage").then((m) => ({ default: m.ReauthPage }))),
 );
+const CreatePasskeyPage = withPageView(
+  "create_passkey",
+  lazy(() => import("@/pages/CreatePasskeyPage").then((m) => ({ default: m.CreatePasskeyPage }))),
+);
 const FloatingComposerPage = withPageView(
   "floating_composer",
   lazy(() =>
@@ -267,8 +271,9 @@ function AppRoutes({ basename }: AppProps) {
           </>
         )}
         <Route path={`${prefix}/approve/:sessionId/:elicitationId`} element={<ApprovePage />} />
-        {/* Opened by a mobile app in a browser tab, so it needs no sign-in and no shell. */}
+        {/* Opened by a mobile app in a browser tab, so they need no sign-in and no shell. */}
         <Route path={`${prefix}/auth/reauth`} element={<ReauthPage />} />
+        <Route path={`${prefix}/create-passkey`} element={<CreatePasskeyPage />} />
         {/* The desktop's floating New Agent panel: the composer alone, without the shell. */}
         <Route
           path={`${prefix}${FLOATING_COMPOSER_PATH}`}

@@ -1,6 +1,7 @@
 package ai.omnigent.android
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.RestrictionsManager
@@ -18,8 +19,10 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.widget.TextView
+import androidx.browser.auth.AuthTabIntent
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.test.core.app.ApplicationProvider
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,6 +55,7 @@ class MainActivityTest {
 
     @After
     fun restoreManifestReader() {
+        BrowserTabReturns.forget()
         MainActivity.manifestReader = { ServerManifest.fetch(it) }
         MainActivity.oidcWorker = null
     }
@@ -327,6 +331,124 @@ class MainActivityTest {
             shadowOf(webView).lastEvaluatedJavascript,
         )
         assertFalse(activity.isFinishing)
+    }
+
+    @Test
+    fun `the page's passkey tab opens in the browser and its link comes back to the page`() {
+        val activity = launch()
+        val url = "https://example.com/create-passkey#state=s1&options=e30"
+
+        val tab = activity.openBrowserTab(url)
+
+        assertEquals(url, tab?.dataString)
+        // Auth Tab hands only this scheme back to the app.
+        assertEquals("omnigent", tab?.getStringExtra(AuthTabIntent.EXTRA_REDIRECT_SCHEME))
+        val link = "omnigent://auth/passkey?state=s1&credential=abc"
+        shadowOf(activity).receiveResult(
+            tab,
+            Activity.RESULT_OK,
+            Intent().setData(Uri.parse(link)),
+        )
+        assertEquals(tabAnswer("\"$link\""), activity.lastScript())
+        // The page the user came from is still there, not reloaded.
+        assertEquals("https://example.com", shadowOf(activity.webView()).lastLoadedUrl)
+        assertFalse(activity.isFinishing)
+    }
+
+    @Test
+    fun `a passkey tab closed, or answered with another tab's link, answers the page null`() {
+        listOf(
+            Activity.RESULT_CANCELED to null,
+            Activity.RESULT_OK to null,
+            Activity.RESULT_OK to "omnigent://auth/passkey?state=forged&credential=abc",
+            AuthTabIntent.RESULT_VERIFICATION_FAILED to null,
+        ).forEach { (code, link) ->
+            val activity = launch()
+            val tab = activity.openBrowserTab("https://example.com/create-passkey")
+
+            shadowOf(activity).receiveResult(
+                tab,
+                code,
+                Intent().setData(link?.let(Uri::parse)),
+            )
+
+            assertEquals(tabAnswer("null"), activity.lastScript())
+            assertFalse(activity.isFinishing)
+        }
+    }
+
+    // A browser without Auth Tab: the link arrives as an app link, and closing reports CANCELED.
+    @Test
+    fun `a passkey link from a Custom Tab answers the page before the tab reports itself closed`() {
+        val activity = launch()
+        val tab = activity.openBrowserTab("https://example.com/create-passkey")
+        val link = "omnigent://auth/passkey?state=s1&credential=abc"
+
+        Robolectric
+            .buildActivity(
+                DeepLinkActivity::class.java,
+                Intent(Intent.ACTION_VIEW, Uri.parse(link)),
+            ).setup()
+        shadowOf(activity).receiveResult(tab, Activity.RESULT_CANCELED, null)
+
+        assertEquals(tabAnswer("\"$link\""), activity.lastScript())
+    }
+
+    @Test
+    fun `the page can open only its own server in the browser`() {
+        listOf(
+            "https://evil.example.test/create-passkey",
+            "https://example.com:8443/create-passkey",
+            "http://example.com/create-passkey",
+            "intent://example.com/#Intent;end",
+        ).forEach { url ->
+            val activity = launch()
+
+            assertNull(url, activity.openBrowserTab(url))
+
+            assertEquals(tabAnswer("null"), activity.lastScript())
+        }
+    }
+
+    @Test
+    fun `a page rebuilt while its passkey tab was open is not answered`() {
+        val activity = launch()
+        val tab = activity.openBrowserTab("https://example.com/create-passkey")
+        val webView = activity.webView()
+        webView.webViewClient.onRenderProcessGone(webView, rendererGone())
+        val link = "omnigent://auth/passkey?state=s1&credential=abc"
+
+        shadowOf(activity).receiveResult(
+            tab,
+            Activity.RESULT_OK,
+            Intent().setData(Uri.parse(link)),
+        )
+
+        assertNotSame(webView, activity.webView())
+        assertFalse(activity.lastScript().orEmpty().contains("BrowserTabResult"))
+    }
+
+    private fun tabAnswer(link: String) =
+        "window.__omnigentNativeEmitBrowserTabResult && " +
+            "window.__omnigentNativeEmitBrowserTabResult(\"s1\", $link);"
+
+    private fun MainActivity.lastScript(): String? = shadowOf(webView()).lastEvaluatedJavascript
+
+    /** Asks for [url] as the page does and returns the browser tab it opened, if any. */
+    private fun MainActivity.openBrowserTab(url: String): Intent? {
+        val listener =
+            MainActivity::class
+                .java
+                .getDeclaredMethod("bridgeListener")
+                .apply { isAccessible = true }
+                .invoke(this) as OmnigentBridgeListener
+        listener.handle(
+            JSONObject(mapOf("method" to "openBrowserTab", "url" to url, "state" to "s1"))
+                .toString(),
+        )
+        return generateSequence { shadowOf(this).nextStartedActivityForResult }
+            .map { it.intent }
+            .firstOrNull { it.action == Intent.ACTION_VIEW }
     }
 
     @Test

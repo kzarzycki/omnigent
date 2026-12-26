@@ -179,6 +179,12 @@ interface NativeShellApi {
   switchServer?: (url: string) => Promise<void>;
   /** Sign the window's server out. Absent on shells that predate it. */
   signOutOfServer?: () => Promise<boolean>;
+  /**
+   * Open one of this server's pages in a system browser tab. Resolves with the app link the page
+   * followed back, which carries `state`, or null when the tab closed or couldn't open. Absent
+   * on shells whose WebView needs no detour, and on ones that predate it.
+   */
+  openBrowserTab?: (url: string, state: string) => Promise<string | null>;
   /** Return to the shell's "connect to server" setup page. */
   openServerSetup?: () => void;
   /**
@@ -1664,6 +1670,26 @@ export async function signOutOfServer(): Promise<boolean> {
   } catch (err) {
     console.warn("[nativeBridge] native signOutOfServer failed:", err);
     return false;
+  }
+}
+
+/** Whether passkeys run in a system browser tab here, since the shell's WebView may refuse them. */
+export function canOpenBrowserTab(): boolean {
+  return typeof nativeApi()?.openBrowserTab === "function";
+}
+
+/**
+ * Open a page of this server in a system browser tab and wait for the app link it follows back.
+ * Resolves null off-shell, and when the tab closed or couldn't open.
+ */
+export async function openBrowserTab(url: string, state: string): Promise<string | null> {
+  const native = nativeApi();
+  if (!native?.openBrowserTab) return null;
+  try {
+    return await native.openBrowserTab(url, state);
+  } catch (err) {
+    console.warn("[nativeBridge] native openBrowserTab failed:", err);
+    return null;
   }
 }
 

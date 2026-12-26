@@ -274,6 +274,11 @@ function stepLabel(step: PasskeyStep): string {
   }
 }
 
+/** Whether the page runs in an Android app's WebView, which marks its User-Agent with `; wv`. */
+function isAndroidWebView(): boolean {
+  return typeof navigator !== "undefined" && /Android.*;\s*wv\)/.test(navigator.userAgent);
+}
+
 /** Friendly recovery advice for browser/authenticator errors raised during `navigator.credentials.*`. */
 export function passkeyRecoveryHint(step: PasskeyStep, cause: unknown): string | null {
   if (step !== "create" && step !== "proof") return null;
@@ -285,11 +290,12 @@ export function passkeyRecoveryHint(step: PasskeyStep, cause: unknown): string |
   if (name === "InvalidStateError") {
     return "A passkey for this account already exists on this device. Use a different authenticator or remove the old one.";
   }
-  if (
-    name === "UnknownError" ||
-    name === "NotSupportedError" ||
-    /web authentication service/i.test(message)
-  ) {
+  const noWebAuthnService = /web authentication service/i.test(message);
+  // No provider setting helps: the WebView refuses before it asks one.
+  if (noWebAuthnService && isAndroidWebView()) {
+    return "This app's built-in browser can use passkeys only when the server is set up for the app on port 443. Open this server in Chrome and add the passkey there, or update the app, which then opens Chrome for you.";
+  }
+  if (name === "UnknownError" || name === "NotSupportedError" || noWebAuthnService) {
     return "Your device's passkey provider could not complete the request. Retry; if it keeps failing, check Android Settings → Passwords & passkeys (or your password manager's passkey setting), pick a provider, or use the device's built-in passkey.";
   }
   return null;

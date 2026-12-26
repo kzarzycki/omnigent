@@ -85,6 +85,8 @@ class MainActivity : AppCompatActivity() {
     private val oidcLoginManager = OidcLoginManager()
     private val oidcAuthLauncher =
         AuthTabIntent.registerActivityResultLauncher(this, ::handleOidcAuthResult)
+    private val browserTabLauncher =
+        AuthTabIntent.registerActivityResultLauncher(this, ::handleBrowserTabResult)
     private val oidcExecutor = Executors.newCachedThreadPool()
     private var oidcSession: OidcSessionController? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -888,6 +890,56 @@ class MainActivity : AppCompatActivity() {
         if (workspaceSession != null) requestWorkspaceSignOut() else oidcSession?.signOut()
     }
 
+    /**
+     * The page asked for one of its own pages in a browser tab, where passkeys work on any origin
+     * (see [WebAuthnSupport]). It hears back with the link that page returned, which carries
+     * [state], or null when the tab closed or could not open.
+     */
+    private fun onOpenBrowserTabRequested(
+        url: String,
+        state: String,
+    ) {
+        val page = webView
+        BrowserTabReturns.begin(state) { link ->
+            // A page rebuilt since then isn't the one that asked.
+            if (!isDestroyed && page === webView) emitBrowserTabResult(state, link)
+        }
+        // The page may only send the browser to its own server.
+        if (!isHttpScheme(Uri.parse(url).scheme) || originOf(url) != pinnedOrigin) {
+            BrowserTabReturns.cancel()
+            return
+        }
+        try {
+            AuthTabIntent
+                .Builder()
+                .build()
+                .launch(browserTabLauncher, Uri.parse(url), BrowserTabRedirect.SCHEME)
+        } catch (_: Exception) {
+            BrowserTabReturns.cancel()
+        }
+    }
+
+    private fun handleBrowserTabResult(result: AuthTabIntent.AuthResult) {
+        val link =
+            result.resultUri
+                ?.takeIf { result.resultCode == AuthTabIntent.RESULT_OK }
+                ?.let { runCatching { URI(it.toString()) }.getOrNull() }
+        // A Custom Tab reports itself closed after its link was already answered: a no-op then.
+        if (link == null || !BrowserTabReturns.complete(link)) BrowserTabReturns.cancel()
+    }
+
+    private fun emitBrowserTabResult(
+        state: String,
+        link: String?,
+    ) {
+        val answer = link?.let(::jsString) ?: "null"
+        webView.evaluateJavascript(
+            "window.__omnigentNativeEmitBrowserTabResult && " +
+                "window.__omnigentNativeEmitBrowserTabResult(${jsString(state)}, $answer);",
+            null,
+        )
+    }
+
     /** "Connect to new server…" from the sidebar picker — manual URL entry. */
     private fun onOpenServerSetupRequested() {
         startActivity(Intent(this, ConnectActivity::class.java))
@@ -1168,15 +1220,7 @@ class MainActivity : AppCompatActivity() {
                 webView,
                 OmnigentBridgeListener.JS_OBJECT_NAME,
                 allowedOrigins,
-                OmnigentBridgeListener(
-                    notifications = notifications,
-                    blobSaver = blobSaver,
-                    onServerPickerRequested = ::onServerPickerRequested,
-                    onSwitchServer = ::onSwitchServerRequested,
-                    onOpenServerSetup = ::onOpenServerSetupRequested,
-                    onSignOut = if (workspaceSession != null) ::requestWorkspaceSignOut else null,
-                    onSignOutOfServer = ::onSignOutOfServerRequested,
-                ),
+                bridgeListener(),
             )
         } catch (_: IllegalArgumentException) {
             // Malformed origin rule — leave the bridge absent; the web layer falls back.
@@ -1196,6 +1240,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun bridgeListener(): OmnigentBridgeListener =
+        OmnigentBridgeListener(
+            notifications = notifications,
+            blobSaver = blobSaver,
+            onServerPickerRequested = ::onServerPickerRequested,
+            onSwitchServer = ::onSwitchServerRequested,
+            onOpenServerSetup = ::onOpenServerSetupRequested,
+            onSignOut = if (workspaceSession != null) ::requestWorkspaceSignOut else null,
+            onSignOutOfServer = ::onSignOutOfServerRequested,
+            onOpenBrowserTab = ::onOpenBrowserTabRequested,
+        )
 
     private fun applySystemBarContrast(configuration: Configuration = resources.configuration) {
         val isLightMode =
@@ -1359,6 +1415,7 @@ class MainActivity : AppCompatActivity() {
         pendingFileCallback = null
         pendingMicRequest?.deny()
         pendingMicRequest = null
+        BrowserTabReturns.forget()
         oidcLoginManager.shutdown()
         oidcSession?.stop()
         oidcExecutor.shutdownNow()
