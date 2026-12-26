@@ -17647,7 +17647,8 @@ async def _handle_mcp_tools_call(
             rpc_id, -32000, f"Session not found or has no agent: {session_id!r}"
         )
 
-    spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store, agent)
+    known_agent = {"agent": agent} if agent is not None else {}
+    spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store, **known_agent)
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
