@@ -79,11 +79,15 @@ def main() -> None:
         DAEMON_CONFIG_SIG_ENV_VAR,
         DaemonLifecycleLock,
         HostDaemonRecord,
+        daemon_record_path,
         daemon_target_server_url,
+        format_daemon_started_at,
         normalize_daemon_target,
+        read_daemon_record,
         write_daemon_record,
     )
     from omnigent.util.server_url import is_workspace_hosted_url
+    from omnigent.version import VERSION
 
     workspace_hosted = not args.local and is_workspace_hosted_url(args.server)
     if workspace_hosted:
@@ -101,9 +105,22 @@ def main() -> None:
     lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
     claim = lifecycle_lock.try_acquire()
     if claim is False:
-        logging.getLogger(__name__).info(
-            "Another host daemon already claimed target %s; exiting", daemon_target
-        )
+        holder = read_daemon_record(daemon_record_path(daemon_target))
+        if holder is not None:
+            started = format_daemon_started_at(holder.started_at) or "unknown"
+            version = holder.version or "unknown"
+            logging.getLogger(__name__).info(
+                "Another host daemon already claimed target %s (pid=%s, started=%s, version=%s); "
+                "exiting",
+                daemon_target,
+                holder.pid,
+                started,
+                version,
+            )
+        else:
+            logging.getLogger(__name__).info(
+                "Another host daemon already claimed target %s; exiting", daemon_target
+            )
         return
 
     workspace_lock: DaemonLifecycleLock | None = None
@@ -131,6 +148,7 @@ def main() -> None:
             config_sig=os.environ.get(DAEMON_CONFIG_SIG_ENV_VAR),
             workspace_id=workspace_id,
             org_pin=os.environ.get(PINNED_DATABRICKS_ORG_ENV_VAR) if workspace_hosted else None,
+            version=VERSION,
         )
         write_daemon_record(record, update_legacy_pidfile=True)
 

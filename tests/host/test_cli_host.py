@@ -3040,3 +3040,199 @@ def test_background_host_web_ui_open_preference(
 
     assert result.exit_code == 0, result.output
     assert opened == [(url, expected_desktop) for url in expected_opened]
+
+
+def test_host_conflict_error_includes_holder_pid_start_time_and_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock conflict error surfaces the existing holder's PID, start time, and version."""
+    from omnigent import cli as cli_module
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    target = "https://stale-holder.example.com"
+    started_at = 1_767_323_045  # 2026-01-02T03:04:05Z
+    holder = cli_module._HostDaemonRecord(
+        pid=424242,
+        target=target,
+        mode="server",
+        server_url=target,
+        log_path=None,
+        started_at=started_at,
+        host_id="a" * 32,
+        version="0.24.0-stale",
+    )
+    cli_module._write_daemon_record(holder)
+    monkeypatch.setattr(cli_module, "_daemon_owner_is_live", lambda rec: rec.pid == holder.pid)
+    monkeypatch.setattr(cli_module, "_pid_is_foreign", lambda _pid: False)
+    monkeypatch.setattr(cli_module, "_describe_pid", lambda pid: f"pid={pid} (python, user dev)")
+
+    result = CliRunner().invoke(cli, ["host", "--server", target, "--non-interactive"])
+
+    assert result.exit_code != 0
+    assert "pid=424242" in result.output
+    assert "started=2026-01-02T03:04:05Z" in result.output
+    assert "version=0.24.0-stale" in result.output
+    assert "--replace" in result.output
+
+
+def test_host_status_surfaces_holder_pid_start_time_and_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both JSON and text `host status` output include PID, start time, and version."""
+    from omnigent import cli as cli_module
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    target = "https://status-holder.example.com"
+    started_at = 1_767_323_045  # 2026-01-02T03:04:05Z
+    record = cli_module._HostDaemonRecord(
+        pid=515151,
+        target=target,
+        mode="server",
+        server_url=target,
+        log_path=None,
+        started_at=started_at,
+        host_id="b" * 32,
+        version="0.25.0-test",
+    )
+    cli_module._write_daemon_record(record)
+    monkeypatch.setattr(cli_module, "_pid_is_recorded_daemon", lambda _rec: False)
+
+    json_result = CliRunner().invoke(cli, ["host", "status", "--server", target, "--json"])
+    assert json_result.exit_code == 0, json_result.output
+    (daemon,) = json.loads(json_result.output)["daemons"]
+    assert daemon["pid"] == 515151
+    assert daemon["started_at"] == "2026-01-02T03:04:05Z"
+    assert daemon["version"] == "0.25.0-test"
+
+    text_result = CliRunner().invoke(cli, ["host", "status", "--server", target])
+    assert text_result.exit_code == 0, text_result.output
+    assert "pid=515151" in text_result.output
+    assert "started=2026-01-02T03:04:05Z" in text_result.output
+    assert "version=0.25.0-test" in text_result.output
+
+
+def test_host_replace_signals_stale_holder_with_sigterm_preserving_runners(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`omnigent host --replace` gracefully signals a stale holder without stopping runners."""
+    import signal
+
+    from omnigent import cli as cli_module
+    from omnigent.version import VERSION
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    target = "https://replace-holder.example.com"
+    holder = cli_module._HostDaemonRecord(
+        pid=616161,
+        target=target,
+        mode="server",
+        server_url=target,
+        log_path=None,
+        started_at=1_767_323_045,
+        host_id="c" * 32,
+        version="0.24.0-old",
+    )
+    cli_module._write_daemon_record(holder)
+
+    holder_alive = {"live": True}
+    signalled: list[tuple[int, int]] = []
+    runner_stops: list[object] = []
+    started_hosts: list[str] = []
+
+    def _fake_signal(rec: cli_module._HostDaemonRecord, sig: int) -> str:
+        signalled.append((rec.pid, sig))
+        holder_alive["live"] = False
+        return cli_module._SIGNAL_DELIVERED
+
+    monkeypatch.setattr(
+        cli_module,
+        "_daemon_owner_is_live",
+        lambda rec: holder_alive["live"] if rec.pid == holder.pid else False,
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_pid_is_recorded_daemon",
+        lambda rec: holder_alive["live"] if rec.pid == holder.pid else False,
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "_pid_alive",
+        lambda pid: holder_alive["live"] if pid == holder.pid else False,
+    )
+    monkeypatch.setattr(cli_module, "_pid_is_foreign", lambda _pid: False)
+    monkeypatch.setattr(cli_module, "_signal_daemon_pid", _fake_signal)
+    monkeypatch.setattr(
+        cli_module, "_stop_daemon_runners", lambda *args, **kwargs: runner_stops.append(args)
+    )
+    monkeypatch.setattr(cli_module, "_record_daemon_stop_requested", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_module, "_ensure_databricks_server_auth", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_module, "_same_workspace_daemon", lambda *args, **kwargs: None)
+
+    recorded_during_run: list[cli_module._HostDaemonRecord | None] = []
+
+    def _fake_run_host(server_url: str, **kwargs: object) -> None:
+        started_hosts.append(server_url)
+        recorded_during_run.append(cli_module._find_daemon_record(target))
+
+    with patch("omnigent.host.connect.run_host_process", _fake_run_host):
+        result = CliRunner().invoke(
+            cli, ["host", "--server", target, "--non-interactive", "--replace"]
+        )
+
+    assert result.exit_code == 0, result.output
+    assert signalled == [(616161, signal.SIGTERM)]
+    assert runner_stops == []
+    assert started_hosts == [target]
+    assert recorded_during_run[0] is not None
+    assert recorded_during_run[0].version == VERSION
+    assert "Replacing existing host daemon" in result.output
+    assert "version=0.24.0-old" in result.output
+
+
+def test_host_replace_refuses_foreign_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`omnigent host --replace` refuses to signal or drop a foreign-user lock holder."""
+    from omnigent import cli as cli_module
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    target = "https://foreign-holder.example.com"
+    holder = cli_module._HostDaemonRecord(
+        pid=717171,
+        target=target,
+        mode="server",
+        server_url=target,
+        log_path=None,
+        started_at=1_767_323_045,
+        host_id="d" * 32,
+        version="0.24.0-foreign",
+    )
+    cli_module._write_daemon_record(holder)
+
+    signalled: list[tuple[int, int]] = []
+    monkeypatch.setattr(cli_module, "_daemon_owner_is_live", lambda rec: rec.pid == holder.pid)
+    monkeypatch.setattr(cli_module, "_pid_is_foreign", lambda pid: pid == holder.pid)
+    monkeypatch.setattr(
+        cli_module,
+        "_signal_daemon_pid",
+        lambda rec, sig: signalled.append((rec.pid, sig)) or cli_module._SIGNAL_DELIVERED,
+    )
+
+    result = CliRunner().invoke(
+        cli, ["host", "--server", target, "--non-interactive", "--replace"]
+    )
+
+    assert result.exit_code != 0
+    assert signalled == []
+    assert "owned by another user" in result.output
+    assert "pid=717171" in result.output
+    assert "started=2026-01-02T03:04:05Z" in result.output
+    assert "version=0.24.0-foreign" in result.output

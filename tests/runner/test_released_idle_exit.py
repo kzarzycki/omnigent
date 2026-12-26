@@ -14,6 +14,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.native import native_cost_popup
 from omnigent.runner import _entry, create_runner_app, pending_approvals
 from omnigent.runner.app import (
@@ -23,6 +24,7 @@ from omnigent.runner.app import (
     register_timer,
     unregister_timer,
 )
+from omnigent.runner.resource_registry import OMNIGENT_REPL_TERMINAL_ROLE
 from omnigent.runner.subagent_work import register_child_session, unregister_child_session
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, _SubprocessEntry
 from omnigent.terminals.registry import TerminalRegistry
@@ -228,10 +230,16 @@ async def test_an_attached_terminal_client_keeps_the_runner(
     attached = [True]
     registry = TerminalRegistry()
     repl = SimpleNamespace(socket_path=Path("/repl.sock"))
-    registry._by_conversation[runner.session_id] = {("repl", "main"): repl}  # type: ignore[dict-item]
+    registry._by_conversation[runner.session_id] = {("tui", "main"): repl}  # type: ignore[dict-item]
     real = runner.app.state.terminal_has_attached_client
     cell = dict(zip(real.__code__.co_freevars, real.__closure__, strict=True))
-    monkeypatch.setattr(cell["resource_registry"].cell_contents, "_terminal_registry", registry)
+    resource_registry = cell["resource_registry"].cell_contents
+    monkeypatch.setattr(resource_registry, "_terminal_registry", registry)
+    monkeypatch.setitem(
+        resource_registry._terminal_roles,
+        (runner.session_id, terminal_resource_id("tui", "main")),
+        OMNIGENT_REPL_TERMINAL_ROLE,
+    )
     monkeypatch.setattr(native_cost_popup, "tmux_client_attached", lambda *_: attached[0])
     runner.workers.worker(runner.session_id, left=True)
     runner.start()
@@ -239,6 +247,31 @@ async def test_an_attached_terminal_client_keeps_the_runner(
 
     attached[0] = False
     await runner.exits()
+
+
+async def test_a_second_terminal_keeps_the_runner_without_a_client(
+    runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = TerminalRegistry()
+    repl = SimpleNamespace(socket_path=Path("/repl.sock"))
+    shell = SimpleNamespace(socket_path=Path("/shell.sock"))
+    registry._by_conversation[runner.session_id] = {  # type: ignore[assignment]
+        ("tui", "main"): repl,
+        ("shell", "main"): shell,
+    }
+    real = runner.app.state.terminal_has_attached_client
+    cell = dict(zip(real.__code__.co_freevars, real.__closure__, strict=True))
+    resource_registry = cell["resource_registry"].cell_contents
+    monkeypatch.setattr(resource_registry, "_terminal_registry", registry)
+    monkeypatch.setitem(
+        resource_registry._terminal_roles,
+        (runner.session_id, terminal_resource_id("tui", "main")),
+        OMNIGENT_REPL_TERMINAL_ROLE,
+    )
+    monkeypatch.setattr(native_cost_popup, "tmux_client_attached", lambda *_: False)
+    runner.workers.worker(runner.session_id, left=True)
+    runner.start()
+    await runner.stays()
 
 
 async def test_the_host_exclude_list_keeps_the_runner(

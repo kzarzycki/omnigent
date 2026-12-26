@@ -1555,6 +1555,12 @@ class MessageLifecycleCheck(BaseModel):
     text: str = ""
 
 
+class ConsumeBufferedItemsRequest(BaseModel):
+    """A runner's acknowledgement that durable buffered items were consumed or dropped."""
+
+    item_ids: list[str]
+
+
 class SessionStartupInput(SessionEventInput):
     """A first user input the server accepts durably before provisioning a host."""
 

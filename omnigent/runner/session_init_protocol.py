@@ -101,6 +101,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
+    # Stored user item IDs that the runner answered ``buffered`` and has not yet
+    # consumed in a turn, ordered oldest first.
+    buffered_item_ids: list[str] = Field(default_factory=list)
 
     @field_validator("execution_source", mode="before")
     @classmethod
@@ -123,6 +126,7 @@ def build_runner_session_init_payload(
     require_recovery_admission: bool = False,
     smart_routing_available: bool | None = None,
     autocompact_tokens: int | None = None,
+    buffered_item_ids: list[str] | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -131,6 +135,7 @@ def build_runner_session_init_payload(
         process that can route, so no call site has to remember to pass it.
     """
     from omnigent.inference_config import snapshot_runtime_config
+    from omnigent.server.buffered_items import buffered_item_ids_from_labels
 
     if conversation.agent_id is None:
         raise ValueError("runner session initialization requires an agent_id")
@@ -138,6 +143,11 @@ def build_runner_session_init_payload(
         from omnigent.runtime import routing_stamp
 
         smart_routing_available = routing_stamp()
+    resolved_buffered_ids = (
+        list(buffered_item_ids)
+        if buffered_item_ids is not None
+        else buffered_item_ids_from_labels(conversation.labels)
+    )
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -152,6 +162,7 @@ def build_runner_session_init_payload(
         accepts_inferred_status=True,
         accepts_input_only_failures=True,
         smart_routing_available=smart_routing_available,
+        buffered_item_ids=resolved_buffered_ids,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,

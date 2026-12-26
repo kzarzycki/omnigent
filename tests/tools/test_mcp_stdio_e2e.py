@@ -10,11 +10,16 @@ the runner-side version of what used to be a ToolManager test.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import signal
 import sys
 from pathlib import Path
 
+import anyio
 import pytest
+from mcp.shared.exceptions import McpError
 
 from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.mcp_manager import RunnerMcpManager
@@ -22,6 +27,7 @@ from omnigent.spec.types import AgentSpec, MCPServerConfig
 
 _ECHO_SERVER = str(Path(__file__).parent / "fixtures" / "echo_stdio_mcp_server.py")
 _ENV_PROBE_SERVER = str(Path(__file__).parent / "fixtures" / "env_probe_stdio_mcp_server.py")
+_RESPAWN_SERVER = str(Path(__file__).parent / "fixtures" / "respawn_stdio_mcp_server.py")
 
 
 @pytest.fixture()
@@ -169,5 +175,82 @@ async def test_stdio_mcp_subprocess_never_sees_runner_binding_token(
         assert overlay_view == "set:overlay-value", (
             f"config.env overlay did not reach the MCP subprocess: {overlay_view!r}"
         )
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_auto_respawns_after_subprocess_exit() -> None:
+    """A killed stdio MCP subprocess is transparently respawned on the next call.
+
+    Also verifies that a normal tool-level error (``isError=True``) does NOT
+    trigger an unnecessary respawn.
+    """
+    spec = AgentSpec(
+        spec_version=1,
+        mcp_servers=[
+            MCPServerConfig(
+                name="respawn-test",
+                transport="stdio",
+                command=sys.executable,
+                args=[_RESPAWN_SERVER],
+            )
+        ],
+    )
+    manager = RunnerMcpManager()
+    try:
+        await manager.schemas_for(spec)
+        first = await manager.call_tool(spec, "respawn-test__ping", {})
+        assert first.startswith("pid:")
+        pid_one = int(first.removeprefix("pid:"))
+
+        # Terminate the stdio child and wait for the transport stream to observe EOF.
+        os.kill(pid_one, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(pid_one, 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)  # custom-lint: disable=sleep-then-assert -- wait for EOF
+
+        # Next call must transparently respawn a fresh subprocess and succeed.
+        second = await manager.call_tool(spec, "respawn-test__ping", {})
+        assert second.startswith("pid:")
+        pid_two = int(second.removeprefix("pid:"))
+        assert pid_two != pid_one
+
+        # Normal tool-level error (isError=True) must not respawn the server.
+        err_result = await manager.call_tool(spec, "respawn-test__fail_tool", {"reason": "bad"})
+        assert "Error:" in err_result
+        third = await manager.call_tool(spec, "respawn-test__ping", {})
+        assert third == f"pid:{pid_two}"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_respawn_bounded_when_subprocess_always_crashes() -> None:
+    """If the respawned stdio subprocess also dies immediately, the error surfaces cleanly."""
+    spec = AgentSpec(
+        spec_version=1,
+        mcp_servers=[
+            MCPServerConfig(
+                name="respawn-crash",
+                transport="stdio",
+                command=sys.executable,
+                args=[_RESPAWN_SERVER],
+            )
+        ],
+    )
+    manager = RunnerMcpManager()
+    try:
+        await manager.schemas_for(spec)
+        with pytest.raises((anyio.ClosedResourceError, McpError, EOFError, BrokenPipeError)):
+            await manager.call_tool(spec, "respawn-crash__crash", {})
+
+        # Pool must not retain the dead connection: a healthy tool call recovers.
+        recovered = await manager.call_tool(spec, "respawn-crash__ping", {})
+        assert recovered.startswith("pid:")
     finally:
         await manager.shutdown()

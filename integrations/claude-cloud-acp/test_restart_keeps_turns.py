@@ -362,3 +362,194 @@ def test_the_detached_create_hands_back_what_the_api_said(
             bridge.create_outside("token", **request)
     finally:
         cloud.shutdown()
+
+
+@pytest.mark.parametrize("restartable", [False, True], ids=["own", "shared"], indirect=True)
+def test_a_turn_that_ends_while_the_host_stops_is_kept_once_after_restart(
+    restartable: _Restartable, tmp_path: Path
+) -> None:
+    """A turn ending after the host stops and before the bridge exits is stored once on restart."""
+    leaving_marker = tmp_path / "leaving"
+    release_marker = tmp_path / "release"
+    shim = tmp_path / "hold_leave.py"
+    shim.write_text(
+        "import importlib.util, pathlib, sys, time\n"
+        "spec = importlib.util.spec_from_file_location('bridge', sys.argv[1])\n"
+        "bridge = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(bridge)\n"
+        "leaving = pathlib.Path(sys.argv[2])\n"
+        "release = pathlib.Path(sys.argv[3])\n"
+        "original = bridge.end_children\n"
+        "def hold(*args, **kwargs):\n"
+        "    if not release.exists():\n"
+        "        leaving.write_text('1')\n"
+        "        deadline = time.monotonic() + 30\n"
+        "        while not release.exists() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.05)\n"
+        "    return original(*args, **kwargs)\n"
+        "bridge.end_children = hold\n"
+        "bridge.serve()\n"
+    )
+    restartable.env["CLAUDE_CLOUD_LEAVE_BOUND_S"] = "30"
+    restartable.env["OMNIGENT_RUNNER_ENV_PASSTHROUGH"] += ",CLAUDE_CLOUD_LEAVE_BOUND_S"
+    restartable.agent["env_passthrough"] = [
+        *restartable.agent["env_passthrough"],
+        "CLAUDE_CLOUD_LEAVE_BOUND_S",
+    ]
+    bridge_path = _HERE / "claude_cloud_acp.py"
+    restartable.agent["command"] = (
+        f"{sys.executable} {shim} {bridge_path} {leaving_marker} {release_marker}"
+    )
+
+    cloud = restartable.cloud
+    with restartable.host("first") as host:
+        stack = restartable.stack(host)
+        (session,) = stack.start(1)
+        cloud_id = stack.cloud_of[session]
+        cloud.say(cloud_id, "one ")
+        stack.wait("not streamed", lambda: "one " in stack.live_text(session))
+        bridges = stack.processes("bridge")
+        assert bridges
+        host_id = host.host_id
+        os.kill(host.proc.pid, signal.SIGTERM)
+        stack.wait("bridge never entered leave()", leaving_marker.exists, timeout_s=30)
+        assert any(map(_alive, bridges))
+        # The cloud turn finishes after the host stopped and while the old bridge is still alive.
+        cloud.say(cloud_id, "two ")
+        cloud.end(cloud_id)
+        time.sleep(1.5)
+        assert any(map(_alive, bridges))
+        release_marker.write_text("1")
+        stack.wait("the bridge stayed", lambda: not any(map(_alive, bridges)), timeout_s=30)
+    stack.wait("the runner stayed", lambda: not stack.snapshot(session)["runner_online"])
+
+    with restartable.host("second", host_id) as host:
+        stack = restartable.stack(host)
+        stack.send(session, "and then")
+        stack.wait("the next message was not posted", lambda: cloud.prompts(cloud_id) == 2)
+        cloud.say(cloud_id, "next")
+        cloud.end(cloud_id)
+        stack.wait("the turn never ended", lambda: "next" in stack.stored_text(session))
+        text = stack.stored_text(session)
+        assert text.count("one ") == text.count("two ") == text.count("next") == 1
+        assert text.index("one ") < text.index("two ") < text.index("next")
+
+
+def test_a_turn_that_ends_while_the_bridge_leaves_is_not_marked_seen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn ending during leave(), detach(), or parent death must stay unseen."""
+    bridge = _bridge_module()
+    monkeypatch.setattr(bridge, "STATE_FILE", tmp_path / "sessions.json")
+    monkeypatch.setattr(bridge, "LEAVE_BOUND_S", 0)
+    sent: list[dict] = []
+    monkeypatch.setattr(bridge, "send", sent.append)
+    monkeypatch.setattr(bridge, "_posting", set())
+
+    in_turn = threading.Event()
+    finish_turn = threading.Event()
+    in_end_children = threading.Event()
+    release_children = threading.Event()
+
+    def slow_turn(acp_id: str, *_: object) -> str:
+        in_turn.set()
+        assert finish_turn.wait(10)
+        session = bridge.SESSIONS[acp_id]
+        session.mirrored = 5
+        session.usage.note({"type": "result", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        return "end_turn"
+
+    def slow_end_children(*_: object) -> None:
+        in_end_children.set()
+        assert release_children.wait(10)
+
+    monkeypatch.setattr(bridge, "run_turn", slow_turn)
+    monkeypatch.setattr(bridge, "end_children", slow_end_children)
+
+    session = bridge.SESSIONS["acp"] = bridge.Session(str(tmp_path), "acp")
+    session.cloud_id = "cse_leaving_turn"
+    session.running = True
+    params = {"sessionId": "acp", "prompt": [{"type": "text", "text": "go"}], "_meta": {}}
+    turn = threading.Thread(target=bridge.handle_prompt, args=({"id": 1, "params": params},))
+    turn.start()
+    assert in_turn.wait(10)
+
+    leaving = threading.Thread(target=bridge.leave)
+    leaving.start()
+    assert in_end_children.wait(10)
+
+    finish_turn.set()
+    turn.join(10)
+    assert not turn.is_alive()
+    release_children.set()
+    leaving.join(10)
+    assert not leaving.is_alive()
+    assert bridge._leaving and session.detached.is_set()
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()
+    assert "usage:cse_leaving_turn" not in bridge.recall()
+
+    # Each _detaching() condition works on its own.
+    def mirrored_turn(acp_id: str, *_: object) -> str:
+        bridge.SESSIONS[acp_id].mirrored = 5
+        return "end_turn"
+
+    monkeypatch.setattr(bridge, "run_turn", mirrored_turn)
+    bridge._leaving = True
+    session.detached.clear()
+    session.mirrored = 0
+    bridge.handle_prompt({"id": 2, "params": params})
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()
+
+    bridge._leaving = False
+    session.detached.set()
+    session.mirrored = 0
+    bridge.handle_prompt({"id": 3, "params": params})
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()
+
+    # Also when the parent runner is already gone before watch_lifetime wakes up.
+    bridge._leaving = False
+    session.detached.clear()
+    session.mirrored = 0
+    monkeypatch.setattr(bridge, "_parent_pid", os.getppid() + 1)
+    bridge.handle_prompt({"id": 4, "params": params})
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()
+
+    # Detaching between usage recording and send() stops send() and seen:.
+    monkeypatch.setattr(bridge, "_parent_pid", 0)
+    orig_remember = bridge.remember
+
+    def detach_on_usage(key: str, value: str) -> None:
+        orig_remember(key, value)
+        if key == "usage:cse_leaving_turn":
+            session.detached.set()
+
+    monkeypatch.setattr(bridge, "remember", detach_on_usage)
+
+    def turn_with_usage(acp_id: str, *_: object) -> str:
+        s = bridge.SESSIONS[acp_id]
+        s.mirrored = 5
+        s.usage.note({"type": "result", "usage": {"input_tokens": 10, "output_tokens": 5}})
+        return "end_turn"
+
+    monkeypatch.setattr(bridge, "run_turn", turn_with_usage)
+    bridge.handle_prompt({"id": 5, "params": params})
+    assert sent == []
+    assert "seen:cse_leaving_turn" not in bridge.recall()
+
+    # Detaching during send() stops seen: from being recorded.
+    session.detached.clear()
+    session.mirrored = 0
+    monkeypatch.setattr(bridge, "remember", orig_remember)
+
+    def detach_in_send(msg: dict) -> None:
+        sent.append(msg)
+        session.detached.set()
+
+    monkeypatch.setattr(bridge, "send", detach_in_send)
+    bridge.handle_prompt({"id": 6, "params": params})
+    assert len(sent) == 1
+    assert "seen:cse_leaving_turn" not in bridge.recall()

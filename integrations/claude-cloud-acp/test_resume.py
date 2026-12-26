@@ -241,3 +241,58 @@ def test_a_start_that_is_dropped_leaves_no_record(monkeypatch):
     assert bridge.recall()[f"seen:{CLOUD_ID}"] == "0"
     bridge.forget_unstarted(session)
     assert not bridge.recall()
+
+
+@pytest.mark.parametrize("turn", ["first", "second"])
+def test_cancelled_turn_is_not_replayed_when_bridge_leaves_before_result(
+    tmp_path, fake_cloud, turn
+):
+    first = f"{memory.WORK_MARK} on it"
+    bridge_proc = BridgeProcess(tmp_path / "host", fake_cloud)
+    bridge_proc.request("session/new", {"cwd": bridge_proc.cwd, "mcpServers": []})
+    opened = next(m for m in bridge_proc.messages() if m.get("id") == "session/new")
+    acp_id = opened["result"]["sessionId"]
+    if turn == "second":
+        bridge_proc.request(
+            "session/prompt",
+            {"sessionId": acp_id, "prompt": [{"type": "text", "text": "setup"}]},
+        )
+        bridge_proc.shown()
+        [cloud_id] = fake_cloud.events
+        cancelled_prompt = f"{memory.WORK_MARK} second"
+    else:
+        cancelled_prompt = first
+    bridge_proc.request(
+        "session/prompt",
+        {"sessionId": acp_id, "prompt": [{"type": "text", "text": cancelled_prompt}]},
+    )
+    for message in bridge_proc.messages():
+        content = message.get("params", {}).get("update", {}).get("content")
+        if isinstance(content, dict) and content.get("text") == "ok":
+            break
+    [cloud_id] = fake_cloud.events
+    cancel = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": acp_id}}
+    bridge_proc.process.stdin.write(json.dumps(cancel) + "\n")
+    bridge_proc.process.stdin.flush()
+    with fake_cloud.changed:
+        assert fake_cloud.changed.wait_for(
+            lambda: any(
+                (e["payload"].get("request") or {}).get("subtype") == "interrupt"
+                for e in fake_cloud.events[cloud_id]
+            ),
+            timeout=5,
+        )
+    bridge_proc.process.terminate()
+    bridge_proc.process.communicate(timeout=5)
+    finish(fake_cloud, cloud_id, "cancelled turn output")
+
+    after = BridgeProcess(tmp_path / "host", fake_cloud)
+    after.prompt(f"{bridge.MARKER}{cloud_id}\n\nand then")
+    shown = after.shown()
+    after.kill()
+    joined = "".join(shown)
+    assert "cancelled turn output" not in joined, shown
+    assert "kept working without the bridge" not in joined, shown
+    assert shown[-1] == "ok", shown
+    expected = ["and then"] if turn == "first" else [cancelled_prompt, "and then"]
+    assert posted_after_the_first(fake_cloud, cloud_id) == expected

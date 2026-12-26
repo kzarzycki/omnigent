@@ -1025,13 +1025,25 @@ async def test_repeated_forward_of_each_coalesced_message_is_dropped() -> None:
 
 
 @pytest.mark.parametrize(
-    "harness", ["acp", "acp:claude-cloud", "goose", "qwen", "grok", "grok-build", "jcode"]
+    "harness",
+    [
+        "acp",
+        "acp:claude-cloud",
+        "goose",
+        "qwen",
+        "grok",
+        "grok-build",
+        "jcode",
+        "kimi",
+        "kimi-code",
+        "hermes",
+    ],
 )
 @pytest.mark.asyncio
 async def test_each_message_buffered_for_an_acp_session_gets_its_own_turn(
     harness: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An ACP agent is sent only a turn's last user message, so none may be coalesced."""
+    """Single-message-prompt agents read only the last user message, so none may coalesce."""
     monkeypatch.setattr(
         "omnigent.runtime.workflow._build_acp_spawn_env", lambda *args, **kwargs: {}
     )

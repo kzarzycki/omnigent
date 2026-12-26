@@ -51,7 +51,7 @@ def run(server: str) -> int:
         if server:
             _wait_while_workspace_is_served(server)
         cli.main(
-            args=["host", "--server", server, "--non-interactive"],
+            args=["host", "--server", server, "--non-interactive", "--replace"],
             prog_name="omnigent",
             standalone_mode=False,
             obj={"runs_as_service": True},

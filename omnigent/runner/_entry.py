@@ -488,7 +488,10 @@ def _app_keeps_idle_runner(app: FastAPI) -> bool:
 
 
 def _app_keeps_released_runner(app: FastAPI) -> bool:
-    """:func:`_app_keeps_idle_runner`, counting a client on any terminal (blocking)."""
+    """:func:`_app_keeps_idle_runner`, counting a non-REPL terminal or client (blocking)."""
+    has_other_terminal = getattr(app.state, "has_non_repl_terminal", None)
+    if callable(has_other_terminal) and has_other_terminal():
+        return True
     attached = getattr(app.state, "terminal_has_attached_client", None)
     return bool(callable(attached) and attached()) or _app_keeps_idle_runner(app)
 

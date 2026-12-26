@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
+import anyio
 import httpx
 from anyio.streams.memory import (
     MemoryObjectReceiveStream,
@@ -373,7 +374,7 @@ def _mapping_digest(mapping: Mapping[str, str] | None) -> str:
     constant so keys stay comparable across processes.
 
     :param mapping: The env / headers mapping, or ``None``.
-    :returns: A short hex digest, e.g. ``"9f86d081884c7d65"``.
+    :returns: A short hex digest, e.g. ``"9f86d081884c7d65"``.  # pragma: allowlist secret
     """
     items = sorted((mapping or {}).items())
     payload = json.dumps(items, separators=(",", ":"), ensure_ascii=True)
@@ -520,10 +521,16 @@ class McpServerConnection:
     elicitation_callback: Callable[[str, ElicitRequestParams], Awaitable[ElicitResult]] | None = (
         field(default=None, repr=False)
     )
+    # When False, call_tool surfaces connection errors directly so an outer
+    # pool (RunnerMcpManager for stdio) can invalidate and respawn cleanly.
+    reconnect_on_call_error: bool = True
     # Guards concurrent tool calls so ``_active_session_id`` is
     # safe to read in the elicitation handler (which runs on the
     # SDK's receive-loop task, not the caller's task).
     _call_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    # Serializes concurrent _reconnect() calls so sibling callers share one respawn.
+    _reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _session_generation: int = field(default=0, init=False, repr=False)
     # Session id for the in-flight tool call, set under
     # ``_call_lock`` so only one call is active at a time.
     _active_session_id: str | None = field(default=None, init=False, repr=False)
@@ -647,13 +654,20 @@ class McpServerConnection:
         self._breaker.pre_call(self.config.name)
         retry = self.config.retry or _MCP_RECONNECT_DEFAULTS
         try:
-            result = await _call_tool_with_reconnect(
-                conn=self,
-                name=name,
-                arguments=arguments,
-                retry=retry,
-                session_id=session_id,
-            )
+            if self.reconnect_on_call_error:
+                result = await _call_tool_with_reconnect(
+                    conn=self,
+                    name=name,
+                    arguments=arguments,
+                    retry=retry,
+                    session_id=session_id,
+                )
+            else:
+                result = await self._invoke_tool(
+                    name,
+                    arguments,
+                    session_id=session_id,
+                )
         except Exception:
             self._breaker.record_failure(self.config.name)
             raise
@@ -800,7 +814,7 @@ class McpServerConnection:
             )
         return _format_call_result(result)
 
-    async def _reconnect(self) -> None:
+    async def _reconnect(self, *, expected_generation: int | None = None) -> None:
         """
         Tear down the dead session and open a fresh one.
 
@@ -813,12 +827,19 @@ class McpServerConnection:
         new lifecycle task owns the new transport + session
         end to end.
         """
-        await self.close()
-        loop = asyncio.get_running_loop()
-        self._ready_future = loop.create_future()
-        self._close_event = asyncio.Event()
-        self._lifecycle_task = asyncio.create_task(self._run_lifecycle())
-        await self._ready_future
+        async with self._reconnect_lock:
+            if (
+                expected_generation is not None
+                and self._session is not None
+                and self._session_generation != expected_generation
+            ):
+                return
+            await self.close()
+            loop = asyncio.get_running_loop()
+            self._ready_future = loop.create_future()
+            self._close_event = asyncio.Event()
+            self._lifecycle_task = asyncio.create_task(self._run_lifecycle())
+            await self._ready_future
 
     async def _run_lifecycle(self) -> None:
         """
@@ -881,6 +902,7 @@ class McpServerConnection:
                 await stack.enter_async_context(session)
                 await session.initialize()
                 self._session = session
+                self._session_generation += 1
                 # Fresh transport — drop any unhealthy-transport
                 # signal recorded on the previous connection.
                 self._transport_error = None
@@ -1516,6 +1538,9 @@ def _collect_problematic_keywords(
 # reset/refused, read/write errors) mirrors the LLM retry path's
 # transient classification in ``omnigent/runtime/llm_retry.py``.
 _CONNECTION_ERROR_TYPES = (
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+    anyio.EndOfStream,
     EOFError,
     BrokenPipeError,
     ConnectionError,

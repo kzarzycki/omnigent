@@ -26,6 +26,7 @@ import os
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -61,6 +62,8 @@ class HostDaemonRecord:
         unknown or for records written by older daemons.
     :param org_pin: Immutable routing pin, including ``?o=`` for no selector;
         ``None`` for legacy records without a routing snapshot.
+    :param version: Omnigent package version of the daemon process, or ``None``
+        for legacy records.
     """
 
     pid: int
@@ -76,6 +79,18 @@ class HostDaemonRecord:
     # Launch-time routing binding; unlike workspace_id this is not a probe
     # result. None identifies a legacy record without an immutable snapshot.
     org_pin: str | None = None
+    version: str | None = None
+
+
+def format_daemon_started_at(started_at: int) -> str | None:
+    """Format a daemon record's Unix start timestamp in UTC ISO-8601.
+
+    :param started_at: Unix epoch seconds, or ``<= 0`` when unknown.
+    :returns: UTC timestamp such as ``"2026-01-02T03:04:05Z"``, or ``None``.
+    """
+    if started_at <= 0:
+        return None
+    return datetime.fromtimestamp(started_at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def normalize_daemon_target(server_url: str | None, *, org_id: str | None = None) -> str:
@@ -296,7 +311,7 @@ def find_same_workspace_daemon(
     :param server_url: Server URL the caller wants a daemon for, e.g.
         ``"https://example.databricks.com/api/2.0/omnigent"``.
     :param host_id: Host id the caller would advertise, e.g.
-        ``"9eb97e60d38b43919d996b4918f63493"``. ``None`` never matches.
+        ``"9eb97e60d38b43919d996b4918f63493"``. ``None`` never matches.  # pragma: allowlist secret
     :param is_live: Liveness check for a record's owner.
     :param workspace_id: *server_url*'s workspace id when the caller already
         knows it, e.g. ``"123"``.
@@ -404,6 +419,7 @@ def record_from_json(raw: Mapping[str, object]) -> HostDaemonRecord | None:
         config_sig=_text("config_sig"),
         workspace_id=_text("workspace_id"),
         org_pin=_text("org_pin"),
+        version=_text("version"),
     )
 
 
