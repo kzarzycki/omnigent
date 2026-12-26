@@ -21,7 +21,7 @@ from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harnesses.antigravity_native import reader
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime import pending_elicitations
-from omnigent.server import idle_queue, session_subscriptions
+from omnigent.server import idle_queue, session_live_state, session_subscriptions
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
@@ -998,6 +998,8 @@ async def test_a_repeated_subscribe_or_republish_never_redelivers_a_prompt_still
     assert runner.notices(watcher) == [_waiting("worker", worker)]
 
     pending_elicitations.resolve(worker, "elicit_1")
+    # persist_pending_count writes on session_live_state's ordered background worker.
+    await asyncio.wrap_future(session_live_state.submit("drain_pending_count", lambda: None))
     with patch.object(session_subscriptions.time, "time", lambda: 10**11):
         assert await session_subscriptions.prune_settled_deliveries() == 1
 
