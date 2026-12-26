@@ -114,6 +114,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
     AuthProvider,
     admin_view_enabled,
 )
@@ -4444,8 +4445,8 @@ def register_core_routes(
     ) -> Hashable:
         """What a watched row shows that can change with no write seen here.
 
-        The grants are read each tick, so a revocation made by another server
-        process drops the row at once rather than when it ages out.
+        The viewer's grants are read each tick, so a revocation made by another
+        server process drops the row at once rather than when it ages out.
         """
         live = liveness.get(conv_id) if liveness is not None else None
         return (
@@ -4455,15 +4456,21 @@ def register_core_routes(
             user_is_admin
             if _permission_level_from_grants(user_id, grants, False) is None
             else None,
-            tuple(sorted((grant.user_id, grant.level) for grant in grants)),
+            tuple(
+                sorted(
+                    (grant.user_id, grant.level)
+                    for grant in grants
+                    if grant.user_id in (user_id, RESERVED_USER_PUBLIC)
+                )
+            ),
         )
 
     def _volatile_state_sync(conv_ids: list[str], user_id: str | None) -> dict[str, Hashable]:
         with shared_read_scope():
             grants: dict[str, list[SessionPermission]] = {}
             user_is_admin = False
-            if permission_store is not None:
-                grants = permission_store.list_for_sessions(conv_ids)
+            if permission_store is not None and user_id is not None:
+                grants = permission_store.list_viewer_grants(conv_ids, user_id)
                 # Admin status decides only rows the user holds no grant on.
                 user_is_admin = (
                     user_id is not None

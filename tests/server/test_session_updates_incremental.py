@@ -21,7 +21,7 @@ from sqlalchemy import Engine, event, text
 
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server import session_updates_hub
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.helpers import _set_read_state
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -175,6 +175,22 @@ async def test_a_revocation_by_another_process_drops_the_row_next_tick(
         assert deleted.rowcount == 1
     rows = await _assert_refetched(watch, [first])
     assert rows[first] is None
+
+
+@pytest.mark.asyncio
+async def test_a_publicly_shared_row_is_not_re_read_until_the_share_ends(
+    watch: _Watch, db_uri: str
+) -> None:
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    first = watch.ids[0]
+    permissions.ensure_user(RESERVED_USER_PUBLIC)
+    permissions.grant(RESERVED_USER_PUBLIC, first, LEVEL_READ)
+    assert permissions.revoke(_USER, first)
+    assert (await watch.tick())[first] is not None
+    await _assert_refetched(watch, [])
+
+    assert permissions.revoke(RESERVED_USER_PUBLIC, first)
+    assert (await _assert_refetched(watch, [first]))[first] is None
 
 
 @pytest.mark.asyncio
