@@ -940,7 +940,8 @@ class ToolGroupsConfig:
         ``sys_session_keep``, ``sys_compact``, ``sys_session_subscribe``,
         ``sys_session_unsubscribe``, ``sys_session_subscriptions``).
     :param host_inspect: Read-only host inspection tools (``sys_host_list``,
-        ``sys_host_inspect_workspace``, ``sys_host_read_file``).
+        ``sys_host_inspect_workspace``, ``sys_host_read_file``,
+        ``sys_host_list_dir``, ``sys_host_search_files``).
     :param terminals: Interactive terminal tools (``sys_terminal_*``), still
         requiring a non-empty ``terminals:`` block on the spec.
     :param ui_open_file: The ``ui_open_file`` editor-opening tool.

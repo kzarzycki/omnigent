@@ -5595,6 +5595,75 @@ class HostProcess:
                     error=f"cannot read path: {exc}",
                 )
 
+        if frame.op == "list_dir_entries":
+            from omnigent.host.dir_search import list_host_dir
+
+            params = frame.params or {}
+            try:
+                return HostFsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    payload=list_host_dir(
+                        frame.workspace,
+                        glob=params.get("glob"),
+                        max_entries=params.get("max_entries"),
+                        include_hidden=params.get("include_hidden", False),
+                    ),
+                )
+            except HostTextFileError as exc:
+                return HostFsResultFrame(
+                    request_id=frame.request_id,
+                    status="error",
+                    error_status=exc.status,
+                    error_code=exc.code,
+                    error=exc.message,
+                )
+            except (OSError, ValueError) as exc:
+                return HostFsResultFrame(
+                    request_id=frame.request_id,
+                    status="error",
+                    error_status=400,
+                    error_code="invalid_path",
+                    error=f"cannot list path: {exc}",
+                )
+
+        if frame.op == "search_files":
+            from omnigent.host.dir_search import search_host_files
+
+            params = frame.params or {}
+            try:
+                return HostFsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    payload=search_host_files(
+                        frame.workspace,
+                        glob=params.get("glob"),
+                        pattern=params.get("pattern"),
+                        regex=params.get("regex", False),
+                        case_sensitive=params.get("case_sensitive", True),
+                        include_hidden=params.get("include_hidden", False),
+                        max_matches=params.get("max_matches"),
+                        max_bytes=params.get("max_bytes"),
+                        timeout_s=params.get("timeout_s"),
+                    ),
+                )
+            except HostTextFileError as exc:
+                return HostFsResultFrame(
+                    request_id=frame.request_id,
+                    status="error",
+                    error_status=exc.status,
+                    error_code=exc.code,
+                    error=exc.message,
+                )
+            except (OSError, ValueError) as exc:
+                return HostFsResultFrame(
+                    request_id=frame.request_id,
+                    status="error",
+                    error_status=400,
+                    error_code="invalid_path",
+                    error=f"cannot search path: {exc}",
+                )
+
         try:
             expanded = os.path.expanduser(frame.workspace)
         except (TypeError, ValueError) as exc:

@@ -116,8 +116,10 @@ from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.hosts import (
     HOST_TOOLS,
     SysHostInspectWorkspaceTool,
+    SysHostListDirTool,
     SysHostListTool,
     SysHostReadFileTool,
+    SysHostSearchFilesTool,
 )
 from omnigent.tools.builtins.list_comments import ListCommentsTool
 from omnigent.tools.builtins.list_files import ListFilesTool
@@ -10794,13 +10796,17 @@ async def execute_tool(
             from omnigent.runner.hosts import (
                 execute_host_inspect_workspace,
                 execute_host_list,
+                execute_host_list_dir,
                 execute_host_read_file,
+                execute_host_search_files,
             )
 
             host_execute = {
                 SysHostListTool.name(): execute_host_list,
                 SysHostInspectWorkspaceTool.name(): execute_host_inspect_workspace,
                 SysHostReadFileTool.name(): execute_host_read_file,
+                SysHostListDirTool.name(): execute_host_list_dir,
+                SysHostSearchFilesTool.name(): execute_host_search_files,
             }[tool_name]
             output = await host_execute(args, server_client)
         elif tool_name == SysSessionMessageTool.name():

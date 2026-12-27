@@ -85,6 +85,8 @@ terminals:
         "sys_host_list",
         "sys_host_inspect_workspace",
         "sys_host_read_file",
+        "sys_host_list_dir",
+        "sys_host_search_files",
         "ui_open_file",
         "sys_agent_list",
         "sys_project_list",

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from omnigent.host.dir_search import (
+    is_host_absolute_or_tilde,
+    validate_host_dir_path,
+    validate_list_dir_params,
+    validate_search_files_params,
+)
 from omnigent.host.text_file import (
     MAX_TEXT_FILE_BYTES,
     HostTextFileError,
@@ -19,7 +24,6 @@ from omnigent.host.text_file import (
 from omnigent.session_host import normalize_session_id
 
 _VALID_HOST_STATUSES = frozenset({"online", "offline", "all"})
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REQUEST_TIMEOUT_S = 30.0
 _HOST_LIST_FIELDS = (
     "host_id",
@@ -67,11 +71,6 @@ def _encode_host_path(path: str) -> str:
     if path == "/":
         return "/"
     return quote(path.lstrip("/"), safe="/:~")
-
-
-def _is_host_absolute_or_tilde(path: str) -> bool:
-    """Whether *path* is absolute (POSIX, Windows drive, UNC) or tilde-prefixed."""
-    return path.startswith(("/", "~", "\\\\")) or bool(_WINDOWS_DRIVE_RE.match(path))
 
 
 def _match_worktree_for_path(path: str, worktrees: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -189,7 +188,7 @@ async def execute_host_inspect_workspace(
             {"error": "invalid_arguments", "detail": "path must be a non-empty string without NUL"}
         )
     host_id = host_id.strip()
-    if not _is_host_absolute_or_tilde(path):
+    if not is_host_absolute_or_tilde(path):
         return json.dumps(
             {
                 "host_id": host_id,
@@ -400,7 +399,7 @@ async def _read_file_via_host(
     byte_range: tuple[int, int] | None,
 ) -> str:
     """Proxy ``GET /v1/hosts/{host_id}/files/{path}``."""
-    if not _is_host_absolute_or_tilde(path):
+    if not is_host_absolute_or_tilde(path):
         return json.dumps(
             {
                 "error": "invalid_arguments",
@@ -609,3 +608,117 @@ async def execute_host_list_models(
             "error": body.get("error") if isinstance(body, dict) else None,
         }
     )
+
+
+async def execute_host_list_dir(
+    args: dict[str, Any],
+    client: httpx.AsyncClient | None,
+) -> str:
+    """Dispatch ``sys_host_list_dir`` via ``GET /v1/hosts/{host_id}/list-dir``."""
+    if client is None:
+        return json.dumps({"error": "sys_host_list_dir requires server access"})
+    raw_host_id = args.get("host_id")
+    if not isinstance(raw_host_id, str) or not raw_host_id.strip():
+        return json.dumps(
+            {"error": "invalid_arguments", "detail": "host_id must be a non-empty string"}
+        )
+    host_id = raw_host_id.strip()
+    try:
+        path = validate_host_dir_path(args.get("path"))
+        resolved_glob, resolved_max, resolved_hidden = validate_list_dir_params(
+            glob=args.get("glob"),
+            max_entries=args.get("max_entries"),
+            include_hidden=args.get("include_hidden", False),
+        )
+    except HostTextFileError as exc:
+        return json.dumps({"error": exc.code, "status": exc.status, "detail": exc.message})
+
+    url = f"/v1/hosts/{quote(host_id, safe='')}/list-dir"
+    params: dict[str, Any] = {
+        "path": path,
+        "max_entries": resolved_max,
+        "include_hidden": str(resolved_hidden).lower(),
+    }
+    if resolved_glob is not None:
+        params["glob"] = resolved_glob
+    try:
+        response = await client.get(url, params=params, timeout=_REQUEST_TIMEOUT_S)
+    except httpx.HTTPError as exc:
+        return json.dumps({"error": "server_unreachable", "detail": str(exc)})
+    if response.is_error:
+        detail = _extract_error_detail(response)
+        return json.dumps(
+            {
+                "error": _map_host_http_error(response.status_code, detail),
+                "status": response.status_code,
+                "detail": detail,
+            }
+        )
+    return json.dumps(response.json())
+
+
+async def execute_host_search_files(
+    args: dict[str, Any],
+    client: httpx.AsyncClient | None,
+) -> str:
+    """Dispatch ``sys_host_search_files`` via ``GET /v1/hosts/{host_id}/search-files``."""
+    if client is None:
+        return json.dumps({"error": "sys_host_search_files requires server access"})
+    raw_host_id = args.get("host_id")
+    if not isinstance(raw_host_id, str) or not raw_host_id.strip():
+        return json.dumps(
+            {"error": "invalid_arguments", "detail": "host_id must be a non-empty string"}
+        )
+    host_id = raw_host_id.strip()
+    try:
+        path = validate_host_dir_path(args.get("path"))
+        (
+            resolved_glob,
+            resolved_pattern,
+            _compiled,
+            resolved_case,
+            resolved_hidden,
+            resolved_max_matches,
+            resolved_max_bytes,
+            resolved_timeout,
+        ) = validate_search_files_params(
+            glob=args.get("glob"),
+            pattern=args.get("pattern"),
+            regex=args.get("regex", False),
+            case_sensitive=args.get("case_sensitive", True),
+            include_hidden=args.get("include_hidden", False),
+            max_matches=args.get("max_matches"),
+            max_bytes=args.get("max_bytes"),
+            timeout_s=args.get("timeout_s"),
+        )
+    except HostTextFileError as exc:
+        return json.dumps({"error": exc.code, "status": exc.status, "detail": exc.message})
+
+    url = f"/v1/hosts/{quote(host_id, safe='')}/search-files"
+    params: dict[str, Any] = {
+        "path": path,
+        "regex": str(bool(args.get("regex", False))).lower(),
+        "case_sensitive": str(resolved_case).lower(),
+        "include_hidden": str(resolved_hidden).lower(),
+        "max_matches": resolved_max_matches,
+        "max_bytes": resolved_max_bytes,
+        "timeout_s": resolved_timeout,
+    }
+    if resolved_glob is not None:
+        params["glob"] = resolved_glob
+    if resolved_pattern is not None:
+        params["pattern"] = resolved_pattern
+    try:
+        response = await client.get(url, params=params, timeout=_REQUEST_TIMEOUT_S)
+    except httpx.HTTPError as exc:
+        return json.dumps({"error": "server_unreachable", "detail": str(exc)})
+    if response.is_error:
+        detail = _extract_error_detail(response)
+        return json.dumps(
+            {
+                "error": _map_host_http_error(response.status_code, detail),
+                "status": response.status_code,
+                "detail": detail,
+            }
+        )
+    return json.dumps(response.json())
