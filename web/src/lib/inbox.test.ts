@@ -111,6 +111,49 @@ describe("collectInboxItems", () => {
     expect(items[0].row.id).toBe("conv_child");
   });
 
+  it("sorts items by immutable created_at rather than mutable row updated_at", () => {
+    const sessionA = makeRow({ id: "conv_a", updated_at: 9_000 });
+    const sessionB = makeRow({ id: "conv_b", updated_at: 1_000 });
+    const items = collectInboxItems([
+      {
+        row: sessionA,
+        pendingElicitations: [{ ...makeRawElicitation("question_older"), created_at: 2_000 }],
+      },
+      {
+        row: sessionB,
+        pendingElicitations: [{ ...makeRawElicitation("question_newer"), created_at: 3_000 }],
+      },
+    ]);
+
+    expect(items.map((i) => i.elicitation.elicitationId)).toEqual([
+      "question_newer",
+      "question_older",
+    ]);
+    expect(items.map((i) => i.elicitation.createdAt)).toEqual([3_000, 2_000]);
+  });
+
+  it("tie-breaks identical created_at timestamps deterministically by elicitationId", () => {
+    const sessionA = makeRow({ id: "conv_a", updated_at: 1_000 });
+    const sessionB = makeRow({ id: "conv_b", updated_at: 9_000 });
+    const q1 = { ...makeRawElicitation("question_a"), created_at: 5_000 };
+    const q2 = { ...makeRawElicitation("question_b"), created_at: 5_000 };
+
+    const first = collectInboxItems([
+      { row: sessionB, pendingElicitations: [q2] },
+      { row: sessionA, pendingElicitations: [q1] },
+    ]);
+    const flippedActivity = collectInboxItems([
+      { row: { ...sessionA, updated_at: 12_000 }, pendingElicitations: [q1] },
+      { row: { ...sessionB, updated_at: 9_000 }, pendingElicitations: [q2] },
+    ]);
+
+    expect(first.map((i) => i.elicitation.elicitationId)).toEqual(["question_a", "question_b"]);
+    expect(flippedActivity.map((i) => i.elicitation.elicitationId)).toEqual([
+      "question_a",
+      "question_b",
+    ]);
+  });
+
   it("sorts items newest-session-first and drops malformed events", () => {
     const older = makeRow({ id: "conv_old", updated_at: 1_000 });
     const newer = makeRow({ id: "conv_new", updated_at: 5_000 });

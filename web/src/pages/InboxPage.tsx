@@ -269,7 +269,7 @@ export function InboxPage() {
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
   // persistent failures surface in the error banner below.
-  const { items, snapshotQueries } = usePendingApprovalItems(allRows);
+  const { items, snapshotQueries, placeholderRowIds } = usePendingApprovalItems(allRows);
   // Off, the Inbox reads no sub-agent sessions: a mirrored prompt follows its listed session.
   const subagentReadOnlyChecks = isFeatureEnabled(serverInfo, "inbox_subagent_read_only");
   const targetSessionQueries = useQueries({
@@ -476,16 +476,21 @@ export function InboxPage() {
     }
   };
 
-  // Approval cards keep the time they were first listed, so background updates to
-  // their session row don't reorder them while the viewer reads or answers.
+  // Approval cards sort by the server's immutable `createdAt` when present;
+  // fallback cards without one keep the time they were first listed, so
+  // background updates to their session row don't reorder them.
   const approvalTimes = useRef<Map<string, number>>(new Map());
   approvalTimes.current = pinCardTimes(
     approvalTimes.current,
     items.map((item) => ({
       key: `approval:${item.elicitation.elicitationId}`,
-      at: item.row.updated_at,
+      at: item.elicitation.createdAt ?? item.row.updated_at,
     })),
   );
+  const approvalTimeOf = (item: InboxItem) =>
+    item.elicitation.createdAt ??
+    approvalTimes.current.get(`approval:${item.elicitation.elicitationId}`) ??
+    item.row.updated_at;
 
   const groups = groupInboxEntries<InboxEntry>([
     ...visibleSuggestions.map((item) => ({
@@ -509,9 +514,7 @@ export function InboxPage() {
     ...visibleApprovals.map((item) => ({
       kind: "approval" as const,
       key: `approval:${item.elicitation.elicitationId}`,
-      at:
-        approvalTimes.current.get(`approval:${item.elicitation.elicitationId}`) ??
-        item.row.updated_at,
+      at: approvalTimeOf(item),
       item,
     })),
     ...visibleComments.map((item) => ({
@@ -526,10 +529,7 @@ export function InboxPage() {
   // newest interrupted run, so its Resume is one click away.
   const topApproval = visibleApprovals.length
     ? visibleApprovals.reduce((best, item) => {
-        const timeOf = (it: InboxItem) =>
-          approvalTimes.current.get(`approval:${it.elicitation.elicitationId}`) ??
-          it.row.updated_at;
-        const diff = timeOf(item) - timeOf(best);
+        const diff = approvalTimeOf(item) - approvalTimeOf(best);
         return diff > 0 ||
           (diff === 0 && item.elicitation.elicitationId < best.elicitation.elicitationId)
           ? item
@@ -541,7 +541,11 @@ export function InboxPage() {
     : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(
+    items,
+    snapshotVersionKey,
+    placeholderRowIds,
+  );
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only

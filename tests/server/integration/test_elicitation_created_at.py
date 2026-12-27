@@ -159,3 +159,35 @@ async def test_a_card_stored_without_a_time_is_not_given_a_made_up_one(
         body = (await restarted.get(f"/v1/sessions/{session_id}")).json()
         assert "created_at" not in body["pending_elicitations"][0]
         assert body["pending_questions"][0]["created_at"] is None
+
+
+async def test_session_activity_updates_do_not_change_card_created_at_or_order(
+    db_uri: str, tmp_path: Path, clock: _Clock
+) -> None:
+    session_a = _session(db_uri)
+    session_b = (
+        SqlAlchemyConversationStore(db_uri)
+        .create_conversation(agent_id=_AGENT_ID, title="session-b")
+        .id
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    async with _server(db_uri, tmp_path) as client:
+        q_a = await _ask(client, session_a)
+        q_b = await _ask(client, session_b)
+        assert await _times(client, session_a) == {q_a: _FIRST}
+        assert await _times(client, session_b) == {q_b: _FIRST}
+
+        # Simulate alternating active-session turns bumping updated_at on both sessions.
+        clock.now = _SECOND
+        store.update_conversation(session_a, title="session-a-turn-1")
+        clock.now = _SECOND + 5
+        store.update_conversation(session_b, title="session-b-turn-1")
+
+        # Card created_at stays immutable and independent of session updated_at.
+        assert await _times(client, session_a) == {q_a: _FIRST}
+        assert await _times(client, session_b) == {q_b: _FIRST}
+        conv_a = store.get_conversation(session_a)
+        conv_b = store.get_conversation(session_b)
+        assert conv_a is not None and conv_b is not None
+        assert conv_a.updated_at != _FIRST
+        assert conv_b.updated_at != _FIRST

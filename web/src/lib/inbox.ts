@@ -68,6 +68,14 @@ export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
       });
     }
   }
+  // Order by immutable creation time when the server provides it (falling back
+  // to row updated_at), with elicitationId as a deterministic tie-breaker.
+  items.sort(
+    (a, b) =>
+      (b.elicitation.createdAt ?? b.row.updated_at) -
+        (a.elicitation.createdAt ?? a.row.updated_at) ||
+      compareText(a.elicitation.elicitationId, b.elicitation.elicitationId),
+  );
   return items;
 }
 

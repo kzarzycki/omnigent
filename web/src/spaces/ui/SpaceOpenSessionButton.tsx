@@ -87,11 +87,15 @@ function SessionNeedsResponsePopover({
 }) {
   const { label, tooltip } = awaitingStateCopy(state);
   const hasPendingCount = (row.pending_elicitations_count ?? 0) > 0;
-  const { items, snapshotQueries } = usePendingApprovalItems(open ? [row] : [], {
+  const { items, snapshotQueries, placeholderRowIds } = usePendingApprovalItems(open ? [row] : [], {
     enabled: open && hasPendingCount,
   });
   const snapshotVersionKey = snapshotQueries.map((query) => query.dataUpdatedAt).join(",");
-  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(
+    items,
+    snapshotVersionKey,
+    placeholderRowIds,
+  );
   const loading =
     hasPendingCount && items.length === 0 && snapshotQueries.some((query) => query.isLoading);
   const failed =
