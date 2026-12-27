@@ -526,7 +526,9 @@ export function InboxPage() {
   ]);
   // The top card by the pinned order the list shows, not the raw row order, so a
   // background `updated_at` tick doesn't collapse the card being read; else the
-  // newest interrupted run, so its Resume is one click away.
+  // newest interrupted run, so its Resume is one click away. Once settled (or
+  // interacted with), keep that default card pinned while it remains visible so
+  // a newer question arriving doesn't collapse a form the user is editing.
   const topApproval = visibleApprovals.length
     ? visibleApprovals.reduce((best, item) => {
         const diff = approvalTimeOf(item) - approvalTimeOf(best);
@@ -536,9 +538,23 @@ export function InboxPage() {
           : best;
       })
     : undefined;
-  const defaultExpandedKey = topApproval
+  const candidateDefaultKey = topApproval
     ? `approval:${topApproval.elicitation.elicitationId}`
     : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
+  const visibleDefaultKeys = new Set<string>([
+    ...visibleApprovals.map((item) => `approval:${item.elicitation.elicitationId}`),
+    ...visibleInterrupted.map((item) => `interrupted:${interruptedRunKey(item)}`),
+  ]);
+  const pinnedDefaultKey = useRef<string | undefined>(undefined);
+  if (pinnedDefaultKey.current && !visibleDefaultKeys.has(pinnedDefaultKey.current)) {
+    pinnedDefaultKey.current = undefined;
+  }
+  const snapshotsSettled =
+    !conversationsQuery.isLoading && !snapshotQueries.some((q) => q.isLoading);
+  if (!pinnedDefaultKey.current && candidateDefaultKey && snapshotsSettled) {
+    pinnedDefaultKey.current = candidateDefaultKey;
+  }
+  const defaultExpandedKey = pinnedDefaultKey.current ?? candidateDefaultKey;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(
@@ -639,6 +655,11 @@ export function InboxPage() {
     const onToggle = () => {
       trackClick(`inbox.${entry.kind}.toggle_expanded`, "button");
       setExpandedOverrides((prev) => ({ ...prev, [entry.key]: !expanded }));
+    };
+    const onBodyFocus = () => {
+      if (expandedOverrides[entry.key] === undefined && entry.key === defaultExpandedKey) {
+        pinnedDefaultKey.current = entry.key;
+      }
     };
     if (entry.kind === "suggestion") {
       const { item } = entry;
@@ -836,6 +857,7 @@ export function InboxPage() {
           unread
           expanded={expanded}
           onToggle={onToggle}
+          onBodyFocus={onBodyFocus}
         >
           <div>
             <SessionLine title={title} />
@@ -920,6 +942,7 @@ export function InboxPage() {
           unread={false}
           expanded={expanded}
           onToggle={onToggle}
+          onBodyFocus={onBodyFocus}
         >
           <SessionLine title={title} detail={agentLabel !== title ? agentLabel : undefined} />
           <LinkPreviewSessionContext.Provider value={item.resolveSessionId}>
@@ -1260,6 +1283,7 @@ function InboxCard({
   unread,
   expanded,
   onToggle,
+  onBodyFocus,
   children,
 }: {
   testId: string;
@@ -1273,6 +1297,7 @@ function InboxCard({
   unread: boolean;
   expanded: boolean;
   onToggle: () => void;
+  onBodyFocus?: () => void;
   children: ReactNode;
 }) {
   return (
@@ -1327,7 +1352,11 @@ function InboxCard({
           <span aria-hidden className="w-1.5 shrink-0" />
         )}
       </button>
-      {expanded && <div className="flex flex-col gap-3 pr-4 pb-4 pl-[58px]">{children}</div>}
+      {expanded && (
+        <div className="flex flex-col gap-3 pr-4 pb-4 pl-[58px]" onFocusCapture={onBodyFocus}>
+          {children}
+        </div>
+      )}
     </div>
   );
 }

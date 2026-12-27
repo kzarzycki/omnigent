@@ -17,6 +17,7 @@ from omnigent.server.app import create_app
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
@@ -162,8 +163,9 @@ async def test_a_card_stored_without_a_time_is_not_given_a_made_up_one(
 
 
 async def test_session_activity_updates_do_not_change_card_created_at_or_order(
-    db_uri: str, tmp_path: Path, clock: _Clock
+    db_uri: str, tmp_path: Path, clock: _Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(conversation_sqlalchemy_store, "now_epoch", clock)
     session_a = _session(db_uri)
     session_b = (
         SqlAlchemyConversationStore(db_uri)
@@ -176,6 +178,11 @@ async def test_session_activity_updates_do_not_change_card_created_at_or_order(
         q_b = await _ask(client, session_b)
         assert await _times(client, session_a) == {q_a: _FIRST}
         assert await _times(client, session_b) == {q_b: _FIRST}
+        before_a = store.get_conversation(session_a)
+        before_b = store.get_conversation(session_b)
+        assert before_a is not None and before_b is not None
+        assert before_a.updated_at == _FIRST
+        assert before_b.updated_at == _FIRST
 
         # Simulate alternating active-session turns bumping updated_at on both sessions.
         clock.now = _SECOND
@@ -189,5 +196,5 @@ async def test_session_activity_updates_do_not_change_card_created_at_or_order(
         conv_a = store.get_conversation(session_a)
         conv_b = store.get_conversation(session_b)
         assert conv_a is not None and conv_b is not None
-        assert conv_a.updated_at != _FIRST
-        assert conv_b.updated_at != _FIRST
+        assert conv_a.updated_at == _SECOND
+        assert conv_b.updated_at == _SECOND + 5

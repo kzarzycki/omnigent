@@ -1030,6 +1030,93 @@ describe("InboxPage approval items", () => {
     expect(sessionsApi.getSession).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps an auto-expanded question form focused and preserves its draft when a newer question arrives", async () => {
+    onTestFinished(() => {
+      clearAskUserQuestionDraft("question_old");
+      clearAskUserQuestionDraft("question_new");
+    });
+    localStorage.setItem("omnigent:inbox-filter", "awaiting");
+    const rowOld = conversation({
+      id: "sess_old",
+      title: "Older Session",
+      updated_at: 1_700_000_100,
+      pending_elicitations_revision: 1,
+    });
+    const rowNew = conversation({
+      id: "sess_new",
+      title: "Newer Session",
+      updated_at: 1_700_000_200,
+      pending_elicitations_revision: 1,
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([rowOld]));
+    vi.mocked(sessionsApi.getSession).mockImplementation(async (id) => {
+      if (id === "sess_old") {
+        return {
+          pendingElicitations: [
+            {
+              ...rawElicitation("question_old", "Older question", {
+                ask_user_question: { questions: draftQuestions },
+              }),
+              created_at: 1_700_000_100,
+            },
+          ],
+        } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+      }
+      return {
+        pendingElicitations: [
+          {
+            ...rawElicitation("question_new", "Newer question", {
+              ask_user_question: {
+                questions: [{ question: "Pick a tier", options: [], multiSelect: false }],
+              },
+            }),
+            created_at: 1_700_000_200,
+          },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+    });
+
+    const { rerenderPage } = renderPage();
+    const input = await screen.findByTestId("ask-user-question-custom-input");
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "eu-west" } });
+    expect(input).toHaveValue("eu-west");
+
+    // A newer pending question arrives while the user is still typing in the first card.
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([rowNew, rowOld]),
+    );
+    rerenderPage();
+
+    await waitFor(() => expect(screen.getAllByTestId("inbox-item")).toHaveLength(2));
+    const itemsAfterArrival = screen.getAllByTestId("inbox-item");
+    expect(itemsAfterArrival[0]).toHaveTextContent("Newer Session");
+    expect(itemsAfterArrival[0]).toHaveAttribute("data-expanded", "false");
+    expect(itemsAfterArrival[1]).toHaveTextContent("Older Session");
+    expect(itemsAfterArrival[1]).toHaveAttribute("data-expanded", "true");
+    expect(input.isConnected).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(input).toHaveValue("eu-west");
+
+    // Manual collapse and re-expand toggles still work on the pinned card.
+    const oldToggle = within(itemsAfterArrival[1]).getByRole("button", { name: /Older Session/ });
+    fireEvent.click(oldToggle);
+    await waitFor(() => expect(itemsAfterArrival[1]).toHaveAttribute("data-expanded", "false"));
+    fireEvent.click(oldToggle);
+    await waitFor(() => expect(itemsAfterArrival[1]).toHaveAttribute("data-expanded", "true"));
+
+    // Once the pinned card is answered/removed, default expansion falls back to the newest remaining card.
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([rowNew]));
+    rerenderPage();
+
+    await waitFor(() => expect(screen.getAllByTestId("inbox-item")).toHaveLength(1));
+    const remaining = screen.getByTestId("inbox-item");
+    expect(remaining).toHaveTextContent("Newer Session");
+    expect(remaining).toHaveAttribute("data-expanded", "true");
+    expect(within(remaining).getByText("Pick a tier")).toBeInTheDocument();
+  });
+
   it("reconciles a re-parked prompt while another session's snapshot is loading", async () => {
     // WHY: a placeholder in one session must not hold back verdict cleanup for
     // sessions whose own snapshots are fresh.
