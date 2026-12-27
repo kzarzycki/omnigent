@@ -122,6 +122,70 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(reads()).toBe(5);
   });
+
+  it("does not refetch when updated_at ticks on a row carrying pending_elicitations_revision", async () => {
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        {
+          elicitation_id: "question_1",
+          created_at: 1_700_000_000,
+          params: { message: "Ship?", mode: "form", requestedSchema: {} },
+        },
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const queryClient = new QueryClient();
+    const row = { ...conversation(), pending_elicitations_revision: 42 };
+    const { result, rerender } = renderHook(({ rows }) => usePendingApprovalItems(rows), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+      initialProps: { rows: [row] },
+    });
+
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+    expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+
+    rerender({ rows: [{ ...row, updated_at: 1_700_000_500 }] });
+    expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+    expect(result.current.items.map((i) => i.elicitation.elicitationId)).toEqual(["question_1"]);
+  });
+
+  it("keeps the previous snapshot mounted via placeholderData during a refetch and drops it on exit", async () => {
+    const initialSnapshot = {
+      pendingElicitations: [
+        {
+          elicitation_id: "question_1",
+          created_at: 1_700_000_000,
+          params: { message: "Ship?", mode: "form", requestedSchema: {} },
+        },
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+    vi.mocked(sessionsApi.getSession).mockResolvedValueOnce(initialSnapshot);
+    const queryClient = new QueryClient();
+    const { result, rerender } = renderHook(({ rows }) => usePendingApprovalItems(rows), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      ),
+      initialProps: { rows: [conversation()] },
+    });
+
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+
+    // A fallback updated_at tick starts an in-flight refetch; placeholderData keeps the card mounted.
+    vi.mocked(sessionsApi.getSession).mockReturnValueOnce(new Promise(() => {}));
+    rerender({ rows: [{ ...conversation(), updated_at: 1_700_000_005 }] });
+    await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalledTimes(2));
+    expect(result.current.items.map((i) => i.elicitation.elicitationId)).toEqual(["question_1"]);
+    expect(result.current.placeholderRowIds.has("sess_1")).toBe(true);
+
+    // Leaving the waiting set drops the cached snapshot so re-entering never shows stale prompts.
+    rerender({ rows: [{ ...conversation(), pending_elicitations_count: 0 }] });
+    expect(result.current.items).toHaveLength(0);
+
+    vi.mocked(sessionsApi.getSession).mockReturnValueOnce(new Promise(() => {}));
+    rerender({ rows: [{ ...conversation(), updated_at: 1_700_000_010 }] });
+    expect(result.current.items).toHaveLength(0);
+  });
 });
 
 describe("useApprovalVerdicts — send failures belong to their request", () => {

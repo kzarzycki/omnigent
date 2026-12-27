@@ -64,20 +64,31 @@ type RespondedMap = Record<string, ApprovalVerdict>;
  */
 export function usePendingApprovalItems(rows: Conversation[], { enabled = true } = {}) {
   const pendingRows = enabled ? rows.filter((c) => (c.pending_elicitations_count ?? 0) > 0) : [];
+  // Keep each pending row's last settled snapshot across key changes so a refetch
+  // never unmounts its cards or drops pinned times while in flight; drop on exit.
+  const lastSnapshots = useRef<Map<string, Session>>(new Map());
+  const pendingIds = new Set(pendingRows.map((row) => row.id));
+  for (const id of lastSnapshots.current.keys()) {
+    if (!pendingIds.has(id)) lastSnapshots.current.delete(id);
+  }
   const snapshotQueries = useQueries({
     queries: pendingRows.map((row) => ({
       queryKey: [
         "inbox-elicitations",
         row.id,
         row.pending_elicitations_count,
-        row.pending_elicitations_revision ?? null,
-        row.updated_at,
+        // Pending revision moves on every park and resolve, so background turns
+        // bumping `updated_at` only refetch when the server omits the revision.
+        ...(row.pending_elicitations_revision !== undefined
+          ? [row.pending_elicitations_revision]
+          : [null, row.updated_at]),
       ],
       queryFn: () => getSession(row.id),
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.
       gcTime: 0,
+      placeholderData: () => lastSnapshots.current.get(row.id),
       // The count and snapshot can disagree briefly while a native request re-parks. Re-reads
       // back off; a row change gives a new key, so its query starts again at the first delay.
       // Interval reads already pause while the tab is hidden.
@@ -92,18 +103,28 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
     })),
   });
   const sources: InboxSource[] = [];
+  const placeholderRowIds = new Set<string>();
   pendingRows.forEach((row, i) => {
-    const snapshot = snapshotQueries[i]?.data;
-    if (snapshot) sources.push({ row, pendingElicitations: snapshot.pendingElicitations ?? [] });
+    const query = snapshotQueries[i];
+    const snapshot = query?.data;
+    if (query?.isPlaceholderData) placeholderRowIds.add(row.id);
+    if (snapshot) {
+      if (!query.isPlaceholderData) lastSnapshots.current.set(row.id, snapshot);
+      sources.push({ row, pendingElicitations: snapshot.pendingElicitations ?? [] });
+    }
   });
-  return { items: collectInboxItems(sources), sources, snapshotQueries };
+  return { items: collectInboxItems(sources), sources, snapshotQueries, placeholderRowIds };
 }
 
 /**
  * Optimistically resolves prompts, rolling back failures and dropping verdicts a newer native
  * delivery attempt superseded when `snapshotVersionKey` changes.
  */
-export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: string) {
+export function useApprovalVerdicts(
+  items: InboxItem[],
+  snapshotVersionKey: string,
+  placeholderRowIds?: ReadonlySet<string>,
+) {
   const queryClient = useQueryClient();
   const [responded, setResponded] = useState<RespondedMap>({});
   // Verdicts the server didn't take, kept so their card can say so and offer Retry. Each records
@@ -138,7 +159,8 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
     setResponded((prev) => {
       if (Object.keys(prev).length === 0) return prev;
       const stale = items
-        .filter(({ elicitation }) => {
+        .filter(({ elicitation, row }) => {
+          if (placeholderRowIds?.has(row.id)) return false;
           const verdict = prev[elicitation.elicitationId];
           return (
             verdict &&

@@ -188,6 +188,8 @@ export interface ElicitationRequest {
   nativeDelivery?: NativePermissionDelivery;
   type: "elicitation_request";
   elicitationId: string;
+  /** Epoch seconds when the server first recorded this request, immutable across session turns. */
+  createdAt?: number;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
   /**

@@ -1225,11 +1225,16 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         ),
       ),
     ];
+    const createdAt =
+      typeof data.created_at === "number" && Number.isFinite(data.created_at) && data.created_at > 0
+        ? data.created_at
+        : undefined;
     return {
       type: "elicitation_request",
       ...(p.native_delivery
         ? { nativeDelivery: parseNativePermissionDelivery(p.native_delivery) }
         : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
       ...(p.is_blocking === false ? { isBlocking: false as const } : {}),
       elicitationId,
       targetSessionId:
