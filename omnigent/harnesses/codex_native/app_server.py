@@ -422,6 +422,12 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_host_read_file": (
         "Reads files from an owned host or session; outside codex's framework pre-approval set."
     ),
+    "sys_host_list_dir": (
+        "Lists directory entries on an owned host; outside codex's framework pre-approval set."
+    ),
+    "sys_host_search_files": (
+        "Searches files on an owned host; outside codex's framework pre-approval set."
+    ),
     # Long-term memory & Hindsight
     "memory_delete": "Destructive long-term memory deletion; requires approval in codex.",
     "memory_write": "Mutates persistent long-term memory; requires approval in codex.",

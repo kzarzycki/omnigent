@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from omnigent.host.frames import (
+    CAP_HOST_LIST_SEARCH,
     CAP_TEXT_FILE_RANGES,
     HostHelloFrame,
 )
@@ -49,13 +50,19 @@ async def _call(
 
 
 def test_host_tools_always_registered_and_locally_dispatched() -> None:
-    """All three host tools register on a minimal spec and dispatch locally."""
+    """All five host tools register on a minimal spec and dispatch locally."""
     spec = AgentSpec(spec_version=1)
     names = {
         s["function"]["name"]
         for s in ToolManager(spec, os_env_schema_only=True).get_tool_schemas()
     }
-    for tool_name in ("sys_host_list", "sys_host_inspect_workspace", "sys_host_read_file"):
+    for tool_name in (
+        "sys_host_list",
+        "sys_host_inspect_workspace",
+        "sys_host_read_file",
+        "sys_host_list_dir",
+        "sys_host_search_files",
+    ):
         assert tool_name in names
         assert should_dispatch_locally(tool_name)
 
@@ -598,3 +605,187 @@ async def test_sys_host_list_and_read_file_end_to_end_against_real_hosts_router(
     assert cred_refused["error"] == "forbidden_path" and cred_refused["status"] == 403
     assert bob_hosts["hosts"] == []
     assert bob_read["error"] == "access_denied" and bob_read["status"] == 403
+
+
+# ── sys_host_list_dir & sys_host_search_files ────────────
+
+
+@pytest.mark.asyncio
+async def test_sys_host_list_dir_and_search_files_validation() -> None:
+    """Runner handlers reject missing server client, traversal, .ssh, and bad params."""
+    no_client_list = await _call("sys_host_list_dir", {"host_id": _HOST_ID, "path": "/tmp"})
+    assert "requires server access" in no_client_list["error"]
+
+    no_client_search = await _call(
+        "sys_host_search_files", {"host_id": _HOST_ID, "path": "/tmp", "glob": "*.py"}
+    )
+    assert "requires server access" in no_client_search["error"]
+
+    def never_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected HTTP call: {request.url}")
+
+    async with _mock_client(never_called) as client:
+        trav = await _call(
+            "sys_host_list_dir",
+            {"host_id": _HOST_ID, "path": "/home/alice/../etc"},
+            server_client=client,
+        )
+        assert trav["error"] == "invalid_path" and trav["status"] == 400
+
+        ssh = await _call(
+            "sys_host_list_dir",
+            {"host_id": _HOST_ID, "path": "/home/alice/.ssh"},
+            server_client=client,
+        )
+        assert ssh["error"] == "forbidden_path" and ssh["status"] == 403
+
+        no_filter = await _call(
+            "sys_host_search_files",
+            {"host_id": _HOST_ID, "path": "/home/alice"},
+            server_client=client,
+        )
+        assert no_filter["error"] == "invalid_arguments" and no_filter["status"] == 400
+
+        bad_regex = await _call(
+            "sys_host_search_files",
+            {"host_id": _HOST_ID, "path": "/home/alice", "pattern": "[bad", "regex": True},
+            server_client=client,
+        )
+        assert bad_regex["error"] == "invalid_pattern" and bad_regex["status"] == 400
+
+
+@pytest.mark.asyncio
+async def test_sys_host_list_dir_and_search_files_end_to_end(tmp_path: Any) -> None:
+    """End-to-end MCP tool -> FastAPI hosts router -> host tunnel -> host daemon fs ops."""
+    from pathlib import Path
+
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.frames import HostFsRequestFrame, decode_host_frame
+
+    class _HeaderAuth:
+        def get_user_id(self, request: Any) -> str | None:
+            return request.headers.get("X-Test-User")
+
+    workspace = Path(tmp_path) / "repo"
+    workspace.mkdir()
+    (workspace / "notes.md").write_text("alpha\nFIND_ME_42\n", encoding="utf-8")
+    (workspace / ".secret").write_text("hidden\n", encoding="utf-8")
+
+    db_uri = f"sqlite:///{tmp_path / 'e2e_list_search.db'}"
+    registry = HostRegistry()
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    auth: Any = _HeaderAuth()
+
+    app = FastAPI()
+    app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            permission_store=perm_store,
+        ),
+        prefix="/v1",
+    )
+
+    daemon = HostProcess.__new__(HostProcess)
+
+    class _FakeWS:
+        async def send_text(self, data: str) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            return ""
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            return None
+
+    host_store.upsert_on_connect(_HOST_ID, "workstation-1", "alice@example.com")
+    conn = registry.register(
+        _HOST_ID,
+        _FakeWS(),
+        HostHelloFrame(
+            version="0.9.0",
+            frame_protocol_version=1,
+            name="workstation-1",
+            home_dir=str(tmp_path),
+            capabilities=[CAP_HOST_LIST_SEARCH],
+        ),
+        owner="alice@example.com",
+    )
+
+    def _dispatch_frame(target_conn: Any, raw_frame: str) -> None:
+        frame = decode_host_frame(raw_frame)
+        if isinstance(frame, HostFsRequestFrame):
+            result = daemon._handle_fs_request(frame)
+            fut = target_conn.pending_fs_requests.get(frame.request_id)
+            if fut is not None and not fut.done():
+                fut.set_result(
+                    {
+                        "status": result.status,
+                        "payload": result.payload,
+                        "error_status": result.error_status,
+                        "error_code": result.error_code,
+                        "error": result.error,
+                    }
+                )
+
+    registry.send_text = _dispatch_frame  # type: ignore[method-assign]
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": "alice@example.com"},
+    ) as alice_client:
+        # Works by host_id.
+        listed = await _call(
+            "sys_host_list_dir",
+            {"host_id": _HOST_ID, "path": str(workspace)},
+            server_client=alice_client,
+        )
+        assert listed["object"] == "dir_listing"
+        assert [e["name"] for e in listed["entries"]] == ["notes.md"]
+        assert listed["truncated"] is False
+
+        # Works by unique host name too.
+        searched = await _call(
+            "sys_host_search_files",
+            {
+                "host_id": "workstation-1",
+                "path": str(workspace),
+                "pattern": r"FIND_ME_\d+",
+                "regex": True,
+            },
+            server_client=alice_client,
+        )
+        assert searched["object"] == "search_results"
+        assert [(m["path"], m["line"]) for m in searched["matches"]] == [("notes.md", 2)]
+        assert searched["truncated"] is False
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": "bob@example.com"},
+    ) as bob_client:
+        denied = await _call(
+            "sys_host_list_dir",
+            {"host_id": _HOST_ID, "path": str(workspace)},
+            server_client=bob_client,
+        )
+        assert denied["error"] == "access_denied" and denied["status"] == 403
+
+    # Older host without CAP_HOST_LIST_SEARCH returns 409 host_upgrade_required.
+    conn.hello.capabilities = []
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": "alice@example.com"},
+    ) as alice_client:
+        upgrade = await _call(
+            "sys_host_list_dir",
+            {"host_id": _HOST_ID, "path": str(workspace)},
+            server_client=alice_client,
+        )
+        assert upgrade["error"] == "host_upgrade_required" and upgrade["status"] == 409

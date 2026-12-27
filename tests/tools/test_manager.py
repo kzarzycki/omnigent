@@ -71,6 +71,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_host_list",
         "sys_host_inspect_workspace",
         "sys_host_read_file",
+        "sys_host_list_dir",
+        "sys_host_search_files",
         "sys_session_compact",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables

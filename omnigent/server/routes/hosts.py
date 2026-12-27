@@ -42,11 +42,17 @@ from omnigent.debug_logging import (
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.harness_aliases import canonicalize_harness, harness_account_key
+from omnigent.host.dir_search import (
+    validate_host_dir_path,
+    validate_list_dir_params,
+    validate_search_files_params,
+)
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_HOST_LIST_SEARCH,
     CAP_KEEPS_RUNNERS_ON_RESTART,
     CAP_LONG_SESSION_MESSAGES,
     CAP_REFRESH_HARNESSES,
@@ -2767,6 +2773,173 @@ def create_hosts_router(
                 workspace=path,
                 session_id="",
                 params={"offset": offset, "limit": limit} if ranged else {},
+            )
+        except HostFsError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        except HostFsUnavailableError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    async def _resolve_owned_host(host_id_or_name: str, user_id: str | None) -> Host:
+        """Resolve a host by ID or (for authenticated callers) unique owned name."""
+        is_hex_uuid = len(host_id_or_name) == 32 and all(
+            ch in "0123456789abcdefABCDEF" for ch in host_id_or_name
+        )
+        host = (
+            await asyncio.to_thread(host_store.get_host, host_id_or_name) if is_hex_uuid else None
+        )
+        if host is not None:
+            if user_id is not None and host.user_id != user_id:
+                raise HTTPException(status_code=403, detail="not your host")
+            return host
+        if user_id is not None:
+            owned = await asyncio.to_thread(host_store.list_hosts, user_id)
+            by_name = [candidate for candidate in owned if candidate.name == host_id_or_name]
+            if len(by_name) == 1:
+                return by_name[0]
+            if len(by_name) > 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="multiple hosts share that name; pass host_id",
+                )
+        raise HTTPException(status_code=404, detail="host not found")
+
+    @router.get("/hosts/{host_id}/list-dir")
+    async def list_host_dir_entries(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+        glob: str | None = Query(default=None),
+        max_entries: int | None = Query(default=None),
+        include_hidden: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """List directory entries on an owned host with structured metadata and caps."""
+        user_id = require_user(request, auth_provider)
+        host = await _resolve_owned_host(host_id, user_id)
+
+        try:
+            validated_path = validate_host_dir_path(path)
+            resolved_glob, resolved_max, resolved_hidden = validate_list_dir_params(
+                glob=glob,
+                max_entries=max_entries,
+                include_hidden=include_hidden,
+            )
+        except HostTextFileError as exc:
+            raise HTTPException(
+                status_code=exc.status, detail=f"{exc.code}: {exc.message}"
+            ) from exc
+
+        conn = host_registry.get(host.host_id)
+        if conn is None:
+            absent = _host_absent_error(host)
+            if isinstance(absent, WrongReplicaError):
+                raise absent
+            raise HTTPException(status_code=503, detail="host is offline")
+        if CAP_HOST_LIST_SEARCH not in conn.hello.capabilities:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "host_upgrade_required: update this host to list directories via host tools"
+                ),
+            )
+
+        params: dict[str, Any] = {
+            "max_entries": resolved_max,
+            "include_hidden": resolved_hidden,
+        }
+        if resolved_glob is not None:
+            params["glob"] = resolved_glob
+
+        try:
+            return await read_workspace_from_host(
+                host_registry=host_registry,
+                host_conn=conn,
+                op="list_dir_entries",
+                workspace=validated_path,
+                session_id="",
+                params=params,
+            )
+        except HostFsError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        except HostFsUnavailableError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.get("/hosts/{host_id}/search-files")
+    async def search_host_files_route(
+        request: Request,
+        host_id: str,
+        path: str = Query(...),
+        glob: str | None = Query(default=None),
+        pattern: str | None = Query(default=None),
+        regex: bool = Query(default=False),
+        case_sensitive: bool = Query(default=True),
+        include_hidden: bool = Query(default=False),
+        max_matches: int | None = Query(default=None),
+        max_bytes: int | None = Query(default=None),
+        timeout_s: float | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Bounded read-only file and content search on an owned host."""
+        user_id = require_user(request, auth_provider)
+        host = await _resolve_owned_host(host_id, user_id)
+
+        try:
+            validated_path = validate_host_dir_path(path)
+            (
+                resolved_glob,
+                resolved_pattern,
+                _compiled,
+                resolved_case,
+                resolved_hidden,
+                resolved_max_matches,
+                resolved_max_bytes,
+                resolved_timeout,
+            ) = validate_search_files_params(
+                glob=glob,
+                pattern=pattern,
+                regex=regex,
+                case_sensitive=case_sensitive,
+                include_hidden=include_hidden,
+                max_matches=max_matches,
+                max_bytes=max_bytes,
+                timeout_s=timeout_s,
+            )
+        except HostTextFileError as exc:
+            raise HTTPException(
+                status_code=exc.status, detail=f"{exc.code}: {exc.message}"
+            ) from exc
+
+        conn = host_registry.get(host.host_id)
+        if conn is None:
+            absent = _host_absent_error(host)
+            if isinstance(absent, WrongReplicaError):
+                raise absent
+            raise HTTPException(status_code=503, detail="host is offline")
+        if CAP_HOST_LIST_SEARCH not in conn.hello.capabilities:
+            raise HTTPException(
+                status_code=409,
+                detail="host_upgrade_required: update this host to search files via host tools",
+            )
+
+        params: dict[str, Any] = {
+            "regex": regex,
+            "case_sensitive": resolved_case,
+            "include_hidden": resolved_hidden,
+            "max_matches": resolved_max_matches,
+            "max_bytes": resolved_max_bytes,
+            "timeout_s": resolved_timeout,
+        }
+        if resolved_glob is not None:
+            params["glob"] = resolved_glob
+        if resolved_pattern is not None:
+            params["pattern"] = resolved_pattern
+
+        try:
+            return await read_workspace_from_host(
+                host_registry=host_registry,
+                host_conn=conn,
+                op="search_files",
+                workspace=validated_path,
+                session_id="",
+                params=params,
             )
         except HostFsError as exc:
             raise HTTPException(status_code=exc.status, detail=exc.message) from exc
