@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -243,10 +244,16 @@ class TerminalRegistry:
         self._rehydrated_conversations: set[str] = set()
         # Concurrency fences for durable rehydration vs cleanup/close/shutdown.
         self._closing_conversations: dict[str, int] = {}
+        self._closing_keys: dict[tuple[str, str, str], int] = {}
         self._conversation_generations: dict[str, int] = {}
         self._key_generations: dict[tuple[str, str, str], int] = {}
+        self._unresolved_keys: set[tuple[str, str, str]] = set()
+        self._unresolved_conversations: set[str] = set()
         self._shutdown_in_progress: int = 0
         self._shutdown_generation: int = 0
+        # Serializes durable manifest file reads/writes/unlinks without holding
+        # ``_lock`` across filesystem I/O. Lock order: ``_manifest_lock`` -> ``_lock``.
+        self._manifest_lock = threading.Lock()
         # Two-level dict: conversation_id -> (name, key) -> instance.
         # Per-conversation maps make ``cleanup_conversation`` cheap
         # (one pop) and ``list_for_conversation`` direct.
@@ -331,57 +338,128 @@ class TerminalRegistry:
         payload = self._durable_payload(conversation_id, terminal_name, session_key, instance)
         manifest_path = self._manifest_path(conversation_id, terminal_name, session_key)
         marker_path = instance.private_dir / DURABLE_TERMINAL_MARKER
-        try:
-            self._write_json_atomic(manifest_path, payload)
-        except OSError:
-            instance.durable_persisted = False
-            logger.warning(
-                "Failed to persist durable terminal manifest for %s:%s in conv %s",
-                terminal_name,
-                session_key,
-                conversation_id,
-                exc_info=True,
-            )
-            return False
-        try:
-            self._write_json_atomic(marker_path, payload)
-        except OSError:
-            self._remove_durable_manifest(conversation_id, terminal_name, session_key)
-            instance.durable_persisted = False
-            logger.warning(
-                "Failed to persist durable terminal marker for %s:%s in conv %s",
-                terminal_name,
-                session_key,
-                conversation_id,
-                exc_info=True,
-            )
-            return False
+        with self._manifest_lock:
+            with self._lock:
+                slot = self._by_conversation.get(conversation_id)
+                if slot is None or slot.get((terminal_name, session_key)) is not instance:
+                    instance.durable_persisted = False
+                    return False
+            try:
+                self._write_json_atomic(manifest_path, payload)
+            except OSError:
+                instance.durable_persisted = False
+                logger.warning(
+                    "Failed to persist durable terminal manifest for %s:%s in conv %s",
+                    terminal_name,
+                    session_key,
+                    conversation_id,
+                    exc_info=True,
+                )
+                return False
+            try:
+                self._write_json_atomic(marker_path, payload)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    manifest_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    manifest_path.parent.rmdir()
+                instance.durable_persisted = False
+                logger.warning(
+                    "Failed to persist durable terminal marker for %s:%s in conv %s",
+                    terminal_name,
+                    session_key,
+                    conversation_id,
+                    exc_info=True,
+                )
+                return False
         instance.durable_persisted = True
         return True
 
+    @staticmethod
+    def _read_manifest_file(
+        manifest_file: Path,
+    ) -> tuple[Literal["ok", "missing", "invalid", "indeterminate"], object]:
+        """Safely lstat, open without following symlinks, and decode a manifest file."""
+        try:
+            st = os.lstat(manifest_file)
+        except (FileNotFoundError, NotADirectoryError):
+            return ("missing", None)
+        except OSError:
+            return ("indeterminate", None)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return ("invalid", None)
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return ("invalid", None)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(manifest_file, flags)
+        except (FileNotFoundError, NotADirectoryError):
+            return ("missing", None)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return ("invalid", None)
+            return ("indeterminate", None)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return ("invalid", None)
+            if hasattr(os, "getuid") and fst.st_uid != os.getuid():
+                return ("invalid", None)
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                raw = json.load(handle)
+        except ValueError:
+            return ("invalid", None)
+        except OSError:
+            return ("indeterminate", None)
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        return ("ok", raw)
+
     def _remove_durable_manifest(
-        self, conversation_id: str, terminal_name: str, session_key: str
+        self,
+        conversation_id: str,
+        terminal_name: str,
+        session_key: str,
+        *,
+        expected_private_dir: Path | None = None,
     ) -> None:
         if self._state_dir is None:
             return
         manifest = self._manifest_path(conversation_id, terminal_name, session_key)
-        with contextlib.suppress(OSError):
-            manifest.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            manifest.parent.rmdir()
+        with self._manifest_lock:
+            if expected_private_dir is not None:
+                status, raw = self._read_manifest_file(manifest)
+                if status == "missing":
+                    with contextlib.suppress(OSError):
+                        manifest.parent.rmdir()
+                    return
+                if status == "indeterminate":
+                    return
+                if (
+                    status == "ok"
+                    and isinstance(raw, dict)
+                    and raw.get("private_dir") != str(expected_private_dir)
+                ):
+                    return
+            with contextlib.suppress(OSError):
+                manifest.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                manifest.parent.rmdir()
 
-    def _remove_conversation_manifests(self, conversation_id: str) -> None:
+    def _is_key_unresolved(
+        self, conversation_id: str, terminal_name: str, session_key: str
+    ) -> bool:
         if self._state_dir is None:
-            return
-        conv_dir = self._conversation_state_dir(conversation_id)
-        if not conv_dir.is_dir():
-            return
-        with contextlib.suppress(OSError):
-            for manifest_file in conv_dir.glob("*.json"):
-                with contextlib.suppress(OSError):
-                    manifest_file.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            conv_dir.rmdir()
+            return False
+        lock_key = (conversation_id, terminal_name, session_key)
+        with self._lock:
+            return (
+                conversation_id in self._unresolved_conversations
+                or lock_key in self._unresolved_keys
+            )
 
     @staticmethod
     def _validate_durable_manifest(
@@ -495,9 +573,24 @@ class TerminalRegistry:
                 self._by_conversation.pop(conversation_id, None)
             self._instance_locks.pop(lock_key, None)
             self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
-        instance.running = False
-        self._remove_durable_manifest(conversation_id, terminal_name, session_key)
-        shutil.rmtree(instance.private_dir, ignore_errors=True)
+            self._closing_keys[lock_key] = self._closing_keys.get(lock_key, 0) + 1
+        try:
+            instance.running = False
+            self._remove_durable_manifest(
+                conversation_id,
+                terminal_name,
+                session_key,
+                expected_private_dir=instance.private_dir,
+            )
+            shutil.rmtree(instance.private_dir, ignore_errors=True)
+        finally:
+            with self._lock:
+                remaining = self._closing_keys.get(lock_key, 0) - 1
+                if remaining > 0:
+                    self._closing_keys[lock_key] = remaining
+                else:
+                    self._closing_keys.pop(lock_key, None)
+                self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
         return True
 
     def _rehydrate_conversation(self, conversation_id: str) -> None:
@@ -514,6 +607,11 @@ class TerminalRegistry:
             conv_gen = self._conversation_generations.get(conversation_id, 0)
             shutdown_gen = self._shutdown_generation
             existing_keys = set(self._by_conversation.get(conversation_id, ()))
+            closing_keys = {
+                (name, key)
+                for (cid, name, key), count in self._closing_keys.items()
+                if cid == conversation_id and count > 0
+            }
             key_gens = {
                 (name, key): gen
                 for (cid, name, key), gen in self._key_generations.items()
@@ -522,76 +620,111 @@ class TerminalRegistry:
         conv_dir = self._conversation_state_dir(conversation_id)
         adopted: list[tuple[tuple[str, str], TerminalInstance]] = []
         had_indeterminate = False
-        if conv_dir.is_dir():
-            try:
-                manifest_files = sorted(conv_dir.glob("*.json"))
-            except OSError:
-                return
-            for manifest_file in manifest_files:
-                try:
-                    raw = json.loads(manifest_file.read_text(encoding="utf-8"))
-                except FileNotFoundError:
-                    continue
-                except ValueError:
-                    with contextlib.suppress(OSError):
-                        manifest_file.unlink(missing_ok=True)
-                    continue
-                except OSError:
-                    had_indeterminate = True
-                    continue
-                verdict, private_dir, socket_path = self._validate_durable_manifest(
-                    conversation_id, raw
+        had_unscoped_indeterminate = False
+        resolved_keys: set[tuple[str, str]] = set()
+        indeterminate_keys: set[tuple[str, str]] = set()
+        try:
+            with os.scandir(conv_dir) as entries:
+                manifest_files = sorted(
+                    (Path(entry.path) for entry in entries if entry.name.endswith(".json")),
+                    key=lambda path: path.name,
                 )
-                if verdict == "invalid":
-                    with contextlib.suppress(OSError):
-                        manifest_file.unlink(missing_ok=True)
-                    continue
-                if verdict == "indeterminate" or private_dir is None or socket_path is None:
-                    had_indeterminate = True
-                    continue
-                terminal_name = raw["terminal_name"]
-                session_key = raw["session_key"]
-                if (terminal_name, session_key) in existing_keys:
-                    continue
-                probe = probe_tmux_server_live_session(socket_path)
-                if probe == "dead":
-                    with contextlib.suppress(OSError):
-                        manifest_file.unlink(missing_ok=True)
-                    continue
-                if probe == "indeterminate":
-                    had_indeterminate = True
-                    continue
+        except (FileNotFoundError, NotADirectoryError):
+            manifest_files = []
+        except OSError:
+            with self._lock:
+                self._unresolved_conversations.add(conversation_id)
+            return
+        for manifest_file in manifest_files:
+            read_status, raw = self._read_manifest_file(manifest_file)
+            if read_status == "missing":
+                continue
+            if read_status == "invalid":
                 with contextlib.suppress(OSError):
-                    owner_claim.write_owner_claim(private_dir)
-                command = raw.get("command")
-                raw_args = raw.get("args")
-                launch_cwd = raw.get("launch_cwd")
-                scrollback = raw.get("scrollback")
-                allow_passthrough = raw.get("tmux_allow_passthrough")
-                instance = TerminalInstance(
-                    name=terminal_name,
-                    session_key=session_key,
-                    socket_path=socket_path,
-                    private_dir=private_dir,
-                    command=command if isinstance(command, str) else "bash",
-                    args=(
-                        [item for item in raw_args if isinstance(item, str)]
-                        if isinstance(raw_args, list)
-                        else []
-                    ),
-                    conversation_link=self.conversation_link_for_id(conversation_id),
-                    scrollback=scrollback if isinstance(scrollback, int) else 10000,
-                    tmux_allow_passthrough=bool(allow_passthrough),
-                    agent_accessible=True,
-                    durable_persisted=True,
-                    adopted=True,
-                    running=True,
-                    launch_cwd=launch_cwd if isinstance(launch_cwd, str) else None,
+                    manifest_file.unlink(missing_ok=True)
+                continue
+            if read_status == "indeterminate":
+                had_indeterminate = True
+                had_unscoped_indeterminate = True
+                continue
+            verdict, private_dir, socket_path = self._validate_durable_manifest(
+                conversation_id, raw
+            )
+            if verdict == "invalid":
+                with contextlib.suppress(OSError):
+                    manifest_file.unlink(missing_ok=True)
+                continue
+            if not isinstance(raw, dict):
+                continue
+            terminal_name = raw.get("terminal_name")
+            session_key = raw.get("session_key")
+            if not (
+                isinstance(terminal_name, str)
+                and terminal_name
+                and isinstance(session_key, str)
+                and session_key
+            ):
+                had_indeterminate = True
+                had_unscoped_indeterminate = True
+                continue
+            key_pair = (terminal_name, session_key)
+            if key_pair in existing_keys or key_pair in closing_keys:
+                continue
+            if verdict == "indeterminate" or private_dir is None or socket_path is None:
+                had_indeterminate = True
+                indeterminate_keys.add(key_pair)
+                continue
+            probe = probe_tmux_server_live_session(socket_path)
+            if probe == "dead":
+                self._remove_durable_manifest(
+                    conversation_id,
+                    terminal_name,
+                    session_key,
+                    expected_private_dir=private_dir,
                 )
-                instance.lifecycle_trace.transfer_session(conversation_id)
-                adopted.append(((terminal_name, session_key), instance))
+                if manifest_file != self._manifest_path(
+                    conversation_id, terminal_name, session_key
+                ):
+                    with contextlib.suppress(OSError):
+                        manifest_file.unlink(missing_ok=True)
+                resolved_keys.add(key_pair)
+                continue
+            if probe == "indeterminate":
+                had_indeterminate = True
+                indeterminate_keys.add(key_pair)
+                continue
             with contextlib.suppress(OSError):
-                conv_dir.rmdir()
+                owner_claim.write_owner_claim(private_dir)
+            command = raw.get("command")
+            raw_args = raw.get("args")
+            launch_cwd = raw.get("launch_cwd")
+            scrollback = raw.get("scrollback")
+            allow_passthrough = raw.get("tmux_allow_passthrough")
+            instance = TerminalInstance(
+                name=terminal_name,
+                session_key=session_key,
+                socket_path=socket_path,
+                private_dir=private_dir,
+                command=command if isinstance(command, str) else "bash",
+                args=(
+                    [item for item in raw_args if isinstance(item, str)]
+                    if isinstance(raw_args, list)
+                    else []
+                ),
+                conversation_link=self.conversation_link_for_id(conversation_id),
+                scrollback=scrollback if isinstance(scrollback, int) else 10000,
+                tmux_allow_passthrough=bool(allow_passthrough),
+                agent_accessible=True,
+                durable_persisted=True,
+                adopted=True,
+                running=True,
+                launch_cwd=launch_cwd if isinstance(launch_cwd, str) else None,
+            )
+            instance.lifecycle_trace.transfer_session(conversation_id)
+            adopted.append((key_pair, instance))
+            resolved_keys.add(key_pair)
+        with contextlib.suppress(OSError):
+            conv_dir.rmdir()
         with self._lock:
             if (
                 self._shutdown_in_progress > 0
@@ -600,19 +733,26 @@ class TerminalRegistry:
                 or self._conversation_generations.get(conversation_id, 0) != conv_gen
             ):
                 return
+            if had_unscoped_indeterminate:
+                self._unresolved_conversations.add(conversation_id)
+            else:
+                self._unresolved_conversations.discard(conversation_id)
+            for name, key in resolved_keys:
+                self._unresolved_keys.discard((conversation_id, name, key))
+            for name, key in indeterminate_keys:
+                self._unresolved_keys.add((conversation_id, name, key))
             if adopted:
                 slot = self._by_conversation.setdefault(conversation_id, {})
                 for (name, key), instance in adopted:
-                    if self._key_generations.get((conversation_id, name, key), 0) != key_gens.get(
-                        (name, key), 0
-                    ):
+                    lock_key = (conversation_id, name, key)
+                    if self._closing_keys.get(lock_key, 0) > 0 or self._key_generations.get(
+                        lock_key, 0
+                    ) != key_gens.get((name, key), 0):
                         continue
                     if (name, key) not in slot:
                         slot[(name, key)] = instance
-                        self._instance_locks.setdefault(
-                            (conversation_id, name, key), threading.Lock()
-                        )
-            if not had_indeterminate:
+                        self._instance_locks.setdefault(lock_key, threading.Lock())
+            if not had_indeterminate and not closing_keys:
                 self._rehydrated_conversations.add(conversation_id)
 
     def conversation_link_for_id(self, conversation_id: str) -> str:
@@ -690,6 +830,13 @@ class TerminalRegistry:
         key = (terminal_name, session_key)
         with self._lock:
             existing = self._by_conversation.get(conversation_id, {}).get(key)
+        if existing is None and self._is_key_unresolved(
+            conversation_id, terminal_name, session_key
+        ):
+            raise RuntimeError(
+                f"Terminal {terminal_name!r}:{session_key!r} for conversation "
+                f"{conversation_id!r} has an unresolved durable session; retry later"
+            )
         if existing is not None and existing.running:
             if await existing.is_alive():
                 return existing
@@ -851,6 +998,10 @@ class TerminalRegistry:
             ),
         )
         with self._lock:
+            unresolved = self._state_dir is not None and (
+                conversation_id in self._unresolved_conversations
+                or (conversation_id, terminal_name, session_key) in self._unresolved_keys
+            )
             slot = self._by_conversation.setdefault(conversation_id, {})
             # Re-check: another concurrent launch for the same key may
             # have raced ours. Take the second-arrival policy: close
@@ -860,7 +1011,10 @@ class TerminalRegistry:
             if racer is not None and racer.running:
                 # Close ours outside the lock; racer wins.
                 instance_to_close: TerminalInstance | None = created.instance
-                winning_instance = racer
+                winning_instance: TerminalInstance | None = racer
+            elif unresolved:
+                instance_to_close = created.instance
+                winning_instance = None
             else:
                 slot[key] = created.instance
                 instance_to_close = None
@@ -872,6 +1026,14 @@ class TerminalRegistry:
                 self._instance_locks[(conversation_id, terminal_name, session_key)] = (
                     threading.Lock()
                 )
+
+        if winning_instance is None:
+            if instance_to_close is not None:
+                await _close_unregistered_instance(instance_to_close)
+            raise RuntimeError(
+                f"Terminal {terminal_name!r}:{session_key!r} for conversation "
+                f"{conversation_id!r} has an unresolved durable session; retry later"
+            )
 
         if instance_to_close is None and winning_instance.agent_accessible:
             self._persist_durable_terminal(
@@ -1101,6 +1263,18 @@ class TerminalRegistry:
                     f"Terminal {terminal_name!r}:{session_key!r} already exists for "
                     f"conversation {target_conversation_id!r}"
                 )
+            if self._state_dir is not None and (
+                target_conversation_id in self._unresolved_conversations
+                or target_lock_key in self._unresolved_keys
+            ):
+                logger.warning(
+                    "Refusing transfer of %s:%s from conv %s to %s: destination unresolved",
+                    terminal_name,
+                    session_key,
+                    source_conversation_id,
+                    target_conversation_id,
+                )
+                return False
             needs_persist = (
                 self._state_dir is not None
                 and instance.agent_accessible
@@ -1109,6 +1283,7 @@ class TerminalRegistry:
 
         # Write destination manifest and updated marker BEFORE moving or unlinking
         # the source manifest so a write failure leaves the source intact.
+        source_payload: dict[str, object] | None = None
         if needs_persist:
             target_payload = self._durable_payload(
                 target_conversation_id, terminal_name, session_key, instance
@@ -1120,38 +1295,50 @@ class TerminalRegistry:
                 target_conversation_id, terminal_name, session_key
             )
             marker_path = instance.private_dir / DURABLE_TERMINAL_MARKER
-            try:
-                self._write_json_atomic(target_manifest, target_payload)
-            except OSError:
-                logger.warning(
-                    "Failed to write destination durable manifest for transfer of %s:%s "
-                    "from conv %s to %s",
-                    terminal_name,
-                    session_key,
-                    source_conversation_id,
-                    target_conversation_id,
-                    exc_info=True,
-                )
-                return False
-            try:
-                self._write_json_atomic(marker_path, target_payload)
-            except OSError:
-                self._remove_durable_manifest(target_conversation_id, terminal_name, session_key)
-                logger.warning(
-                    "Failed to update durable marker for transfer of %s:%s from conv %s to %s",
-                    terminal_name,
-                    session_key,
-                    source_conversation_id,
-                    target_conversation_id,
-                    exc_info=True,
-                )
-                return False
+            with self._manifest_lock:
+                try:
+                    self._write_json_atomic(target_manifest, target_payload)
+                except OSError:
+                    logger.warning(
+                        "Failed to write destination durable manifest for transfer of %s:%s "
+                        "from conv %s to %s",
+                        terminal_name,
+                        session_key,
+                        source_conversation_id,
+                        target_conversation_id,
+                        exc_info=True,
+                    )
+                    return False
+                try:
+                    self._write_json_atomic(marker_path, target_payload)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        target_manifest.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        target_manifest.parent.rmdir()
+                    logger.warning(
+                        "Failed to update durable marker for transfer of %s:%s from conv %s to %s",
+                        terminal_name,
+                        session_key,
+                        source_conversation_id,
+                        target_conversation_id,
+                        exc_info=True,
+                    )
+                    return False
 
         moved = False
         conflict = False
         with self._lock:
             source_slot = self._by_conversation.get(source_conversation_id)
-            if source_slot is not None and source_slot.get(key) is instance:
+            target_unresolved = self._state_dir is not None and (
+                target_conversation_id in self._unresolved_conversations
+                or target_lock_key in self._unresolved_keys
+            )
+            if (
+                not target_unresolved
+                and source_slot is not None
+                and source_slot.get(key) is instance
+            ):
                 target_slot = self._by_conversation.setdefault(target_conversation_id, {})
                 if key in target_slot:
                     conflict = True
@@ -1171,9 +1358,14 @@ class TerminalRegistry:
                     moved = True
 
         if not moved:
-            if needs_persist:
-                self._remove_durable_manifest(target_conversation_id, terminal_name, session_key)
-                with contextlib.suppress(OSError):
+            if needs_persist and source_payload is not None:
+                self._remove_durable_manifest(
+                    target_conversation_id,
+                    terminal_name,
+                    session_key,
+                    expected_private_dir=instance.private_dir,
+                )
+                with self._manifest_lock, contextlib.suppress(OSError):
                     self._write_json_atomic(
                         instance.private_dir / DURABLE_TERMINAL_MARKER, source_payload
                     )
@@ -1185,7 +1377,12 @@ class TerminalRegistry:
             return False
 
         if needs_persist:
-            self._remove_durable_manifest(source_conversation_id, terminal_name, session_key)
+            self._remove_durable_manifest(
+                source_conversation_id,
+                terminal_name,
+                session_key,
+                expected_private_dir=instance.private_dir,
+            )
         return True
 
     async def close(
@@ -1219,6 +1416,7 @@ class TerminalRegistry:
         """
         self._rehydrate_conversation(conversation_id)
         key = (terminal_name, session_key)
+        lock_key = (conversation_id, terminal_name, session_key)
         with self._lock:
             slot = self._by_conversation.get(conversation_id)
             if slot is None:
@@ -1226,6 +1424,8 @@ class TerminalRegistry:
             if expected is not None and slot.get(key) is not expected:
                 return False
             instance = slot.pop(key, None)
+            if instance is None:
+                return False
             if not slot:
                 # Drop the empty per-conversation dict so memory
                 # doesn't grow with stale conversation ids.
@@ -1234,21 +1434,36 @@ class TerminalRegistry:
             # ``get_instance_lock`` calls return ``None`` for this
             # closed instance (callers surface a "not running"
             # error to the LLM).
-            lock_key = (conversation_id, terminal_name, session_key)
             self._instance_locks.pop(lock_key, None)
             self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
-        if instance is None:
-            return False
-        self._remove_durable_manifest(conversation_id, terminal_name, session_key)
+            self._closing_keys[lock_key] = self._closing_keys.get(lock_key, 0) + 1
         try:
-            await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
-        except TimeoutError:
-            logger.warning(
-                "Terminal close timed out for %s:%s in conv %s",
-                terminal_name,
-                session_key,
-                conversation_id,
-            )
+            closed_ok = False
+            try:
+                await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
+                closed_ok = True
+            except TimeoutError:
+                logger.warning(
+                    "Terminal close timed out for %s:%s in conv %s",
+                    terminal_name,
+                    session_key,
+                    conversation_id,
+                )
+            if closed_ok or probe_tmux_server_live_session(instance.socket_path) == "dead":
+                self._remove_durable_manifest(
+                    conversation_id,
+                    terminal_name,
+                    session_key,
+                    expected_private_dir=instance.private_dir,
+                )
+        finally:
+            with self._lock:
+                remaining = self._closing_keys.get(lock_key, 0) - 1
+                if remaining > 0:
+                    self._closing_keys[lock_key] = remaining
+                else:
+                    self._closing_keys.pop(lock_key, None)
+                self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
         return True
 
     async def cleanup_conversation(self, conversation_id: str) -> None:
@@ -1290,9 +1505,10 @@ class TerminalRegistry:
         try:
             if slot:
                 for (name, key), instance in slot.items():
-                    self._remove_durable_manifest(conversation_id, name, key)
+                    closed_ok = False
                     try:
                         await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
+                        closed_ok = True
                     except TimeoutError:
                         logger.warning(
                             "cleanup_conversation: close timed out for %s:%s in conv %s",
@@ -1309,7 +1525,18 @@ class TerminalRegistry:
                             key,
                             conversation_id,
                         )
-            self._remove_conversation_manifests(conversation_id)
+                    if closed_ok or probe_tmux_server_live_session(instance.socket_path) == "dead":
+                        self._remove_durable_manifest(
+                            conversation_id,
+                            name,
+                            key,
+                            expected_private_dir=instance.private_dir,
+                        )
+            # Retain any unresolved manifests on disk so a subsequent cleanup
+            # retry can close their live shells; only remove the dir when empty.
+            if self._state_dir is not None:
+                with contextlib.suppress(OSError):
+                    self._conversation_state_dir(conversation_id).rmdir()
         finally:
             with self._lock:
                 remaining = self._closing_conversations.get(conversation_id, 0) - 1
@@ -1335,6 +1562,8 @@ class TerminalRegistry:
             # conversation's terminals are being torn down.
             self._instance_locks.clear()
             self._rehydrated_conversations.clear()
+            self._unresolved_keys.clear()
+            self._unresolved_conversations.clear()
         try:
             for conversation_id, slot in slots:
                 for (name, key), instance in slot.items():
@@ -1362,9 +1591,10 @@ class TerminalRegistry:
                                 conversation_id,
                             )
                         continue
-                    self._remove_durable_manifest(conversation_id, name, key)
+                    closed_ok = False
                     try:
                         await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
+                        closed_ok = True
                     except TimeoutError:
                         logger.warning(
                             "shutdown: close timed out for %s:%s in conv %s",
@@ -1378,6 +1608,13 @@ class TerminalRegistry:
                             name,
                             key,
                             conversation_id,
+                        )
+                    if closed_ok or probe_tmux_server_live_session(instance.socket_path) == "dead":
+                        self._remove_durable_manifest(
+                            conversation_id,
+                            name,
+                            key,
+                            expected_private_dir=instance.private_dir,
                         )
         finally:
             with self._lock:

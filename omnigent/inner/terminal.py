@@ -150,8 +150,10 @@ def probe_tmux_server_live_session(
         return "indeterminate"
     if result.returncode == 0:
         return "alive"
+    if result.returncode < 0:
+        return "indeterminate"
     detail = (result.stderr or b"").decode(errors="replace").strip()
-    if not detail or _tmux_reports_target_gone(detail):
+    if _tmux_reports_target_gone(detail):
         return "dead"
     lowered = detail.lower()
     if lowered.startswith("error connecting to ") and lowered.endswith("(connection refused)"):

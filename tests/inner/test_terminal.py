@@ -4098,7 +4098,9 @@ def test_reap_orphaned_terminals_preserves_live_durable_terminal_and_reaps_dead_
 
     def _fake_run(argv: list[str], **kwargs: object) -> SimpleNamespace:
         if "has-session" in argv:
-            return SimpleNamespace(returncode=0 if str(live_socket) in argv else 1, stderr=b"")
+            if str(live_socket) in argv:
+                return SimpleNamespace(returncode=0, stderr=b"")
+            return SimpleNamespace(returncode=1, stderr=b"can't find session: main\n")
         kill_calls.append(list(argv))
         return SimpleNamespace(returncode=0, stderr=b"")
 
@@ -4116,6 +4118,47 @@ def test_reap_orphaned_terminals_preserves_live_durable_terminal_and_reaps_dead_
     assert live_dir.exists()
     assert not dead_dir.exists()
     assert kill_calls == [["tmux", "-S", str(dead_socket), "kill-server"]]
+
+
+def test_reap_orphaned_terminals_preserves_durable_when_probe_signalled_or_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signalled tmux client (negative rc) or empty stderr is indeterminate, not confirmed dead."""
+    sock = tmp_path / "tmux.sock"
+    sock.touch()
+
+    for rc, stderr in (
+        (-15, b""),
+        (-9, b"can't find session: main\n"),
+        (1, b""),
+    ):
+        monkeypatch.setattr(
+            terminal_mod,
+            "subprocess",
+            SimpleNamespace(
+                run=lambda *_a, _rc=rc, _err=stderr, **_kw: SimpleNamespace(
+                    returncode=_rc, stderr=_err
+                ),
+                TimeoutExpired=TimeoutError,
+            ),
+        )
+        assert terminal_mod.probe_tmux_server_live_session(sock) == "indeterminate"
+
+    for stderr in (
+        b"can't find session: main\n",
+        b"no server running on /tmp/tmux.sock\n",
+        b"error connecting to /tmp/tmux.sock (Connection refused)\n",
+    ):
+        monkeypatch.setattr(
+            terminal_mod,
+            "subprocess",
+            SimpleNamespace(
+                run=lambda *_a, _err=stderr, **_kw: SimpleNamespace(returncode=1, stderr=_err),
+                TimeoutExpired=TimeoutError,
+            ),
+        )
+        assert terminal_mod.probe_tmux_server_live_session(sock) == "dead"
 
 
 def test_reap_orphaned_terminals_logs_what_it_killed(
