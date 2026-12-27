@@ -789,3 +789,43 @@ async def test_sys_host_list_dir_and_search_files_end_to_end(tmp_path: Any) -> N
             server_client=alice_client,
         )
         assert upgrade["error"] == "host_upgrade_required" and upgrade["status"] == 409
+
+
+@pytest.mark.asyncio
+async def test_sys_host_list_dir_single_user_resolves_local_host_by_name(tmp_path: Any) -> None:
+    """In single-user mode (auth_provider=None), host names resolve under the 'local' owner."""
+    db_uri = f"sqlite:///{tmp_path / 'single_user_hosts.db'}"
+    registry = HostRegistry()
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+
+    app = FastAPI()
+    app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=None,
+            permission_store=perm_store,
+        ),
+        prefix="/v1",
+    )
+
+    # Register an offline host owned by the reserved "local" user.
+    host_store.upsert_on_connect(_HOST_ID, "local-box", "local")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await _call(
+            "sys_host_list_dir",
+            {"host_id": "local-box", "path": str(tmp_path)},
+            server_client=client,
+        )
+        missing = await _call(
+            "sys_host_list_dir",
+            {"host_id": "no-such-box", "path": str(tmp_path)},
+            server_client=client,
+        )
+
+    assert res["error"] == "host_offline" and res["status"] == 503
+    assert missing["error"] == "host_not_found" and missing["status"] == 404

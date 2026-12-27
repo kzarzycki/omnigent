@@ -14,7 +14,11 @@ import stat
 import time
 from typing import Any
 
-from omnigent.host.text_file import HostTextFileError, is_credential_path
+from omnigent.host.text_file import (
+    HostTextFileError,
+    complete_utf8_prefix_length,
+    is_credential_path,
+)
 
 DEFAULT_LIST_DIR_MAX_ENTRIES = 200
 MAX_LIST_DIR_ENTRIES = 1000
@@ -28,7 +32,8 @@ MAX_SEARCH_FILE_BYTES = 512 * 1024
 MAX_SEARCH_FILES_VISITED = 10_000
 MAX_SEARCH_SNIPPET_CHARS = 300
 DEFAULT_SEARCH_TIMEOUT_S = 10.0
-MAX_SEARCH_TIMEOUT_S = 20.0
+# Strictly below the 20s host tunnel wait so timeouts return a structured response.
+MAX_SEARCH_TIMEOUT_S = 15.0
 
 _SSH_DIRECTORY = ".ssh"
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
@@ -43,7 +48,7 @@ def _is_utf8_encodable(value: str) -> bool:
     return True
 
 
-def _is_absolute_or_tilde(path: str) -> bool:
+def is_host_absolute_or_tilde(path: str) -> bool:
     """Whether *path* is absolute (POSIX, Windows drive, UNC) or tilde-prefixed."""
     return path.startswith(("/", "~", "\\\\")) or bool(_WINDOWS_DRIVE_RE.match(path))
 
@@ -73,7 +78,7 @@ def validate_host_dir_path(path: object) -> str:
         raise HostTextFileError(
             400, "invalid_arguments", "path must be a non-empty string without NUL"
         )
-    if not _is_absolute_or_tilde(path):
+    if not is_host_absolute_or_tilde(path):
         raise HostTextFileError(
             400, "invalid_arguments", "path must be absolute or tilde-prefixed"
         )
@@ -294,16 +299,8 @@ def list_host_dir(
                         "mtime": int(st.st_mtime),
                     }
                 )
-    except FileNotFoundError as exc:
-        raise HostTextFileError(404, "not_found", "path does not exist") from exc
-    except NotADirectoryError as exc:
-        raise HostTextFileError(400, "not_a_directory", "path is not a directory") from exc
-    except PermissionError as exc:
-        raise HostTextFileError(403, "permission_denied", "permission denied") from exc
     except OSError as exc:
-        raise HostTextFileError(
-            400, "unreadable", f"cannot list directory: {exc.strerror or exc}"
-        ) from exc
+        raise _dir_scan_error(exc) from exc
 
     entries.sort(key=lambda item: item["name"])
     truncated = scan_truncated or len(entries) > resolved_max
@@ -313,6 +310,17 @@ def list_host_dir(
         "entries": entries[:resolved_max],
         "truncated": truncated,
     }
+
+
+def _dir_scan_error(exc: OSError) -> HostTextFileError:
+    """Map an ``os.scandir`` failure on a requested root directory to a structured error."""
+    if isinstance(exc, FileNotFoundError):
+        return HostTextFileError(404, "not_found", "path does not exist")
+    if isinstance(exc, NotADirectoryError):
+        return HostTextFileError(400, "not_a_directory", "path is not a directory")
+    if isinstance(exc, PermissionError):
+        return HostTextFileError(403, "permission_denied", "permission denied")
+    return HostTextFileError(400, "unreadable", f"cannot list directory: {exc.strerror or exc}")
 
 
 def _matches_glob(glob_pattern: str, rel_posix: str, name: str) -> bool:
@@ -348,7 +356,7 @@ def search_host_files(
     :param include_hidden: Include dot-prefixed files and directories (default False).
     :param max_matches: Cap on returned match items (default 50, max 500).
     :param max_bytes: Cap on total file bytes scanned (default 2 MiB, max 10 MiB).
-    :param timeout_s: Wall-clock search budget in seconds (default 10s, max 20s).
+    :param timeout_s: Wall-clock search budget in seconds (default 10s, max 15s).
     :returns: ``{"object": "search_results", "path": <abs>, "matches": [...],
         "truncated": bool, "truncated_reason": str | None}``.
     """
@@ -383,6 +391,7 @@ def search_host_files(
     matches: list[dict[str, Any]] = []
     truncated = False
     truncated_reason: str | None = None
+    partial_file_truncated = False
     bytes_read = 0
     files_visited = 0
 
@@ -394,11 +403,32 @@ def search_host_files(
             truncated_reason = "timeout"
             break
         rel_dir, current_dir = stack.pop()
+        is_root = rel_dir == ""
+        dir_entries: list[os.DirEntry[str]] = []
+        enum_truncated = False
         try:
             with os.scandir(current_dir) as it:
-                dir_entries = list(it)
-        except OSError:
+                for de in it:
+                    if time.monotonic() >= deadline:
+                        truncated = True
+                        truncated_reason = "timeout"
+                        break
+                    if not _is_utf8_encodable(de.name):
+                        continue
+                    if de.name.casefold() == _SSH_DIRECTORY:
+                        continue
+                    if not resolved_hidden and de.name.startswith("."):
+                        continue
+                    if files_visited + len(dir_entries) >= MAX_SEARCH_FILES_VISITED:
+                        enum_truncated = True
+                        break
+                    dir_entries.append(de)
+        except OSError as exc:
+            if is_root:
+                raise _dir_scan_error(exc) from exc
             continue
+        if truncated:
+            break
         dir_entries.sort(key=lambda entry: entry.name)
 
         subdirs: list[tuple[str, str]] = []
@@ -407,12 +437,6 @@ def search_host_files(
                 truncated = True
                 truncated_reason = "timeout"
                 break
-            if not _is_utf8_encodable(de.name):
-                continue
-            if de.name.casefold() == _SSH_DIRECTORY:
-                continue
-            if not resolved_hidden and de.name.startswith("."):
-                continue
             try:
                 lstat = de.stat(follow_symlinks=False)
             except OSError:
@@ -481,18 +505,34 @@ def search_host_files(
             read_limit = min(remaining_bytes, MAX_SEARCH_FILE_BYTES)
             try:
                 with open(file_path_to_read, "rb") as handle:
-                    raw = handle.read(read_limit)
+                    raw = handle.read(read_limit + 1)
             except OSError:
                 continue
+            file_truncated = len(raw) > read_limit
+            if file_truncated:
+                raw = raw[:read_limit]
             bytes_read += len(raw)
             if b"\x00" in raw:
+                if file_truncated and bytes_read >= resolved_max_bytes:
+                    truncated = True
+                    truncated_reason = "max_bytes"
+                    break
                 continue
+            decode_bytes = raw[: complete_utf8_prefix_length(raw)] if file_truncated else raw
             try:
-                text = raw.decode("utf-8")
+                text = decode_bytes.decode("utf-8")
             except UnicodeDecodeError:
+                if file_truncated and bytes_read >= resolved_max_bytes:
+                    truncated = True
+                    truncated_reason = "max_bytes"
+                    break
                 continue
 
             for line_no, line in enumerate(text.splitlines(), start=1):
+                if time.monotonic() >= deadline:
+                    truncated = True
+                    truncated_reason = "timeout"
+                    break
                 if compiled_regex is not None:
                     matched = compiled_regex.search(line) is not None
                 elif needle is not None:
@@ -521,10 +561,25 @@ def search_host_files(
                 )
             if truncated:
                 break
+            if file_truncated:
+                if bytes_read >= resolved_max_bytes:
+                    truncated = True
+                    truncated_reason = "max_bytes"
+                    break
+                partial_file_truncated = True
+
+        if not truncated and enum_truncated:
+            truncated = True
+            truncated_reason = "max_files"
+            break
 
         if not truncated:
             for item in reversed(subdirs):
                 stack.append(item)
+
+    if not truncated and partial_file_truncated:
+        truncated = True
+        truncated_reason = "max_bytes"
 
     return {
         "object": "search_results",
@@ -541,11 +596,13 @@ __all__ = [
     "DEFAULT_SEARCH_MAX_MATCHES",
     "DEFAULT_SEARCH_TIMEOUT_S",
     "MAX_LIST_DIR_ENTRIES",
+    "MAX_SEARCH_FILE_BYTES",
     "MAX_SEARCH_MAX_BYTES",
     "MAX_SEARCH_MAX_MATCHES",
     "MAX_SEARCH_TIMEOUT_S",
     "has_path_traversal",
     "is_forbidden_host_path",
+    "is_host_absolute_or_tilde",
     "list_host_dir",
     "search_host_files",
     "validate_host_dir_path",

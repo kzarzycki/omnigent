@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from omnigent.host.dir_search import (
+    is_host_absolute_or_tilde,
     validate_host_dir_path,
     validate_list_dir_params,
     validate_search_files_params,
@@ -24,7 +24,6 @@ from omnigent.host.text_file import (
 from omnigent.session_host import normalize_session_id
 
 _VALID_HOST_STATUSES = frozenset({"online", "offline", "all"})
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _REQUEST_TIMEOUT_S = 30.0
 _HOST_LIST_FIELDS = (
     "host_id",
@@ -72,11 +71,6 @@ def _encode_host_path(path: str) -> str:
     if path == "/":
         return "/"
     return quote(path.lstrip("/"), safe="/:~")
-
-
-def _is_host_absolute_or_tilde(path: str) -> bool:
-    """Whether *path* is absolute (POSIX, Windows drive, UNC) or tilde-prefixed."""
-    return path.startswith(("/", "~", "\\\\")) or bool(_WINDOWS_DRIVE_RE.match(path))
 
 
 def _match_worktree_for_path(path: str, worktrees: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -194,7 +188,7 @@ async def execute_host_inspect_workspace(
             {"error": "invalid_arguments", "detail": "path must be a non-empty string without NUL"}
         )
     host_id = host_id.strip()
-    if not _is_host_absolute_or_tilde(path):
+    if not is_host_absolute_or_tilde(path):
         return json.dumps(
             {
                 "host_id": host_id,
@@ -405,7 +399,7 @@ async def _read_file_via_host(
     byte_range: tuple[int, int] | None,
 ) -> str:
     """Proxy ``GET /v1/hosts/{host_id}/files/{path}``."""
-    if not _is_host_absolute_or_tilde(path):
+    if not is_host_absolute_or_tilde(path):
         return json.dumps(
             {
                 "error": "invalid_arguments",

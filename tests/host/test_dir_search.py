@@ -9,8 +9,11 @@ import pytest
 
 from omnigent.host.connect import HostProcess
 from omnigent.host.dir_search import (
+    MAX_SEARCH_FILE_BYTES,
+    MAX_SEARCH_TIMEOUT_S,
     list_host_dir,
     search_host_files,
+    validate_search_files_params,
 )
 from omnigent.host.frames import HostFsRequestFrame
 from omnigent.host.text_file import HostTextFileError
@@ -126,6 +129,14 @@ def test_search_host_files_glob_substring_regex_and_case(tmp_path: Path) -> None
     assert [m["path"] for m in glob_only["matches"]] == ["sub/gamma.py"]
     assert "size" in glob_only["matches"][0] and "mtime" in glob_only["matches"][0]
 
+    # Relative-path glob matches nested path without matching root-level file of the same name.
+    (tmp_path / "readme.md").write_text("root readme\n", encoding="utf-8")
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "readme.md").write_text("docs readme\n", encoding="utf-8")
+    nested_glob = search_host_files(str(tmp_path), glob="docs/*.md")
+    assert [m["path"] for m in nested_glob["matches"]] == ["docs/readme.md"]
+
     # Case-sensitive substring search skips binary, hidden, .env, and .ssh files.
     sub_res = search_host_files(str(tmp_path), pattern="needle")
     assert [(m["path"], m["line"]) for m in sub_res["matches"]] == [("beta.md", 2)]
@@ -204,6 +215,108 @@ def test_search_host_files_caps_matches_bytes_and_validation(tmp_path: Path) -> 
         search_host_files(f"{tmp_path}/../escape", pattern="x")
     assert exc_info.value.status == 400
     assert exc_info.value.code == "invalid_path"
+
+
+def test_search_host_files_single_file_per_file_cap_and_mid_utf8_cut(tmp_path: Path) -> None:
+    """Partial reads from max_bytes or per-file cap set truncated=True and trim mid-UTF-8 cuts."""
+    # Single file exceeding max_bytes reports truncated=True even when it is the only file.
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    (single_dir / "only.txt").write_text("hit line 1\nhit line 2\nhit line 3\n", encoding="utf-8")
+    single_res = search_host_files(str(single_dir), pattern="hit", max_bytes=12)
+    assert single_res["truncated"] is True
+    assert single_res["truncated_reason"] == "max_bytes"
+    assert [(m["path"], m["line"]) for m in single_res["matches"]] == [("only.txt", 1)]
+
+    # Single file exceeding per-file byte limit (512 KiB) reports truncated=True.
+    big_dir = tmp_path / "big"
+    big_dir.mkdir()
+    (big_dir / "large.txt").write_text(
+        "first_hit\n" + ("x" * (MAX_SEARCH_FILE_BYTES + 128)) + "\ntail_hit\n",
+        encoding="utf-8",
+    )
+    big_res = search_host_files(str(big_dir), pattern="first_hit")
+    assert big_res["truncated"] is True
+    assert big_res["truncated_reason"] == "max_bytes"
+    assert [(m["path"], m["line"]) for m in big_res["matches"]] == [("large.txt", 1)]
+
+    # Mid-UTF-8 cut trims the incomplete trailing sequence and preserves earlier lines.
+    # b"hit\n\xc3\xa9\n" cut at byte 5 ends with b"\xc3" (first byte of 'é').
+    utf8_dir = tmp_path / "utf8"
+    utf8_dir.mkdir()
+    (utf8_dir / "accent.txt").write_text("hit\né\n", encoding="utf-8")
+    utf8_res = search_host_files(str(utf8_dir), pattern="hit", max_bytes=5)
+    assert utf8_res["truncated"] is True
+    assert utf8_res["truncated_reason"] == "max_bytes"
+    assert [(m["path"], m["line"], m["snippet"]) for m in utf8_res["matches"]] == [
+        ("accent.txt", 1, "hit")
+    ]
+
+
+def test_search_host_files_mid_file_timeout_and_timeout_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-file deadline expiry stops with timeout, and timeout_s caps at 15s."""
+    assert MAX_SEARCH_TIMEOUT_S == 15.0
+    *_, clamped_timeout = validate_search_files_params(glob="*", timeout_s=60.0)
+    assert clamped_timeout == 15.0
+
+    (tmp_path / "many_lines.txt").write_text(
+        "\n".join(f"hit {idx}" for idx in range(1, 21)) + "\n",
+        encoding="utf-8",
+    )
+
+    # Simulated clock: start at 100.0 (deadline = 105.0), stay under deadline through
+    # directory enumeration and the first 2 lines, then jump past the deadline mid-file.
+    calls = 0
+
+    def fake_monotonic() -> float:
+        nonlocal calls
+        calls += 1
+        # Call 1: deadline = 100 + 5 = 105; Call 2: while stack; Call 3: scandir entry;
+        # Call 4: dir_entries loop; Call 5-6: lines 1-2; Call 7+: expired.
+        return 100.0 if calls <= 6 else 106.0
+
+    monkeypatch.setattr("omnigent.host.dir_search.time.monotonic", fake_monotonic)
+    res = search_host_files(str(tmp_path), pattern="hit", timeout_s=5.0)
+    assert res["truncated"] is True
+    assert res["truncated_reason"] == "timeout"
+    assert len(res["matches"]) == 2
+    assert [m["line"] for m in res["matches"]] == [1, 2]
+
+
+def test_search_host_files_unreadable_root_vs_empty_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable search root raises 403 permission_denied, distinct from an empty dir."""
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_res = search_host_files(str(empty_dir), pattern="anything")
+    assert empty_res["matches"] == []
+    assert empty_res["truncated"] is False
+
+    unreadable_dir = tmp_path / "unreadable"
+    unreadable_dir.mkdir()
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        unreadable_dir.chmod(0o000)
+        try:
+            with pytest.raises(HostTextFileError) as exc_info:
+                search_host_files(str(unreadable_dir), pattern="anything")
+        finally:
+            unreadable_dir.chmod(0o700)
+    else:
+        real_scandir = os.scandir
+
+        def deny_root(path: object = ".") -> object:
+            if os.path.realpath(os.fspath(path)) == os.path.realpath(str(unreadable_dir)):
+                raise PermissionError(13, "Permission denied", str(unreadable_dir))
+            return real_scandir(path)  # type: ignore[arg-type]
+
+        monkeypatch.setattr("omnigent.host.dir_search.os.scandir", deny_root)
+        with pytest.raises(HostTextFileError) as exc_info:
+            search_host_files(str(unreadable_dir), pattern="anything")
+    assert exc_info.value.status == 403
+    assert exc_info.value.code == "permission_denied"
 
 
 # ── Host daemon RPC dispatch (_handle_fs_request) ────────

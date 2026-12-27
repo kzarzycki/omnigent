@@ -85,14 +85,17 @@ def _utf8_width(lead: int) -> int:
     return 1
 
 
-def _complete_characters_length(raw: bytes) -> int:
-    """Length of ``raw`` without a trailing character cut off by the slice end."""
+def complete_utf8_prefix_length(raw: bytes) -> int:
+    """Length of ``raw`` without a trailing UTF-8 character cut off by the slice end."""
     # A character is at most 4 bytes, so its lead byte is within the last 4.
     for back in range(1, min(4, len(raw)) + 1):
         byte = raw[-back]
         if byte & 0xC0 != 0x80:
             return len(raw) - back if _utf8_width(byte) > back else len(raw)
     return len(raw)
+
+
+_complete_characters_length = complete_utf8_prefix_length
 
 
 def read_text_file(path: str, offset: object = None, limit: object = None) -> dict[str, Any]:
@@ -234,6 +237,7 @@ def slice_utf8_range(raw: bytes, offset: int, limit: int) -> tuple[bytes, int | 
 __all__ = [
     "MAX_TEXT_FILE_BYTES",
     "HostTextFileError",
+    "complete_utf8_prefix_length",
     "is_credential_path",
     "read_text_file",
     "slice_utf8_range",

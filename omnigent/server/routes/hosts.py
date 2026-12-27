@@ -2780,7 +2780,7 @@ def create_hosts_router(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     async def _resolve_owned_host(host_id_or_name: str, user_id: str | None) -> Host:
-        """Resolve a host by ID or (for authenticated callers) unique owned name."""
+        """Resolve a host by ID or unique owned name (using ``"local"`` when auth is disabled)."""
         is_hex_uuid = len(host_id_or_name) == 32 and all(
             ch in "0123456789abcdefABCDEF" for ch in host_id_or_name
         )
@@ -2791,16 +2791,16 @@ def create_hosts_router(
             if user_id is not None and host.user_id != user_id:
                 raise HTTPException(status_code=403, detail="not your host")
             return host
-        if user_id is not None:
-            owned = await asyncio.to_thread(host_store.list_hosts, user_id)
-            by_name = [candidate for candidate in owned if candidate.name == host_id_or_name]
-            if len(by_name) == 1:
-                return by_name[0]
-            if len(by_name) > 1:
-                raise HTTPException(
-                    status_code=400,
-                    detail="multiple hosts share that name; pass host_id",
-                )
+        owner = "local" if user_id is None else user_id
+        owned = await asyncio.to_thread(host_store.list_hosts, owner)
+        by_name = [candidate for candidate in owned if candidate.name == host_id_or_name]
+        if len(by_name) == 1:
+            return by_name[0]
+        if len(by_name) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="multiple hosts share that name; pass host_id",
+            )
         raise HTTPException(status_code=404, detail="host not found")
 
     @router.get("/hosts/{host_id}/list-dir")
