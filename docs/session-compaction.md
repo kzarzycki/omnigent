@@ -100,3 +100,21 @@ A thread Codex archived (`threads.archived`, or a rollout under
 `archived_sessions/`) imports as an archived session, archived at the import
 time. Importing a thread again without `force` leaves the existing copy and its
 archive state unchanged.
+
+## Self-compaction (`sys_compact`)
+
+An agent can schedule compaction of its own session after its current turn by
+calling `sys_compact` (`omnigent/tools/builtins/compact.py`, handled in
+`omnigent/runner/session_compact.py`):
+
+- **`mode="summarize"` (default)** — runs full LLM summarization via the
+  harness's `/compact` command. Optional `instructions` are forwarded as
+  `/compact <instructions>` on Claude harnesses (`claude-native`, `claude-sdk`);
+  other compaction-capable harnesses compact without `instructions` and report
+  `instructions_applied: false`.
+- **`mode="shake"`** — dispatches `/compact shake` on supported harnesses
+  (`claude-native`, `claude-sdk`) for fast deterministic tool-output pruning
+  without an LLM call. Non-empty `instructions` are rejected with an error when
+  `mode="shake"`. Harnesses that do not support `shake` refuse the call and
+  schedule nothing rather than falling back to `mode="summarize"`.
+

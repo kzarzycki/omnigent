@@ -14,6 +14,7 @@ from omnigent.runner import self_control
 from omnigent.runner.session_compact import (
     COMPACT_HARNESSES,
     COMPACT_INSTRUCTION_HARNESSES,
+    COMPACT_SHAKE_HARNESSES,
     COMPACTION_ITEM_HARNESSES,
     RESUME_PREFIX,
     CompactTiming,
@@ -120,6 +121,7 @@ async def test_the_supported_harnesses_are_pinned() -> None:
         "devin-native",
     } == COMPACT_HARNESSES
     assert {"claude-native", "claude-sdk"} == COMPACT_INSTRUCTION_HARNESSES
+    assert {"claude-native", "claude-sdk"} == COMPACT_SHAKE_HARNESSES
     assert {
         "claude-native",
         "claude-sdk",
@@ -139,6 +141,7 @@ async def test_nothing_is_sent_until_the_session_has_been_idle_twice(harness: st
     assert answer == {
         "scheduled": True,
         "harness": harness,
+        "mode": "summarize",
         "runs": "after_turn",
         "instructions_applied": True,
         "resume_scheduled": False,
@@ -327,6 +330,13 @@ async def test_a_second_call_before_the_boundary_replaces_the_first() -> None:
         ({"resume": "x" * 8001}, "resume must be at most 8000"),
         ({"instructions": "x" * 2001}, "instructions must be at most 2000"),
         ({"resume": 5}, "resume must be a string"),
+        ({"mode": "fast"}, "mode must be one of 'summarize', 'shake'"),
+        ({"mode": ""}, "mode must be one of 'summarize', 'shake'"),
+        ({"mode": 42}, "mode must be one of 'summarize', 'shake'"),
+        (
+            {"mode": "shake", "instructions": "keep the plan"},
+            "instructions cannot be used with mode='shake'",
+        ),
     ],
 )
 async def test_bad_arguments_are_refused_before_anything_is_scheduled(
@@ -338,13 +348,107 @@ async def test_bad_arguments_are_refused_before_anything_is_scheduled(
 
     assert fragment in answer["error"]
     assert server.log == []
+    assert self_control._pending == {}
+
+
+@pytest.mark.parametrize("harness", sorted(COMPACT_SHAKE_HARNESSES))
+async def test_mode_shake_dispatches_compact_shake_on_supported_harnesses(harness: str) -> None:
+    server = _Server()
+
+    answer = await _call(server, harness, mode="shake", resume="Continue task B")
+
+    assert answer == {
+        "scheduled": True,
+        "harness": harness,
+        "mode": "shake",
+        "runs": "after_turn",
+        "instructions_applied": False,
+        "resume_scheduled": True,
+        "replaced_pending": False,
+    }
+    assert server.events == [
+        {"type": "compact", "data": {"instructions": "shake"}},
+        {
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": RESUME_PREFIX + "Continue task B"}],
+            },
+        },
+    ]
+
+
+async def test_mode_shake_treats_blank_instructions_as_absent() -> None:
+    server = _Server()
+
+    answer = await _call(server, "claude-native", mode="shake", instructions="   ")
+
+    assert answer["scheduled"] is True
+    assert answer["mode"] == "shake"
+    assert answer["instructions_applied"] is False
+    assert server.events == [{"type": "compact", "data": {"instructions": "shake"}}]
+
+
+@pytest.mark.parametrize("harness", sorted(COMPACT_HARNESSES - COMPACT_SHAKE_HARNESSES))
+async def test_mode_shake_refuses_compact_harnesses_without_shake_support(harness: str) -> None:
+    server = _Server()
+
+    answer = json.loads(
+        await execute_compact(
+            {"mode": "shake", "resume": "go on"}, server.client, "conv_1", harness
+        )
+    )
+
+    assert answer["scheduled"] is False
+    assert answer["supported"] is False
+    assert answer["harness"] == harness
+    assert answer["mode"] == "shake"
+    assert "mode='shake'" in answer["error"]
+    assert "mode='summarize'" in answer["error"]
+    assert "Nothing was scheduled" in answer["error"]
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+@pytest.mark.parametrize("harness", ["antigravity-native", "acp", "omnigent", None])
+async def test_mode_shake_refuses_harnesses_with_no_compaction_command(
+    harness: str | None,
+) -> None:
+    server = _Server()
+
+    answer = json.loads(await execute_compact({"mode": "shake"}, server.client, "conv_1", harness))
+
+    assert answer["scheduled"] is False
+    assert answer["supported"] is False
+    assert "Nothing was scheduled" in answer["error"]
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
+async def test_explicit_mode_summarize_matches_default_behavior(harness: str) -> None:
+    server = _Server()
+
+    answer = await _call(server, harness, mode="summarize", instructions="keep the plan")
+
+    assert answer["scheduled"] is True
+    assert answer["mode"] == "summarize"
+    expected_applied = harness in COMPACT_INSTRUCTION_HARNESSES
+    assert answer["instructions_applied"] is expected_applied
+    expected_data = {"instructions": "keep the plan"} if expected_applied else {}
+    assert server.events == [{"type": "compact", "data": expected_data}]
 
 
 def test_the_tool_is_advertised_to_every_agent_and_to_native_harnesses() -> None:
-    names = {
-        s["function"]["name"] for s in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()
+    schemas = {
+        s["function"]["name"]: s["function"]
+        for s in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()
     }
-    assert "sys_compact" in names
+    assert "sys_compact" in schemas
+    mode_schema = schemas["sys_compact"]["parameters"]["properties"]["mode"]
+    assert mode_schema["type"] == "string"
+    assert mode_schema["enum"] == ["summarize", "shake"]
+    assert mode_schema["default"] == "summarize"
     for spec in (AgentSpec(spec_version=1), None):
         assert "sys_compact" in {s["name"] for s in build_native_relay_tool_schemas(spec)}
 
@@ -361,6 +465,14 @@ async def test_the_dispatcher_runs_the_tool_for_the_sessions_own_harness() -> No
         agent_spec=spec,
         effective_harness="claude-native",
     )
+    shake_output = await execute_tool(
+        tool_name="sys_compact",
+        arguments=json.dumps({"mode": "shake"}),
+        server_client=server.client,
+        conversation_id="conv_1",
+        agent_spec=spec,
+        effective_harness="claude-native",
+    )
     refused = await execute_tool(
         tool_name="sys_compact",
         arguments="{}",
@@ -369,10 +481,20 @@ async def test_the_dispatcher_runs_the_tool_for_the_sessions_own_harness() -> No
         agent_spec=spec,
         effective_harness="antigravity-native",
     )
+    shake_refused = await execute_tool(
+        tool_name="sys_compact",
+        arguments=json.dumps({"mode": "shake"}),
+        server_client=server.client,
+        conversation_id="conv_1",
+        agent_spec=spec,
+        effective_harness="codex-native",
+    )
 
     assert json.loads(output)["scheduled"] is True
+    assert json.loads(shake_output)["mode"] == "shake"
     assert json.loads(refused)["supported"] is False
+    assert json.loads(shake_refused)["supported"] is False
 
 
-def test_every_instruction_harness_can_compact() -> None:
-    assert COMPACT_INSTRUCTION_HARNESSES <= COMPACT_HARNESSES
+def test_every_instruction_and_shake_harness_can_compact() -> None:
+    assert COMPACT_SHAKE_HARNESSES <= COMPACT_INSTRUCTION_HARNESSES <= COMPACT_HARNESSES

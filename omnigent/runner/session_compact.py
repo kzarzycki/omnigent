@@ -13,7 +13,9 @@ import httpx
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runner import self_control
 from omnigent.tools.builtins.compact import (
+    COMPACT_DEFAULT_MODE,
     COMPACT_INSTRUCTIONS_MAX_CHARS,
+    COMPACT_MODES,
     COMPACT_RESUME_MAX_CHARS,
 )
 
@@ -37,6 +39,8 @@ COMPACT_HARNESSES = frozenset(
 )
 # Harnesses whose compact command takes a focus argument (``/compact <instructions>``).
 COMPACT_INSTRUCTION_HARNESSES = frozenset({"claude-native", "claude-sdk"})
+# Harnesses that support fast deterministic tool-output pruning via ``/compact shake``.
+COMPACT_SHAKE_HARNESSES = frozenset({"claude-native", "claude-sdk"})
 # Harnesses whose forwarder persists a ``compaction`` item once compaction ends, so the end is
 # observable. The others (opencode, devin, qwen) only report a status, so resume waits for quiet.
 COMPACTION_ITEM_HARNESSES = frozenset(
@@ -220,6 +224,17 @@ def _text_arg(
     return (value.strip() or None), None
 
 
+def _mode_arg(args: dict[str, Any]) -> tuple[str, str | None]:
+    """Return ``(mode, error)`` for the optional ``mode`` argument."""
+    value = args.get("mode")
+    if value is None:
+        return COMPACT_DEFAULT_MODE, None
+    if not isinstance(value, str) or value not in COMPACT_MODES:
+        allowed = ", ".join(repr(mode) for mode in COMPACT_MODES)
+        return COMPACT_DEFAULT_MODE, f"mode must be one of {allowed}"
+    return value, None
+
+
 async def execute_compact(
     args: dict[str, Any],
     client: httpx.AsyncClient | None,
@@ -231,7 +246,7 @@ async def execute_compact(
 ) -> str:
     """Schedule compaction of the calling session for after its turn; return the JSON answer.
 
-    :param args: Tool arguments: optional ``instructions`` and ``resume``.
+    :param args: Tool arguments: optional ``mode``, ``instructions``, and ``resume``.
     :param client: Authenticated server client.
     :param session_id: The calling session.
     :param harness: Canonical harness the session runs, e.g. ``"claude-native"``.
@@ -239,11 +254,17 @@ async def execute_compact(
     :param poll_s: Spacing of the idle polls, for tests.
     :returns: A JSON string, ``scheduled: true`` or an error.
     """
+    mode, mode_error = _mode_arg(args)
     instructions, instructions_error = _text_arg(
         args, "instructions", COMPACT_INSTRUCTIONS_MAX_CHARS
     )
     resume, resume_error = _text_arg(args, "resume", COMPACT_RESUME_MAX_CHARS, blank_is_error=True)
-    error = instructions_error or resume_error
+    error = mode_error or instructions_error or resume_error
+    if error is None and mode == "shake" and instructions is not None:
+        error = (
+            "instructions cannot be used with mode='shake'; "
+            "omit instructions for shake or use mode='summarize'"
+        )
     if error is not None:
         return json.dumps({"error": f"sys_compact: {error}"})
     if client is None or session_id is None:
@@ -260,16 +281,37 @@ async def execute_compact(
             }
         )
     harness_name: str = canonical
-    applied = instructions is not None and harness_name in COMPACT_INSTRUCTION_HARNESSES
-    if instructions is not None:
-        instructions = one_line(instructions)
-    if not applied:
-        instructions = None
+    if mode == "shake" and harness_name not in COMPACT_SHAKE_HARNESSES:
+        return json.dumps(
+            {
+                "scheduled": False,
+                "supported": False,
+                "harness": harness_name,
+                "mode": mode,
+                "error": (
+                    f"sys_compact with mode='shake' is not supported on the {harness_name} "
+                    "harness; use mode='summarize' instead. Nothing was scheduled."
+                ),
+            }
+        )
+    if mode == "shake":
+        applied = False
+        compact_instructions: str | None = "shake"
+    else:
+        applied = instructions is not None and harness_name in COMPACT_INSTRUCTION_HARNESSES
+        compact_instructions = (
+            one_line(instructions) if applied and instructions is not None else None
+        )
     result = self_control.schedule_after_turn(
         session_id,
         "compact",
         lambda: _compact_then_resume(
-            client, session_id, harness_name, instructions, resume, timing or CompactTiming()
+            client,
+            session_id,
+            harness_name,
+            compact_instructions,
+            resume,
+            timing or CompactTiming(),
         ),
         server_client=client,
         poll_s=poll_s,
@@ -278,6 +320,7 @@ async def execute_compact(
         {
             "scheduled": True,
             "harness": harness_name,
+            "mode": mode,
             "runs": "after_turn",
             "instructions_applied": applied,
             "resume_scheduled": resume is not None,
