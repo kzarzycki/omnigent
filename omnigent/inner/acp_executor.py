@@ -36,6 +36,11 @@ internally. This executor translates the ACP event stream into Omnigent
 :class:`ExecutorEvent`s and routes the agent's permission requests through
 Omnigent's TOOL_CALL policy + human-consent elicitation.
 
+ACP is turn-boundary only: ``session/prompt`` stays open until ``stopReason``
+and this executor inherits ``supports_live_message_queue() == False``. Messages
+sent during an active turn are buffered by the runner until the turn ends and
+reported with ``delivery: "queued"`` and ``queued_behind_turn: true``.
+
 Vs. the Goose executor this generalizes, it additionally: renders the agent's
 tool calls as Omnigent tool cards (``tool_call`` → ``ToolCallRequest``,
 ``tool_call_update`` → ``ToolCallComplete``), forwards reasoning

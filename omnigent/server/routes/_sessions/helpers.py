@@ -11306,12 +11306,16 @@ class _SessionEventDispatchResult:
         native terminal definitively cannot start: the message is consumed
         into a failed turn and nothing will deliver it. Told to the sender,
         which otherwise reads the reply as a send that went through.
+    :param buffered: ``True`` when the runner returned ``status="buffered"``
+        (queued behind an active turn or pending prompt, not yet handed to
+        the model).
     """
 
     item_id: str | None
     pending_id: str | None
     accepted: bool = True
     rejected: str | None = None
+    buffered: bool = False
 
 
 def _relay_item_stable_id(session_id: str, item: Mapping[str, Any]) -> str | None:

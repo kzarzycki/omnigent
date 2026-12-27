@@ -63,10 +63,13 @@ class SysSessionMessageTool(Tool):
             "reply requests on FYIs, final replies, and one-way forwards to avoid "
             "ping-pong loops). A receiver's sys_session_message call may require "
             "native approval, so an unattended receiver without pre-approval may stop "
-            "on a prompt. `queued` means accepted, not run. A `refused` delivery means nothing "
-            "was queued, so resending is safe; an `unconfirmed` one may have been queued, so "
-            "never resend it automatically. An associated Slack automation manager may use lead "
-            "(or orchestrator) to message its project's live router."
+            "on a prompt. `queued` means accepted, not run; when the receiver is mid-turn "
+            "and cannot take mid-turn input (e.g. ACP / claude-cloud), the response sets "
+            '`delivery: "queued"` and `queued_behind_turn: true`. `delivery: "delivered"` '
+            "means handed to an idle session to start a turn now. A `refused` delivery means "
+            "nothing was queued, so resending is safe; an `unconfirmed` one may have been queued, "
+            "so never resend it automatically. An associated Slack automation manager may use "
+            "lead (or orchestrator) to message its project's live router."
         )
 
     def get_schema(self) -> dict[str, Any]:

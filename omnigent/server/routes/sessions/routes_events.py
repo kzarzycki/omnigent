@@ -6122,6 +6122,13 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
+        if dispatch.rejected is None:
+            if dispatch.buffered:
+                response["queued_behind_turn"] = True
+                response["delivery"] = "queued"
+            elif peer_message:
+                response["queued_behind_turn"] = False
+                response["delivery"] = "delivered"
         if peer_message:
             response.update(_peer_message_prompt_status(conv.id))
         activity.attributes["outcome"] = "accepted" if dispatch.rejected is None else "rejected"

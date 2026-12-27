@@ -6658,6 +6658,73 @@ async def test_session_message_ack_reports_pending_elicitations_and_blocking_pro
         pending_elicitations.reset_for_tests()
 
 
+async def test_session_message_ack_reports_delivered_vs_queued_behind_turn(
+    auth_client, peers, db_uri, monkeypatch
+) -> None:
+    """Idle runner acceptance reports delivered; buffered mid-turn reports queued."""
+    from typing import Any
+
+    import httpx
+
+    from omnigent.server.buffered_items import buffered_item_ids_from_labels
+    from omnigent.server.routes import sessions as sessions_mod
+
+    source, target, _ = peers
+    runner_responses: list[dict[str, Any]] = [
+        {"status": "accepted", "detail": "Turn started."},
+        {"status": "buffered", "detail": "Message buffered; active turn will process it."},
+    ]
+
+    class _StatusRunnerClient:
+        async def post(self, path: str, *, json: dict[str, Any], **_: Any) -> httpx.Response:
+            del json
+            payload = runner_responses.pop(0)
+            return httpx.Response(
+                202,
+                json=payload,
+                request=httpx.Request("POST", f"http://runner{path}"),
+            )
+
+    async def _stub_client(*_: Any, **__: Any) -> _StatusRunnerClient:
+        return _StatusRunnerClient()
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _stub_client)
+
+    idle_ack = await _send(auth_client, source, target, "Idle check")
+    assert idle_ack["queued"] is True
+    assert idle_ack["queued_behind_turn"] is False
+    assert idle_ack["delivery"] == "delivered"
+
+    busy_ack = await _send(auth_client, source, target, "Busy mid-turn steer")
+    assert busy_ack["queued"] is True
+    assert busy_ack["queued_behind_turn"] is True
+    assert busy_ack["delivery"] == "queued"
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.get_conversation(target["id"])
+    assert busy_ack["item_id"] in buffered_item_ids_from_labels(conv.labels)
+
+    # Non-peer send to a busy session also exposes queued_behind_turn/delivery.
+    runner_responses.append(
+        {"status": "buffered", "detail": "Message buffered; active turn will process it."}
+    )
+    direct = await auth_client.post(
+        f"/v1/sessions/{target['id']}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Direct busy send"}],
+            },
+        },
+    )
+    assert direct.status_code == 202, direct.text
+    direct_body = direct.json()
+    assert direct_body["queued"] is True
+    assert direct_body["queued_behind_turn"] is True
+    assert direct_body["delivery"] == "queued"
+
+
 # ── Story 1.3: sys_session_stop ─────────────────────────────────────────────
 
 

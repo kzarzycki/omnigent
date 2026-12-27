@@ -12421,6 +12421,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    buffered_out: list[bool] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -13045,6 +13046,8 @@ async def _forward_event_to_runner(
         )
 
         if is_buffered_forward_response(_forward_resp):
+            if buffered_out is not None:
+                buffered_out.append(True)
             await asyncio.to_thread(
                 record_buffered_item_id,
                 conversation_store,
@@ -14059,6 +14062,7 @@ async def _dispatch_session_event_to_runner_impl(
         conversation_store, session_id, conversation=conv
     ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+    buffered_out: list[bool] = []
     item_id = await _forward_event_to_runner(
         session_id,
         conv,
@@ -14080,8 +14084,11 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        buffered_out=buffered_out,
     )
-    return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
+    return _SessionEventDispatchResult(
+        item_id=item_id, pending_id=None, buffered=bool(buffered_out)
+    )
 
 
 # Sized to the runner liveness lease so the relay give-up, the disconnect
