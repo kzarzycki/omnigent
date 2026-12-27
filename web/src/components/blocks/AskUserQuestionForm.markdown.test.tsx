@@ -103,4 +103,53 @@ describe("AskUserQuestionForm markdown", () => {
     renderForm("Which?", "desc");
     expect(screen.getByText("Ship it")).toBeDefined();
   });
+
+  it("constrains wide 4-column markdown tables with min-w-0 ancestors and horizontal scrolling", () => {
+    const tableMarkdown = [
+      "| Task | Setting | Before | After |",
+      "| --- | --- | --- | --- |",
+      "| `nightly-sync` | `workspace` | `00000000000000000000000000000001` | `/workspace/project/worktrees/feature-branch` |",
+    ].join("\n");
+
+    const { container } = renderForm(tableMarkdown, tableMarkdown);
+
+    const form = screen.getByTestId("ask-user-question-form");
+    const fieldset = screen.getByTestId("ask-user-question-section");
+    const legend = container.querySelector("legend") as HTMLElement;
+    expect(form.className).toContain("min-w-0");
+    expect(fieldset.className).toContain("min-w-0");
+    expect(legend.className).toContain("w-full");
+    expect(legend.className).toContain("max-w-full");
+    expect(legend.className).toContain("min-w-0");
+
+    // Both the question legend table and the option description table keep min-w-0 + overflow-x-auto.
+    const description = screen.getAllByTestId("ask-user-question-description")[0]!;
+    expect(description.className).toContain("min-w-0");
+    const optionTextWrapper = description.parentElement as HTMLElement;
+    expect(optionTextWrapper.className).toContain("min-w-0");
+    expect(optionTextWrapper.className).toContain("flex-1");
+    const optionLabel = optionTextWrapper.parentElement as HTMLElement;
+    expect(optionLabel.className).toContain("min-w-0");
+
+    for (const host of [legend, description]) {
+      const tableWrapper = host.querySelector('[data-streamdown="table-wrapper"]') as HTMLElement;
+      expect(tableWrapper).not.toBeNull();
+      expect(tableWrapper.className).toContain("min-w-0");
+      expect(tableWrapper.className).toContain("max-w-full");
+
+      const table = tableWrapper.querySelector('[data-streamdown="table"]') as HTMLElement;
+      expect(table).not.toBeNull();
+      const scrollContainer = table.parentElement as HTMLElement;
+      expect(scrollContainer.className).toContain("min-w-0");
+      expect(scrollContainer.className).toContain("overflow-x-auto");
+
+      const cells = [...table.querySelectorAll("tbody td")].map((cell) => cell.textContent?.trim());
+      expect(cells).toEqual([
+        "nightly-sync",
+        "workspace",
+        "00000000000000000000000000000001",
+        "/workspace/project/worktrees/feature-branch",
+      ]);
+    }
+  });
 });

@@ -564,7 +564,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
 
   return (
     <div
-      className="my-4 flex flex-col gap-2 rounded-lg border border-border bg-sidebar p-2"
+      className="my-4 flex min-w-0 max-w-full flex-col gap-2 rounded-lg border border-border bg-sidebar p-2"
       data-streamdown="table-wrapper"
     >
       {showControls && (
@@ -584,7 +584,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
           )}
         </div>
       )}
-      <div className="border-collapse overflow-x-auto overflow-y-auto rounded-md border border-border bg-background">
+      <div className="min-w-0 border-collapse overflow-x-auto overflow-y-auto rounded-md border border-border bg-background">
         <table
           className={cn("w-full divide-y divide-border", className)}
           data-streamdown="table"
