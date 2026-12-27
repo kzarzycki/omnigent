@@ -1971,3 +1971,184 @@ async def test_a_failed_array_retries_its_first_item_alone_then_batches_again(
         _source_ids(range(6, 7)),
     ]
     assert capability.supported is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("straddle_bytes", [0, 5])
+async def test_forward_available_items_stops_at_end_offset_when_file_grows_past_snapshot(
+    tmp_path: Path, straddle_bytes: int
+) -> None:
+    """Growing past end_offset (aligned or straddling) returns promptly without spinning."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "session.jsonl"
+    first_chunk = _assistant_lines(range(2))
+    second_chunk = _assistant_lines(range(2, 4))
+    transcript.write_text(first_chunk + second_chunk, encoding="utf-8")
+
+    snapshot_end = len(first_chunk.encode("utf-8")) + straddle_bytes
+    posted: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        posted.append(body["data"]["source_id"])
+        return httpx.Response(202, json={})
+
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=0,
+        current_response_id=None,
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    dedupe = forwarder._ForwardDedupeState()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handle_request), base_url="http://test"
+    ) as client:
+        first_state = await asyncio.wait_for(
+            forwarder._forward_available_items(
+                client=client,
+                session_id="conv_snapshot",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=tracker,
+                dedupe=dedupe,
+                end_offset=snapshot_end,
+            ),
+            timeout=5.0,
+        )
+        assert posted == _source_ids(range(2))
+        assert first_state.byte_offset == len(first_chunk.encode("utf-8"))
+
+        # Next poll with the grown snapshot_end forwards the remaining records cleanly.
+        second_state = await asyncio.wait_for(
+            forwarder._forward_available_items(
+                client=client,
+                session_id="conv_snapshot",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=first_state,
+                retry_tracker=tracker,
+                dedupe=dedupe,
+                end_offset=transcript.stat().st_size,
+            ),
+            timeout=5.0,
+        )
+        assert posted == _source_ids(range(4))
+        assert second_state.byte_offset == transcript.stat().st_size
+
+
+@pytest.mark.asyncio
+async def test_forward_available_items_does_not_spin_when_max_bytes_matches_end_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hitting _TRANSCRIPT_BACKLOG_BATCH_BYTES at end_offset with trailing bytes must not spin."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "session.jsonl"
+    first_chunk = _assistant_lines(range(2))
+    second_chunk = _assistant_lines(range(2, 4))
+    transcript.write_text(first_chunk + second_chunk, encoding="utf-8")
+
+    snapshot_end = len(first_chunk.encode("utf-8"))
+    monkeypatch.setattr(forwarder, "_TRANSCRIPT_BACKLOG_BATCH_BYTES", snapshot_end)
+    posted: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        posted.append(body["data"]["source_id"])
+        return httpx.Response(202, json={})
+
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=0,
+        current_response_id=None,
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    dedupe = forwarder._ForwardDedupeState()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handle_request), base_url="http://test"
+    ) as client:
+        first_state = await asyncio.wait_for(
+            forwarder._forward_available_items(
+                client=client,
+                session_id="conv_max_bytes",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=tracker,
+                dedupe=dedupe,
+                end_offset=snapshot_end,
+            ),
+            timeout=5.0,
+        )
+        assert posted == _source_ids(range(2))
+        assert first_state.byte_offset == snapshot_end
+
+        second_state = await asyncio.wait_for(
+            forwarder._forward_available_items(
+                client=client,
+                session_id="conv_max_bytes",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=first_state,
+                retry_tracker=tracker,
+                dedupe=dedupe,
+                end_offset=transcript.stat().st_size,
+            ),
+            timeout=5.0,
+        )
+        assert posted == _source_ids(range(4))
+        assert second_state.byte_offset == transcript.stat().st_size
+
+
+@pytest.mark.asyncio
+async def test_forward_available_items_exits_on_zero_progress_even_if_more_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read claiming more_available without advancing byte_offset exits after one pass."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(_assistant_lines(range(1)), encoding="utf-8")
+
+    read_calls = 0
+
+    def _stalled_read(*_args: Any, **_kwargs: Any) -> TranscriptReadResult:
+        nonlocal read_calls
+        read_calls += 1
+        return TranscriptReadResult(
+            line_cursor=0,
+            byte_offset=0,
+            current_response_id=None,
+            items=[],
+            more_available=True,
+        )
+
+    monkeypatch.setattr(forwarder, "_read_transcript_items_for_state", _stalled_read)
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=0,
+        current_response_id=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(202, json={})),
+        base_url="http://test",
+    ) as client:
+        returned = await asyncio.wait_for(
+            forwarder._forward_available_items(
+                client=client,
+                session_id="conv_zero_progress",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                dedupe=forwarder._ForwardDedupeState(),
+            ),
+            timeout=5.0,
+        )
+    assert read_calls == 1
+    assert returned.byte_offset == 0

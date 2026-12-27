@@ -1253,8 +1253,8 @@ class TranscriptReadResult:
     :param record_items: Parsed items grouped by their complete source JSONL
         record, with the byte offset immediately after each record. Native
         child-transcript batching uses these boundaries for partial checkpoints.
-    :param more_available: Whether the read stopped at its byte limit with
-        more of the transcript left.
+    :param more_available: Whether the read stopped at its ``max_bytes``
+        batch cap with more of the requested transcript range left.
     :param compact_declined: Whether a declined ``/compact`` was met, so the
         next part of the same backlog drops its bare echoes too.
     :param stop_hook_feedback_at: Unix time of the latest ``Stop hook feedback``
@@ -7522,7 +7522,8 @@ class _JsonlCursor:
 
     :param line: Count of complete records consumed.
     :param byte_offset: Byte offset after the last one.
-    :param more_available: Whether it stopped at its byte limit with bytes left to read.
+    :param more_available: Whether it stopped at ``max_bytes`` with bytes left
+        within the requested range.
     """
 
     line: int
@@ -7645,7 +7646,6 @@ def _iter_complete_jsonl_records(
                     raw = handle.readline(left + 1)
                     if len(raw) > left:
                         cursor.byte_limit_reached = True
-                        cursor.more_available = True
                         break
                 if not raw:
                     break
@@ -7672,7 +7672,8 @@ def _iter_complete_jsonl_records(
                     text=text,
                 )
                 if max_bytes is not None and yielded_bytes >= max_bytes:
-                    cursor.more_available = cursor.byte_offset < file_size
+                    effective_end = file_size if limit_end is None else min(file_size, limit_end)
+                    cursor.more_available = cursor.byte_offset < effective_end
                     return
     except FileNotFoundError as exc:
         cursor.os_error = exc
@@ -13964,7 +13965,9 @@ def _compact_declined_in_read(
     scanned = max(scanned_offset, cursor.byte_offset)
     if any(item.is_compact_noop for item in items):
         return True, scanned
-    if not cursor.more_available or not any(_is_bare_compact_echo(item) for item in items):
+    if not (cursor.more_available or cursor.byte_limit_reached) or not any(
+        _is_bare_compact_echo(item) for item in items
+    ):
         return False, scanned
     rest = _JsonlCursor(line=cursor.line, byte_offset=scanned)
     for record in _iter_complete_jsonl_records(transcript_path, rest):

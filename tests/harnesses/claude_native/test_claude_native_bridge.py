@@ -2607,12 +2607,15 @@ def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_l
     start = len(lines[0])
     two_records = len(lines[1]) + len(lines[2])
 
-    def read(byte_offset: int, byte_limit: int) -> claude_native_bridge.TranscriptReadResult:
+    def read(
+        byte_offset: int, byte_limit: int, *, max_bytes: int | None = None
+    ) -> claude_native_bridge.TranscriptReadResult:
         return read_transcript_items_from_offset(
             transcript_path,
             byte_offset,
             start_line=0,
             agent_name="claude-native-ui",
+            max_bytes=max_bytes,
             byte_limit=byte_limit,
         )
 
@@ -2622,9 +2625,24 @@ def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_l
     limited = read(start, two_records)
     assert records(limited) == ["a1", "a2"]
     assert limited.byte_limit_reached and limited.byte_offset == start + two_records
-    assert records(read(start, two_records - 1)) == ["a1"]
+    assert not limited.more_available
+
+    straddling = read(start, two_records - 1)
+    assert records(straddling) == ["a1"]
+    assert straddling.byte_limit_reached and not straddling.more_available
+
+    # max_bytes landing exactly on byte_limit has no more bytes within the requested window.
+    capped_at_limit = read(start, two_records, max_bytes=two_records)
+    assert records(capped_at_limit) == ["a1", "a2"]
+    assert not capped_at_limit.more_available
+
+    # max_bytes stopping before byte_limit still signals more bytes within the window.
+    capped_before_limit = read(start, two_records, max_bytes=len(lines[1]))
+    assert records(capped_before_limit) == ["a1"]
+    assert capped_before_limit.more_available
+
     rest = read(limited.byte_offset, two_records)
-    assert records(rest) == ["a3"] and not rest.byte_limit_reached
+    assert records(rest) == ["a3"] and not rest.byte_limit_reached and not rest.more_available
 
 
 def test_scheduled_wake_opens_marked_turn(tmp_path: Path) -> None:
