@@ -15,6 +15,7 @@ empty list, active_conversation_ids) run regardless.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shutil
 import threading
@@ -1100,3 +1101,355 @@ def test_publish_if_registered_holds_the_lock_while_publishing(tmp_path: Path) -
     replacer.join(5)
     assert replaced_after_publish == [True], "the replacement must wait for the publication"
     assert reg.get("conv_publish", "claude", "main") is successor
+
+
+# ── Durable terminal rehydration, fencing, persistence & safety ──
+
+
+_needs_tmux = pytest.mark.skipif(
+    shutil.which("tmux") is None,
+    reason="tmux not installed; durable terminal tests require tmux on PATH",
+)
+
+
+@_needs_tmux
+def test_rehydrate_preserves_manifest_and_retries_after_transient_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient tmux probe timeouts or read OSErrors must not unlink manifests or poison cache."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_transient"
+    spec = TerminalEnvSpec(command="bash")
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg_before.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        manifest_path = reg_before._manifest_path(conv_id, "bash", "s1")
+        assert inst.durable_persisted is True
+        assert manifest_path.is_file()
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        # First probe simulates a transient timeout ("indeterminate").
+        real_probe = registry_mod.probe_tmux_server_live_session
+        calls = 0
+
+        def _flaky_probe(socket_path: Path) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return "indeterminate"
+            return real_probe(socket_path)
+
+        monkeypatch.setattr(registry_mod, "probe_tmux_server_live_session", _flaky_probe)
+
+        assert reg_after.list_for_conversation(conv_id) == []
+        assert manifest_path.is_file(), "manifest must be preserved on indeterminate probe"
+        assert conv_id not in reg_after._rehydrated_conversations
+
+        # Second call retries and adopts the live shell cleanly.
+        entries = reg_after.list_for_conversation(conv_id)
+        assert len(entries) == 1
+        assert entries[0].terminal_name == "bash"
+        assert entries[0].session_key == "s1"
+        assert conv_id in reg_after._rehydrated_conversations
+
+        # Transient OSError while reading the manifest also preserves it for retry.
+        reg_oserror = TerminalRegistry(state_dir=state_dir)
+        real_read_text = Path.read_text
+        read_attempts = 0
+
+        def _flaky_read_text(self: Path, *args: object, **kwargs: object) -> str:
+            nonlocal read_attempts
+            if self == manifest_path and read_attempts == 0:
+                read_attempts += 1
+                raise PermissionError("transient EACCES")
+            return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "read_text", _flaky_read_text)
+        assert reg_oserror.list_for_conversation(conv_id) == []
+        assert manifest_path.is_file()
+        assert conv_id not in reg_oserror._rehydrated_conversations
+        assert len(reg_oserror.list_for_conversation(conv_id)) == 1
+    finally:
+        asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+@_needs_tmux
+def test_concurrent_list_during_cleanup_conversation_leaves_no_stale_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent list_for_conversation during cleanup_conversation cannot resurrect entries."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_cleanup_race"
+    spec = TerminalEnvSpec(command="bash")
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg_before.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        socket_path = inst.socket_path
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        real_probe = registry_mod.probe_tmux_server_live_session
+        reader_in_probe = threading.Event()
+        release_reader = threading.Event()
+        reader_thread_id: list[int] = []
+
+        def _gated_probe(path: Path) -> str:
+            result = real_probe(path)
+            if reader_thread_id and threading.get_ident() == reader_thread_id[0]:
+                reader_in_probe.set()
+                assert release_reader.wait(5)
+            return result
+
+        monkeypatch.setattr(registry_mod, "probe_tmux_server_live_session", _gated_probe)
+
+        def _reader() -> None:
+            reader_thread_id.append(threading.get_ident())
+            reg_after.list_for_conversation(conv_id)
+
+        reader = threading.Thread(target=_reader)
+        reader.start()
+        assert reader_in_probe.wait(5)
+
+        # While the reader is mid-probe (holding an "alive" result), clean up the conversation.
+        asyncio.run(reg_after.cleanup_conversation(conv_id))
+        release_reader.set()
+        reader.join(5)
+
+        assert reg_after.list_for_conversation(conv_id) == []
+        assert reg_after.get(conv_id, "bash", "s1") is None
+        assert reg_after.get_instance_lock(conv_id, "bash", "s1") is None
+        assert reg_after._by_conversation == {}
+        assert reg_after._instance_locks == {}
+        assert list(state_dir.rglob("*.json")) == []
+        assert real_probe(socket_path) == "dead"
+    finally:
+        asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+@_needs_tmux
+def test_readopted_terminal_cleaned_up_after_shell_exit(
+    tmp_path: Path,
+) -> None:
+    """When a re-adopted shell exits, list/get remove it and clean up manifest + private dir."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_adopted_exit"
+    spec = TerminalEnvSpec(command="bash")
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg_before.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        private_dir = inst.private_dir
+        manifest_path = reg_before._manifest_path(conv_id, "bash", "s1")
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        entries = reg_after.list_for_conversation(conv_id)
+        assert len(entries) == 1
+        adopted = entries[0].instance
+        assert adopted.adopted is True
+
+        asyncio.run(adopted.send(text="exit", keys="Enter"))
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if reg_after.list_for_conversation(conv_id) == []:
+                break
+            time.sleep(0.1)
+
+        assert reg_after.list_for_conversation(conv_id) == []
+        assert reg_after.get(conv_id, "bash", "s1") is None
+        assert reg_after.get_instance_lock(conv_id, "bash", "s1") is None
+        assert not manifest_path.exists()
+        assert not private_dir.exists()
+    finally:
+        asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+@_needs_tmux
+def test_failed_manifest_write_on_launch_closes_server_on_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If durable manifest write fails on launch, shutdown(preserve_durable=True) closes it."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_launch_fail"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+
+    real_write = TerminalRegistry._write_json_atomic
+
+    def _fail_manifest_write(path: Path, payload: dict[str, object]) -> None:
+        if state_dir in path.parents:
+            raise OSError("simulated disk full")
+        real_write(path, payload)
+
+    monkeypatch.setattr(TerminalRegistry, "_write_json_atomic", staticmethod(_fail_manifest_write))
+
+    try:
+        inst = asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        socket_path = inst.socket_path
+        marker_path = inst.private_dir / registry_mod.DURABLE_TERMINAL_MARKER
+        assert inst.durable_persisted is False
+        assert not marker_path.exists(), "marker must not be stranded when manifest write fails"
+
+        asyncio.run(reg.shutdown(preserve_durable=True))
+        assert registry_mod.probe_tmux_server_live_session(socket_path) == "dead"
+    finally:
+        asyncio.run(reg.shutdown())
+
+
+@_needs_tmux
+def test_failed_manifest_write_on_transfer_preserves_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed destination manifest write on transfer keeps source state and manifest intact."""
+    state_dir = tmp_path / "terminal_state"
+    src_conv = "conv_durable_transfer_src"
+    dst_conv = "conv_durable_transfer_dst"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg.launch(src_conv, "bash", "s1", spec, agent_accessible=True))
+        src_manifest = reg._manifest_path(src_conv, "bash", "s1")
+        dst_manifest = reg._manifest_path(dst_conv, "bash", "s1")
+        marker_path = inst.private_dir / registry_mod.DURABLE_TERMINAL_MARKER
+        assert src_manifest.is_file()
+
+        real_write = TerminalRegistry._write_json_atomic
+
+        def _fail_dst_write(path: Path, payload: dict[str, object]) -> None:
+            if path == dst_manifest:
+                raise OSError("simulated destination write failure")
+            real_write(path, payload)
+
+        monkeypatch.setattr(TerminalRegistry, "_write_json_atomic", staticmethod(_fail_dst_write))
+
+        assert reg.transfer(src_conv, dst_conv, "bash", "s1") is False
+        assert reg.get(src_conv, "bash", "s1") is inst
+        assert reg.get(dst_conv, "bash", "s1") is None
+        assert src_manifest.is_file()
+        assert not dst_manifest.exists()
+        assert json.loads(marker_path.read_text(encoding="utf-8"))["conversation_id"] == src_conv
+    finally:
+        asyncio.run(reg.shutdown())
+
+
+def test_rehydrate_rejects_unsafe_or_mismatched_manifests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manifests with out-of-root, symlinked, or mismatched paths/markers are rejected safely."""
+    state_dir = tmp_path / "terminal_state"
+    fake_tmp_root = tmp_path / "term_root"
+    fake_tmp_root.mkdir()
+    monkeypatch.setattr(registry_mod, "_terminals_tmp_root", lambda: fake_tmp_root)
+
+    conv_id = "conv_durable_unsafe_manifest"
+    reg = TerminalRegistry(state_dir=state_dir)
+    conv_dir = reg._conversation_state_dir(conv_id)
+    conv_dir.mkdir(parents=True)
+
+    # 1. Out-of-root private_dir with a sentinel file that must never be touched.
+    unrelated_dir = tmp_path / "unrelated_user_dir"
+    unrelated_dir.mkdir()
+    sentinel = unrelated_dir / "keep.txt"
+    sentinel.write_text("do not touch", encoding="utf-8")
+    out_of_root_manifest = conv_dir / "01_out_of_root.json"
+    out_of_root_manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "conversation_id": conv_id,
+                "terminal_name": "bash",
+                "session_key": "s_out",
+                "socket_path": str(unrelated_dir / "tmux.sock"),
+                "private_dir": str(unrelated_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Symlinked private_dir inside the terminal temp root.
+    symlink_target = tmp_path / "symlink_target"
+    symlink_target.mkdir()
+    symlink_private = fake_tmp_root / f"{registry_mod._TERMINAL_DIR_PREFIX}symlink"
+    symlink_private.symlink_to(symlink_target)
+    symlink_manifest = conv_dir / "02_symlink_dir.json"
+    symlink_manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "conversation_id": conv_id,
+                "terminal_name": "bash",
+                "session_key": "s_sym",
+                "socket_path": str(symlink_private / "tmux.sock"),
+                "private_dir": str(symlink_private),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. Symlinked durable_terminal.json marker.
+    sym_marker_dir = fake_tmp_root / f"{registry_mod._TERMINAL_DIR_PREFIX}symmarker"
+    sym_marker_dir.mkdir()
+    real_marker = tmp_path / "external_marker.json"
+    marker_payload = {
+        "version": 1,
+        "conversation_id": conv_id,
+        "terminal_name": "bash",
+        "session_key": "s_symmarker",
+        "socket_path": str(sym_marker_dir / "tmux.sock"),
+        "private_dir": str(sym_marker_dir),
+    }
+    real_marker.write_text(json.dumps(marker_payload), encoding="utf-8")
+    (sym_marker_dir / registry_mod.DURABLE_TERMINAL_MARKER).symlink_to(real_marker)
+    sym_marker_manifest = conv_dir / "03_sym_marker.json"
+    sym_marker_manifest.write_text(json.dumps(marker_payload), encoding="utf-8")
+
+    # 4. Mismatched durable_terminal.json marker (wrong conversation_id).
+    mismatch_dir = fake_tmp_root / f"{registry_mod._TERMINAL_DIR_PREFIX}mismatch"
+    mismatch_dir.mkdir()
+    (mismatch_dir / registry_mod.DURABLE_TERMINAL_MARKER).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "conversation_id": "other_conv",
+                "terminal_name": "bash",
+                "session_key": "s_mismatch",
+                "socket_path": str(mismatch_dir / "tmux.sock"),
+                "private_dir": str(mismatch_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+    mismatch_manifest = conv_dir / "04_mismatch.json"
+    mismatch_manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "conversation_id": conv_id,
+                "terminal_name": "bash",
+                "session_key": "s_mismatch",
+                "socket_path": str(mismatch_dir / "tmux.sock"),
+                "private_dir": str(mismatch_dir),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert reg.list_for_conversation(conv_id) == []
+
+    # Invalid manifests are unlinked, while untrusted directories are untouched.
+    for mf in (out_of_root_manifest, symlink_manifest, sym_marker_manifest, mismatch_manifest):
+        assert not mf.exists()
+    assert sentinel.read_text(encoding="utf-8") == "do not touch"
+    assert not (unrelated_dir / "owner.json").exists()
+    assert not (symlink_target / "owner.json").exists()
+    assert not (sym_marker_dir / "owner.json").exists()
+    assert not (mismatch_dir / "owner.json").exists()

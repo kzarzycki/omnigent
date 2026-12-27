@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.cli_invocation import cli_invocation
@@ -122,6 +122,43 @@ _REAP_KILL_TIMEOUT_S = 10.0
 DURABLE_TERMINAL_MARKER = "durable_terminal.json"
 
 
+def probe_tmux_server_live_session(
+    socket_path: Path,
+) -> Literal["alive", "dead", "indeterminate"]:
+    """Probe whether *socket_path* hosts a live tmux ``main`` session.
+
+    Distinguishes confirmed death (``"dead"``) from transient probe failures
+    such as subprocess timeout or unexpected ``OSError`` (``"indeterminate"``),
+    so callers never unlink durable manifests or reap servers on a busy host.
+    """
+    try:
+        st = os.lstat(socket_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "dead"
+    except OSError:
+        return "indeterminate"
+    if stat.S_ISLNK(st.st_mode):
+        return "dead"
+    try:
+        result = subprocess.run(
+            ["tmux", "-S", str(socket_path), "has-session", "-t", "main"],
+            check=False,
+            capture_output=True,
+            timeout=_REAP_KILL_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "indeterminate"
+    if result.returncode == 0:
+        return "alive"
+    detail = (result.stderr or b"").decode(errors="replace").strip()
+    if not detail or _tmux_reports_target_gone(detail):
+        return "dead"
+    lowered = detail.lower()
+    if lowered.startswith("error connecting to ") and lowered.endswith("(connection refused)"):
+        return "dead"
+    return "indeterminate"
+
+
 def tmux_server_has_live_session(
     socket_path: Path,
     *,
@@ -135,18 +172,12 @@ def tmux_server_has_live_session(
         busy host.
     :returns: ``True`` if tmux reports session ``main`` alive.
     """
-    if not socket_path.exists():
-        return False
-    try:
-        result = subprocess.run(
-            ["tmux", "-S", str(socket_path), "has-session", "-t", "main"],
-            check=False,
-            capture_output=True,
-            timeout=_REAP_KILL_TIMEOUT_S,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    state = probe_tmux_server_live_session(socket_path)
+    if state == "alive":
+        return True
+    if state == "indeterminate":
         return preserve_on_error
-    return result.returncode == 0
+    return False
 
 
 # Literal tmux empty option value. Passing this as an argv value clears
@@ -1659,6 +1690,8 @@ class TerminalInstance:
     scrollback: int = 10000
     tmux_allow_passthrough: bool = False
     agent_accessible: bool = False
+    durable_persisted: bool = False
+    adopted: bool = False
     tmux_start_on_attach: bool = False
     # Keep the private tmux server alive after the pane's inner process exits
     # (``remain-on-exit`` / ``exit-empty off``). Opt-in per terminal because it

@@ -263,20 +263,30 @@ def test_apply_host_sandbox_grants_leaves_unlisted_grant_kind_unset(
 class _TrackingTerminalRegistry:
     """TerminalRegistry stand-in that records shutdown calls."""
 
-    def __init__(self, *, conversation_link_base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        conversation_link_base_url: str | None = None,
+        state_dir: Path | None = None,
+    ) -> None:
         """
         Initialize the terminal registry test double.
 
         :param conversation_link_base_url: Omnigent server base URL passed
             through by the runner entry point, e.g.
             ``"http://runner.test"``.
+        :param state_dir: Optional durable terminal state directory passed by
+            the runner entry point.
         :returns: None.
         """
         self.conversation_link_base_url = conversation_link_base_url
+        self.state_dir = state_dir
         self.shutdown_called = False
+        self.preserve_durable: bool | None = None
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, preserve_durable: bool = False) -> None:
         self.shutdown_called = True
+        self.preserve_durable = preserve_durable
 
 
 class _TrackingMcpManager:
@@ -4245,9 +4255,11 @@ async def test_runner_shutdown_closes_terminal_registry(
     def _terminal_registry_factory(
         *,
         conversation_link_base_url: str | None = None,
+        state_dir: Path | None = None,
     ) -> _TrackingTerminalRegistry:
         registry = _TrackingTerminalRegistry(
             conversation_link_base_url=conversation_link_base_url,
+            state_dir=state_dir,
         )
         terminal_registries.append(registry)
         return registry
@@ -4347,6 +4359,8 @@ async def test_runner_shutdown_closes_terminal_registry(
     assert terminal_sweeps == ([] if host_owns_global_cleanup else [1])
     assert bridge_sweeps == ([] if host_owns_global_cleanup else [1])
     assert terminal_registries and terminal_registries[0].shutdown_called
+    assert terminal_registries[0].preserve_durable is True
+    assert terminal_registries[0].state_dir is not None
     assert terminal_registries[0].conversation_link_base_url == "http://runner.test"
     # In Omnigent mode (P1) the entry point passes mcp_manager=None; MCP calls are
     # routed per-session through ProxyMcpManager (runner/proxy_mcp_manager.py)
