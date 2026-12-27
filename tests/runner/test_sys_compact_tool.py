@@ -11,6 +11,8 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.inner.terminal import TerminalInstance
+from omnigent.onboarding import ambient
 from omnigent.runner import self_control
 from omnigent.runner.session_compact import (
     COMPACT_HARNESSES,
@@ -23,7 +25,8 @@ from omnigent.runner.session_compact import (
     execute_compact,
 )
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
-from omnigent.spec.types import AgentSpec
+from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.terminals.registry import TerminalRegistry
 from omnigent.tools.manager import ToolManager
 
 _FAST = CompactTiming(poll_s=0.001, cap_s=0.05, fallback_s=0.001)
@@ -425,10 +428,10 @@ def test_has_claude_compact_methods_plugin_checks_user_and_workspace_settings(
     )
     assert _has_claude_compact_methods_plugin(workspace=workspace) is False
 
-    # Bare "compact-methods" key is also recognized.
+    # Bare "compact-methods" key is also recognized while the marketplace key stays disabled.
     _write_claude_settings(
         workspace / ".claude",
-        {"compact-methods": True},
+        {"compact-methods@claude-mods": False, "compact-methods": True},
         filename="settings.local.json",
     )
     assert _has_claude_compact_methods_plugin(workspace=workspace) is True
@@ -679,6 +682,352 @@ async def test_the_dispatcher_runs_the_tool_for_the_sessions_own_harness(
     assert json.loads(shake_output)["mode"] == "shake"
     assert json.loads(refused)["supported"] is False
     assert json.loads(shake_refused)["supported"] is False
+
+
+async def test_the_dispatcher_refuses_shake_when_project_local_settings_disable_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    _write_claude_settings(
+        workspace / ".claude",
+        {"compact-methods@claude-mods": False},
+        filename="settings.local.json",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            session_workspace=workspace,
+        )
+    )
+
+    assert output["scheduled"] is False
+    assert output["supported"] is False
+    assert output["mode"] == "shake"
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+async def test_per_agent_settings_disable_overrides_user_enable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    server = _Server(["running"])
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(
+            type="claude-native",
+            config={
+                "settings": {
+                    "enabledPlugins": {"compact-methods@claude-mods": False},
+                }
+            },
+        ),
+    )
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            session_workspace=workspace,
+        )
+    )
+
+    assert output["scheduled"] is False
+    assert output["supported"] is False
+    assert output["mode"] == "shake"
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+@pytest.mark.parametrize("user_disabled", [False, True])
+async def test_per_agent_settings_enable_overrides_absent_or_disabled_user_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_disabled: bool
+) -> None:
+    config_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    if user_disabled:
+        _write_claude_settings(config_dir, {"compact-methods@claude-mods": False})
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    server = _Server(["running"])
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(
+            type="claude-native",
+            config={
+                "settings": {
+                    "enabledPlugins": {"compact-methods@claude-mods": True},
+                }
+            },
+        ),
+    )
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            session_workspace=workspace,
+        )
+    )
+
+    assert output["scheduled"] is True
+    assert output["mode"] == "shake"
+    assert len(self_control._pending) == 1
+
+
+@pytest.mark.parametrize(
+    ("managed_enabled", "agent_enabled", "expected_scheduled"),
+    [
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+async def test_managed_settings_override_wins_over_per_agent_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed_enabled: bool,
+    agent_enabled: bool,
+    expected_scheduled: bool,
+) -> None:
+    config_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    managed_dir = tmp_path / "managed"
+    managed_path = _write_claude_settings(
+        managed_dir,
+        {"compact-methods@claude-mods": managed_enabled},
+        filename="managed-settings.json",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(
+        ambient,
+        "claude_code_platform_managed_settings_paths",
+        lambda: (managed_path,),
+    )
+    server = _Server(["running"])
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(
+            type="claude-native",
+            config={
+                "settings": {
+                    "enabledPlugins": {"compact-methods@claude-mods": agent_enabled},
+                }
+            },
+        ),
+    )
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            session_workspace=workspace,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+async def test_managed_plugins_file_wins_over_per_agent_disable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    plugins_dir = config_dir / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    (plugins_dir / "managed_plugins.json").write_text(
+        json.dumps({"managed_plugins": ["compact-methods@claude-mods"]})
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+    server = _Server(["running"])
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(
+            type="claude-native",
+            config={
+                "settings": {
+                    "enabledPlugins": {"compact-methods@claude-mods": False},
+                }
+            },
+        ),
+    )
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            session_workspace=workspace,
+        )
+    )
+
+    assert output["scheduled"] is True
+    assert output["mode"] == "shake"
+
+
+@pytest.mark.parametrize(
+    ("runner_enabled", "launch_enabled", "expected_scheduled"),
+    [
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+async def test_relative_claude_config_dir_resolves_against_session_launch_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_enabled: bool,
+    launch_enabled: bool,
+    expected_scheduled: bool,
+) -> None:
+    runner_cwd = tmp_path / "runner_cwd"
+    launch_dir = tmp_path / "launch_dir"
+    _write_claude_settings(
+        runner_cwd / "rel-claude", {"compact-methods@claude-mods": runner_enabled}
+    )
+    _write_claude_settings(
+        launch_dir / "rel-claude", {"compact-methods@claude-mods": launch_enabled}
+    )
+    monkeypatch.chdir(runner_cwd)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "rel-claude")
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=[],
+        env={"CLAUDE_CONFIG_DIR": "rel-claude"},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+async def test_launched_terminal_merged_settings_file_controls_shake_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    merged_settings_path = tmp_path / "claude-settings.json"
+    merged_settings_path.write_text(
+        json.dumps({"enabledPlugins": {"compact-methods@claude-mods": False}})
+    )
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=["--settings", str(merged_settings_path)],
+        env={"CLAUDE_CONFIG_DIR": str(config_dir)},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    refused = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+    assert refused["scheduled"] is False
+    assert refused["supported"] is False
+    assert server.log == []
+    assert self_control._pending == {}
+
+    # Missing/unreadable --settings file also fails closed.
+    merged_settings_path.unlink()
+    unreadable = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+    assert unreadable["scheduled"] is False
+    assert unreadable["supported"] is False
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+def test_relative_claude_config_dir_without_launch_dir_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_claude_settings(tmp_path / "rel-claude", {"compact-methods@claude-mods": True})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "rel-claude")
+
+    assert _has_claude_compact_methods_plugin(workspace=None) is False
 
 
 def test_every_instruction_and_shake_harness_can_compact() -> None:
