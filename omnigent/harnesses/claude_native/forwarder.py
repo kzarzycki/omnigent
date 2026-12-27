@@ -7217,6 +7217,7 @@ async def _forward_available_items(
     compact_declined = False
     compact_refusal_scanned_offset = 0
     while True:
+        prev_byte_offset = state.byte_offset
         result = await asyncio.to_thread(
             _read_transcript_items_for_state,
             replace(state, settled_at=dedupe.settled_at),
@@ -7241,7 +7242,13 @@ async def _forward_available_items(
             may_promote_settle=may_promote_settle,
             batch_capability=batch_capability,
         )
-        if not result.more_available or state.byte_offset != result.byte_offset:
+        if (
+            not result.more_available
+            or state.byte_offset is None
+            or state.byte_offset != result.byte_offset
+            or (end_offset is not None and state.byte_offset >= end_offset)
+            or (prev_byte_offset is not None and state.byte_offset <= prev_byte_offset)
+        ):
             return state
         # An earlier batch may hold the settling turn's output; a later poll decides.
         may_promote_settle = False
