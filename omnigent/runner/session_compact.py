@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runner import self_control
+from omnigent.spec.skill_sources import SkillSourceContext, _enabled_plugin_keys
 from omnigent.tools.builtins.compact import (
     COMPACT_DEFAULT_MODE,
     COMPACT_INSTRUCTIONS_MAX_CHARS,
@@ -39,8 +42,9 @@ COMPACT_HARNESSES = frozenset(
 )
 # Harnesses whose compact command takes a focus argument (``/compact <instructions>``).
 COMPACT_INSTRUCTION_HARNESSES = frozenset({"claude-native", "claude-sdk"})
-# Harnesses that support fast deterministic tool-output pruning via ``/compact shake``.
-COMPACT_SHAKE_HARNESSES = frozenset({"claude-native", "claude-sdk"})
+# Harnesses that support fast deterministic tool-output pruning via ``/compact shake`` when the
+# ``compact-methods`` plugin is enabled.
+COMPACT_SHAKE_HARNESSES = frozenset({"claude-native"})
 # Harnesses whose forwarder persists a ``compaction`` item once compaction ends, so the end is
 # observable. The others (opencode, devin, qwen) only report a status, so resume waits for quiet.
 COMPACTION_ITEM_HARNESSES = frozenset(
@@ -226,13 +230,36 @@ def _text_arg(
 
 def _mode_arg(args: dict[str, Any]) -> tuple[str, str | None]:
     """Return ``(mode, error)`` for the optional ``mode`` argument."""
-    value = args.get("mode")
-    if value is None:
-        return COMPACT_DEFAULT_MODE, None
+    value = args.get("mode", COMPACT_DEFAULT_MODE)
     if not isinstance(value, str) or value not in COMPACT_MODES:
         allowed = ", ".join(repr(mode) for mode in COMPACT_MODES)
         return COMPACT_DEFAULT_MODE, f"mode must be one of {allowed}"
     return value, None
+
+
+def _has_claude_compact_methods_plugin(
+    config_dir: Path | None = None,
+    *,
+    workspace: Path | None = None,
+) -> bool:
+    """Return whether Claude Code settings enable the ``compact-methods`` plugin."""
+    if config_dir is not None:
+        resolved_config_dir: Path | None = config_dir
+    else:
+        configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        resolved_config_dir = Path(configured).expanduser() if configured else None
+    ctx = SkillSourceContext(
+        roots=(workspace,) if workspace is not None else (),
+        home=Path.home(),
+        skills_filter="all",
+        bundle_dir=None,
+        claude_config_dir=resolved_config_dir,
+        is_native=True,
+    )
+    return any(
+        key == "compact-methods" or key.startswith("compact-methods@")
+        for key in _enabled_plugin_keys(ctx)
+    )
 
 
 async def execute_compact(
@@ -243,6 +270,8 @@ async def execute_compact(
     *,
     timing: CompactTiming | None = None,
     poll_s: float = self_control.BOUNDARY_POLL_S,
+    workspace: Path | None = None,
+    claude_config_dir: Path | None = None,
 ) -> str:
     """Schedule compaction of the calling session for after its turn; return the JSON answer.
 
@@ -252,6 +281,8 @@ async def execute_compact(
     :param harness: Canonical harness the session runs, e.g. ``"claude-native"``.
     :param timing: Resume waits; defaults suit real compactions.
     :param poll_s: Spacing of the idle polls, for tests.
+    :param workspace: Session workspace root, used to inspect project Claude settings.
+    :param claude_config_dir: Override for Claude Code's user config directory, for tests.
     :returns: A JSON string, ``scheduled: true`` or an error.
     """
     mode, mode_error = _mode_arg(args)
@@ -271,13 +302,24 @@ async def execute_compact(
         return json.dumps({"error": "sys_compact requires an authenticated runner and a session"})
     canonical = canonicalize_harness(harness) if harness else None
     if canonical is None or canonical not in COMPACT_HARNESSES:
+        harness_label = canonical or "unknown"
+        if mode == "shake":
+            error_message = (
+                f"sys_compact with mode='shake' is not available: the {harness_label} harness "
+                "has no compaction command (including mode='summarize'). Nothing was scheduled."
+            )
+        else:
+            error_message = (
+                f"sys_compact is not available: the {harness_label} harness "
+                "has no compaction command. Nothing was scheduled."
+            )
         return json.dumps(
             {
                 "scheduled": False,
                 "supported": False,
                 "harness": canonical,
-                "error": f"sys_compact is not available: the {canonical or 'unknown'} harness "
-                "has no compaction command. Nothing was scheduled.",
+                "mode": mode,
+                "error": error_message,
             }
         )
     harness_name: str = canonical
@@ -291,6 +333,22 @@ async def execute_compact(
                 "error": (
                     f"sys_compact with mode='shake' is not supported on the {harness_name} "
                     "harness; use mode='summarize' instead. Nothing was scheduled."
+                ),
+            }
+        )
+    if mode == "shake" and not _has_claude_compact_methods_plugin(
+        config_dir=claude_config_dir, workspace=workspace
+    ):
+        return json.dumps(
+            {
+                "scheduled": False,
+                "supported": False,
+                "harness": harness_name,
+                "mode": mode,
+                "error": (
+                    "sys_compact with mode='shake' requires the 'compact-methods' plugin to be "
+                    "enabled in Claude Code settings; enable it or use mode='summarize' instead. "
+                    "Nothing was scheduled."
                 ),
             }
         )

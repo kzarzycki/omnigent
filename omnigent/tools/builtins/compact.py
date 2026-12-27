@@ -29,8 +29,9 @@ class SysCompactTool(Tool):
             "turn is over. The call returns at once and nothing is compacted while you are still "
             "working, so finish your turn right after it. Pass 'mode' as 'summarize' (default, "
             "full LLM summarization) or 'shake' (fast deterministic tool-output pruning via "
-            "'/compact shake' on Claude harnesses; unsupported harnesses refuse 'shake' instead "
-            "of falling back to 'summarize'). Pass 'instructions' with mode='summarize' to say "
+            "'/compact shake' on claude-native when the compact-methods plugin is enabled; "
+            "unsupported harnesses or missing plugin refuse 'shake' instead of falling back to "
+            "'summarize'). Pass 'instructions' with mode='summarize' to say "
             "what the summary must keep (applied on Claude harnesses; others compact without it "
             "and say so; rejected with mode='shake'). Pass 'resume' when you have more work to "
             "do after compacting, for example between two tasks: it is sent back to you as a "
@@ -58,8 +59,8 @@ class SysCompactTool(Tool):
                             "description": (
                                 "Compaction mode: 'summarize' (default) runs full LLM "
                                 "summarization; 'shake' dispatches '/compact shake' for fast "
-                                "deterministic tool-output pruning on Claude harnesses "
-                                "(refused on unsupported harnesses)."
+                                "deterministic tool-output pruning on claude-native when the "
+                                "compact-methods plugin is enabled (refused otherwise)."
                             ),
                         },
                         "instructions": {

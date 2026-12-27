@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -18,6 +19,7 @@ from omnigent.runner.session_compact import (
     COMPACTION_ITEM_HARNESSES,
     RESUME_PREFIX,
     CompactTiming,
+    _has_claude_compact_methods_plugin,
     execute_compact,
 )
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
@@ -100,9 +102,38 @@ def _clean_pending() -> Iterator[None]:
     self_control._pending.clear()
 
 
-async def _call(server: _Server, harness: str, timing: CompactTiming = _FAST, **args: Any) -> dict:
+def _write_claude_settings(
+    config_dir: Path,
+    enabled_plugins: dict[str, Any],
+    *,
+    filename: str = "settings.json",
+) -> Path:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    path = config_dir / filename
+    path.write_text(json.dumps({"enabledPlugins": enabled_plugins}))
+    return path
+
+
+async def _call(
+    server: _Server,
+    harness: str,
+    timing: CompactTiming = _FAST,
+    *,
+    workspace: Path | None = None,
+    claude_config_dir: Path | None = None,
+    **args: Any,
+) -> dict:
     out = json.loads(
-        await execute_compact(args, server.client, "conv_1", harness, timing=timing, poll_s=0.001)
+        await execute_compact(
+            args,
+            server.client,
+            "conv_1",
+            harness,
+            timing=timing,
+            poll_s=0.001,
+            workspace=workspace,
+            claude_config_dir=claude_config_dir,
+        )
     )
     await asyncio.gather(*list(self_control._pending.values()), return_exceptions=True)
     return out
@@ -121,7 +152,7 @@ async def test_the_supported_harnesses_are_pinned() -> None:
         "devin-native",
     } == COMPACT_HARNESSES
     assert {"claude-native", "claude-sdk"} == COMPACT_INSTRUCTION_HARNESSES
-    assert {"claude-native", "claude-sdk"} == COMPACT_SHAKE_HARNESSES
+    assert {"claude-native"} == COMPACT_SHAKE_HARNESSES
     assert {
         "claude-native",
         "claude-sdk",
@@ -330,6 +361,7 @@ async def test_a_second_call_before_the_boundary_replaces_the_first() -> None:
         ({"resume": "x" * 8001}, "resume must be at most 8000"),
         ({"instructions": "x" * 2001}, "instructions must be at most 2000"),
         ({"resume": 5}, "resume must be a string"),
+        ({"mode": None}, "mode must be one of 'summarize', 'shake'"),
         ({"mode": "fast"}, "mode must be one of 'summarize', 'shake'"),
         ({"mode": ""}, "mode must be one of 'summarize', 'shake'"),
         ({"mode": 42}, "mode must be one of 'summarize', 'shake'"),
@@ -351,11 +383,72 @@ async def test_bad_arguments_are_refused_before_anything_is_scheduled(
     assert self_control._pending == {}
 
 
+async def test_explicit_null_mode_leaves_existing_pending_compaction_untouched() -> None:
+    server = _Server(["running", "running", "idle"])
+
+    first = json.loads(
+        await execute_compact(
+            {"instructions": "keep"}, server.client, "conv_1", "claude-native", poll_s=0.001
+        )
+    )
+    pending_before = dict(self_control._pending)
+    assert len(pending_before) == 1
+
+    invalid = json.loads(
+        await execute_compact({"mode": None}, server.client, "conv_1", "claude-native")
+    )
+
+    assert first["scheduled"] is True
+    assert "mode must be one of 'summarize', 'shake'" in invalid["error"]
+    assert dict(self_control._pending) == pending_before
+    await asyncio.gather(*list(self_control._pending.values()), return_exceptions=True)
+    assert server.events == [{"type": "compact", "data": {"instructions": "keep"}}]
+
+
+def test_has_claude_compact_methods_plugin_checks_user_and_workspace_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+
+    assert _has_claude_compact_methods_plugin(workspace=workspace) is False
+
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    assert _has_claude_compact_methods_plugin(workspace=workspace) is True
+
+    # Project settings.local.json disabling it overrides user settings.json.
+    _write_claude_settings(
+        workspace / ".claude",
+        {"compact-methods@claude-mods": False},
+        filename="settings.local.json",
+    )
+    assert _has_claude_compact_methods_plugin(workspace=workspace) is False
+
+    # Bare "compact-methods" key is also recognized.
+    _write_claude_settings(
+        workspace / ".claude",
+        {"compact-methods": True},
+        filename="settings.local.json",
+    )
+    assert _has_claude_compact_methods_plugin(workspace=workspace) is True
+
+
 @pytest.mark.parametrize("harness", sorted(COMPACT_SHAKE_HARNESSES))
-async def test_mode_shake_dispatches_compact_shake_on_supported_harnesses(harness: str) -> None:
+async def test_mode_shake_dispatches_compact_shake_on_supported_harnesses(
+    harness: str, tmp_path: Path
+) -> None:
+    config_dir = tmp_path / "claude"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
     server = _Server()
 
-    answer = await _call(server, harness, mode="shake", resume="Continue task B")
+    answer = await _call(
+        server,
+        harness,
+        claude_config_dir=config_dir,
+        mode="shake",
+        resume="Continue task B",
+    )
 
     assert answer == {
         "scheduled": True,
@@ -378,10 +471,58 @@ async def test_mode_shake_dispatches_compact_shake_on_supported_harnesses(harnes
     ]
 
 
-async def test_mode_shake_treats_blank_instructions_as_absent() -> None:
+@pytest.mark.parametrize(
+    "settings_payload",
+    [
+        None,
+        {},
+        {"enabledPlugins": {}},
+        {"enabledPlugins": {"compact-methods@claude-mods": False}},
+        {"enabledPlugins": {"other-plugin@claude-mods": True}},
+    ],
+)
+async def test_mode_shake_refuses_claude_native_without_compact_methods_plugin(
+    tmp_path: Path, settings_payload: dict[str, Any] | None
+) -> None:
+    config_dir = tmp_path / "claude"
+    if settings_payload is not None:
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "settings.json").write_text(json.dumps(settings_payload))
     server = _Server()
 
-    answer = await _call(server, "claude-native", mode="shake", instructions="   ")
+    answer = json.loads(
+        await execute_compact(
+            {"mode": "shake", "resume": "go on"},
+            server.client,
+            "conv_1",
+            "claude-native",
+            claude_config_dir=config_dir,
+        )
+    )
+
+    assert answer["scheduled"] is False
+    assert answer["supported"] is False
+    assert answer["harness"] == "claude-native"
+    assert answer["mode"] == "shake"
+    assert "compact-methods" in answer["error"]
+    assert "mode='summarize'" in answer["error"]
+    assert "Nothing was scheduled" in answer["error"]
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+async def test_mode_shake_treats_blank_instructions_as_absent(tmp_path: Path) -> None:
+    config_dir = tmp_path / "claude"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    server = _Server()
+
+    answer = await _call(
+        server,
+        "claude-native",
+        claude_config_dir=config_dir,
+        mode="shake",
+        instructions="   ",
+    )
 
     assert answer["scheduled"] is True
     assert answer["mode"] == "shake"
@@ -390,18 +531,52 @@ async def test_mode_shake_treats_blank_instructions_as_absent() -> None:
 
 
 @pytest.mark.parametrize("harness", sorted(COMPACT_HARNESSES - COMPACT_SHAKE_HARNESSES))
-async def test_mode_shake_refuses_compact_harnesses_without_shake_support(harness: str) -> None:
+async def test_mode_shake_refuses_compact_harnesses_without_shake_support(
+    harness: str, tmp_path: Path
+) -> None:
+    config_dir = tmp_path / "claude"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
     server = _Server()
 
     answer = json.loads(
         await execute_compact(
-            {"mode": "shake", "resume": "go on"}, server.client, "conv_1", harness
+            {"mode": "shake", "resume": "go on"},
+            server.client,
+            "conv_1",
+            harness,
+            claude_config_dir=config_dir,
         )
     )
 
     assert answer["scheduled"] is False
     assert answer["supported"] is False
     assert answer["harness"] == harness
+    assert answer["mode"] == "shake"
+    assert "mode='shake'" in answer["error"]
+    assert "mode='summarize'" in answer["error"]
+    assert "Nothing was scheduled" in answer["error"]
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+async def test_mode_shake_refuses_claude_sdk_even_when_plugin_is_enabled(tmp_path: Path) -> None:
+    config_dir = tmp_path / "claude"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    server = _Server()
+
+    answer = json.loads(
+        await execute_compact(
+            {"mode": "shake"},
+            server.client,
+            "conv_1",
+            "claude-sdk",
+            claude_config_dir=config_dir,
+        )
+    )
+
+    assert answer["scheduled"] is False
+    assert answer["supported"] is False
+    assert answer["harness"] == "claude-sdk"
     assert answer["mode"] == "shake"
     assert "mode='shake'" in answer["error"]
     assert "mode='summarize'" in answer["error"]
@@ -420,6 +595,10 @@ async def test_mode_shake_refuses_harnesses_with_no_compaction_command(
 
     assert answer["scheduled"] is False
     assert answer["supported"] is False
+    assert answer["mode"] == "shake"
+    assert "mode='shake'" in answer["error"]
+    assert "has no compaction command" in answer["error"]
+    assert "mode='summarize'" in answer["error"]
     assert "Nothing was scheduled" in answer["error"]
     assert server.log == []
     assert self_control._pending == {}
@@ -453,7 +632,12 @@ def test_the_tool_is_advertised_to_every_agent_and_to_native_harnesses() -> None
         assert "sys_compact" in {s["name"] for s in build_native_relay_tool_schemas(spec)}
 
 
-async def test_the_dispatcher_runs_the_tool_for_the_sessions_own_harness() -> None:
+async def test_the_dispatcher_runs_the_tool_for_the_sessions_own_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
     server = _Server(["running"])
     spec = AgentSpec(spec_version=1)
 
@@ -491,6 +675,7 @@ async def test_the_dispatcher_runs_the_tool_for_the_sessions_own_harness() -> No
     )
 
     assert json.loads(output)["scheduled"] is True
+    assert json.loads(shake_output)["scheduled"] is True
     assert json.loads(shake_output)["mode"] == "shake"
     assert json.loads(refused)["supported"] is False
     assert json.loads(shake_refused)["supported"] is False

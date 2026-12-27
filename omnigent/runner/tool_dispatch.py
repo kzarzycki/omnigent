@@ -10870,6 +10870,9 @@ async def execute_tool(
         elif tool_name in _SESSION_COMPACT_TOOLS:
             from omnigent.runner.session_compact import execute_compact
 
+            compact_workspace = (
+                session_workspace if isinstance(session_workspace, Path) else runner_workspace
+            )
             output = await execute_compact(
                 args,
                 server_client,
@@ -10877,6 +10880,7 @@ async def execute_tool(
                 _effective_harness_name(agent_spec, effective_harness)
                 if agent_spec is not None
                 else effective_harness,
+                workspace=compact_workspace,
             )
         elif tool_name == SysReadAnswerTool.name():
             output = await _read_answer_via_rest(args, conversation_id, server_client)

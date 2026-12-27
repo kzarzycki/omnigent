@@ -112,9 +112,9 @@ calling `sys_compact` (`omnigent/tools/builtins/compact.py`, handled in
   `/compact <instructions>` on Claude harnesses (`claude-native`, `claude-sdk`);
   other compaction-capable harnesses compact without `instructions` and report
   `instructions_applied: false`.
-- **`mode="shake"`** — dispatches `/compact shake` on supported harnesses
-  (`claude-native`, `claude-sdk`) for fast deterministic tool-output pruning
-  without an LLM call. Non-empty `instructions` are rejected with an error when
-  `mode="shake"`. Harnesses that do not support `shake` refuse the call and
-  schedule nothing rather than falling back to `mode="summarize"`.
-
+- **`mode="shake"`** — dispatches `/compact shake` on `claude-native` when the
+  `compact-methods` plugin is enabled in Claude Code settings, for fast
+  deterministic tool-output pruning without an LLM call. Non-empty
+  `instructions` are rejected with an error when `mode="shake"`. Other
+  harnesses, or `claude-native` without `compact-methods` enabled, refuse the
+  call and schedule nothing rather than falling back to `mode="summarize"`.
