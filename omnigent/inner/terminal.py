@@ -119,6 +119,36 @@ _TERMINAL_DIR_PREFIX = "omnigent-terminal-"
 # Bound for each ``tmux kill-server`` in the orphan sweep; a wedged
 # tmux must not stall runner startup.
 _REAP_KILL_TIMEOUT_S = 10.0
+DURABLE_TERMINAL_MARKER = "durable_terminal.json"
+
+
+def tmux_server_has_live_session(
+    socket_path: Path,
+    *,
+    preserve_on_error: bool = False,
+) -> bool:
+    """Return whether *socket_path* hosts a live tmux ``main`` session.
+
+    :param socket_path: Private tmux server socket path.
+    :param preserve_on_error: When ``True``, return ``True`` on transient
+        ``OSError`` / timeout so orphan sweeps never kill a live server on a
+        busy host.
+    :returns: ``True`` if tmux reports session ``main`` alive.
+    """
+    if not socket_path.exists():
+        return False
+    try:
+        result = subprocess.run(
+            ["tmux", "-S", str(socket_path), "has-session", "-t", "main"],
+            check=False,
+            capture_output=True,
+            timeout=_REAP_KILL_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return preserve_on_error
+    return result.returncode == 0
+
+
 # Literal tmux empty option value. Passing this as an argv value clears
 # status segments and window formats; it is not an application sentinel.
 _TMUX_EMPTY_OPTION_VALUE = ""
@@ -1227,6 +1257,10 @@ def reap_orphaned_terminals() -> int:
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
         socket_path = entry / "tmux.sock"
+        if (entry / DURABLE_TERMINAL_MARKER).is_file() and tmux_server_has_live_session(
+            socket_path, preserve_on_error=True
+        ):
+            continue
         had_socket = socket_path.exists()
         if had_socket:
             try:
@@ -2815,6 +2849,15 @@ class TerminalInstance:
             self._egress_tmpdir = None
         self._stop_git_ssh()
         self._stop_tcp_egress()
+
+    async def detach(self) -> None:
+        """Stop in-process watchers and brokers while leaving the tmux server running."""
+        await self._stop_idle_watcher()
+        self._stop_idle_watcher_thread()
+        if self._clipboard_bridge is not None:
+            await asyncio.to_thread(self._clipboard_bridge.close)
+            self._clipboard_bridge = None
+        self._stop_network_brokers()
 
     async def close(self) -> None:
         """Kill the tmux session and clean up."""

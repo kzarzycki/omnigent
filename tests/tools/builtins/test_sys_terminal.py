@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -821,3 +822,144 @@ def test_launch_does_not_deliver_idle_messages(
             if isinstance(text, str) and "is idle" in text:
                 idle_message_texts.append(text)
     assert idle_message_texts == [], f"unexpected idle messages from launch: {idle_message_texts}"
+
+
+def test_sys_terminal_launch_survives_runner_restart_and_stays_readable_writable(
+    tmp_path: Path,
+) -> None:
+    """
+    A ``sys_terminal_launch`` terminal persists across runner shutdown/restart,
+    remains listed in ``sys_terminal_list``, stays readable and writable, and
+    disappears once explicitly closed via ``sys_terminal_close``.
+    """
+    state_dir = tmp_path / "terminal_state"
+    spec = _make_spec(terminals={"bash": TerminalEnvSpec(command="bash")})
+    ctx = ToolContext(task_id="t1", agent_id="a1", conversation_id="conv_durable_restart")
+
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after: TerminalRegistry | None = None
+    try:
+        launch_out = json.loads(
+            SysTerminalLaunchTool(spec=spec, registry=reg_before).invoke(
+                json.dumps({"terminal": "bash", "session": "s1"}),
+                ctx,
+            )
+        )
+        assert launch_out["status"] == "launched"
+
+        send_before = json.loads(
+            SysTerminalSendTool(registry=reg_before).invoke(
+                json.dumps(
+                    {
+                        "terminal": "bash",
+                        "session": "s1",
+                        "text": "echo PROMPT_BEFORE_RESTART",
+                        "keys": "Enter",
+                    }
+                ),
+                ctx,
+            )
+        )
+        assert send_before["status"] == "sent"
+
+        # Simulate graceful runner shutdown that preserves durable terminals.
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        # Fresh runner starts with a new TerminalRegistry pointed at state_dir.
+        reg_after = TerminalRegistry(state_dir=state_dir)
+        listed = json.loads(SysTerminalListTool(registry=reg_after).invoke("{}", ctx))
+        assert len(listed) == 1
+        assert listed[0]["terminal"] == "bash"
+        assert listed[0]["session"] == "s1"
+        assert listed[0]["running"] is True
+
+        # Existing scrollback is still readable after reconnect.
+        read_after = ""
+        for _ in range(20):
+            read_payload = json.loads(
+                SysTerminalReadTool(registry=reg_after).invoke(
+                    json.dumps({"terminal": "bash", "session": "s1"}),
+                    ctx,
+                )
+            )
+            read_after = read_payload.get("screen", "")
+            if "PROMPT_BEFORE_RESTART" in read_after:
+                break
+            time.sleep(0.1)
+        assert "PROMPT_BEFORE_RESTART" in read_after
+
+        # The re-adopted terminal is still writable and readable.
+        send_after = json.loads(
+            SysTerminalSendTool(registry=reg_after).invoke(
+                json.dumps(
+                    {
+                        "terminal": "bash",
+                        "session": "s1",
+                        "text": "echo WRITTEN_AFTER_RESTART",
+                        "keys": "Enter",
+                    }
+                ),
+                ctx,
+            )
+        )
+        assert send_after["status"] == "sent"
+
+        read_written = ""
+        for _ in range(20):
+            read_payload = json.loads(
+                SysTerminalReadTool(registry=reg_after).invoke(
+                    json.dumps({"terminal": "bash", "session": "s1"}),
+                    ctx,
+                )
+            )
+            read_written = read_payload.get("screen", "")
+            if "WRITTEN_AFTER_RESTART" in read_written:
+                break
+            time.sleep(0.1)
+        assert "WRITTEN_AFTER_RESTART" in read_written
+
+        # Explicit sys_terminal_close tears down the terminal and clears its manifest.
+        closed = json.loads(
+            SysTerminalCloseTool(registry=reg_after).invoke(
+                json.dumps({"terminal": "bash", "session": "s1"}),
+                ctx,
+            )
+        )
+        assert closed["status"] == "closed"
+
+        reg_final = TerminalRegistry(state_dir=state_dir)
+        assert json.loads(SysTerminalListTool(registry=reg_final).invoke("{}", ctx)) == []
+    finally:
+        if reg_after is not None:
+            asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+def test_durable_terminal_removed_on_conversation_cleanup_after_restart(
+    tmp_path: Path,
+) -> None:
+    """Session archive/close (``cleanup_conversation``) closes durable terminals."""
+    state_dir = tmp_path / "terminal_state"
+    spec = _make_spec(terminals={"bash": TerminalEnvSpec(command="bash")})
+    ctx = ToolContext(task_id="t1", agent_id="a1", conversation_id="conv_durable_archive")
+
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after = TerminalRegistry(state_dir=state_dir)
+    try:
+        launch_out = json.loads(
+            SysTerminalLaunchTool(spec=spec, registry=reg_before).invoke(
+                json.dumps({"terminal": "bash", "session": "s1"}),
+                ctx,
+            )
+        )
+        assert launch_out["status"] == "launched"
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        # Session archive/close runs cleanup_conversation on the new runner.
+        asyncio.run(reg_after.cleanup_conversation("conv_durable_archive"))
+
+        reg_check = TerminalRegistry(state_dir=state_dir)
+        assert json.loads(SysTerminalListTool(registry=reg_check).invoke("{}", ctx)) == []
+    finally:
+        asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())

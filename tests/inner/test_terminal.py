@@ -4079,6 +4079,45 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
     assert kill_calls == [["tmux", "-S", str(socket_path), "kill-server"]]
 
 
+def test_reap_orphaned_terminals_preserves_live_durable_terminal_and_reaps_dead_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable ``sys_terminal_launch`` dirs survive orphan sweeps while tmux is alive."""
+    live_dir = _write_instance_dir(tmp_path, "omnigent-terminal-durable-live", _dead_pid())
+    (live_dir / terminal_mod.DURABLE_TERMINAL_MARKER).write_text("{}", encoding="utf-8")
+    live_socket = live_dir / "tmux.sock"
+    live_socket.touch()
+
+    dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-durable-dead", _dead_pid())
+    (dead_dir / terminal_mod.DURABLE_TERMINAL_MARKER).write_text("{}", encoding="utf-8")
+    dead_socket = dead_dir / "tmux.sock"
+    dead_socket.touch()
+
+    kill_calls: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if "has-session" in argv:
+            return SimpleNamespace(returncode=0 if str(live_socket) in argv else 1, stderr=b"")
+        kill_calls.append(list(argv))
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
+    monkeypatch.setattr(
+        terminal_mod,
+        "subprocess",
+        SimpleNamespace(run=_fake_run, TimeoutExpired=TimeoutError),
+    )
+
+    reaped = terminal_mod.reap_orphaned_terminals()
+
+    assert reaped == 1
+    assert live_dir.exists()
+    assert not dead_dir.exists()
+    assert kill_calls == [["tmux", "-S", str(dead_socket), "kill-server"]]
+
+
 def test_reap_orphaned_terminals_logs_what_it_killed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
