@@ -1030,5 +1030,504 @@ def test_relative_claude_config_dir_without_launch_dir_fails_closed(
     assert _has_claude_compact_methods_plugin(workspace=None) is False
 
 
+@pytest.mark.parametrize(
+    ("cowork_env", "expected_scheduled"),
+    [
+        pytest.param("0", False, id="cowork_off"),
+        pytest.param("1", True, id="cowork_on"),
+    ],
+)
+async def test_cowork_plugins_env_selects_cowork_settings_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cowork_env: str,
+    expected_scheduled: bool,
+) -> None:
+    config_dir = tmp_path / "claude"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(
+        config_dir, {"compact-methods@claude-mods": False}, filename="settings.json"
+    )
+    _write_claude_settings(
+        config_dir, {"compact-methods@claude-mods": True}, filename="cowork_settings.json"
+    )
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=[],
+        env={
+            "CLAUDE_CONFIG_DIR": str(config_dir),
+            "CLAUDE_CODE_USE_COWORK_PLUGINS": cowork_env,
+        },
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+@pytest.mark.parametrize(
+    ("home_enabled", "launch_enabled", "expected_scheduled"),
+    [
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+async def test_empty_claude_config_dir_resolves_to_launch_dir_not_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    home_enabled: bool,
+    launch_enabled: bool,
+    expected_scheduled: bool,
+) -> None:
+    home_dir = tmp_path / "home"
+    launch_dir = tmp_path / "launch_dir"
+    _write_claude_settings(home_dir / ".claude", {"compact-methods@claude-mods": home_enabled})
+    _write_claude_settings(launch_dir, {"compact-methods@claude-mods": launch_enabled})
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=[],
+        env={"HOME": str(home_dir), "CLAUDE_CONFIG_DIR": ""},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+    # Explicitly empty CLAUDE_CONFIG_DIR without a known launch directory fails closed.
+    assert (
+        _has_claude_compact_methods_plugin(
+            workspace=None,
+            env={"HOME": str(home_dir), "CLAUDE_CONFIG_DIR": ""},
+            managed_settings_paths=(),
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "args"),
+    [
+        pytest.param(
+            "sh",
+            ["-c", 'CLAUDE_CONFIG_DIR=other exec claude "$@"', "sh"],
+            id="sh_wrapper",
+        ),
+        pytest.param(
+            "env",
+            ["sh", "-c", 'CLAUDE_CONFIG_DIR=other exec claude "$@"', "sh"],
+            id="env_sh_wrapper",
+        ),
+        pytest.param(
+            "env",
+            ["FOO=1", "sh", "-c", 'CLAUDE_CONFIG_DIR=other exec claude "$@"', "sh"],
+            id="env_assign_sh_wrapper",
+        ),
+    ],
+)
+async def test_unresolved_shell_wrappers_refuse_shake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    args: list[str],
+) -> None:
+    config_dir = tmp_path / "claude"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command=command,
+        args=args,
+        env={"CLAUDE_CONFIG_DIR": str(config_dir)},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is False
+    assert output["supported"] is False
+    assert output["mode"] == "shake"
+    assert server.log == []
+    assert self_control._pending == {}
+
+
+@pytest.mark.parametrize(
+    ("tool_args", "expected_scheduled", "expected_mode"),
+    [
+        pytest.param({}, True, "summarize", id="default"),
+        pytest.param({"mode": "summarize"}, True, "summarize", id="summarize"),
+        pytest.param({"mode": "shake"}, False, "shake", id="shake"),
+    ],
+)
+async def test_invalid_utf8_in_settings_arg_only_refuses_shake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_args: dict[str, str],
+    expected_scheduled: bool,
+    expected_mode: str,
+) -> None:
+    config_dir = tmp_path / "claude"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    corrupt_settings = tmp_path / "corrupt-settings.json"
+    corrupt_settings.write_bytes(b"\xff")
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=["--settings", str(corrupt_settings)],
+        env={"CLAUDE_CONFIG_DIR": str(config_dir)},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    raw_output = await execute_tool(
+        tool_name="sys_compact",
+        arguments=json.dumps(tool_args),
+        server_client=server.client,
+        conversation_id="conv_1",
+        agent_spec=spec,
+        effective_harness="claude-native",
+        terminal_registry=registry,
+    )
+    output = json.loads(raw_output)
+
+    assert output["scheduled"] is expected_scheduled
+    assert output["mode"] == expected_mode
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert "compact-methods" in output["error"]
+        assert "UnicodeDecodeError" not in raw_output
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+async def test_invalid_utf8_in_user_settings_returns_structured_shake_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_dir = tmp_path / "claude"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "settings.json").write_bytes(b"\xff")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    raw_output = await execute_tool(
+        tool_name="sys_compact",
+        arguments=json.dumps({"mode": "shake"}),
+        server_client=server.client,
+        conversation_id="conv_1",
+        agent_spec=spec,
+        effective_harness="claude-native",
+        session_workspace=tmp_path,
+    )
+    output = json.loads(raw_output)
+
+    assert output["scheduled"] is False
+    assert output["supported"] is False
+    assert "UnicodeDecodeError" not in raw_output
+
+
+@pytest.mark.parametrize(
+    ("orig_enabled", "chdir_enabled", "expected_scheduled"),
+    [
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+async def test_env_chdir_changes_launch_dir_for_shake_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    orig_enabled: bool,
+    chdir_enabled: bool,
+    expected_scheduled: bool,
+) -> None:
+    orig_dir = tmp_path / "orig"
+    target_dir = tmp_path / "target"
+    _write_claude_settings(orig_dir / "rel-claude", {"compact-methods@claude-mods": orig_enabled})
+    _write_claude_settings(
+        target_dir / "rel-claude", {"compact-methods@claude-mods": chdir_enabled}
+    )
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="env",
+        args=["-C", str(target_dir), "claude"],
+        env={"CLAUDE_CONFIG_DIR": "rel-claude"},
+        launch_cwd=str(orig_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+@pytest.mark.parametrize(
+    ("override_enabled", "home_enabled", "expected_scheduled"),
+    [
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+async def test_env_unset_claude_config_dir_falls_back_to_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    override_enabled: bool,
+    home_enabled: bool,
+    expected_scheduled: bool,
+) -> None:
+    override_dir = tmp_path / "override"
+    home_dir = tmp_path / "home"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(override_dir, {"compact-methods@claude-mods": override_enabled})
+    _write_claude_settings(home_dir / ".claude", {"compact-methods@claude-mods": home_enabled})
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="env",
+        args=["-u", "CLAUDE_CONFIG_DIR", "claude"],
+        env={"HOME": str(home_dir), "CLAUDE_CONFIG_DIR": str(override_dir)},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+@pytest.mark.parametrize(
+    ("runner_enabled", "session_enabled", "expected_scheduled"),
+    [
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+async def test_conflicting_claude_config_dir_prefers_terminal_session_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_enabled: bool,
+    session_enabled: bool,
+    expected_scheduled: bool,
+) -> None:
+    runner_config = tmp_path / "runner-claude"
+    session_config = tmp_path / "session-claude"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(runner_config, {"compact-methods@claude-mods": runner_enabled})
+    _write_claude_settings(session_config, {"compact-methods@claude-mods": session_enabled})
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runner_config))
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=[],
+        env={"CLAUDE_CONFIG_DIR": str(session_config)},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
+@pytest.mark.parametrize(
+    ("setting_sources", "expected_scheduled"),
+    [
+        pytest.param("project,local", False, id="user_excluded"),
+        pytest.param("user", True, id="user_included"),
+    ],
+)
+async def test_setting_sources_excluding_only_enabled_source_refuses_shake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting_sources: str,
+    expected_scheduled: bool,
+) -> None:
+    config_dir = tmp_path / "claude"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir(parents=True, exist_ok=True)
+    _write_claude_settings(config_dir, {"compact-methods@claude-mods": True})
+    monkeypatch.setattr(ambient, "claude_code_platform_managed_settings_paths", lambda: ())
+
+    registry = TerminalRegistry()
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path / "private",
+        command="claude",
+        args=["--setting-sources", setting_sources],
+        env={"CLAUDE_CONFIG_DIR": str(config_dir)},
+        launch_cwd=str(launch_dir),
+    )
+    registry._by_conversation["conv_1"] = {("claude", "main"): instance}
+    server = _Server(["running"])
+    spec = AgentSpec(spec_version=1)
+
+    output = json.loads(
+        await execute_tool(
+            tool_name="sys_compact",
+            arguments=json.dumps({"mode": "shake"}),
+            server_client=server.client,
+            conversation_id="conv_1",
+            agent_spec=spec,
+            effective_harness="claude-native",
+            terminal_registry=registry,
+        )
+    )
+
+    assert output["scheduled"] is expected_scheduled
+    if not expected_scheduled:
+        assert output["supported"] is False
+        assert server.log == []
+        assert self_control._pending == {}
+
+
 def test_every_instruction_and_shake_harness_can_compact() -> None:
     assert COMPACT_SHAKE_HARNESSES <= COMPACT_INSTRUCTION_HARNESSES <= COMPACT_HARNESSES

@@ -10868,7 +10868,10 @@ async def execute_tool(
         elif tool_name in _SESSION_KEEP_TOOLS:
             output = await _keep_current_session_via_rest(args, conversation_id, server_client)
         elif tool_name in _SESSION_COMPACT_TOOLS:
+            from omnigent.harness_aliases import canonicalize_harness
             from omnigent.runner.session_compact import (
+                COMPACT_SHAKE_HARNESSES,
+                ClaudeCompactContext,
                 execute_compact,
                 resolve_claude_native_compact_context,
             )
@@ -10881,13 +10884,22 @@ async def execute_tool(
                 if agent_spec is not None
                 else effective_harness
             )
-            compact_ctx = resolve_claude_native_compact_context(
-                conversation_id=conversation_id,
-                agent_spec=agent_spec,
-                workspace=compact_workspace,
-                terminal_registry=terminal_registry,
-                resource_registry=resource_registry,
+            canonical_compact_harness = (
+                canonicalize_harness(compact_harness) if compact_harness else None
             )
+            if (
+                args.get("mode") == "shake"
+                and canonical_compact_harness in COMPACT_SHAKE_HARNESSES
+            ):
+                compact_ctx = resolve_claude_native_compact_context(
+                    conversation_id=conversation_id,
+                    agent_spec=agent_spec,
+                    workspace=compact_workspace,
+                    terminal_registry=terminal_registry,
+                    resource_registry=resource_registry,
+                )
+            else:
+                compact_ctx = ClaudeCompactContext(launch_dir=compact_workspace)
             output = await execute_compact(
                 args,
                 server_client,

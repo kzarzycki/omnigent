@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from omnigent.claude_paths import claude_account_home_dir, claude_joined_path
+from omnigent.claude_paths import claude_account_home_dir
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runner import self_control
 from omnigent.tools.builtins.compact import (
@@ -274,11 +274,11 @@ def _read_settings_json_strict(path: Path) -> tuple[dict[str, Any] | None, bool]
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, True
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None, False
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (json.JSONDecodeError, ValueError):
         return None, False
     if not isinstance(data, dict) or not all(isinstance(key, str) for key in data):
         return None, False
@@ -318,11 +318,11 @@ def _extract_strict_settings_args(
                 path = base_dir / path
             try:
                 text = path.read_text(encoding="utf-8")
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 return {}, False
         try:
             payload = json.loads(text)
-        except ValueError:
+        except (json.JSONDecodeError, ValueError):
             return {}, False
         if not isinstance(payload, dict):
             return {}, False
@@ -422,6 +422,15 @@ def resolve_claude_native_compact_context(
     wrapper = env_wrapper_environment(command, args, pre_wrapper_env)
     if wrapper is None and Path(command).name == "env":
         return ClaudeCompactContext(resolved=False)
+    # Only Claude itself, directly or as the target of a modeled env wrapper,
+    # is positively resolved; other wrappers (e.g. sh -c) may change the environment.
+    target = (
+        env_wrapper_command(command, args, pre_wrapper_env)
+        if wrapper is not None
+        else (command, args)
+    )
+    if target is None or Path(target[0]).name != "claude":
+        return ClaudeCompactContext(resolved=False)
     launch_env = dict(pre_wrapper_env)
     if wrapper is not None:
         if not wrapper.inherit:
@@ -441,8 +450,7 @@ def resolve_claude_native_compact_context(
     else:
         launch_dir = base_cwd.resolve() if base_cwd is not None else None
 
-    wrapped = env_wrapper_command(command, args, pre_wrapper_env)
-    claude_args = wrapped[1] if wrapped is not None else args
+    claude_args = target[1]
     setting_sources = _claude_setting_sources(claude_args)
     args_settings, ok = _extract_strict_settings_args(claude_args, base_dir=launch_dir)
     if not ok:
@@ -457,30 +465,34 @@ def resolve_claude_native_compact_context(
     )
 
 
-def _resolve_claude_user_config_dir(
+def _resolve_claude_user_settings_path(
     config_dir: Path | None,
     *,
     workspace: Path | None,
     env: Mapping[str, str] | None,
 ) -> Path | None:
-    """Resolve Claude's user config dir using *workspace* for relative ``CLAUDE_CONFIG_DIR``."""
+    """Resolve Claude's user settings file using *workspace* for relative config dirs."""
+    from omnigent.onboarding.ambient import claude_user_settings_path
+
+    effective_env: Mapping[str, str] = os.environ if env is None else env
     if config_dir is not None:
-        if config_dir.is_absolute():
-            return config_dir
-        if workspace is None:
+        if not config_dir.is_absolute() and workspace is None:
             return None
-        return claude_joined_path(workspace, str(config_dir), "settings.json").parent
-    effective_env = os.environ if env is None else env
-    configured = effective_env.get("CLAUDE_CONFIG_DIR", "").strip()
-    if configured:
+        merged_env = dict(effective_env)
+        merged_env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+        return claude_user_settings_path(cwd=workspace, env=merged_env)
+
+    configured = effective_env.get("CLAUDE_CONFIG_DIR")
+    if configured is not None:
         normalized = unicodedata.normalize("NFC", configured)
         if not os.path.isabs(normalized) and workspace is None:
             return None
-        return claude_joined_path(workspace, normalized, "settings.json").parent
-    home_value = effective_env.get("HOME") or str(claude_account_home_dir())
-    return claude_joined_path(
-        workspace, os.path.join(home_value, ".claude"), "settings.json"
-    ).parent
+    else:
+        home_value = effective_env.get("HOME") or str(claude_account_home_dir())
+        normalized_home = unicodedata.normalize("NFC", os.path.join(home_value, ".claude"))
+        if not os.path.isabs(normalized_home) and workspace is None:
+            return None
+    return claude_user_settings_path(cwd=workspace, env=effective_env)
 
 
 def _has_claude_compact_methods_plugin(
@@ -493,16 +505,19 @@ def _has_claude_compact_methods_plugin(
     managed_settings_paths: Sequence[Path] | None = None,
 ) -> bool:
     """Return whether Claude Code settings enable the ``compact-methods`` plugin."""
-    resolved_config_dir = _resolve_claude_user_config_dir(config_dir, workspace=workspace, env=env)
-    if resolved_config_dir is None:
+    user_settings_path = _resolve_claude_user_settings_path(
+        config_dir, workspace=workspace, env=env
+    )
+    if user_settings_path is None:
         return False
+    resolved_config_dir = user_settings_path.parent
 
     sources = {"user", "project", "local"} if setting_sources is None else set(setting_sources)
     state: dict[str, bool] = {}
 
     settings_files: list[Path] = []
     if "user" in sources:
-        settings_files.append(resolved_config_dir / "settings.json")
+        settings_files.append(user_settings_path)
         settings_files.append(resolved_config_dir / "settings.local.json")
     if workspace is not None:
         if "project" in sources:
