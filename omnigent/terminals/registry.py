@@ -1398,6 +1398,28 @@ class TerminalRegistry:
             )
             marker_path = instance.private_dir / DURABLE_TERMINAL_MARKER
             with self._manifest_lock:
+                with self._lock:
+                    source_slot = self._by_conversation.get(source_conversation_id)
+                    if source_slot is None or source_slot.get(key) is not instance:
+                        return False
+                    target_slot = self._by_conversation.get(target_conversation_id)
+                    if target_slot is not None and key in target_slot:
+                        raise RuntimeError(
+                            f"Terminal {terminal_name!r}:{session_key!r} already exists for "
+                            f"conversation {target_conversation_id!r}"
+                        )
+                    if self._is_key_blocked_for_write_locked(
+                        target_conversation_id, terminal_name, session_key
+                    ):
+                        logger.warning(
+                            "Refusing transfer of %s:%s from conv %s to %s: "
+                            "destination unresolved or closing",
+                            terminal_name,
+                            session_key,
+                            source_conversation_id,
+                            target_conversation_id,
+                        )
+                        return False
                 try:
                     self._write_json_atomic(target_manifest, target_payload)
                 except OSError:

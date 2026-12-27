@@ -2160,3 +2160,117 @@ def test_real_close_preserves_durable_private_dir_on_kill_server_timeout(
     finally:
         monkeypatch.undo()
         asyncio.run(reg.shutdown())
+
+
+@_needs_tmux
+@pytest.mark.parametrize("teardown_mode", ["close", "cleanup_conversation"])
+def test_transfer_rechecks_closing_destination_under_manifest_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    teardown_mode: str,
+) -> None:
+    """Transfer paused before _manifest_lock must not touch a closing destination's manifest."""
+    state_dir = tmp_path / "terminal_state"
+    src_conv = f"conv_transfer_race_src_{teardown_mode}"
+    dst_conv = f"conv_transfer_race_dst_{teardown_mode}"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    transfer_paused = threading.Event()
+    resume_transfer = threading.Event()
+    teardown_in_flight = threading.Event()
+    release_teardown = threading.Event()
+    try:
+        src_inst = asyncio.run(reg.launch(src_conv, "bash", "s1", spec, agent_accessible=True))
+        src_manifest = reg._manifest_path(src_conv, "bash", "s1")
+        src_marker = src_inst.private_dir / registry_mod.DURABLE_TERMINAL_MARKER
+
+        paused_once = False
+        real_manifest_path = reg._manifest_path
+
+        def _pausing_manifest_path(
+            conversation_id: str, terminal_name: str, session_key: str
+        ) -> Path:
+            nonlocal paused_once
+            path = real_manifest_path(conversation_id, terminal_name, session_key)
+            if not paused_once and conversation_id == dst_conv:
+                paused_once = True
+                transfer_paused.set()
+                assert resume_transfer.wait(5.0)
+            return path
+
+        monkeypatch.setattr(reg, "_manifest_path", _pausing_manifest_path)
+
+        transfer_results: list[bool] = []
+        transfer_errors: list[BaseException] = []
+
+        def _run_transfer() -> None:
+            try:
+                transfer_results.append(reg.transfer(src_conv, dst_conv, "bash", "s1"))
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                transfer_errors.append(exc)
+
+        transfer_thread = threading.Thread(target=_run_transfer)
+        transfer_thread.start()
+        assert transfer_paused.wait(5.0)
+
+        # While transfer is paused before _manifest_lock, destination launches and enters teardown.
+        dst_inst = asyncio.run(reg.launch(dst_conv, "bash", "s1", spec, agent_accessible=True))
+        dst_manifest = real_manifest_path(dst_conv, "bash", "s1")
+        dst_manifest_before = dst_manifest.read_text(encoding="utf-8")
+        assert json.loads(dst_manifest_before)["private_dir"] == str(dst_inst.private_dir)
+
+        real_tmux = dst_inst._tmux
+
+        async def _stalling_kill_server(*args: str) -> None:
+            if args == ("kill-server",):
+                teardown_in_flight.set()
+                await asyncio.to_thread(release_teardown.wait, 5.0)
+                raise TimeoutError("simulated kill-server timeout")
+            await real_tmux(*args)
+
+        monkeypatch.setattr(dst_inst, "_tmux", _stalling_kill_server)
+
+        def _run_teardown() -> None:
+            async def _inner() -> None:
+                if teardown_mode == "close":
+                    assert await reg.close(dst_conv, "bash", "s1") is True
+                else:
+                    await reg.cleanup_conversation(dst_conv)
+                if dst_inst._resource_cleanup_task is not None:
+                    await dst_inst._resource_cleanup_task
+
+            asyncio.run(_inner())
+
+        closer = threading.Thread(target=_run_teardown)
+        closer.start()
+        assert teardown_in_flight.wait(5.0)
+        assert (dst_conv, "bash", "s1") in reg._closing_durable_keys
+
+        # Resume transfer; it must recheck under _manifest_lock -> _lock and abort cleanly.
+        resume_transfer.set()
+        transfer_thread.join(5.0)
+        assert not transfer_thread.is_alive()
+        assert transfer_errors == []
+        assert transfer_results == [False]
+
+        # Destination manifest must remain completely untouched, and source must remain intact.
+        assert dst_manifest.is_file()
+        assert dst_manifest.read_text(encoding="utf-8") == dst_manifest_before
+        assert reg.get(src_conv, "bash", "s1") is src_inst
+        assert src_manifest.is_file()
+        assert json.loads(src_marker.read_text(encoding="utf-8"))["conversation_id"] == src_conv
+
+        release_teardown.set()
+        closer.join(5.0)
+        assert not closer.is_alive()
+
+        # Restoring normal kill-server lets discovery re-adopt the surviving terminal for cleanup.
+        monkeypatch.undo()
+        entries = reg.list_for_conversation(dst_conv)
+        assert len(entries) == 1
+        assert entries[0].instance.private_dir == dst_inst.private_dir
+    finally:
+        resume_transfer.set()
+        release_teardown.set()
+        monkeypatch.undo()
+        asyncio.run(reg.shutdown())
