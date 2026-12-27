@@ -389,9 +389,15 @@ class _FakeTerminalRegistry:
     def __init__(self, existing: bool = False) -> None:
         self._existing = existing
         self.cleaned: list[str] = []
+        self.closed: list[tuple[str, str, str]] = []
 
     def get(self, session_id: str, terminal_name: str, session_key: str) -> object | None:
         return object() if self._existing else None
+
+    async def close(self, session_id: str, terminal_name: str, session_key: str) -> bool:
+        self.closed.append((session_id, terminal_name, session_key))
+        self._existing = False
+        return True
 
     async def cleanup_conversation(self, session_id: str) -> None:
         self.cleaned.append(session_id)
@@ -575,7 +581,8 @@ async def test_launch_native_terminal_force_recreate_tears_down_existing(
     )
 
     assert result is True
-    assert registry.cleaned == ["conv_x"]
+    assert registry.closed == [("conv_x", "pi", "main")]
+    assert registry.cleaned == []
     assert created == ["conv_x"]
 
 
@@ -609,7 +616,8 @@ async def test_launch_native_terminal_force_recreate_and_skip_tears_down_without
 
     assert result is False
     # Torn down (rebuild) but not recreated (skip → the transfer delivers).
-    assert registry.cleaned == ["conv_x"]
+    assert registry.closed == [("conv_x", "pi", "main")]
+    assert registry.cleaned == []
 
 
 @pytest.mark.asyncio

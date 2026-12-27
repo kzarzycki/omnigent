@@ -4079,6 +4079,88 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
     assert kill_calls == [["tmux", "-S", str(socket_path), "kill-server"]]
 
 
+def test_reap_orphaned_terminals_preserves_live_durable_terminal_and_reaps_dead_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable ``sys_terminal_launch`` dirs survive orphan sweeps while tmux is alive."""
+    live_dir = _write_instance_dir(tmp_path, "omnigent-terminal-durable-live", _dead_pid())
+    (live_dir / terminal_mod.DURABLE_TERMINAL_MARKER).write_text("{}", encoding="utf-8")
+    live_socket = live_dir / "tmux.sock"
+    live_socket.touch()
+
+    dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-durable-dead", _dead_pid())
+    (dead_dir / terminal_mod.DURABLE_TERMINAL_MARKER).write_text("{}", encoding="utf-8")
+    dead_socket = dead_dir / "tmux.sock"
+    dead_socket.touch()
+
+    kill_calls: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if "has-session" in argv:
+            if str(live_socket) in argv:
+                return SimpleNamespace(returncode=0, stderr=b"")
+            return SimpleNamespace(returncode=1, stderr=b"can't find session: main\n")
+        kill_calls.append(list(argv))
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
+    monkeypatch.setattr(
+        terminal_mod,
+        "subprocess",
+        SimpleNamespace(run=_fake_run, TimeoutExpired=TimeoutError),
+    )
+
+    reaped = terminal_mod.reap_orphaned_terminals()
+
+    assert reaped == 1
+    assert live_dir.exists()
+    assert not dead_dir.exists()
+    assert kill_calls == [["tmux", "-S", str(dead_socket), "kill-server"]]
+
+
+def test_reap_orphaned_terminals_preserves_durable_when_probe_signalled_or_empty(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signalled tmux client (negative rc) or empty stderr is indeterminate, not confirmed dead."""
+    sock = tmp_path / "tmux.sock"
+    sock.touch()
+
+    for rc, stderr in (
+        (-15, b""),
+        (-9, b"can't find session: main\n"),
+        (1, b""),
+    ):
+        monkeypatch.setattr(
+            terminal_mod,
+            "subprocess",
+            SimpleNamespace(
+                run=lambda *_a, _rc=rc, _err=stderr, **_kw: SimpleNamespace(
+                    returncode=_rc, stderr=_err
+                ),
+                TimeoutExpired=TimeoutError,
+            ),
+        )
+        assert terminal_mod.probe_tmux_server_live_session(sock) == "indeterminate"
+
+    for stderr in (
+        b"can't find session: main\n",
+        b"no server running on /tmp/tmux.sock\n",
+        b"error connecting to /tmp/tmux.sock (Connection refused)\n",
+    ):
+        monkeypatch.setattr(
+            terminal_mod,
+            "subprocess",
+            SimpleNamespace(
+                run=lambda *_a, _err=stderr, **_kw: SimpleNamespace(returncode=1, stderr=_err),
+                TimeoutExpired=TimeoutError,
+            ),
+        )
+        assert terminal_mod.probe_tmux_server_live_session(sock) == "dead"
+
+
 def test_reap_orphaned_terminals_logs_what_it_killed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

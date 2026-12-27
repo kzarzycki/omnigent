@@ -2755,10 +2755,14 @@ def create_app(
 
     # Out-of-process runner owns its own TerminalRegistry.
     from omnigent.inner.terminal import reap_orphaned_terminals
+    from omnigent.process_logging import data_dir
     from omnigent.terminals import TerminalRegistry
     from omnigent.terminals.pane_reaper import resolve_native_pane_idle_timeout_s
 
-    _terminal_registry = TerminalRegistry(conversation_link_base_url=server_url)
+    _terminal_registry = TerminalRegistry(
+        conversation_link_base_url=server_url,
+        state_dir=data_dir() / "terminals",
+    )
     if not host_owns_global_cleanup:
         _reaped_terminals = reap_orphaned_terminals()
         if _reaped_terminals:
@@ -2906,7 +2910,7 @@ def create_app(
         with contextlib.suppress(Exception):
             await close_tab_watches()
         await pm.shutdown()
-        await _terminal_registry.shutdown()
+        await _terminal_registry.shutdown(preserve_durable=True)
         if mcp_manager is not None:
             await mcp_manager.shutdown()
         await server_client.aclose()

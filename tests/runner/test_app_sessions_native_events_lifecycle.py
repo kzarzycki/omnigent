@@ -5382,15 +5382,16 @@ async def test_events_stop_session_closes_terminal_and_publishes_deleted(
     monkeypatch.setattr(claude_native_bridge, "kill_session", _fake_kill)
 
     # Seed the runner's terminal registry with the session's live
-    # ``claude:main`` terminal, mirroring what the host-spawned
-    # auto-create path leaves behind. Private-attr seed matches the
-    # existing resource-registry test convention (no real tmux).
+    # ``claude:main`` terminal plus an agent-launched ``bash:s1`` terminal.
     conv_id = "778e0486ee2f733acdf021ca8334d0bd"
     terminal_registry = TerminalRegistry(
         conversation_link_base_url="http://127.0.0.1:8000",
     )
     instance = make_test_terminal_instance("claude", "main", tmp_path)
+    aux_instance = make_test_terminal_instance("bash", "s1", tmp_path)
+    aux_instance.agent_accessible = True
     terminal_registry._by_conversation.setdefault(conv_id, {})[("claude", "main")] = instance
+    terminal_registry._by_conversation[conv_id][("bash", "s1")] = aux_instance
 
     native_spec = _harness_spec("claude-native")
 
@@ -5426,6 +5427,9 @@ async def test_events_stop_session_closes_terminal_and_publishes_deleted(
     assert terminal_registry.get(conv_id, "claude", "main") is None, (
         "stop_session must close the session's terminal; it is still "
         "registered, so the web UI would keep showing a live terminal."
+    )
+    assert terminal_registry.get(conv_id, "bash", "s1") is aux_instance, (
+        "stop_session must preserve agent-launched sys_terminal_launch terminals"
     )
 
     # Exactly one session.resource.deleted for the claude terminal so

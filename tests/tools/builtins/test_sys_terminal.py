@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -821,3 +822,255 @@ def test_launch_does_not_deliver_idle_messages(
             if isinstance(text, str) and "is idle" in text:
                 idle_message_texts.append(text)
     assert idle_message_texts == [], f"unexpected idle messages from launch: {idle_message_texts}"
+
+
+def _wait_for_screen_contains(
+    read_tool: SysTerminalReadTool,
+    ctx: ToolContext,
+    *,
+    terminal: str,
+    session: str,
+    needle: str,
+    timeout_s: float = 3.0,
+) -> str:
+    """Poll ``sys_terminal_read`` until *needle* appears on screen or *timeout_s* elapses."""
+    deadline = time.monotonic() + timeout_s
+    screen = ""
+    while time.monotonic() < deadline:
+        payload = json.loads(
+            read_tool.invoke(json.dumps({"terminal": terminal, "session": session}), ctx)
+        )
+        screen = payload.get("screen", "")
+        if needle in screen:
+            return screen
+        time.sleep(0.1)
+    return screen
+
+
+def test_sys_terminal_launch_survives_runner_restart_and_stays_readable_writable(
+    tmp_path: Path,
+) -> None:
+    """
+    A ``sys_terminal_launch`` terminal persists across runner shutdown/restart,
+    remains listed in ``sys_terminal_list``, stays readable and writable, and
+    disappears once explicitly closed via ``sys_terminal_close``.
+    """
+    state_dir = tmp_path / "terminal_state"
+    spec = _make_spec(terminals={"bash": TerminalEnvSpec(command="bash")})
+    ctx = ToolContext(task_id="t1", agent_id="a1", conversation_id="conv_durable_restart")
+
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after: TerminalRegistry | None = None
+    try:
+        launch_out = json.loads(
+            SysTerminalLaunchTool(spec=spec, registry=reg_before).invoke(
+                json.dumps({"terminal": "bash", "session": "s1"}),
+                ctx,
+            )
+        )
+        assert launch_out["status"] == "launched"
+
+        send_before = json.loads(
+            SysTerminalSendTool(registry=reg_before).invoke(
+                json.dumps(
+                    {
+                        "terminal": "bash",
+                        "session": "s1",
+                        "text": "echo PROMPT_BEFORE_RESTART",
+                        "keys": "Enter",
+                    }
+                ),
+                ctx,
+            )
+        )
+        assert send_before["status"] == "sent"
+
+        # Simulate graceful runner shutdown that preserves durable terminals.
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        # Fresh runner starts with a new TerminalRegistry pointed at state_dir.
+        reg_after = TerminalRegistry(state_dir=state_dir)
+        listed = json.loads(SysTerminalListTool(registry=reg_after).invoke("{}", ctx))
+        assert len(listed) == 1
+        assert listed[0]["terminal"] == "bash"
+        assert listed[0]["session"] == "s1"
+        assert listed[0]["running"] is True
+
+        read_tool = SysTerminalReadTool(registry=reg_after)
+        read_after = _wait_for_screen_contains(
+            read_tool,
+            ctx,
+            terminal="bash",
+            session="s1",
+            needle="PROMPT_BEFORE_RESTART",
+        )
+        assert "PROMPT_BEFORE_RESTART" in read_after
+
+        # The re-adopted terminal is still writable and readable.
+        send_after = json.loads(
+            SysTerminalSendTool(registry=reg_after).invoke(
+                json.dumps(
+                    {
+                        "terminal": "bash",
+                        "session": "s1",
+                        "text": "echo WRITTEN_AFTER_RESTART",
+                        "keys": "Enter",
+                    }
+                ),
+                ctx,
+            )
+        )
+        assert send_after["status"] == "sent"
+
+        read_written = _wait_for_screen_contains(
+            read_tool,
+            ctx,
+            terminal="bash",
+            session="s1",
+            needle="WRITTEN_AFTER_RESTART",
+        )
+        assert "WRITTEN_AFTER_RESTART" in read_written
+
+        # Explicit sys_terminal_close tears down the terminal and clears its manifest.
+        closed = json.loads(
+            SysTerminalCloseTool(registry=reg_after).invoke(
+                json.dumps({"terminal": "bash", "session": "s1"}),
+                ctx,
+            )
+        )
+        assert closed["status"] == "closed"
+
+        reg_final = TerminalRegistry(state_dir=state_dir)
+        assert json.loads(SysTerminalListTool(registry=reg_final).invoke("{}", ctx)) == []
+    finally:
+        if reg_after is not None:
+            asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+def test_durable_terminal_removed_on_conversation_cleanup_after_restart(
+    tmp_path: Path,
+) -> None:
+    """Session archive/close (``cleanup_conversation``) closes durable terminals."""
+    state_dir = tmp_path / "terminal_state"
+    spec = _make_spec(terminals={"bash": TerminalEnvSpec(command="bash")})
+    ctx = ToolContext(task_id="t1", agent_id="a1", conversation_id="conv_durable_archive")
+
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after = TerminalRegistry(state_dir=state_dir)
+    try:
+        launch_out = json.loads(
+            SysTerminalLaunchTool(spec=spec, registry=reg_before).invoke(
+                json.dumps({"terminal": "bash", "session": "s1"}),
+                ctx,
+            )
+        )
+        assert launch_out["status"] == "launched"
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        # Session archive/close runs cleanup_conversation on the new runner.
+        asyncio.run(reg_after.cleanup_conversation("conv_durable_archive"))
+
+        reg_check = TerminalRegistry(state_dir=state_dir)
+        assert json.loads(SysTerminalListTool(registry=reg_check).invoke("{}", ctx)) == []
+    finally:
+        asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+def test_runner_entry_shutdown_preserves_durable_sys_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``runner._entry.create_app`` shutdown preserves durable terminals for re-adoption."""
+    import contextlib
+
+    import omnigent.runner._entry as entry_mod
+
+    data_root = tmp_path / "runner_data"
+    spec = _make_spec(terminals={"bash": TerminalEnvSpec(command="bash")})
+    ctx = ToolContext(task_id="t1", agent_id="a1", conversation_id="conv_runner_entry_shutdown")
+
+    class _NoopProcessManager:
+        def __init__(self) -> None:
+            self.instance_dir = tmp_path / "pm"
+
+        async def start(self, *, sweep_orphans: bool = True) -> None:
+            del sweep_orphans
+
+        async def shutdown(self) -> None:
+            pass
+
+    class _NoopAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def stop_retrying_when(self, predicate: Any) -> None:
+            del predicate
+
+        async def aclose(self) -> None:
+            pass
+
+        async def post(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            return None
+
+    class _NoopSyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def close(self) -> None:
+            pass
+
+    @contextlib.contextmanager
+    def _noop_monitor(**kwargs: Any) -> Any:
+        del kwargs
+        yield
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://runner.test")
+    monkeypatch.setenv("OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP", "1")
+    monkeypatch.setattr("omnigent.process_logging.data_dir", lambda: data_root)
+    monkeypatch.setattr(
+        "omnigent.runtime.harnesses.process_manager.HarnessProcessManager",
+        _NoopProcessManager,
+    )
+    monkeypatch.setattr(entry_mod.httpx, "AsyncClient", _NoopAsyncClient)
+    monkeypatch.setattr(entry_mod.httpx, "Client", _NoopSyncClient)
+    monkeypatch.setattr(
+        "omnigent.runner.server_restart_retry.ServerRestartRetryClient",
+        _NoopAsyncClient,
+    )
+    monkeypatch.setattr(entry_mod, "ServerRestartRetryClient", _NoopAsyncClient)
+    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr("omnigent.runner.identity.get_stable_runner_id", lambda: "runner-test-id")
+    monkeypatch.setattr(entry_mod, "monitor_event_loop", _noop_monitor, raising=False)
+
+    app = entry_mod.create_app(auth_resolved=True)
+    runner_registry: TerminalRegistry = app.state.session_resource_registry.terminal_registry
+    reg_after: TerminalRegistry | None = None
+    try:
+
+        async def _run_lifespan() -> None:
+            async with app.router.lifespan_context(app):
+                launch_out = json.loads(
+                    await asyncio.to_thread(
+                        SysTerminalLaunchTool(spec=spec, registry=runner_registry).invoke,
+                        json.dumps({"terminal": "bash", "session": "s1"}),
+                        ctx,
+                    )
+                )
+                assert launch_out["status"] == "launched"
+
+        asyncio.run(_run_lifespan())
+
+        # Successor registry pointed at the runner's terminal state_dir re-adopts the live shell.
+        reg_after = TerminalRegistry(state_dir=data_root / "terminals")
+        listed = json.loads(SysTerminalListTool(registry=reg_after).invoke("{}", ctx))
+        assert len(listed) == 1
+        assert listed[0]["terminal"] == "bash"
+        assert listed[0]["session"] == "s1"
+        assert listed[0]["running"] is True
+    finally:
+        if reg_after is not None:
+            asyncio.run(reg_after.shutdown())
+        asyncio.run(runner_registry.shutdown())

@@ -12952,10 +12952,10 @@ class PreLaunchResult:
 
     :param skip: When ``True``, do not auto-create (e.g. a sibling session's
         terminal is transferring in).
-    :param force_recreate: When ``True``, tear down the session's terminals
-        (``cleanup_conversation``, which is session-wide, not just this harness's
-        terminal) and recreate — e.g. claude rebuild after an in-place agent
-        switch. Mirrors the original claude arm's teardown scope.
+    :param force_recreate: When ``True``, tear down this harness's primary
+        terminal (``(agent.terminal_name, "main")``) and recreate — e.g. claude
+        rebuild after an in-place agent switch — without disturbing auxiliary
+        ``sys_terminal_launch`` terminals.
     :param needs_terminal: When ``False``, skip auto-create because the session
         snapshot said a runner terminal is not needed (codex/antigravity).
     """
@@ -13313,7 +13313,7 @@ async def _launch_native_terminal(
         decision = await pre_launch(has_terminal) if pre_launch is not None else PreLaunchResult()
         if has_terminal and decision.force_recreate:
             if registry is not None:
-                await registry.cleanup_conversation(ctx.session_id)
+                await registry.close(ctx.session_id, agent.terminal_name, "main")
             has_terminal = False
         if has_terminal:
             return True

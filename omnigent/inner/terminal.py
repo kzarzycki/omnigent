@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.cli_invocation import cli_invocation
@@ -119,6 +119,69 @@ _TERMINAL_DIR_PREFIX = "omnigent-terminal-"
 # Bound for each ``tmux kill-server`` in the orphan sweep; a wedged
 # tmux must not stall runner startup.
 _REAP_KILL_TIMEOUT_S = 10.0
+DURABLE_TERMINAL_MARKER = "durable_terminal.json"
+
+
+def probe_tmux_server_live_session(
+    socket_path: Path,
+) -> Literal["alive", "dead", "indeterminate"]:
+    """Probe whether *socket_path* hosts a live tmux ``main`` session.
+
+    Distinguishes confirmed death (``"dead"``) from transient probe failures
+    such as subprocess timeout or unexpected ``OSError`` (``"indeterminate"``),
+    so callers never unlink durable manifests or reap servers on a busy host.
+    """
+    try:
+        st = os.lstat(socket_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "dead"
+    except OSError:
+        return "indeterminate"
+    if stat.S_ISLNK(st.st_mode):
+        return "dead"
+    try:
+        result = subprocess.run(
+            ["tmux", "-S", str(socket_path), "has-session", "-t", "main"],
+            check=False,
+            capture_output=True,
+            timeout=_REAP_KILL_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "indeterminate"
+    if result.returncode == 0:
+        return "alive"
+    if result.returncode < 0:
+        return "indeterminate"
+    detail = (result.stderr or b"").decode(errors="replace").strip()
+    if _tmux_reports_target_gone(detail):
+        return "dead"
+    lowered = detail.lower()
+    if lowered.startswith("error connecting to ") and lowered.endswith("(connection refused)"):
+        return "dead"
+    return "indeterminate"
+
+
+def tmux_server_has_live_session(
+    socket_path: Path,
+    *,
+    preserve_on_error: bool = False,
+) -> bool:
+    """Return whether *socket_path* hosts a live tmux ``main`` session.
+
+    :param socket_path: Private tmux server socket path.
+    :param preserve_on_error: When ``True``, return ``True`` on transient
+        ``OSError`` / timeout so orphan sweeps never kill a live server on a
+        busy host.
+    :returns: ``True`` if tmux reports session ``main`` alive.
+    """
+    state = probe_tmux_server_live_session(socket_path)
+    if state == "alive":
+        return True
+    if state == "indeterminate":
+        return preserve_on_error
+    return False
+
+
 # Literal tmux empty option value. Passing this as an argv value clears
 # status segments and window formats; it is not an application sentinel.
 _TMUX_EMPTY_OPTION_VALUE = ""
@@ -1227,6 +1290,10 @@ def reap_orphaned_terminals() -> int:
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
         socket_path = entry / "tmux.sock"
+        if (entry / DURABLE_TERMINAL_MARKER).is_file() and tmux_server_has_live_session(
+            socket_path, preserve_on_error=True
+        ):
+            continue
         had_socket = socket_path.exists()
         if had_socket:
             try:
@@ -1625,6 +1692,8 @@ class TerminalInstance:
     scrollback: int = 10000
     tmux_allow_passthrough: bool = False
     agent_accessible: bool = False
+    durable_persisted: bool = False
+    adopted: bool = False
     tmux_start_on_attach: bool = False
     # Keep the private tmux server alive after the pane's inner process exits
     # (``remain-on-exit`` / ``exit-empty off``). Opt-in per terminal because it
@@ -2816,8 +2885,18 @@ class TerminalInstance:
         self._stop_git_ssh()
         self._stop_tcp_egress()
 
+    async def detach(self) -> None:
+        """Stop in-process watchers and brokers while leaving the tmux server running."""
+        await self._stop_idle_watcher()
+        self._stop_idle_watcher_thread()
+        if self._clipboard_bridge is not None:
+            await asyncio.to_thread(self._clipboard_bridge.close)
+            self._clipboard_bridge = None
+        self._stop_network_brokers()
+
     async def close(self) -> None:
         """Kill the tmux session and clean up."""
+        kill_confirmed = False
         try:
             if self.lifecycle_trace.note_cleanup():
                 logger.info(
@@ -2845,8 +2924,24 @@ class TerminalInstance:
             # server (or a remain-on-exit pane), so cleanup must not trust that
             # advisory flag before issuing kill-server.
             if self.running or self.socket_path.exists():
-                with contextlib.suppress(RuntimeError):
+                try:
                     await self._tmux("kill-server")
+                    kill_confirmed = True
+                except _TmuxTargetGoneError:
+                    kill_confirmed = True
+                except RuntimeError:
+                    if self.durable_persisted:
+                        if (
+                            await asyncio.to_thread(
+                                probe_tmux_server_live_session, self.socket_path
+                            )
+                            == "dead"
+                        ):
+                            kill_confirmed = True
+                        else:
+                            raise
+            else:
+                kill_confirmed = True
             self.running = False
             recorded_pid = getattr(self, "_recorded_tmux_pid", None)
             if isinstance(recorded_pid, int):
@@ -2860,11 +2955,19 @@ class TerminalInstance:
                 await asyncio.to_thread(self._clipboard_bridge.close)
 
         finally:
+            remove_private_dir = not self.durable_persisted or kill_confirmed
             if self._resource_cleanup_task is None or self._resource_cleanup_task.done():
                 self._resource_cleanup_task = asyncio.create_task(
-                    asyncio.to_thread(self._close_resources)
+                    asyncio.to_thread(
+                        self._close_resources,
+                        remove_private_dir=remove_private_dir,
+                    )
                 )
             await asyncio.shield(self._resource_cleanup_task)
+            if remove_private_dir and self.private_dir.exists():
+                await asyncio.to_thread(
+                    lambda: shutil.rmtree(self.private_dir, ignore_errors=True)
+                )
 
     def staging_area(self) -> StagingArea:
         """Where files sent to this terminal are staged; see :func:`staging_area_for`.
@@ -2908,7 +3011,7 @@ class TerminalInstance:
             # The error's type only: its text may name a staged file.
             logger.warning("Could not remove a terminal's staged files: %s", type(exc).__name__)
 
-    def _close_resources(self) -> None:
+    def _close_resources(self, *, remove_private_dir: bool = True) -> None:
         """Finish revocation and file cleanup even if the async owner times out."""
         try:
             self._stop_network_brokers()
@@ -2921,7 +3024,7 @@ class TerminalInstance:
                         self.os_env.close()
             finally:
                 self._remove_staged_files()
-                if self.private_dir.exists():
+                if remove_private_dir and self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
 
     def start_idle_watcher(

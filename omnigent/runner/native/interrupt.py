@@ -568,6 +568,7 @@ class NativeInterruptRunner:
         terminals = [
             (entry.terminal_name, entry.session_key)
             for entry in terminal_registry.list_for_conversation(conv_id)
+            if not entry.instance.agent_accessible
         ]
         for terminal_name, session_key in terminals:
             terminal_id = terminal_resource_id(terminal_name, session_key)
