@@ -107,7 +107,12 @@ def _fault_router() -> APIRouter:
     return router
 
 
-def _make_app(db_uri: str, tmp_path: Path) -> Any:
+def _make_app(
+    db_uri: str,
+    tmp_path: Path,
+    *,
+    extra_routers: list[tuple[APIRouter, str, list[str]]] | None = None,
+) -> Any:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return app_module.create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -115,7 +120,9 @@ def _make_app(db_uri: str, tmp_path: Path) -> Any:
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-        extra_routers=[(_fault_router(), "", ["metrics-test"])],
+        extra_routers=(
+            [(_fault_router(), "", ["metrics-test"])] if extra_routers is None else extra_routers
+        ),
     )
 
 
@@ -359,3 +366,45 @@ async def test_a_streamed_response_duration_covers_the_whole_body(
 
     [duration] = _for(recorded["durations"], _STREAM)
     assert duration["duration_seconds"] >= _CHUNK_GAP_S * len(_CHUNKS) * 0.9, duration
+
+
+async def test_included_router_metrics_label_carries_full_prefix(
+    runtime_init: None, db_uri: str, tmp_path: Path, recorded: dict[str, list[dict[str, Any]]]
+) -> None:
+    inner = APIRouter()
+
+    @inner.get("/items/{session_id}")
+    async def _nested_item(session_id: str) -> dict[str, str]:
+        return {"id": session_id}
+
+    outer = APIRouter()
+    outer.include_router(inner, prefix="/nested")
+
+    @outer.get("/direct/{session_id}")
+    async def _direct_item(session_id: str) -> dict[str, str]:
+        return {"id": session_id}
+
+    app = _make_app(
+        db_uri,
+        tmp_path,
+        extra_routers=[(outer, "/v1/__test_prefixed", ["metrics-test"])],
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        direct = await client.get("/v1/__test_prefixed/direct/conv_direct")
+        nested = await client.get("/v1/__test_prefixed/nested/items/conv_nested")
+
+    assert direct.status_code == 200
+    assert nested.status_code == 200
+
+    [direct_duration] = _for(recorded["durations"], "/v1/__test_prefixed/direct/{session_id}")
+    assert direct_duration["status_code"] == 200 and direct_duration["failed"] is False
+    nested_route = "/v1/__test_prefixed/nested/items/{session_id}"
+    [nested_duration] = _for(recorded["durations"], nested_route)
+    assert nested_duration["status_code"] == 200 and nested_duration["failed"] is False
+
+    [direct_end] = _for(recorded["ends"], "/v1/__test_prefixed/direct/{session_id}")
+    assert direct_end["session_id"] == "conv_direct"
+    [nested_end] = _for(recorded["ends"], nested_route)
+    assert nested_end["session_id"] == "conv_nested"
