@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -307,16 +309,51 @@ def test_search_host_files_unreadable_root_vs_empty_dir(
     else:
         real_scandir = os.scandir
 
-        def deny_root(path: object = ".") -> object:
-            if os.path.realpath(os.fspath(path)) == os.path.realpath(str(unreadable_dir)):
+        def deny_root(path: str | os.PathLike[str] = ".") -> object:
+            if os.path.realpath(path) == os.path.realpath(str(unreadable_dir)):
                 raise PermissionError(13, "Permission denied", str(unreadable_dir))
-            return real_scandir(path)  # type: ignore[arg-type]
+            return real_scandir(path)
 
         monkeypatch.setattr("omnigent.host.dir_search.os.scandir", deny_root)
         with pytest.raises(HostTextFileError) as exc_info:
             search_host_files(str(unreadable_dir), pattern="anything")
     assert exc_info.value.status == 403
     assert exc_info.value.code == "permission_denied"
+
+
+def test_search_host_files_enumeration_cap_stops_scandir_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAX_SEARCH_FILES_VISITED stops scandir enumeration early instead of reading all entries."""
+    for idx in range(5):
+        (tmp_path / f"file_{idx}.txt").write_text(f"hit {idx}\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+    yields = 0
+
+    @contextlib.contextmanager
+    def counting_scandir(
+        path: str | os.PathLike[str] = ".",
+    ) -> Iterator[Iterator[os.DirEntry[str]]]:
+        nonlocal yields
+        with real_scandir(path) as real_it:
+
+            def _iter() -> Iterator[os.DirEntry[str]]:
+                nonlocal yields
+                for entry in real_it:
+                    yields += 1
+                    yield entry
+
+            yield _iter()
+
+    monkeypatch.setattr("omnigent.host.dir_search.MAX_SEARCH_FILES_VISITED", 2)
+    monkeypatch.setattr("omnigent.host.dir_search.os.scandir", counting_scandir)
+
+    res = search_host_files(str(tmp_path), glob="*.txt")
+    assert yields <= 3
+    assert res["truncated"] is True
+    assert res["truncated_reason"] == "max_files"
+    assert len(res["matches"]) == 2
 
 
 # ── Host daemon RPC dispatch (_handle_fs_request) ────────
