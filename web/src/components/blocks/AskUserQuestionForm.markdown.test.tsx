@@ -13,7 +13,7 @@ afterEach(() => {
 
 const noop = () => undefined;
 
-function renderForm(question: string, description: string) {
+function renderForm(question: string, description: string, multiSelect = false) {
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <AskUserQuestionForm
@@ -22,7 +22,7 @@ function renderForm(question: string, description: string) {
           {
             id: "q1",
             question,
-            multiSelect: false,
+            multiSelect,
             options: [
               { label: "Ship it", description },
               { label: "Wait", description: "Plain text." },
@@ -34,6 +34,31 @@ function renderForm(question: string, description: string) {
       />
     </QueryClientProvider>,
   );
+}
+
+const WIDE_TABLE_MARKDOWN = [
+  "| Task | Setting | Before | After |",
+  "| --- | --- | --- | --- |",
+  "| `nightly-sync` | `workspace` | `00000000000000000000000000000001` | `/workspace/project/worktrees/feature-branch` |",
+].join("\n");
+
+function expectConstrainedWideTable(host: HTMLElement) {
+  const tableWrapper = host.querySelector('[data-streamdown="table-wrapper"]') as HTMLElement;
+  expect(tableWrapper).not.toBeNull();
+  expect(tableWrapper).toHaveClass("min-w-0", "max-w-full");
+
+  const table = tableWrapper.querySelector('[data-streamdown="table"]') as HTMLElement;
+  expect(table).not.toBeNull();
+  const scrollContainer = table.parentElement as HTMLElement;
+  expect(scrollContainer).toHaveClass("min-w-0", "overflow-x-auto");
+
+  const cells = [...table.querySelectorAll("tbody td")].map((cell) => cell.textContent?.trim());
+  expect(cells).toEqual([
+    "nightly-sync",
+    "workspace",
+    "00000000000000000000000000000001",
+    "/workspace/project/worktrees/feature-branch",
+  ]);
 }
 
 describe("AskUserQuestionForm markdown", () => {
@@ -102,5 +127,51 @@ describe("AskUserQuestionForm markdown", () => {
   it("keeps option labels as plain text", () => {
     renderForm("Which?", "desc");
     expect(screen.getByText("Ship it")).toBeDefined();
+  });
+
+  it("constrains wide 4-column markdown tables with min-w-0 ancestors and horizontal scrolling", () => {
+    const { container } = renderForm(WIDE_TABLE_MARKDOWN, WIDE_TABLE_MARKDOWN);
+
+    const form = screen.getByTestId("ask-user-question-form");
+    const fieldset = screen.getByTestId("ask-user-question-section");
+    const legend = container.querySelector("legend") as HTMLElement;
+    expect(form).toHaveAttribute("data-ask-user-question-form");
+    expect(form).toHaveClass("min-w-0");
+    expect(fieldset).toHaveClass("min-w-0");
+    expect(legend).toHaveClass("w-full", "max-w-full", "min-w-0");
+
+    // Both the question legend table and the option description table keep min-w-0 + overflow-x-auto.
+    const description = screen.getAllByTestId("ask-user-question-description")[0]!;
+    expect(description).toHaveClass("min-w-0");
+    const optionTextWrapper = description.parentElement as HTMLElement;
+    expect(optionTextWrapper).toHaveClass("min-w-0", "flex-1");
+    const optionLabel = optionTextWrapper.parentElement as HTMLElement;
+    expect(optionLabel.tagName).toBe("LABEL");
+    expect(optionLabel.querySelector('input[type="radio"]')).not.toBeNull();
+    expect(optionLabel).toHaveClass("min-w-0", "flex-1");
+
+    for (const host of [legend, description]) {
+      expectConstrainedWideTable(host);
+    }
+  });
+
+  it("constrains wide 4-column markdown tables in multi-select checkbox options", () => {
+    const { container } = renderForm(WIDE_TABLE_MARKDOWN, WIDE_TABLE_MARKDOWN, true);
+
+    const legend = container.querySelector("legend") as HTMLElement;
+    expect(legend).toHaveClass("w-full", "max-w-full", "min-w-0");
+
+    const description = screen.getAllByTestId("ask-user-question-description")[0]!;
+    expect(description).toHaveClass("min-w-0");
+    const optionTextWrapper = description.parentElement as HTMLElement;
+    expect(optionTextWrapper).toHaveClass("min-w-0", "flex-1");
+    const optionLabel = optionTextWrapper.parentElement as HTMLElement;
+    expect(optionLabel.tagName).toBe("LABEL");
+    expect(optionLabel.querySelector('input[type="checkbox"]')).not.toBeNull();
+    expect(optionLabel).toHaveClass("min-w-0", "flex-1");
+
+    for (const host of [legend, description]) {
+      expectConstrainedWideTable(host);
+    }
   });
 });

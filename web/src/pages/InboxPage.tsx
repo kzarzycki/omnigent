@@ -1303,6 +1303,7 @@ function InboxCard({
   return (
     <div
       data-testid={testId}
+      data-inbox-card=""
       data-kind={dataKind}
       data-expanded={expanded}
       className={cn(
@@ -1353,7 +1354,10 @@ function InboxCard({
         )}
       </button>
       {expanded && (
-        <div className="flex flex-col gap-3 pr-4 pb-4 pl-[58px]" onFocusCapture={onBodyFocus}>
+        <div
+          className="flex min-w-0 flex-col gap-3 pr-4 pb-4 pl-[58px]"
+          onFocusCapture={onBodyFocus}
+        >
           {children}
         </div>
       )}

@@ -2096,6 +2096,47 @@ describe("agent suggestions", () => {
     expect(within(source).getByRole("link", { name: "PR 7" })).toBeInTheDocument();
   });
 
+  it("marks expanded InboxCard with data-inbox-card and min-w-0 for wide 4-column tables", async () => {
+    const wideTableMd = [
+      "| Task | Setting | Before | After |",
+      "| --- | --- | --- | --- |",
+      "| `nightly-sync` | `workspace` | `00000000000000000000000000000001` | `/workspace/project/worktrees/feature-branch` |",
+    ].join("\n");
+    stub({ items: [suggestion({ bodyMd: wideTableMd })], unreadCount: 1 });
+    renderPage();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+
+    expect(await screen.findByText("nightly-sync")).toBeInTheDocument();
+
+    const card = screen.getByTestId("inbox-suggestion");
+    expect(card).toHaveAttribute("data-inbox-card");
+
+    const tableWrapper = card.querySelector('[data-streamdown="table-wrapper"]') as HTMLElement;
+    expect(tableWrapper).not.toBeNull();
+    expect(tableWrapper).toHaveClass("min-w-0", "max-w-full");
+
+    const expandedBody = tableWrapper.closest(
+      '[data-testid="inbox-suggestion"] > div',
+    ) as HTMLElement;
+    expect(expandedBody).not.toBeNull();
+    expect(expandedBody).toHaveClass("min-w-0");
+
+    const table = tableWrapper.querySelector('[data-streamdown="table"]') as HTMLElement;
+    expect(table).not.toBeNull();
+    expect(table.parentElement).toHaveClass("min-w-0", "overflow-x-auto");
+    expect([...table.querySelectorAll("tbody td")].map((cell) => cell.textContent?.trim())).toEqual(
+      [
+        "nightly-sync",
+        "workspace",
+        "00000000000000000000000000000001",
+        "/workspace/project/worktrees/feature-branch",
+      ],
+    );
+  });
+
   it("filters to Omni Advisor suggestions only", () => {
     stub({ items: [suggestion()], unreadCount: 1 });
     renderPage();
