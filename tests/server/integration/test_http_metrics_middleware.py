@@ -107,7 +107,12 @@ def _fault_router() -> APIRouter:
     return router
 
 
-def _make_app(db_uri: str, tmp_path: Path) -> Any:
+def _make_app(
+    db_uri: str,
+    tmp_path: Path,
+    *,
+    extra_routers: list[tuple[APIRouter, str, list[str]]] | None = None,
+) -> Any:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return app_module.create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -115,7 +120,9 @@ def _make_app(db_uri: str, tmp_path: Path) -> Any:
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-        extra_routers=[(_fault_router(), "", ["metrics-test"])],
+        extra_routers=(
+            [(_fault_router(), "", ["metrics-test"])] if extra_routers is None else extra_routers
+        ),
     )
 
 
@@ -377,13 +384,9 @@ async def test_included_router_metrics_label_carries_full_prefix(
     async def _direct_item(session_id: str) -> dict[str, str]:
         return {"id": session_id}
 
-    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    app = app_module.create_app(
-        agent_store=SqlAlchemyAgentStore(db_uri),
-        file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-        artifact_store=artifact_store,
-        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    app = _make_app(
+        db_uri,
+        tmp_path,
         extra_routers=[(outer, "/v1/__test_prefixed", ["metrics-test"])],
     )
 

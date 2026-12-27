@@ -13,12 +13,44 @@ from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute, Match, Route, WebSocketRoute, get_route_path
 
 from omnigent.planes.routes import iter_effective_routes, original_route
 
+try:
+    from fastapi.routing import (
+        _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY,
+        _FASTAPI_SCOPE_KEY,
+    )
+except ImportError:  # fastapi < 0.162
+    _FASTAPI_SCOPE_KEY = "fastapi"
+    _FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY = "effective_route_context"
+
 _UNMATCHED_OPERATION = "unmatched"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
+_STANDARD_ROUTE_MATCHERS = (Route.matches, APIRoute.matches)
+
+
+def _has_custom_matches(route: Route) -> bool:
+    return type(route).matches not in _STANDARD_ROUTE_MATCHERS or "matches" in route.__dict__
+
+
+def _match_route(
+    route: Any, scope: MutableMapping[str, Any]
+) -> tuple[Match, MutableMapping[str, Any]]:
+    """Invoke ``route.matches(scope)``, keeping custom ``APIRoute.matches`` on included routes."""
+    route_context = getattr(route, "_route_context", None)
+    unwrapped = original_route(route)
+    if route_context is not None and isinstance(unwrapped, APIRoute):
+        existing_fastapi_scope = scope.get(_FASTAPI_SCOPE_KEY)
+        fastapi_scope = (
+            dict(existing_fastapi_scope) if isinstance(existing_fastapi_scope, dict) else {}
+        )
+        fastapi_scope[_FASTAPI_EFFECTIVE_ROUTE_CONTEXT_KEY] = route_context
+        match_scope = {**scope, _FASTAPI_SCOPE_KEY: fastapi_scope}
+        return unwrapped.matches(match_scope)
+    return route.matches(scope)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,21 +86,25 @@ class CompiledRouteIndex:
         static: dict[tuple[str, str], _IndexedRoute] = {}
         dynamic: dict[tuple[str, int, str], list[_IndexedRoute]] = {}
         fallback: list[_IndexedRoute] = []
-        effective_routes = tuple(iter_effective_routes(routes))
-
-        for order, route in enumerate(effective_routes):
+        for order, route in enumerate(iter_effective_routes(routes)):
             unwrapped = original_route(route)
             if isinstance(unwrapped, WebSocketRoute):
                 continue
             name = getattr(route, "name", None) or _UNMATCHED_OPERATION
-            template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
+            raw_path = getattr(route, "path", None)
+            template = _UNMATCHED_ROUTE_TEMPLATE if raw_path is None else raw_path
             entry = _IndexedRoute(order=order, route=route, name=name, template=template)
 
-            if not isinstance(unwrapped, Route) or not unwrapped.methods:
+            if (
+                not isinstance(unwrapped, Route)
+                or not route.methods
+                or raw_path is None
+                or _has_custom_matches(unwrapped)
+            ):
                 fallback.append(entry)
                 continue
 
-            path = route.path
+            path = raw_path
             # Multi-segment converters like ``{rest:path}`` can match arbitrary
             # segment counts, so keep them in the small fallback list.
             if ":path}" in path:
@@ -76,7 +112,7 @@ class CompiledRouteIndex:
                 continue
 
             if "{" not in path:
-                for method in unwrapped.methods:
+                for method in route.methods:
                     key = (method, path)
                     if key not in static:
                         static[key] = entry
@@ -84,13 +120,13 @@ class CompiledRouteIndex:
 
             seg_count, first_seg = _path_segments(path)
             first_key = "" if "{" in first_seg else first_seg
-            for method in unwrapped.methods:
+            for method in route.methods:
                 dynamic.setdefault((method, seg_count, first_key), []).append(entry)
 
         self._static = static
         self._dynamic = dynamic
         self._fallback = fallback
-        self._min_fallback_order = fallback[0].order if fallback else len(effective_routes)
+        self._min_fallback_order = fallback[0].order if fallback else len(routes)
         self._indexed_routes = tuple(routes)
 
     def _ensure_built(self, routes: Sequence[BaseRoute]) -> None:
@@ -148,7 +184,7 @@ class CompiledRouteIndex:
                 if best_order is not None and entry.order >= best_order:
                     break
                 try:
-                    match, child_scope = entry.route.matches(scope)
+                    match, child_scope = _match_route(entry.route, scope)
                 except Exception:  # noqa: BLE001 — route matching must never fail a request
                     continue
                 if match is Match.FULL:

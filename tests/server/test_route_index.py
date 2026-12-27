@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, FastAPI
-from starlette.routing import BaseRoute, Match, Mount, Route, WebSocketRoute
+from fastapi.routing import APIRoute
+from starlette.routing import BaseRoute, Host, Match, Mount, Route, WebSocketRoute
 from starlette.types import Scope
 
 from omnigent.planes.routes import retain_routes
@@ -29,13 +30,19 @@ def _linear_resolve(routes: list[BaseRoute], scope: Scope) -> tuple[str, str, st
     return _UNMATCHED_OPERATION, _UNMATCHED_ROUTE_TEMPLATE, None
 
 
-def _http_scope(method: str, path: str, *, root_path: str = "") -> Scope:
+def _http_scope(
+    method: str,
+    path: str,
+    *,
+    root_path: str = "",
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> Scope:
     return {
         "type": "http",
         "method": method,
         "path": path,
         "root_path": root_path,
-        "headers": [],
+        "headers": headers or [],
     }
 
 
@@ -312,3 +319,66 @@ def test_compiled_route_index_rebuilds_when_included_router_is_pruned() -> None:
         "/v1/keep",
         None,
     )
+
+
+def test_compiled_route_index_honors_custom_matches_on_included_api_route() -> None:
+    class PreviewHeaderRoute(APIRoute):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            if dict(scope.get("headers", [])).get(b"x-preview") != b"yes":
+                return Match.NONE, {}
+            return super().matches(scope)
+
+    app = FastAPI()
+
+    preview = APIRouter(route_class=PreviewHeaderRoute)
+
+    @preview.get("/items/special")
+    def preview_special() -> dict[str, str]:
+        return {"variant": "preview"}
+
+    ordinary = APIRouter()
+
+    @ordinary.get("/items/special")
+    def ordinary_special() -> dict[str, str]:
+        return {"variant": "ordinary"}
+
+    app.include_router(preview, prefix="/v1")
+    app.include_router(ordinary, prefix="/v1")
+
+    index = CompiledRouteIndex()
+    routes = list(app.router.routes)
+
+    # Without the header, the preview route declines and the later ordinary route wins.
+    assert index.resolve(routes, _http_scope("GET", "/v1/items/special")) == (
+        "ordinary_special",
+        "/v1/items/special",
+        None,
+    )
+    # With the header, the earlier preview route wins.
+    assert index.resolve(
+        routes,
+        _http_scope("GET", "/v1/items/special", headers=[(b"x-preview", b"yes")]),
+    ) == (
+        "preview_special",
+        "/v1/items/special",
+        None,
+    )
+
+
+def test_compiled_route_index_handles_pathless_host_route_and_root_mount() -> None:
+    app = FastAPI()
+    child = FastAPI()
+    app.router.routes.append(Host("example.org", app=child, name="by_host"))
+    app.router.routes.append(Mount("", app=child, name="root_mount"))
+
+    index = CompiledRouteIndex()
+    routes = list(app.router.routes)
+
+    assert index.resolve(
+        routes,
+        _http_scope("GET", "/anything", headers=[(b"host", b"example.org")]),
+    ) == ("by_host", _UNMATCHED_ROUTE_TEMPLATE, None)
+    assert index.resolve(
+        routes,
+        _http_scope("GET", "/anything", headers=[(b"host", b"other.org")]),
+    ) == ("root_mount", "", None)
