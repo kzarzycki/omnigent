@@ -1733,11 +1733,20 @@ def register_events_routes(
         http_status: int | None = None,
     ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
         """The events route's work. A caller other than the route has no response of its own."""
+        from omnigent.db.db_models import normalize_uuid
+        from omnigent.server.feature_flags import Feature
+        from omnigent.stores.conversation_store import SupersessionCycleError
+        from omnigent.tools.builtins.session_aliases import (
+            is_role_alias,
+            validate_role_alias,
+        )
         from omnigent.tools.builtins.session_message import (
             INVALID_SESSION_MESSAGE_TARGET,
             SESSION_MESSAGE_ROUTER_ALIASES,
         )
 
+        redirected_from: str | None = None
+        role_alias_resolved = False
         manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
         if manager_alias:
             if isinstance(body, list) or body.type != "session_message":
@@ -1751,6 +1760,50 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
             )
+        elif is_role_alias(session_id):
+            if isinstance(body, list) or body.type != "session_message":
+                raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
+            flags = getattr(request.app.state, "feature_flags", None)
+            if flags is not None and not flags.enabled(Feature.SESSION_ROLE_ALIASES):
+                raise OmnigentError("Session role aliases are disabled", code=ErrorCode.FORBIDDEN)
+            try:
+                canonical_alias = validate_role_alias(session_id)
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from None
+            owner_id = _get_user_id(request, auth_provider) or RESERVED_USER_LOCAL
+            record = await asyncio.to_thread(
+                conversation_store.get_session_role_alias, owner_id, canonical_alias
+            )
+            if record is None:
+                raise OmnigentError(
+                    f"Session role alias {canonical_alias!r} is not bound.",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            session_id = record.session_id
+            role_alias_resolved = True
+
+        if not isinstance(body, list) and body.type == "session_message":
+            flags = getattr(request.app.state, "feature_flags", None)
+            if flags is None or flags.enabled(Feature.SESSION_ROLE_ALIASES):
+                canonical_target = normalize_uuid(session_id) or session_id
+                try:
+                    resolved = await asyncio.to_thread(
+                        conversation_store.resolve_superseded_session, canonical_target
+                    )
+                except SupersessionCycleError as exc:
+                    raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from None
+                if resolved.redirected:
+                    target_conv = await asyncio.to_thread(
+                        conversation_store.get_conversation, resolved.resolved_session_id
+                    )
+                    if target_conv is None:
+                        raise OmnigentError(
+                            f"Superseded session {resolved.original_session_id} redirects to "
+                            f"missing session {resolved.resolved_session_id}.",
+                            code=ErrorCode.NOT_FOUND,
+                        )
+                    redirected_from = resolved.original_session_id
+                    session_id = resolved.resolved_session_id
         if isinstance(body, list):
             if not body:
                 raise OmnigentError(
@@ -1819,15 +1872,21 @@ def register_events_routes(
                         )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
-            return await _post_event_impl(
+            ack = await _post_event_impl(
                 request,
                 session_id,
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
                 manager_alias=manager_alias,
+                redirected_from=redirected_from,
                 http_status=http_status,
             )
+            if role_alias_resolved or redirected_from is not None:
+                ack = {**ack, "resolved_session_id": session_id}
+                if redirected_from is not None:
+                    ack["redirected_from"] = redirected_from
+            return ack
 
     @event_router.post(
         "/sessions/{session_id}/message_lifecycle",
@@ -2120,6 +2179,7 @@ def register_events_routes(
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
+        redirected_from: str | None = None,
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
@@ -2146,6 +2206,7 @@ def register_events_routes(
                         in_flight=in_flight,
                         scope_checked=scope_checked,
                         manager_alias=manager_alias,
+                        redirected_from=redirected_from,
                         delta_authorization=delta_authorization,
                         acting_user_id=acting_user_id,
                         require_confirmed_stop=require_confirmed_stop,
@@ -2192,6 +2253,7 @@ def register_events_routes(
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
+        redirected_from: str | None = None,
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
@@ -2495,7 +2557,10 @@ def register_events_routes(
                     raise cap_not_preserved()
             expires_at = body.data.get("expires_at")
             body = orchestration_message(
-                source.id, body.data.get("message"), context=context
+                source.id,
+                body.data.get("message"),
+                context=context,
+                redirected_from=redirected_from,
             ).model_copy(
                 update={
                     "sender_session_id": source.id,

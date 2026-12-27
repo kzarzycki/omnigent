@@ -565,7 +565,11 @@ def declared_message_sender(
 
 
 def orchestration_message(
-    source_id: str, message: object, *, context: str | None = None
+    source_id: str,
+    message: object,
+    *,
+    context: str | None = None,
+    redirected_from: str | None = None,
 ) -> SessionStartupInput:
     """Build a text-only task with a display label, not proof of message origin."""
     if (
@@ -581,6 +585,8 @@ def orchestration_message(
         from omnigent.factory.session_messaging import forwarded_message
 
         message = forwarded_message(context, message)
+    if redirected_from is not None:
+        message = f"[redirected from superseded session {redirected_from}]\n{message}"
     return SessionStartupInput(
         type="message",
         data={

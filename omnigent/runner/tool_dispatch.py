@@ -142,6 +142,15 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_title,
     resolve_reminder_time,
 )
+from omnigent.tools.builtins.session_aliases import (
+    SysSessionAliasBindTool,
+    SysSessionAliasListTool,
+    SysSessionAliasResolveTool,
+    SysSessionAliasUnbindTool,
+    SysSessionRebindTool,
+    session_role_aliases_enabled,
+    validate_role_alias,
+)
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_control import (
     SysSessionMoveTool,
@@ -473,6 +482,15 @@ _SESSION_SUBSCRIPTION_TOOLS = frozenset(
         SysSessionSubscriptionsTool.name(),
     }
 )
+_SESSION_ALIAS_TOOLS = frozenset(
+    {
+        SysSessionAliasBindTool.name(),
+        SysSessionAliasUnbindTool.name(),
+        SysSessionAliasResolveTool.name(),
+        SysSessionAliasListTool.name(),
+        SysSessionRebindTool.name(),
+    }
+)
 _PR_WATCH_TOOLS = frozenset(
     {SysPrWatchTool.name(), SysPrUnwatchTool.name(), SysPrWatchesTool.name()}
 )
@@ -678,6 +696,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_COMPACT_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _SESSION_ALIAS_TOOLS
     | _PR_WATCH_TOOLS
     | _SESSION_CONTROL_TOOLS
     | _ASYNC_INBOX_TOOLS
@@ -904,6 +923,11 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionSubscribeTool,
             SysSessionUnsubscribeTool,
             SysSessionSubscriptionsTool,
+            SysSessionAliasBindTool,
+            SysSessionAliasUnbindTool,
+            SysSessionAliasResolveTool,
+            SysSessionAliasListTool,
+            SysSessionRebindTool,
             SysPrWatchTool,
             SysPrUnwatchTool,
             SysPrWatchesTool,
@@ -914,6 +938,8 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysPolicyRegistryTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+                continue
+            if _cls.name() in _SESSION_ALIAS_TOOLS and not session_role_aliases_enabled():
                 continue
             if _cls is SysSessionAnswerQuestionTool and not child_questions_stamp():
                 continue
@@ -1314,6 +1340,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_COMPACT_TOOLS
     | _ASK_USER_QUESTION_TOOLS
     | _SESSION_SUBSCRIPTION_TOOLS
+    | _SESSION_ALIAS_TOOLS
     | _PR_WATCH_TOOLS
     | _SESSION_CONTROL_TOOLS
     | _WEB_FETCH_TOOLS
@@ -9478,6 +9505,79 @@ async def _session_subscription_via_rest(
         return json.dumps({"error": f"{tool_name} returned invalid JSON: {exc}"})
 
 
+async def _session_alias_via_rest(
+    tool_name: str,
+    args: _JsonObject,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """Bind, unbind, resolve, list, or atomically rebind session role aliases via REST."""
+    if server_client is None:
+        return json.dumps({"error": f"{tool_name} requires server access"})
+    if not session_role_aliases_enabled():
+        return json.dumps({"error": f"{tool_name}: session role aliases are disabled"})
+    base = "/v1/session-aliases"
+    alias: str | None = None
+    if tool_name != SysSessionAliasListTool.name():
+        try:
+            alias = validate_role_alias(args.get("alias"))
+        except ValueError as exc:
+            return json.dumps({"error": f"{tool_name}: {exc}"})
+    try:
+        if tool_name == SysSessionAliasBindTool.name():
+            session_id = args.get("session_id")
+            if not isinstance(session_id, str) or not session_id.strip():
+                return json.dumps({"error": f"{tool_name} requires a string 'session_id'"})
+            assert alias is not None
+            response = await server_client.put(
+                f"{base}/{quote(alias, safe=':')}",
+                json={"session_id": session_id.strip()},
+                timeout=30.0,
+            )
+        elif tool_name == SysSessionAliasUnbindTool.name():
+            assert alias is not None
+            response = await server_client.delete(
+                f"{base}/{quote(alias, safe=':')}",
+                timeout=30.0,
+            )
+        elif tool_name == SysSessionAliasResolveTool.name():
+            assert alias is not None
+            response = await server_client.get(
+                f"{base}/{quote(alias, safe=':')}",
+                timeout=30.0,
+            )
+        elif tool_name == SysSessionRebindTool.name():
+            new_session_id = args.get("new_session_id")
+            if not isinstance(new_session_id, str) or not new_session_id.strip():
+                return json.dumps({"error": f"{tool_name} requires a string 'new_session_id'"})
+            assert alias is not None
+            response = await server_client.post(
+                f"{base}/{quote(alias, safe=':')}/rebind",
+                json={"new_session_id": new_session_id.strip()},
+                timeout=30.0,
+            )
+        else:
+            after = args.get("after")
+            response = await server_client.get(
+                base,
+                params={"after": after} if isinstance(after, str) and after else None,
+                timeout=30.0,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"{tool_name} failed: {exc}"})
+    if response.status_code >= 400:
+        try:
+            detail = response.json()["error"]["message"]
+        except Exception:  # noqa: BLE001
+            detail = response.text[:500]
+        return json.dumps({"error": f"{tool_name} returned {response.status_code}: {detail}"})
+    if tool_name == SysSessionAliasUnbindTool.name():
+        return json.dumps({"unbound": alias})
+    try:
+        return json.dumps(response.json())
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool_name} returned invalid JSON: {exc}"})
+
+
 async def _pr_watch_via_rest(
     tool_name: str,
     args: _JsonObject,
@@ -10889,6 +10989,12 @@ async def execute_tool(
                 tool_name,
                 args,
                 conversation_id,
+                server_client,
+            )
+        elif tool_name in _SESSION_ALIAS_TOOLS:
+            output = await _session_alias_via_rest(
+                tool_name,
+                args,
                 server_client,
             )
         elif tool_name in _PR_WATCH_TOOLS:

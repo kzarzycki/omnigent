@@ -90,6 +90,29 @@ def register_subscriptions_routes(
         """
         user_id = _require_user(request, auth_provider)
         target_id = body.session_id
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.feature_flags import Feature
+        from omnigent.tools.builtins.session_aliases import is_role_alias, validate_role_alias
+
+        if is_role_alias(target_id):
+            flags = getattr(request.app.state, "feature_flags", None)
+            if flags is not None and not flags.enabled(Feature.SESSION_ROLE_ALIASES):
+                raise OmnigentError("Session role aliases are disabled", code=ErrorCode.FORBIDDEN)
+            try:
+                canonical_alias = validate_role_alias(target_id)
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from None
+            record = await asyncio.to_thread(
+                conversation_store.get_session_role_alias,
+                user_id or RESERVED_USER_LOCAL,
+                canonical_alias,
+            )
+            if record is None:
+                raise OmnigentError(
+                    f"Session role alias {canonical_alias!r} is not bound.",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            target_id = record.session_id
         await _require_access(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )

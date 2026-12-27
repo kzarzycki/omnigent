@@ -85,8 +85,10 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
     SqlSessionPermission,
+    SqlSessionRoleAlias,
     SqlSessionSubscription,
     SqlSessionSubscriptionDelivery,
+    SqlSessionSupersession,
     SqlSessionUsageSnapshot,
     SqlSessionWaitTransition,
     SqlUser,
@@ -192,6 +194,7 @@ from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     MAX_STORED_PENDING_INPUTS,
     MAX_SUBSCRIPTIONS_PER_SESSION,
+    MAX_SUPERSEDED_REDIRECT_HOPS,
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
@@ -235,18 +238,23 @@ from omnigent.stores.conversation_store import (
     PolicyTreeRead,
     ProfileHostBinding,
     ProjectTextRefreshPage,
+    ResolvedSupersededTarget,
     RunnerLivenessDebouncer,
     SessionActivity,
     SessionConnectivity,
     SessionItemStats,
     SessionListCursor,
+    SessionRebindResult,
+    SessionRoleAlias,
     SessionSubscription,
+    SessionSupersession,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
     SubscriptionCycleError,
     SubscriptionDelivery,
     SubscriptionLimitError,
+    SupersessionCycleError,
     UsageSnapshot,
     WaitTransition,
     family_pinned_label_key,
@@ -14195,6 +14203,371 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("has_session_subscription") as session:
             key = (current_workspace_id(), subscriber_id, target_id)
             return session.get(SqlSessionSubscription, key) is not None
+
+    def bind_session_role_alias(
+        self, owner_id: str, alias: str, session_id: str
+    ) -> SessionRoleAlias:
+        """Bind or update an owner-scoped role alias. See base class."""
+
+        def write(session: Session) -> SessionRoleAlias:
+            ws = current_workspace_id()
+            now = now_epoch()
+            existing = session.get(SqlSessionRoleAlias, (ws, owner_id, alias))
+            if existing is None:
+                row = SqlSessionRoleAlias(
+                    workspace_id=ws,
+                    owner_id=owner_id,
+                    alias=alias,
+                    session_id=session_id,
+                    previous_session_id=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+                return SessionRoleAlias(
+                    alias=alias,
+                    owner_id=owner_id,
+                    session_id=session_id,
+                    previous_session_id=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            if existing.session_id != session_id:
+                existing.previous_session_id = existing.session_id
+                existing.session_id = session_id
+            existing.updated_at = now
+            return SessionRoleAlias(
+                alias=alias,
+                owner_id=owner_id,
+                session_id=existing.session_id,
+                previous_session_id=existing.previous_session_id,
+                created_at=existing.created_at,
+                updated_at=existing.updated_at,
+            )
+
+        return run_write_transaction(self._session_immediate, "bind_session_role_alias", write)
+
+    def get_session_role_alias(self, owner_id: str, alias: str) -> SessionRoleAlias | None:
+        """Return one owner-scoped role alias binding. See base class."""
+        with self._session("get_session_role_alias") as session:
+            row = session.get(SqlSessionRoleAlias, (current_workspace_id(), owner_id, alias))
+            if row is None:
+                return None
+            return SessionRoleAlias(
+                alias=row.alias,
+                owner_id=row.owner_id,
+                session_id=row.session_id,
+                previous_session_id=row.previous_session_id,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+
+    def list_session_role_aliases(
+        self, owner_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[SessionRoleAlias]:
+        """List one page of owner-scoped role aliases ordered by alias. See base class."""
+        row = SqlSessionRoleAlias
+        query = select(row).where(
+            row.workspace_id == current_workspace_id(),
+            row.owner_id == owner_id,
+        )
+        if after is not None:
+            query = query.where(row.alias > after)
+        with self._session("list_session_role_aliases") as session:
+            rows = session.scalars(query.order_by(row.alias).limit(limit)).all()
+            return [
+                SessionRoleAlias(
+                    alias=item.alias,
+                    owner_id=item.owner_id,
+                    session_id=item.session_id,
+                    previous_session_id=item.previous_session_id,
+                    created_at=item.created_at,
+                    updated_at=item.updated_at,
+                )
+                for item in rows
+            ]
+
+    def delete_session_role_alias(self, owner_id: str, alias: str) -> bool:
+        """Delete one owner-scoped role alias. See base class."""
+
+        def write(session: Session) -> bool:
+            result = session.execute(
+                delete(SqlSessionRoleAlias).where(
+                    SqlSessionRoleAlias.workspace_id == current_workspace_id(),
+                    SqlSessionRoleAlias.owner_id == owner_id,
+                    SqlSessionRoleAlias.alias == alias,
+                )
+            )
+            return cast(Any, result).rowcount > 0
+
+        return run_write_transaction(self._session_immediate, "delete_session_role_alias", write)
+
+    def _check_supersession_cycle(
+        self,
+        session: Session,
+        old_session_id: str,
+        new_session_id: str,
+        *,
+        max_hops: int = MAX_SUPERSEDED_REDIRECT_HOPS,
+    ) -> None:
+        """Refuse adding ``old_session_id -> new_session_id`` if it closes a cycle or overflows."""
+        ws = current_workspace_id()
+        seen = {old_session_id, new_session_id}
+        chain = [old_session_id, new_session_id]
+        current = new_session_id
+        hops = 1
+        while True:
+            link = session.get(SqlSessionSupersession, (ws, current))
+            if link is None:
+                return
+            next_id = link.new_session_id
+            if next_id in seen:
+                raise SupersessionCycleError((*chain, next_id), bounded=False)
+            hops += 1
+            if hops > max_hops:
+                raise SupersessionCycleError((*chain, next_id), bounded=True)
+            seen.add(next_id)
+            chain.append(next_id)
+            current = next_id
+
+    def rebind_session_role_alias(
+        self, owner_id: str, alias: str, new_session_id: str
+    ) -> SessionRebindResult:
+        """Atomically rebind *alias*, transfer subscriptions, and mark old session superseded."""
+        from sqlalchemy.exc import DBAPIError
+
+        def write(session: Session) -> tuple[SessionRebindResult, list[str]]:
+            if self._engine.dialect.name != "sqlite":
+                session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
+            ws = current_workspace_id()
+            now = now_epoch()
+            existing = session.get(SqlSessionRoleAlias, (ws, owner_id, alias))
+            old_session_id = existing.session_id if existing is not None else None
+            if old_session_id is not None and old_session_id == new_session_id:
+                assert existing is not None
+                existing.updated_at = now
+                return (
+                    SessionRebindResult(
+                        alias=alias,
+                        owner_id=owner_id,
+                        old_session_id=old_session_id,
+                        new_session_id=new_session_id,
+                        updated_at=now,
+                    ),
+                    [],
+                )
+
+            if old_session_id is not None:
+                self._check_supersession_cycle(session, old_session_id, new_session_id)
+
+            if existing is None:
+                session.add(
+                    SqlSessionRoleAlias(
+                        workspace_id=ws,
+                        owner_id=owner_id,
+                        alias=alias,
+                        session_id=new_session_id,
+                        previous_session_id=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                return (
+                    SessionRebindResult(
+                        alias=alias,
+                        owner_id=owner_id,
+                        old_session_id=None,
+                        new_session_id=new_session_id,
+                        superseded=False,
+                        updated_at=now,
+                    ),
+                    [],
+                )
+
+            existing.previous_session_id = old_session_id
+            existing.session_id = new_session_id
+            existing.updated_at = now
+
+            assert old_session_id is not None
+            old_subs = session.scalars(
+                select(SqlSessionSubscription)
+                .where(
+                    SqlSessionSubscription.workspace_id == ws,
+                    SqlSessionSubscription.subscriber_id == old_session_id,
+                )
+                .order_by(SqlSessionSubscription.target_id)
+            ).all()
+            existing_new_targets = set(
+                session.scalars(
+                    select(SqlSessionSubscription.target_id).where(
+                        SqlSessionSubscription.workspace_id == ws,
+                        SqlSessionSubscription.subscriber_id == new_session_id,
+                    )
+                ).all()
+            )
+
+            transferred: list[str] = []
+            deduplicated: list[str] = []
+            skipped_self: list[str] = []
+            touched_targets: list[str] = []
+
+            new_to_add = [
+                sub
+                for sub in old_subs
+                if sub.target_id != new_session_id and sub.target_id not in existing_new_targets
+            ]
+            if len(existing_new_targets) + len(new_to_add) > MAX_SUBSCRIPTIONS_PER_SESSION:
+                raise SubscriptionLimitError()
+
+            for sub in old_subs:
+                touched_targets.append(sub.target_id)
+                if sub.target_id == new_session_id:
+                    skipped_self.append(sub.target_id)
+                elif sub.target_id in existing_new_targets:
+                    deduplicated.append(sub.target_id)
+                else:
+                    self._refuse_subscription_cycle(session, new_session_id, sub.target_id)
+                    session.add(
+                        SqlSessionSubscription(
+                            workspace_id=ws,
+                            subscriber_id=new_session_id,
+                            target_id=sub.target_id,
+                            quiet_seconds=sub.quiet_seconds,
+                        )
+                    )
+                    existing_new_targets.add(sub.target_id)
+                    transferred.append(sub.target_id)
+
+            if old_subs:
+                session.execute(
+                    delete(SqlSessionSubscription).where(
+                        SqlSessionSubscription.workspace_id == ws,
+                        SqlSessionSubscription.subscriber_id == old_session_id,
+                    )
+                )
+                _settle_pending_deliveries(
+                    session,
+                    SqlSessionSubscriptionDelivery.subscriber_id == old_session_id,
+                )
+
+            supersession = session.get(SqlSessionSupersession, (ws, old_session_id))
+            if supersession is None:
+                session.add(
+                    SqlSessionSupersession(
+                        workspace_id=ws,
+                        old_session_id=old_session_id,
+                        new_session_id=new_session_id,
+                        alias=alias,
+                        superseded_at=now,
+                    )
+                )
+            else:
+                supersession.new_session_id = new_session_id
+                supersession.alias = alias
+                supersession.superseded_at = now
+
+            return (
+                SessionRebindResult(
+                    alias=alias,
+                    owner_id=owner_id,
+                    old_session_id=old_session_id,
+                    new_session_id=new_session_id,
+                    transferred_subscriptions=tuple(transferred),
+                    deduplicated_subscriptions=tuple(deduplicated),
+                    skipped_self_subscriptions=tuple(skipped_self),
+                    superseded=True,
+                    updated_at=now,
+                ),
+                touched_targets,
+            )
+
+        for attempt in range(_SUBSCRIPTION_SERIALIZATION_RETRIES + 1):
+            try:
+                result, touched_targets = run_write_transaction(
+                    self._session_immediate, "rebind_session_role_alias", write
+                )
+                for target_id in touched_targets:
+                    self._invalidate_subscribers(target_id)
+                return result
+            except DBAPIError as exc:
+                if attempt == _SUBSCRIPTION_SERIALIZATION_RETRIES or not (
+                    _is_serialization_failure(exc)
+                ):
+                    raise
+        raise AssertionError("unreachable")
+
+    def get_session_supersession(self, session_id: str) -> SessionSupersession | None:
+        """Return the direct supersession record for *session_id*, if any."""
+        with self._session("get_session_supersession") as session:
+            row = session.get(SqlSessionSupersession, (current_workspace_id(), session_id))
+            if row is None:
+                return None
+            return SessionSupersession(
+                old_session_id=row.old_session_id,
+                new_session_id=row.new_session_id,
+                alias=row.alias,
+                superseded_at=row.superseded_at,
+            )
+
+    def set_session_supersession(
+        self, old_session_id: str, new_session_id: str, *, alias: str | None = None
+    ) -> SessionSupersession:
+        """Record ``old_session_id -> new_session_id`` supersession directly."""
+
+        def write(session: Session) -> SessionSupersession:
+            ws = current_workspace_id()
+            now = now_epoch()
+            row = session.get(SqlSessionSupersession, (ws, old_session_id))
+            if row is None:
+                row = SqlSessionSupersession(
+                    workspace_id=ws,
+                    old_session_id=old_session_id,
+                    new_session_id=new_session_id,
+                    alias=alias,
+                    superseded_at=now,
+                )
+                session.add(row)
+            else:
+                row.new_session_id = new_session_id
+                row.alias = alias
+                row.superseded_at = now
+            return SessionSupersession(
+                old_session_id=old_session_id,
+                new_session_id=new_session_id,
+                alias=alias,
+                superseded_at=now,
+            )
+
+        return run_write_transaction(self._session_immediate, "set_session_supersession", write)
+
+    def resolve_superseded_session(
+        self, session_id: str, *, max_hops: int = MAX_SUPERSEDED_REDIRECT_HOPS
+    ) -> ResolvedSupersededTarget:
+        """Follow ``session_supersessions`` from *session_id* with cycle and hop-depth guards."""
+        ws = current_workspace_id()
+        seen = {session_id}
+        chain = [session_id]
+        current = session_id
+        hops = 0
+        with self._session("resolve_superseded_session") as session:
+            while True:
+                row = session.get(SqlSessionSupersession, (ws, current))
+                if row is None:
+                    return ResolvedSupersededTarget(
+                        original_session_id=session_id,
+                        resolved_session_id=current,
+                        redirected=hops > 0,
+                        hops=hops,
+                    )
+                next_id = row.new_session_id
+                if next_id in seen:
+                    raise SupersessionCycleError((*chain, next_id), bounded=False)
+                hops += 1
+                if hops > max_hops:
+                    raise SupersessionCycleError((*chain, next_id), bounded=True)
+                seen.add(next_id)
+                chain.append(next_id)
+                current = next_id
 
     def get_session_item_stats(
         self, conversation_ids: Sequence[str]

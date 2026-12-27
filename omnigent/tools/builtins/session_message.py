@@ -81,8 +81,9 @@ class SysSessionMessageTool(Tool):
                         "session_id": {
                             "type": "string",
                             "description": (
-                                "Destination session ID; an associated Slack manager may use "
-                                "lead or orchestrator."
+                                "Destination session ID or named role alias "
+                                "(e.g. 'role:coordinator'); an associated Slack manager "
+                                "may use lead or orchestrator."
                             ),
                         },
                         "message": {

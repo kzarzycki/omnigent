@@ -124,11 +124,28 @@ async def execute_message_tool(
         the message, else an ``error`` with ``delivery`` saying whether it may be queued.
     """
     raw_target = args.get("session_id")
+    from urllib.parse import quote
+
+    from omnigent.tools.builtins.session_aliases import (
+        is_role_alias,
+        session_role_aliases_enabled,
+        validate_role_alias,
+    )
+
     alias = isinstance(raw_target, str) and raw_target.strip() in SESSION_MESSAGE_ROUTER_ALIASES
-    try:
-        target = raw_target.strip() if alias else normalize_session_id(raw_target)
-    except ValueError:
-        return _failed_send(INVALID_SESSION_MESSAGE_TARGET, "refused")
+    role_alias = is_role_alias(raw_target)
+    if role_alias:
+        if not session_role_aliases_enabled():
+            return _failed_send("Session role aliases are disabled on this runner", "refused")
+        try:
+            target = validate_role_alias(raw_target)
+        except ValueError as exc:
+            return _failed_send(str(exc), "refused")
+    else:
+        try:
+            target = raw_target.strip() if alias else normalize_session_id(raw_target)
+        except ValueError:
+            return _failed_send(INVALID_SESSION_MESSAGE_TARGET, "refused")
     message = args.get("message")
     if (
         not isinstance(message, str)
@@ -161,7 +178,7 @@ async def execute_message_tool(
         if last_refusal and timeout < _MIN_ATTEMPT_S:
             refusal_is_final = True
             raise last_refusal[-1]
-        path = f"/v1/sessions/{target}/events"
+        path = f"/v1/sessions/{quote(target, safe=':')}/events"
         ttl = args.get("expires_in_seconds", DEFAULT_MESSAGE_TTL_SECONDS)
         if (
             isinstance(ttl, bool)

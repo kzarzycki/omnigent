@@ -2537,6 +2537,59 @@ class SqlSessionSubscription(OmnigentBase):
     )
 
 
+class SqlSessionRoleAlias(OmnigentBase):
+    """
+    SQLAlchemy model for the ``session_role_aliases`` table.
+
+    Maps a stable owner-scoped role alias (e.g. ``role:coordinator``) to the
+    current session holding that role. No DB foreign keys (Rule R032).
+    """
+
+    __tablename__ = "session_role_aliases"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    owner_id: Mapped[str] = mapped_column(String(128), primary_key=True, nullable=False)
+    alias: Mapped[str] = mapped_column(String(128), primary_key=True, nullable=False)
+    session_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    previous_session_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (Index("ix_session_role_aliases_session_id", "workspace_id", "session_id"),)
+
+
+class SqlSessionSupersession(OmnigentBase):
+    """
+    SQLAlchemy model for the ``session_supersessions`` table.
+
+    Records ``old_session_id -> new_session_id`` written by atomic role-alias
+    rebind so late in-flight ``sys_session_message`` deliveries to a superseded
+    session auto-forward to its replacement. No DB foreign keys (Rule R032).
+    """
+
+    __tablename__ = "session_supersessions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    old_session_id: Mapped[str] = mapped_column(Uuid16, primary_key=True, nullable=False)
+    new_session_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    alias: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    superseded_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    __table_args__ = (
+        Index("ix_session_supersessions_new_session_id", "workspace_id", "new_session_id"),
+    )
+
+
 class SqlSessionJournalEntry(OmnigentBase):
     """
     SQLAlchemy model for the ``session_journal_entries`` table.
