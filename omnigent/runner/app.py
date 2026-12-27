@@ -8450,6 +8450,10 @@ def create_runner_app(
             try:
                 return cast(_JsonObject, _json.loads(result_str))
             except _json.JSONDecodeError:
+                from omnigent.runner.tool_dispatch import _HOST_TOOLS
+
+                if name in _HOST_TOOLS and result_str.startswith("Error: "):
+                    return {"error": result_str, "isError": True}
                 return {"result": result_str}
 
         async def _observe_native_file_changes(payload: _JsonObject) -> None:
