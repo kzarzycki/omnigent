@@ -2274,3 +2274,81 @@ def test_transfer_rechecks_closing_destination_under_manifest_lock(
         release_teardown.set()
         monkeypatch.undo()
         asyncio.run(reg.shutdown())
+
+
+@_needs_tmux
+def test_transfer_rechecks_occupied_destination_under_manifest_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transfer paused before _manifest_lock returns False if destination becomes occupied."""
+    state_dir = tmp_path / "terminal_state"
+    src_conv = "conv_transfer_occupied_src"
+    dst_conv = "conv_transfer_occupied_dst"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    transfer_paused = threading.Event()
+    resume_transfer = threading.Event()
+    try:
+        src_inst = asyncio.run(reg.launch(src_conv, "bash", "s1", spec, agent_accessible=True))
+        src_manifest = reg._manifest_path(src_conv, "bash", "s1")
+        src_marker = src_inst.private_dir / registry_mod.DURABLE_TERMINAL_MARKER
+        src_manifest_before = src_manifest.read_text(encoding="utf-8")
+        src_marker_before = src_marker.read_text(encoding="utf-8")
+
+        paused_once = False
+        real_manifest_path = reg._manifest_path
+
+        def _pausing_manifest_path(
+            conversation_id: str, terminal_name: str, session_key: str
+        ) -> Path:
+            nonlocal paused_once
+            path = real_manifest_path(conversation_id, terminal_name, session_key)
+            if not paused_once and conversation_id == dst_conv:
+                paused_once = True
+                transfer_paused.set()
+                assert resume_transfer.wait(5.0)
+            return path
+
+        monkeypatch.setattr(reg, "_manifest_path", _pausing_manifest_path)
+
+        transfer_results: list[bool] = []
+        transfer_errors: list[BaseException] = []
+
+        def _run_transfer() -> None:
+            try:
+                transfer_results.append(reg.transfer(src_conv, dst_conv, "bash", "s1"))
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                transfer_errors.append(exc)
+
+        transfer_thread = threading.Thread(target=_run_transfer)
+        transfer_thread.start()
+        assert transfer_paused.wait(5.0)
+
+        # While transfer is paused before _manifest_lock, launch a durable terminal at destination.
+        dst_inst = asyncio.run(reg.launch(dst_conv, "bash", "s1", spec, agent_accessible=True))
+        dst_manifest = real_manifest_path(dst_conv, "bash", "s1")
+        dst_marker = dst_inst.private_dir / registry_mod.DURABLE_TERMINAL_MARKER
+        dst_manifest_before = dst_manifest.read_text(encoding="utf-8")
+        dst_marker_before = dst_marker.read_text(encoding="utf-8")
+
+        resume_transfer.set()
+        transfer_thread.join(5.0)
+        assert not transfer_thread.is_alive()
+        assert transfer_errors == []
+        assert transfer_results == [False]
+
+        assert reg.get(src_conv, "bash", "s1") is src_inst
+        assert reg.get(dst_conv, "bash", "s1") is dst_inst
+        assert src_manifest.is_file()
+        assert src_manifest.read_text(encoding="utf-8") == src_manifest_before
+        assert src_marker.is_file()
+        assert src_marker.read_text(encoding="utf-8") == src_marker_before
+        assert dst_manifest.is_file()
+        assert dst_manifest.read_text(encoding="utf-8") == dst_manifest_before
+        assert dst_marker.is_file()
+        assert dst_marker.read_text(encoding="utf-8") == dst_marker_before
+    finally:
+        resume_transfer.set()
+        monkeypatch.undo()
+        asyncio.run(reg.shutdown())

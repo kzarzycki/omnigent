@@ -1404,10 +1404,7 @@ class TerminalRegistry:
                         return False
                     target_slot = self._by_conversation.get(target_conversation_id)
                     if target_slot is not None and key in target_slot:
-                        raise RuntimeError(
-                            f"Terminal {terminal_name!r}:{session_key!r} already exists for "
-                            f"conversation {target_conversation_id!r}"
-                        )
+                        return False
                     if self._is_key_blocked_for_write_locked(
                         target_conversation_id, terminal_name, session_key
                     ):
