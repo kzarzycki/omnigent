@@ -1916,3 +1916,16 @@ def test_child_telemetry_flush_swallows_interrupts(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(dl, "close_debug_log_sink", _interrupted_close)
     _zygote._flush_child_telemetry()
+
+
+def test_import_graph_preloads_host_tool_modules() -> None:
+    """Host-tool modules are preloaded before fork so zygotes never mix deploys."""
+    required = {
+        "omnigent.host.dir_search",
+        "omnigent.host.text_file",
+        "omnigent.runner.hosts",
+        "omnigent.tools.builtins.hosts",
+    }
+    assert required.issubset(_zygote._SESSION_INIT_MODULES)
+    _zygote._import_runner_graph()
+    assert required.issubset(sys.modules)

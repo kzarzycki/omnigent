@@ -1092,3 +1092,28 @@ async def test_builtin_tool_applies_session_limits_before_dispatch(
     status, _ = await h.execute(_call("sys_os_shell", arguments={"command": "true"}))
     assert status == 200
     assert events == [f"limits:{SESSION}", "dispatch"]
+
+
+async def test_host_tool_error_string_sets_is_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unhandled exceptions in sys_host_* tools surface as isError: true."""
+    msg = "Error: ImportError: cannot import name 'missing' from 'omnigent.host.text_file'"
+
+    async def _fail(**kwargs: Any) -> str:
+        return msg
+
+    monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _fail)
+    h = Harness()
+    h.spec_cache[SESSION] = _spec()
+    status, body = await h.execute(_call("sys_host_list", arguments={}))
+    assert status == 200
+    assert body == {"result": {"output": msg}, "isError": True}
+
+    async def _ok(**kwargs: Any) -> str:
+        return json.dumps({"hosts": []})
+
+    monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _ok)
+    status, body = await h.execute(_call("sys_host_list", arguments={}))
+    assert status == 200
+    assert body == {"result": {"output": json.dumps({"hosts": []})}}
