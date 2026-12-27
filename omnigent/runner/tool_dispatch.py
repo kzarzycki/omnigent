@@ -10868,15 +10868,48 @@ async def execute_tool(
         elif tool_name in _SESSION_KEEP_TOOLS:
             output = await _keep_current_session_via_rest(args, conversation_id, server_client)
         elif tool_name in _SESSION_COMPACT_TOOLS:
-            from omnigent.runner.session_compact import execute_compact
+            from omnigent.harness_aliases import canonicalize_harness
+            from omnigent.runner.session_compact import (
+                COMPACT_SHAKE_HARNESSES,
+                ClaudeCompactContext,
+                execute_compact,
+                resolve_claude_native_compact_context,
+            )
 
+            compact_workspace = (
+                session_workspace if isinstance(session_workspace, Path) else runner_workspace
+            )
+            compact_harness = (
+                _effective_harness_name(agent_spec, effective_harness)
+                if agent_spec is not None
+                else effective_harness
+            )
+            canonical_compact_harness = (
+                canonicalize_harness(compact_harness) if compact_harness else None
+            )
+            if (
+                args.get("mode") == "shake"
+                and canonical_compact_harness in COMPACT_SHAKE_HARNESSES
+            ):
+                compact_ctx = resolve_claude_native_compact_context(
+                    conversation_id=conversation_id,
+                    agent_spec=agent_spec,
+                    workspace=compact_workspace,
+                    terminal_registry=terminal_registry,
+                    resource_registry=resource_registry,
+                )
+            else:
+                compact_ctx = ClaudeCompactContext(launch_dir=compact_workspace)
             output = await execute_compact(
                 args,
                 server_client,
                 conversation_id,
-                _effective_harness_name(agent_spec, effective_harness)
-                if agent_spec is not None
-                else effective_harness,
+                compact_harness,
+                workspace=compact_ctx.launch_dir,
+                claude_env=compact_ctx.env,
+                claude_invocation_settings=compact_ctx.invocation_settings,
+                claude_setting_sources=compact_ctx.setting_sources,
+                claude_context_resolved=compact_ctx.resolved,
             )
         elif tool_name == SysReadAnswerTool.name():
             output = await _read_answer_via_rest(args, conversation_id, server_client)
