@@ -15,6 +15,8 @@ from typing import Any
 
 from starlette.routing import BaseRoute, Match, Route, WebSocketRoute, get_route_path
 
+from omnigent.planes.routes import iter_effective_routes, original_route
+
 _UNMATCHED_OPERATION = "unmatched"
 _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 
@@ -22,7 +24,7 @@ _UNMATCHED_ROUTE_TEMPLATE = "<unmatched>"
 @dataclass(frozen=True, slots=True)
 class _IndexedRoute:
     order: int
-    route: BaseRoute
+    route: Any
     name: str
     template: str
 
@@ -52,15 +54,17 @@ class CompiledRouteIndex:
         static: dict[tuple[str, str], _IndexedRoute] = {}
         dynamic: dict[tuple[str, int, str], list[_IndexedRoute]] = {}
         fallback: list[_IndexedRoute] = []
+        effective_routes = tuple(iter_effective_routes(routes))
 
-        for order, route in enumerate(routes):
-            if isinstance(route, WebSocketRoute):
+        for order, route in enumerate(effective_routes):
+            unwrapped = original_route(route)
+            if isinstance(unwrapped, WebSocketRoute):
                 continue
             name = getattr(route, "name", None) or _UNMATCHED_OPERATION
             template = getattr(route, "path", _UNMATCHED_ROUTE_TEMPLATE)
             entry = _IndexedRoute(order=order, route=route, name=name, template=template)
 
-            if not isinstance(route, Route) or not route.methods:
+            if not isinstance(unwrapped, Route) or not unwrapped.methods:
                 fallback.append(entry)
                 continue
 
@@ -72,7 +76,7 @@ class CompiledRouteIndex:
                 continue
 
             if "{" not in path:
-                for method in route.methods:
+                for method in unwrapped.methods:
                     key = (method, path)
                     if key not in static:
                         static[key] = entry
@@ -80,13 +84,13 @@ class CompiledRouteIndex:
 
             seg_count, first_seg = _path_segments(path)
             first_key = "" if "{" in first_seg else first_seg
-            for method in route.methods:
+            for method in unwrapped.methods:
                 dynamic.setdefault((method, seg_count, first_key), []).append(entry)
 
         self._static = static
         self._dynamic = dynamic
         self._fallback = fallback
-        self._min_fallback_order = fallback[0].order if fallback else len(routes)
+        self._min_fallback_order = fallback[0].order if fallback else len(effective_routes)
         self._indexed_routes = tuple(routes)
 
     def _ensure_built(self, routes: Sequence[BaseRoute]) -> None:

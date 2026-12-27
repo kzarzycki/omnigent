@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from starlette.routing import BaseRoute, Match, Mount, Route, WebSocketRoute
 from starlette.types import Scope
 
+from omnigent.planes.routes import retain_routes
 from omnigent.server._route_index import (
     _UNMATCHED_OPERATION,
     _UNMATCHED_ROUTE_TEMPLATE,
@@ -175,3 +176,139 @@ def test_compiled_route_index_rebuilds_when_routes_change() -> None:
         None,
     )
     assert rebuild_count == 4
+
+
+def test_compiled_route_index_resolves_included_and_nested_routers_in_tables() -> None:
+    app = FastAPI()
+
+    inner = APIRouter()
+
+    @inner.get("/sessions/{session_id}")
+    def get_nested_session(session_id: str) -> dict[str, str]:
+        return {"id": session_id}
+
+    @inner.get("/status")
+    def nested_status() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    outer = APIRouter()
+    outer.include_router(inner, prefix="/nested")
+
+    @outer.get("/sessions/{session_id}/events")
+    def list_events(session_id: str) -> dict[str, str]:
+        return {"id": session_id}
+
+    @outer.get("/healthz")
+    def router_health() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    @outer.websocket("/ws/{session_id}")
+    async def ws_endpoint(websocket: object) -> None:
+        return None
+
+    app.include_router(outer, prefix="/v1")
+
+    index = CompiledRouteIndex()
+    routes = list(app.router.routes)
+
+    assert index.resolve(routes, _http_scope("GET", "/v1/healthz")) == (
+        "router_health",
+        "/v1/healthz",
+        None,
+    )
+    assert index.resolve(routes, _http_scope("GET", "/v1/sessions/sess_123/events")) == (
+        "list_events",
+        "/v1/sessions/{session_id}/events",
+        "sess_123",
+    )
+    assert index.resolve(routes, _http_scope("GET", "/v1/nested/status")) == (
+        "nested_status",
+        "/v1/nested/status",
+        None,
+    )
+    assert index.resolve(routes, _http_scope("GET", "/v1/nested/sessions/sess_456")) == (
+        "get_nested_session",
+        "/v1/nested/sessions/{session_id}",
+        "sess_456",
+    )
+    assert index.resolve(
+        routes, _http_scope("GET", "/base/v1/nested/sessions/sess_789", root_path="/base")
+    ) == (
+        "get_nested_session",
+        "/v1/nested/sessions/{session_id}",
+        "sess_789",
+    )
+    # WebSocket routes inside included routers are skipped, not matched as HTTP.
+    assert index.resolve(routes, _http_scope("GET", "/v1/ws/sess_123")) == (
+        _UNMATCHED_OPERATION,
+        _UNMATCHED_ROUTE_TEMPLATE,
+        None,
+    )
+    # Included routes must land in the static/dynamic tables, never the fallback list.
+    assert index._fallback == []
+    assert ("GET", "/v1/healthz") in index._static
+    assert ("GET", "/v1/nested/status") in index._static
+    assert ("GET", 4, "v1") in index._dynamic
+
+
+def test_compiled_route_index_preserves_first_match_wins_across_included_routers() -> None:
+    app = FastAPI()
+
+    first = APIRouter()
+
+    @first.get("/items/{item_id}")
+    def dynamic_first(item_id: str) -> dict[str, str]:
+        return {"id": item_id}
+
+    second = APIRouter()
+
+    @second.get("/items/special")
+    def static_second() -> dict[str, str]:
+        return {"id": "special"}
+
+    app.include_router(first, prefix="/v1")
+    app.include_router(second, prefix="/v1")
+
+    index = CompiledRouteIndex()
+    routes = list(app.router.routes)
+
+    assert index.resolve(routes, _http_scope("GET", "/v1/items/special")) == (
+        "dynamic_first",
+        "/v1/items/{item_id}",
+        None,
+    )
+
+
+def test_compiled_route_index_rebuilds_when_included_router_is_pruned() -> None:
+    app = FastAPI()
+    router = APIRouter()
+
+    @router.get("/keep")
+    def keep_route() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    @router.get("/drop")
+    def drop_route() -> dict[str, str]:
+        return {"ok": "no"}
+
+    app.include_router(router, prefix="/v1")
+
+    index = CompiledRouteIndex()
+    assert index.resolve(app.router.routes, _http_scope("GET", "/v1/drop")) == (
+        "drop_route",
+        "/v1/drop",
+        None,
+    )
+
+    retain_routes(app.router.routes, lambda route: getattr(route, "path", "") != "/v1/drop")
+
+    assert index.resolve(app.router.routes, _http_scope("GET", "/v1/drop")) == (
+        _UNMATCHED_OPERATION,
+        _UNMATCHED_ROUTE_TEMPLATE,
+        None,
+    )
+    assert index.resolve(app.router.routes, _http_scope("GET", "/v1/keep")) == (
+        "keep_route",
+        "/v1/keep",
+        None,
+    )

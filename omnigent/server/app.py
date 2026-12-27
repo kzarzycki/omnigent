@@ -39,7 +39,7 @@ from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
-from starlette.routing import Match, Mount, Route
+from starlette.routing import Match, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
@@ -1982,12 +1982,7 @@ class _ServerMetricsMiddleware:
             )
             if response_started_duration is None:
                 set_request_duration_for_access_log(duration_seconds)
-            matched_route = scope.get("route")
-            route = (
-                matched_route.path
-                if isinstance(matched_route, Route | Mount)
-                else _UNMATCHED_ROUTE_TEMPLATE
-            )
+            route = _matched_route_path(Request(scope)) or _UNMATCHED_ROUTE_TEMPLATE
             _bag = current_request_audit_attrs()
             if operation == "create_session":
                 creation_failed = failed or status_code is None or status_code >= 400
