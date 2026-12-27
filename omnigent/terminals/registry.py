@@ -245,6 +245,7 @@ class TerminalRegistry:
         # Concurrency fences for durable rehydration vs cleanup/close/shutdown.
         self._closing_conversations: dict[str, int] = {}
         self._closing_keys: dict[tuple[str, str, str], int] = {}
+        self._closing_durable_keys: dict[tuple[str, str, str], int] = {}
         self._conversation_generations: dict[str, int] = {}
         self._key_generations: dict[tuple[str, str, str], int] = {}
         self._unresolved_keys: set[tuple[str, str, str]] = set()
@@ -488,16 +489,26 @@ class TerminalRegistry:
                 manifest_file.parent.rmdir()
             return True
 
-    def _is_key_unresolved(
+    def _is_key_blocked_for_write_locked(
         self, conversation_id: str, terminal_name: str, session_key: str
     ) -> bool:
         if self._state_dir is None:
             return False
         lock_key = (conversation_id, terminal_name, session_key)
+        return (
+            conversation_id in self._unresolved_conversations
+            or lock_key in self._unresolved_keys
+            or self._closing_durable_keys.get(lock_key, 0) > 0
+        )
+
+    def _is_key_blocked_for_write(
+        self, conversation_id: str, terminal_name: str, session_key: str
+    ) -> bool:
+        if self._state_dir is None:
+            return False
         with self._lock:
-            return (
-                conversation_id in self._unresolved_conversations
-                or lock_key in self._unresolved_keys
+            return self._is_key_blocked_for_write_locked(
+                conversation_id, terminal_name, session_key
             )
 
     @staticmethod
@@ -914,9 +925,10 @@ class TerminalRegistry:
         key = (terminal_name, session_key)
         with self._lock:
             existing = self._by_conversation.get(conversation_id, {}).get(key)
-        if existing is None and self._is_key_unresolved(
-            conversation_id, terminal_name, session_key
-        ):
+            blocked = existing is None and self._is_key_blocked_for_write_locked(
+                conversation_id, terminal_name, session_key
+            )
+        if blocked:
             raise RuntimeError(
                 f"Terminal {terminal_name!r}:{session_key!r} for conversation "
                 f"{conversation_id!r} has an unresolved durable session; retry later"
@@ -927,7 +939,7 @@ class TerminalRegistry:
             await self.close(conversation_id, terminal_name, session_key, expected=existing)
         elif existing is not None:
             await self.close(conversation_id, terminal_name, session_key, expected=existing)
-        if existing is not None and self._is_key_unresolved(
+        if existing is not None and self._is_key_blocked_for_write(
             conversation_id, terminal_name, session_key
         ):
             raise RuntimeError(
@@ -1089,25 +1101,24 @@ class TerminalRegistry:
             ),
         )
         with self._lock:
-            unresolved = self._state_dir is not None and (
-                conversation_id in self._unresolved_conversations
-                or (conversation_id, terminal_name, session_key) in self._unresolved_keys
+            blocked = self._is_key_blocked_for_write_locked(
+                conversation_id, terminal_name, session_key
             )
-            slot = self._by_conversation.setdefault(conversation_id, {})
+            slot = self._by_conversation.get(conversation_id)
             # Re-check: another concurrent launch for the same key may
             # have raced ours. Take the second-arrival policy: close
             # ours and return the racer's. Avoids two live tmux
             # sessions for the same key.
-            racer = slot.get(key)
+            racer = slot.get(key) if slot is not None else None
             if racer is not None and racer.running:
                 # Close ours outside the lock; racer wins.
                 instance_to_close: TerminalInstance | None = created.instance
                 winning_instance: TerminalInstance | None = racer
-            elif unresolved:
+            elif blocked:
                 instance_to_close = created.instance
                 winning_instance = None
             else:
-                slot[key] = created.instance
+                self._by_conversation.setdefault(conversation_id, {})[key] = created.instance
                 instance_to_close = None
                 winning_instance = created.instance
                 # Allocate a per-instance lock alongside the
@@ -1354,12 +1365,12 @@ class TerminalRegistry:
                     f"Terminal {terminal_name!r}:{session_key!r} already exists for "
                     f"conversation {target_conversation_id!r}"
                 )
-            if self._state_dir is not None and (
-                target_conversation_id in self._unresolved_conversations
-                or target_lock_key in self._unresolved_keys
+            if self._is_key_blocked_for_write_locked(
+                target_conversation_id, terminal_name, session_key
             ):
                 logger.warning(
-                    "Refusing transfer of %s:%s from conv %s to %s: destination unresolved",
+                    "Refusing transfer of %s:%s from conv %s to %s: "
+                    "destination unresolved or closing",
                     terminal_name,
                     session_key,
                     source_conversation_id,
@@ -1421,15 +1432,10 @@ class TerminalRegistry:
         conflict = False
         with self._lock:
             source_slot = self._by_conversation.get(source_conversation_id)
-            target_unresolved = self._state_dir is not None and (
-                target_conversation_id in self._unresolved_conversations
-                or target_lock_key in self._unresolved_keys
+            target_blocked = self._is_key_blocked_for_write_locked(
+                target_conversation_id, terminal_name, session_key
             )
-            if (
-                not target_unresolved
-                and source_slot is not None
-                and source_slot.get(key) is instance
-            ):
+            if not target_blocked and source_slot is not None and source_slot.get(key) is instance:
                 target_slot = self._by_conversation.setdefault(target_conversation_id, {})
                 if key in target_slot:
                     conflict = True
@@ -1531,12 +1537,16 @@ class TerminalRegistry:
             self._instance_locks.pop(lock_key, None)
             self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
             self._closing_keys[lock_key] = self._closing_keys.get(lock_key, 0) + 1
+            has_durable_manifest = (
+                self._state_dir is not None
+                and instance.agent_accessible
+                and instance.durable_persisted
+            )
+            if has_durable_manifest:
+                self._closing_durable_keys[lock_key] = (
+                    self._closing_durable_keys.get(lock_key, 0) + 1
+                )
         close_confirmed = False
-        has_durable_manifest = (
-            self._state_dir is not None
-            and instance.agent_accessible
-            and instance.durable_persisted
-        )
         try:
             closed_ok = False
             try:
@@ -1557,6 +1567,8 @@ class TerminalRegistry:
                     session_key,
                     expected_private_dir=instance.private_dir,
                 )
+                if not closed_ok and has_durable_manifest:
+                    shutil.rmtree(instance.private_dir, ignore_errors=True)
         finally:
             with self._lock:
                 current_slot = self._by_conversation.get(conversation_id)
@@ -1570,6 +1582,12 @@ class TerminalRegistry:
                     self._conversation_generations[conversation_id] = (
                         self._conversation_generations.get(conversation_id, 0) + 1
                     )
+                if has_durable_manifest:
+                    remaining_durable = self._closing_durable_keys.get(lock_key, 0) - 1
+                    if remaining_durable > 0:
+                        self._closing_durable_keys[lock_key] = remaining_durable
+                    else:
+                        self._closing_durable_keys.pop(lock_key, None)
                 remaining = self._closing_keys.get(lock_key, 0) - 1
                 if remaining > 0:
                     self._closing_keys[lock_key] = remaining
@@ -1599,6 +1617,7 @@ class TerminalRegistry:
         :param conversation_id: The conversation being torn down.
         """
         self._rehydrate_conversation(conversation_id)
+        reserved_durable_keys: list[tuple[str, str, str]] = []
         with self._lock:
             self._closing_conversations[conversation_id] = (
                 self._closing_conversations.get(conversation_id, 0) + 1
@@ -1612,14 +1631,29 @@ class TerminalRegistry:
             # Iterate over `slot` (the just-popped per-conv map) for the
             # canonical (name, key) pairs.
             if slot:
-                for name, sess in slot:
-                    self._instance_locks.pop((conversation_id, name, sess), None)
+                for (name, sess), inst in slot.items():
+                    lock_key = (conversation_id, name, sess)
+                    self._instance_locks.pop(lock_key, None)
+                    self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
+                    if (
+                        self._state_dir is not None
+                        and inst.agent_accessible
+                        and inst.durable_persisted
+                    ):
+                        self._closing_durable_keys[lock_key] = (
+                            self._closing_durable_keys.get(lock_key, 0) + 1
+                        )
+                        reserved_durable_keys.append(lock_key)
         confirmed_keys: set[tuple[str, str, str]] = set()
-        retained_keys: set[tuple[str, str, str]] = set()
         try:
             if slot:
                 for (name, key), instance in slot.items():
                     lock_key = (conversation_id, name, key)
+                    has_durable_manifest = (
+                        self._state_dir is not None
+                        and instance.agent_accessible
+                        and instance.durable_persisted
+                    )
                     closed_ok = False
                     try:
                         await asyncio.wait_for(instance.close(), timeout=_CLOSE_TIMEOUT_S)
@@ -1648,12 +1682,8 @@ class TerminalRegistry:
                             key,
                             expected_private_dir=instance.private_dir,
                         )
-                    elif (
-                        self._state_dir is not None
-                        and instance.agent_accessible
-                        and instance.durable_persisted
-                    ):
-                        retained_keys.add(lock_key)
+                        if not closed_ok and has_durable_manifest:
+                            shutil.rmtree(instance.private_dir, ignore_errors=True)
             # Retain any unresolved manifests on disk so a subsequent cleanup
             # retry can close their live shells; only remove the dir when empty.
             if self._state_dir is not None:
@@ -1664,9 +1694,18 @@ class TerminalRegistry:
                 current_slot = self._by_conversation.get(conversation_id, {})
                 for lock_key in confirmed_keys:
                     self._unresolved_keys.discard(lock_key)
-                for lock_key in retained_keys:
-                    if (lock_key[1], lock_key[2]) not in current_slot:
+                for lock_key in reserved_durable_keys:
+                    if (
+                        lock_key not in confirmed_keys
+                        and (lock_key[1], lock_key[2]) not in current_slot
+                    ):
                         self._unresolved_keys.add(lock_key)
+                    remaining_durable = self._closing_durable_keys.get(lock_key, 0) - 1
+                    if remaining_durable > 0:
+                        self._closing_durable_keys[lock_key] = remaining_durable
+                    else:
+                        self._closing_durable_keys.pop(lock_key, None)
+                    self._key_generations[lock_key] = self._key_generations.get(lock_key, 0) + 1
                 remaining = self._closing_conversations.get(conversation_id, 0) - 1
                 if remaining > 0:
                     self._closing_conversations[conversation_id] = remaining

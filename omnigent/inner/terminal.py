@@ -2896,6 +2896,7 @@ class TerminalInstance:
 
     async def close(self) -> None:
         """Kill the tmux session and clean up."""
+        kill_confirmed = False
         try:
             if self.lifecycle_trace.note_cleanup():
                 logger.info(
@@ -2923,8 +2924,24 @@ class TerminalInstance:
             # server (or a remain-on-exit pane), so cleanup must not trust that
             # advisory flag before issuing kill-server.
             if self.running or self.socket_path.exists():
-                with contextlib.suppress(RuntimeError):
+                try:
                     await self._tmux("kill-server")
+                    kill_confirmed = True
+                except _TmuxTargetGoneError:
+                    kill_confirmed = True
+                except RuntimeError:
+                    if self.durable_persisted:
+                        if (
+                            await asyncio.to_thread(
+                                probe_tmux_server_live_session, self.socket_path
+                            )
+                            == "dead"
+                        ):
+                            kill_confirmed = True
+                        else:
+                            raise
+            else:
+                kill_confirmed = True
             self.running = False
             recorded_pid = getattr(self, "_recorded_tmux_pid", None)
             if isinstance(recorded_pid, int):
@@ -2938,11 +2955,19 @@ class TerminalInstance:
                 await asyncio.to_thread(self._clipboard_bridge.close)
 
         finally:
+            remove_private_dir = not self.durable_persisted or kill_confirmed
             if self._resource_cleanup_task is None or self._resource_cleanup_task.done():
                 self._resource_cleanup_task = asyncio.create_task(
-                    asyncio.to_thread(self._close_resources)
+                    asyncio.to_thread(
+                        self._close_resources,
+                        remove_private_dir=remove_private_dir,
+                    )
                 )
             await asyncio.shield(self._resource_cleanup_task)
+            if remove_private_dir and self.private_dir.exists():
+                await asyncio.to_thread(
+                    lambda: shutil.rmtree(self.private_dir, ignore_errors=True)
+                )
 
     def staging_area(self) -> StagingArea:
         """Where files sent to this terminal are staged; see :func:`staging_area_for`.
@@ -2986,7 +3011,7 @@ class TerminalInstance:
             # The error's type only: its text may name a staged file.
             logger.warning("Could not remove a terminal's staged files: %s", type(exc).__name__)
 
-    def _close_resources(self) -> None:
+    def _close_resources(self, *, remove_private_dir: bool = True) -> None:
         """Finish revocation and file cleanup even if the async owner times out."""
         try:
             self._stop_network_brokers()
@@ -2999,7 +3024,7 @@ class TerminalInstance:
                         self.os_env.close()
             finally:
                 self._remove_staged_files()
-                if self.private_dir.exists():
+                if remove_private_dir and self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
 
     def start_idle_watcher(

@@ -2017,3 +2017,146 @@ def test_late_indeterminate_scan_and_invalid_retirement_do_not_block_vacant_key(
         monkeypatch.undo()
         asyncio.run(reg_after.shutdown())
         asyncio.run(reg_before.shutdown())
+
+
+@_needs_tmux
+@pytest.mark.parametrize("teardown_mode", ["close", "cleanup_conversation"])
+def test_concurrent_launch_and_transfer_refused_during_in_flight_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    teardown_mode: str,
+) -> None:
+    """In-flight close/cleanup reserves durable keys against concurrent launch and transfer."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = f"conv_durable_inflight_{teardown_mode}"
+    src_conv = f"conv_durable_inflight_src_{teardown_mode}"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    try:
+        orig_inst = asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        src_inst = asyncio.run(reg.launch(src_conv, "bash", "s1", spec, agent_accessible=True))
+        orig_private_dir = orig_inst.private_dir
+        orig_socket = orig_inst.socket_path
+        manifest_path = reg._manifest_path(conv_id, "bash", "s1")
+
+        teardown_in_flight = threading.Event()
+        release_teardown = threading.Event()
+        real_tmux = orig_inst._tmux
+
+        async def _stalling_kill_server(*args: str) -> None:
+            if args == ("kill-server",):
+                teardown_in_flight.set()
+                await asyncio.to_thread(release_teardown.wait, 5.0)
+                raise TimeoutError("simulated kill-server timeout")
+            await real_tmux(*args)
+
+        monkeypatch.setattr(orig_inst, "_tmux", _stalling_kill_server)
+
+        def _run_teardown() -> None:
+            async def _inner() -> None:
+                if teardown_mode == "close":
+                    assert await reg.close(conv_id, "bash", "s1") is True
+                else:
+                    await reg.cleanup_conversation(conv_id)
+                if orig_inst._resource_cleanup_task is not None:
+                    await orig_inst._resource_cleanup_task
+
+            asyncio.run(_inner())
+
+        closer = threading.Thread(target=_run_teardown)
+        closer.start()
+        assert teardown_in_flight.wait(5.0)
+
+        # Teardown is in flight: key is reserved even before timeout records unresolved state.
+        assert (conv_id, "bash", "s1") in reg._closing_durable_keys
+        assert (conv_id, "bash", "s1") not in reg._unresolved_keys
+
+        with pytest.raises(RuntimeError, match="unresolved durable session"):
+            asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        assert reg.transfer(src_conv, conv_id, "bash", "s1") is False
+        assert reg.get(src_conv, "bash", "s1") is src_inst
+        assert manifest_path.is_file()
+        assert json.loads(manifest_path.read_text(encoding="utf-8"))["private_dir"] == str(
+            orig_private_dir
+        )
+
+        # Release teardown so it times out and hands off to unresolved fencing.
+        release_teardown.set()
+        closer.join(5.0)
+        assert not closer.is_alive()
+
+        assert (conv_id, "bash", "s1") not in reg._closing_durable_keys
+        assert (conv_id, "bash", "s1") in reg._unresolved_keys
+        assert orig_private_dir.is_dir()
+        assert orig_socket.exists()
+        assert manifest_path.is_file()
+        assert registry_mod.probe_tmux_server_live_session(orig_socket) == "alive"
+
+        # Original live terminal remains recoverable via discovery.
+        entries = reg.list_for_conversation(conv_id)
+        assert len(entries) == 1
+        assert entries[0].instance.private_dir == orig_private_dir
+        assert (conv_id, "bash", "s1") not in reg._unresolved_keys
+    finally:
+        monkeypatch.undo()
+        asyncio.run(reg.shutdown())
+
+
+@_needs_tmux
+@pytest.mark.parametrize("teardown_mode", ["close", "cleanup_conversation"])
+def test_real_close_preserves_durable_private_dir_on_kill_server_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    teardown_mode: str,
+) -> None:
+    """Real close() preserves durable private_dir, socket, and manifest on kill-server timeout."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = f"conv_durable_real_close_timeout_{teardown_mode}"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        private_dir = inst.private_dir
+        socket_path = inst.socket_path
+        marker_path = private_dir / registry_mod.DURABLE_TERMINAL_MARKER
+        manifest_path = reg._manifest_path(conv_id, "bash", "s1")
+        real_tmux = inst._tmux
+
+        async def _hanging_kill_server(*args: str) -> None:
+            if args == ("kill-server",):
+                await asyncio.sleep(10.0)
+            await real_tmux(*args)
+
+        monkeypatch.setattr(inst, "_tmux", _hanging_kill_server)
+        monkeypatch.setattr(registry_mod, "_CLOSE_TIMEOUT_S", 0.15)
+
+        async def _run_timed_out_teardown() -> None:
+            if teardown_mode == "close":
+                assert await reg.close(conv_id, "bash", "s1") is True
+            else:
+                await reg.cleanup_conversation(conv_id)
+            if inst._resource_cleanup_task is not None:
+                await inst._resource_cleanup_task
+
+        asyncio.run(_run_timed_out_teardown())
+
+        # Private dir, socket, marker, manifest, and live tmux server must all survive.
+        assert private_dir.is_dir()
+        assert socket_path.exists()
+        assert marker_path.is_file()
+        assert manifest_path.is_file()
+        assert registry_mod.probe_tmux_server_live_session(socket_path) == "alive"
+        assert (conv_id, "bash", "s1") in reg._unresolved_keys
+
+        # Restoring normal kill-server lets discovery re-adopt and then cleanly close the server.
+        monkeypatch.undo()
+        entries = reg.list_for_conversation(conv_id)
+        assert len(entries) == 1
+        assert entries[0].instance.private_dir == private_dir
+        assert asyncio.run(reg.close(conv_id, "bash", "s1")) is True
+        assert not private_dir.exists()
+        assert not manifest_path.exists()
+        assert registry_mod.probe_tmux_server_live_session(socket_path) == "dead"
+    finally:
+        monkeypatch.undo()
+        asyncio.run(reg.shutdown())
