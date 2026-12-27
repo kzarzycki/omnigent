@@ -7674,6 +7674,12 @@ def _iter_complete_jsonl_records(
                 if max_bytes is not None and yielded_bytes >= max_bytes:
                     effective_end = file_size if limit_end is None else min(file_size, limit_end)
                     cursor.more_available = cursor.byte_offset < effective_end
+                    if (
+                        limit_end is not None
+                        and cursor.byte_offset >= limit_end
+                        and cursor.byte_offset < file_size
+                    ):
+                        cursor.byte_limit_reached = True
                     return
     except FileNotFoundError as exc:
         cursor.os_error = exc

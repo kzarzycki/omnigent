@@ -2631,10 +2631,11 @@ def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_l
     assert records(straddling) == ["a1"]
     assert straddling.byte_limit_reached and not straddling.more_available
 
-    # max_bytes landing exactly on byte_limit has no more bytes within the requested window.
+    # max_bytes landing exactly on byte_limit has no more bytes within the requested window,
+    # but still marks byte_limit_reached when trailing bytes exist past limit_end.
     capped_at_limit = read(start, two_records, max_bytes=two_records)
     assert records(capped_at_limit) == ["a1", "a2"]
-    assert not capped_at_limit.more_available
+    assert capped_at_limit.byte_limit_reached and not capped_at_limit.more_available
 
     # max_bytes stopping before byte_limit still signals more bytes within the window.
     capped_before_limit = read(start, two_records, max_bytes=len(lines[1]))
@@ -2643,6 +2644,55 @@ def test_read_transcript_items_from_offset_stops_before_a_record_past_its_byte_l
 
     rest = read(limited.byte_offset, two_records)
     assert records(rest) == ["a3"] and not rest.byte_limit_reached and not rest.more_available
+
+
+def test_read_transcript_items_from_offset_looks_ahead_for_compact_refusal_past_byte_limit(
+    tmp_path: Path,
+) -> None:
+    """
+    A bare ``/compact`` echo ending at ``byte_limit`` (below ``max_bytes``) still looks
+    ahead past ``limit_end`` and detects an already-written refusal.
+    """
+    echo_line = _transcript_line(
+        {
+            "type": "system",
+            "subtype": "local_command",
+            "uuid": "compact-echo",
+            "content": (
+                "<command-name>/compact</command-name>\n"
+                "<command-message>compact</command-message>\n"
+                "<command-args></command-args>"
+            ),
+        }
+    )
+    refusal_line = _transcript_line(
+        {
+            "type": "system",
+            "subtype": "local_command",
+            "uuid": "compact-refusal",
+            "content": (
+                "<local-command-stdout>Not enough messages to compact.</local-command-stdout>"
+            ),
+        }
+    )
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(echo_line + refusal_line, encoding="utf-8")
+
+    byte_limit = len(echo_line.encode("utf-8"))
+    result = read_transcript_items_from_offset(
+        transcript_path,
+        0,
+        start_line=0,
+        agent_name="claude-native-ui",
+        max_bytes=byte_limit + 1024,
+        byte_limit=byte_limit,
+    )
+
+    assert result.byte_offset == byte_limit
+    assert result.byte_limit_reached is True
+    assert result.more_available is False
+    assert result.compact_declined is True
+    assert result.items == []
 
 
 def test_scheduled_wake_opens_marked_turn(tmp_path: Path) -> None:
