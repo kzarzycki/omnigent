@@ -50,6 +50,10 @@ from omnigent.tools.builtins import (
     SysScheduledTaskListTool,
     SysScheduledTaskProposeBatchTool,
     SysScheduledTaskUpdateTool,
+    SysSessionAliasBindTool,
+    SysSessionAliasListTool,
+    SysSessionAliasResolveTool,
+    SysSessionAliasUnbindTool,
     SysSessionAnswerQuestionTool,
     SysSessionCloseTool,
     SysSessionCompactTool,
@@ -59,6 +63,7 @@ from omnigent.tools.builtins import (
     SysSessionKeepTool,
     SysSessionLinkPrTool,
     SysSessionListTool,
+    SysSessionRebindTool,
     SysSessionRenameTool,
     SysSessionSendTool,
     SysSessionShareTool,
@@ -648,6 +653,17 @@ class ToolManager:
             SysPrWatchesTool(),
         ):
             self._tools[tool.name()] = tool
+        from omnigent.tools.builtins.session_aliases import session_role_aliases_enabled
+
+        if session_role_aliases_enabled():
+            for tool in (
+                SysSessionAliasBindTool(),
+                SysSessionAliasUnbindTool(),
+                SysSessionAliasResolveTool(),
+                SysSessionAliasListTool(),
+                SysSessionRebindTool(),
+            ):
+                self._tools[tool.name()] = tool
 
     def _register_agent_mgmt_tools(self) -> None:
         """

@@ -923,6 +923,7 @@ def create_sessions_router(
     router = APIRouter()
 
     from omnigent.server.routes.sessions.routes_agent import register_agent_routes
+    from omnigent.server.routes.sessions.routes_aliases import register_aliases_routes
     from omnigent.server.routes.sessions.routes_browser import register_browser_routes
     from omnigent.server.routes.sessions.routes_context import register_context_routes
     from omnigent.server.routes.sessions.routes_core import register_core_routes
@@ -1061,6 +1062,12 @@ def create_sessions_router(
         permission_store=permission_store,
     )
     register_subscriptions_routes(
+        router,
+        conversation_store=conversation_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+    register_aliases_routes(
         router,
         conversation_store=conversation_store,
         auth_provider=auth_provider,

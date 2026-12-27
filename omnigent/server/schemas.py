@@ -5066,7 +5066,7 @@ class SessionSubscriptionRequest(BaseModel):
         Subscribing again sets it.
     """
 
-    session_id: str = Field(min_length=1, max_length=64)
+    session_id: str = Field(min_length=1, max_length=69)
     quiet_seconds: int | None = Field(default=None, ge=0, le=MAX_SUBSCRIPTION_QUIET_SECONDS)
 
     @field_validator("session_id")
@@ -5104,6 +5104,62 @@ class SessionSubscriptionList(BaseModel):
     data: list[SessionSubscriptionObject]
     last_id: str | None = None
     has_more: bool = False
+
+
+class SessionRoleAliasBindRequest(BaseModel):
+    """Request body for ``PUT /v1/session-aliases/{alias}``."""
+
+    session_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("session_id")
+    @classmethod
+    def _canonical_session_id(cls, value: str) -> str:
+        return normalize_uuid(value) or value
+
+
+class SessionRoleAliasRebindRequest(BaseModel):
+    """Request body for ``POST /v1/session-aliases/{alias}/rebind``."""
+
+    new_session_id: str = Field(min_length=1, max_length=64)
+    previous_session_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("new_session_id", "previous_session_id")
+    @classmethod
+    def _canonical_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_uuid(value) or value
+
+
+class SessionRoleAliasObject(BaseModel):
+    """One owner-scoped named session role alias binding."""
+
+    alias: str
+    session_id: str
+    previous_session_id: str | None = None
+    created_at: int
+    updated_at: int
+
+
+class SessionRoleAliasList(BaseModel):
+    """One page of ``GET /v1/session-aliases``, sorted by alias."""
+
+    data: list[SessionRoleAliasObject]
+    last_id: str | None = None
+    has_more: bool = False
+
+
+class SessionRoleAliasRebindResponse(BaseModel):
+    """Result of ``POST /v1/session-aliases/{alias}/rebind``."""
+
+    alias: str
+    old_session_id: str | None = None
+    new_session_id: str
+    transferred_subscriptions: list[str] = Field(default_factory=list)
+    deduplicated_subscriptions: list[str] = Field(default_factory=list)
+    skipped_self_subscriptions: list[str] = Field(default_factory=list)
+    superseded: bool = False
+    updated_at: int
 
 
 class PrWatchCreateRequest(BaseModel):

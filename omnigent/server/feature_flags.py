@@ -43,6 +43,7 @@ class Feature(StrEnum):
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
+    SESSION_ROLE_ALIASES = "session_role_aliases"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
     HARNESS_INSTALL = "harness_install"
@@ -284,6 +285,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_ROLE_ALIASES,
+        description=(
+            "Named session role aliases (role:<name>), atomic rebind with subscription "
+            "transfer, and superseded-session message auto-forwarding"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
         frontend_visible=False,
         default_enabled=True,
     ),

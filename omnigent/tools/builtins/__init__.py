@@ -83,6 +83,13 @@ from omnigent.tools.builtins.scheduled_tasks import (
     SysScheduledTaskUpdateTool,
     SysTriggerSubscriptionUpdateTool,
 )
+from omnigent.tools.builtins.session_aliases import (
+    SysSessionAliasBindTool,
+    SysSessionAliasListTool,
+    SysSessionAliasResolveTool,
+    SysSessionAliasUnbindTool,
+    SysSessionRebindTool,
+)
 from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_keep import SysSessionKeepTool
 from omnigent.tools.builtins.session_projects import (
@@ -162,6 +169,10 @@ __all__ = [
     "SysScheduledTaskListTool",
     "SysScheduledTaskProposeBatchTool",
     "SysScheduledTaskUpdateTool",
+    "SysSessionAliasBindTool",
+    "SysSessionAliasListTool",
+    "SysSessionAliasResolveTool",
+    "SysSessionAliasUnbindTool",
     "SysSessionAnswerQuestionTool",
     "SysSessionCloseTool",
     "SysSessionCompactTool",
@@ -171,6 +182,7 @@ __all__ = [
     "SysSessionKeepTool",
     "SysSessionLinkPrTool",
     "SysSessionListTool",
+    "SysSessionRebindTool",
     "SysSessionRenameTool",
     "SysSessionSendTool",
     "SysSessionShareTool",

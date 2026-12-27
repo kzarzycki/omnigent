@@ -10,7 +10,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
@@ -1125,6 +1125,96 @@ class SubscriptionCycleError(Exception):
     def __init__(self, bounded: bool = False) -> None:
         super().__init__("bounded" if bounded else "cycle")
         self.bounded = bounded
+
+
+MAX_SUPERSEDED_REDIRECT_HOPS = 8
+
+
+class SupersessionCycleError(Exception):
+    """A session supersession chain contains a cycle or exceeds max hop depth.
+
+    :param chain: Session IDs traversed in order.
+    :param bounded: ``True`` when the chain exceeded ``max_hops`` without looping.
+    """
+
+    def __init__(self, chain: tuple[str, ...], *, bounded: bool = False) -> None:
+        kind = "exceeded max hop depth" if bounded else "cycle detected"
+        super().__init__(f"Session supersession {kind}: {' -> '.join(chain)}")
+        self.chain = chain
+        self.bounded = bounded
+
+
+class SessionSupersededError(Exception):
+    """Raised when binding or rebinding targets a session that is already superseded."""
+
+    def __init__(self, session_id: str, superseded_by: str) -> None:
+        super().__init__(
+            f"Session {session_id!r} has already been superseded by {superseded_by!r} "
+            "and cannot be bound as an active role holder."
+        )
+        self.session_id = session_id
+        self.superseded_by = superseded_by
+
+
+class SessionAliasConflictError(Exception):
+    """Raised when a role alias rebind conflicts with concurrent alias or subscription changes."""
+
+
+class ExpectedAliasHolderUnset:
+    """Sentinel indicating ``rebind_session_role_alias`` should not check an expected holder."""
+
+    def __repr__(self) -> str:
+        return "UNSET_EXPECTED_ALIAS_HOLDER"
+
+
+UNSET_EXPECTED_ALIAS_HOLDER: Final[ExpectedAliasHolderUnset] = ExpectedAliasHolderUnset()
+
+
+@dataclass(frozen=True)
+class SessionRoleAlias:
+    """One owner-scoped named session role alias (e.g. ``role:coordinator``)."""
+
+    alias: str
+    owner_id: str
+    session_id: str
+    previous_session_id: str | None = None
+    created_at: int = 0
+    updated_at: int = 0
+
+
+@dataclass(frozen=True)
+class SessionSupersession:
+    """One ``old_session_id -> new_session_id`` supersession link."""
+
+    old_session_id: str
+    new_session_id: str
+    alias: str | None = None
+    superseded_at: int = 0
+
+
+@dataclass(frozen=True)
+class SessionRebindResult:
+    """Outcome of an atomic role-alias rebind operation."""
+
+    alias: str
+    owner_id: str
+    old_session_id: str | None
+    new_session_id: str
+    transferred_subscriptions: tuple[str, ...] = ()
+    deduplicated_subscriptions: tuple[str, ...] = ()
+    skipped_self_subscriptions: tuple[str, ...] = ()
+    superseded: bool = False
+    updated_at: int = 0
+
+
+@dataclass(frozen=True)
+class ResolvedSupersededTarget:
+    """Result of following ``session_supersessions`` from an addressed session."""
+
+    original_session_id: str
+    resolved_session_id: str
+    redirected: bool = False
+    hops: int = 0
 
 
 @dataclass(frozen=True)
@@ -4736,6 +4826,87 @@ class ConversationStore(ABC):
             backend doesn't recognize the error (reported as ``internal``).
         """
         return None
+
+    def bind_session_role_alias(
+        self,
+        owner_id: str,
+        alias: str,
+        session_id: str,
+    ) -> SessionRoleAlias:
+        """Bind or update an owner-scoped ``role:<slug>`` alias to *session_id*."""
+        raise NotImplementedError
+
+    def get_session_role_alias(
+        self,
+        owner_id: str,  # noqa: ARG002
+        alias: str,  # noqa: ARG002
+    ) -> SessionRoleAlias | None:
+        """Return the binding for ``(owner_id, alias)``, or ``None`` if unbound."""
+        return None
+
+    def list_session_role_aliases(
+        self,
+        owner_id: str,  # noqa: ARG002
+        *,
+        after: str | None = None,  # noqa: ARG002
+        limit: int = 100,  # noqa: ARG002
+    ) -> list[SessionRoleAlias]:
+        """List one page of role aliases owned by *owner_id*, ordered by alias."""
+        return []
+
+    def delete_session_role_alias(
+        self,
+        owner_id: str,
+        alias: str,
+    ) -> bool:
+        """Unbind ``(owner_id, alias)``. Returns ``True`` if a binding was removed."""
+        raise NotImplementedError
+
+    def rebind_session_role_alias(
+        self,
+        owner_id: str,
+        alias: str,
+        new_session_id: str,
+        *,
+        previous_session_id: str | None = None,
+        expected_previous_session_id: str | ExpectedAliasHolderUnset | None = (
+            UNSET_EXPECTED_ALIAS_HOLDER
+        ),
+        expected_target_ids: Collection[str] | None = None,
+    ) -> SessionRebindResult:
+        """Atomically rebind *alias* to *new_session_id*, transfer subscriptions, and supersede."""
+        raise NotImplementedError
+
+    def get_session_supersession(
+        self,
+        session_id: str,  # noqa: ARG002
+    ) -> SessionSupersession | None:
+        """Return the direct supersession record for *session_id*, if any."""
+        return None
+
+    def set_session_supersession(
+        self,
+        old_session_id: str,
+        new_session_id: str,
+        *,
+        alias: str | None = None,
+    ) -> SessionSupersession:
+        """Record ``old_session_id -> new_session_id`` supersession directly."""
+        raise NotImplementedError
+
+    def resolve_superseded_session(
+        self,
+        session_id: str,
+        *,
+        max_hops: int = MAX_SUPERSEDED_REDIRECT_HOPS,  # noqa: ARG002
+    ) -> ResolvedSupersededTarget:
+        """Follow ``session_supersessions`` from *session_id* with cycle and hop-depth guards."""
+        return ResolvedSupersededTarget(
+            original_session_id=session_id,
+            resolved_session_id=session_id,
+            redirected=False,
+            hops=0,
+        )
 
 
 def read_fresh_conversation(store: ConversationStore, session_id: str) -> Conversation | None:
