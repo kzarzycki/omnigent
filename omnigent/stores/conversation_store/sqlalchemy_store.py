@@ -218,6 +218,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_WITHDRAWN,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    UNSET_EXPECTED_ALIAS_HOLDER,
     BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
@@ -232,6 +233,7 @@ from omnigent.stores.conversation_store import (
     DailyCostState,
     DeletedConversation,
     DeliveryClaim,
+    ExpectedAliasHolderUnset,
     LabelChange,
     LoopSessionSupersededError,
     OpenQuestionLimitError,
@@ -241,6 +243,7 @@ from omnigent.stores.conversation_store import (
     ResolvedSupersededTarget,
     RunnerLivenessDebouncer,
     SessionActivity,
+    SessionAliasConflictError,
     SessionConnectivity,
     SessionItemStats,
     SessionListCursor,
@@ -14345,6 +14348,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         new_session_id: str,
         *,
         previous_session_id: str | None = None,
+        expected_previous_session_id: str | ExpectedAliasHolderUnset | None = (
+            UNSET_EXPECTED_ALIAS_HOLDER
+        ),
+        expected_target_ids: Collection[str] | None = None,
     ) -> SessionRebindResult:
         """Atomically rebind *alias*, transfer subscriptions, and mark old session superseded."""
         from sqlalchemy.exc import DBAPIError
@@ -14368,6 +14375,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ),
                     [],
                 )
+
+            if not isinstance(expected_previous_session_id, ExpectedAliasHolderUnset):
+                current_holder = existing.session_id if existing is not None else None
+                if current_holder != expected_previous_session_id:
+                    raise SessionAliasConflictError(
+                        f"Session role alias {alias!r} changed concurrently "
+                        f"(expected {expected_previous_session_id!r}, found {current_holder!r})."
+                    )
 
             if existing is not None:
                 old_session_id: str | None = existing.session_id
@@ -14403,23 +14418,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             self._check_supersession_cycle(session, old_session_id, new_session_id)
 
-            if existing is None:
-                session.add(
-                    SqlSessionRoleAlias(
-                        workspace_id=ws,
-                        owner_id=owner_id,
-                        alias=alias,
-                        session_id=new_session_id,
-                        previous_session_id=old_session_id,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
-            else:
-                existing.previous_session_id = old_session_id
-                existing.session_id = new_session_id
-                existing.updated_at = now
-
             assert old_session_id is not None
             old_subs = session.scalars(
                 select(SqlSessionSubscription)
@@ -14429,6 +14427,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .order_by(SqlSessionSubscription.target_id)
             ).all()
+            if expected_target_ids is not None:
+                allowed_targets = set(expected_target_ids)
+                if any(sub.target_id not in allowed_targets for sub in old_subs):
+                    raise SessionAliasConflictError(
+                        f"Active subscriptions for {old_session_id!r} changed concurrently "
+                        f"during rebind of {alias!r}."
+                    )
+
             existing_new_targets = set(
                 session.scalars(
                     select(SqlSessionSubscription.target_id).where(
@@ -14450,6 +14456,23 @@ class SqlAlchemyConversationStore(ConversationStore):
             ]
             if len(existing_new_targets) + len(new_to_add) > MAX_SUBSCRIPTIONS_PER_SESSION:
                 raise SubscriptionLimitError()
+
+            if existing is None:
+                session.add(
+                    SqlSessionRoleAlias(
+                        workspace_id=ws,
+                        owner_id=owner_id,
+                        alias=alias,
+                        session_id=new_session_id,
+                        previous_session_id=old_session_id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                existing.previous_session_id = old_session_id
+                existing.session_id = new_session_id
+                existing.updated_at = now
 
             for sub in old_subs:
                 touched_targets.append(sub.target_id)

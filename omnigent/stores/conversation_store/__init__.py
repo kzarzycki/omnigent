@@ -10,7 +10,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
@@ -1154,6 +1154,20 @@ class SessionSupersededError(Exception):
         )
         self.session_id = session_id
         self.superseded_by = superseded_by
+
+
+class SessionAliasConflictError(Exception):
+    """Raised when a role alias rebind conflicts with concurrent alias or subscription changes."""
+
+
+class ExpectedAliasHolderUnset:
+    """Sentinel indicating ``rebind_session_role_alias`` should not check an expected holder."""
+
+    def __repr__(self) -> str:
+        return "UNSET_EXPECTED_ALIAS_HOLDER"
+
+
+UNSET_EXPECTED_ALIAS_HOLDER: Final[ExpectedAliasHolderUnset] = ExpectedAliasHolderUnset()
 
 
 @dataclass(frozen=True)
@@ -4855,6 +4869,10 @@ class ConversationStore(ABC):
         new_session_id: str,
         *,
         previous_session_id: str | None = None,
+        expected_previous_session_id: str | ExpectedAliasHolderUnset | None = (
+            UNSET_EXPECTED_ALIAS_HOLDER
+        ),
+        expected_target_ids: Collection[str] | None = None,
     ) -> SessionRebindResult:
         """Atomically rebind *alias* to *new_session_id*, transfer subscriptions, and supersede."""
         raise NotImplementedError

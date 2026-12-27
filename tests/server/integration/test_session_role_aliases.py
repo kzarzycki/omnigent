@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from starlette.datastructures import Headers
 
+from omnigent.entities.conversation import SubscriptionNotice
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -20,11 +22,13 @@ from omnigent.runner.identity import (
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime import pending_elicitations
 from omnigent.server import idle_queue, session_subscriptions
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.routes import sessions as sessions_facade
+from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store import (
     MAX_SUPERSEDED_REDIRECT_HOPS,
+    SessionAliasConflictError,
     SupersessionCycleError,
 )
 from omnigent.stores.conversation_store import (
@@ -846,3 +850,238 @@ async def test_rebind_enforces_subscription_cycle_and_limit_guards(
         ]
     ] == [w3]
     assert store.get_session_supersession(limit_old) is None
+
+
+async def test_rebind_rejects_concurrent_bind_or_subscription_change_with_conflict(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth_client.headers.update(_ALICE_HEADERS)
+    store = SqlAlchemyConversationStore(db_uri)
+    s_a = await _bind_session(auth_client, db_uri, "toctou-a")
+    s_b = await _bind_session(auth_client, db_uri, "toctou-b")
+    s_c = await _bind_session(auth_client, db_uri, "toctou-c")
+    worker_a = await _bind_session(auth_client, db_uri, "toctou-worker-a")
+    worker_b = await _bind_session(auth_client, db_uri, "toctou-worker-b")
+    worker_c = await _bind_session(auth_client, db_uri, "toctou-worker-c")
+
+    assert (
+        await auth_client.put("/v1/session-aliases/role:toctou", json={"session_id": s_a})
+    ).status_code == 200
+    assert (
+        await auth_client.post(f"/v1/sessions/{s_a}/subscriptions", json={"session_id": worker_a})
+    ).status_code == 200
+    assert (
+        await auth_client.post(f"/v1/sessions/{s_c}/subscriptions", json={"session_id": worker_c})
+    ).status_code == 200
+
+    # Simulate a concurrent PUT bind A -> C between route validation and store commit.
+    real_rebind = SqlAlchemyConversationStore.rebind_session_role_alias
+    raced = False
+
+    def racing_rebind(
+        self: SqlAlchemyConversationStore,
+        owner_id: str,
+        alias: str,
+        new_session_id: str,
+        **kwargs: Any,
+    ) -> Any:
+        nonlocal raced
+        if not raced and alias == "role:toctou":
+            raced = True
+            self.bind_session_role_alias(owner_id, alias, s_c)
+        return real_rebind(self, owner_id, alias, new_session_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "rebind_session_role_alias", racing_rebind)
+
+    resp = await auth_client.post(
+        "/v1/session-aliases/role:toctou/rebind",
+        json={"new_session_id": s_b},
+    )
+    assert resp.status_code == 409, resp.text
+    assert raced is True
+
+    # C must remain the active holder, unsuperseded, with its subscriptions untouched.
+    resolved = await auth_client.get("/v1/session-aliases/role:toctou")
+    assert resolved.status_code == 200
+    assert resolved.json()["session_id"] == s_c
+    assert store.get_session_supersession(s_c) is None
+    assert store.get_session_supersession(s_a) is None
+    assert [
+        row["session_id"]
+        for row in (await auth_client.get(f"/v1/sessions/{s_c}/subscriptions")).json()["data"]
+    ] == [worker_c]
+    assert (await auth_client.get(f"/v1/sessions/{s_b}/subscriptions")).json()["data"] == []
+
+    # Direct store snapshot checks: stale expected_previous_session_id (unbound None) -> conflict.
+    monkeypatch.setattr(SqlAlchemyConversationStore, "rebind_session_role_alias", real_rebind)
+    with pytest.raises(SessionAliasConflictError):
+        store.rebind_session_role_alias(
+            "alice@example.com",
+            "role:toctou",
+            s_b,
+            previous_session_id=s_a,
+            expected_previous_session_id=None,
+            expected_target_ids={worker_a},
+        )
+    assert store.get_session_supersession(s_c) is None
+
+    # Stale expected_target_ids when a subscription is added concurrently -> conflict.
+    assert (
+        await auth_client.put("/v1/session-aliases/role:toctou-subs", json={"session_id": s_a})
+    ).status_code == 200
+    assert (
+        await auth_client.post(f"/v1/sessions/{s_a}/subscriptions", json={"session_id": worker_b})
+    ).status_code == 200
+    with pytest.raises(SessionAliasConflictError):
+        store.rebind_session_role_alias(
+            "alice@example.com",
+            "role:toctou-subs",
+            s_b,
+            expected_previous_session_id=s_a,
+            expected_target_ids={worker_a},
+        )
+    assert store.get_session_supersession(s_a) is None
+    assert (await auth_client.get("/v1/session-aliases/role:toctou-subs")).json()[
+        "session_id"
+    ] == s_a
+    assert sorted(
+        row["session_id"]
+        for row in (await auth_client.get(f"/v1/sessions/{s_a}/subscriptions")).json()["data"]
+    ) == sorted([worker_a, worker_b])
+
+
+async def test_same_holder_rebind_after_put_preserves_previous_subscriber_queued_notices(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    auth_client.headers.update(_ALICE_HEADERS)
+    store = SqlAlchemyConversationStore(db_uri)
+    s_a = await _bind_session(auth_client, db_uri, "put-notice-a")
+    s_b = await _bind_session(auth_client, db_uri, "put-notice-b")
+    worker = await _bind_session(auth_client, db_uri, "put-notice-worker")
+
+    # Bind role to A via PUT, then re-point role to B via PUT (no supersession).
+    assert (
+        await auth_client.put("/v1/session-aliases/role:put-retry", json={"session_id": s_a})
+    ).status_code == 200
+    assert (
+        await auth_client.put("/v1/session-aliases/role:put-retry", json={"session_id": s_b})
+    ).status_code == 200
+
+    # Both A and B subscribe to the same worker.
+    assert (
+        await auth_client.post(f"/v1/sessions/{s_a}/subscriptions", json={"session_id": worker})
+    ).status_code == 200
+    assert (
+        await auth_client.post(f"/v1/sessions/{s_b}/subscriptions", json={"session_id": worker})
+    ).status_code == 200
+
+    # Queue a completion notice for live subscriber A.
+    notice_event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "worker finished"}]},
+    )
+    await idle_queue.enqueue(
+        store,
+        s_a,
+        notice_event,
+        user_id="alice@example.com",
+        headers=Headers({}),
+        notice=SubscriptionNotice(target_id=worker, turn_outcome="completed"),
+    )
+    queued_before, _ = await idle_queue.snapshot(store, s_a)
+    assert len(queued_before) == 1
+
+    # Same-holder POST /rebind to B must succeed without superseding A or dropping A's notice.
+    rebind = await auth_client.post(
+        "/v1/session-aliases/role:put-retry/rebind",
+        json={"new_session_id": s_b},
+    )
+    assert rebind.status_code == 200, rebind.text
+    assert rebind.json()["superseded"] is False
+    assert store.get_session_supersession(s_a) is None
+
+    queued_after, _ = await idle_queue.snapshot(store, s_a)
+    assert len(queued_after) == 1
+
+
+async def test_rebind_rejects_revoked_target_read_access_for_bound_and_first_handover(
+    auth_client: httpx.AsyncClient,
+    startup_permissions: SqlAlchemyPermissionStore,
+    db_uri: str,
+    runner: _RecordingRunner,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+
+    # Bob owns two worker sessions and temporarily grants Alice read access.
+    auth_client.headers.update(_BOB_HEADERS)
+    bob_worker_bound = await _bind_session(auth_client, db_uri, "bob-revoked-bound")
+    bob_worker_first = await _bind_session(auth_client, db_uri, "bob-revoked-first")
+    startup_permissions.grant("alice@example.com", bob_worker_bound, LEVEL_READ)
+    startup_permissions.grant("alice@example.com", bob_worker_first, LEVEL_READ)
+
+    # Alice subscribes her sessions to Bob's workers before access is revoked.
+    auth_client.headers.update(_ALICE_HEADERS)
+    sender = await _bind_session(auth_client, db_uri, "revoked-sender")
+    bound_old = await _bind_session(auth_client, db_uri, "revoked-bound-old")
+    bound_new = await _bind_session(auth_client, db_uri, "revoked-bound-new")
+    first_old = await _bind_session(auth_client, db_uri, "revoked-first-old")
+    first_new = await _bind_session(auth_client, db_uri, "revoked-first-new")
+
+    assert (
+        await auth_client.put(
+            "/v1/session-aliases/role:revoked-bound", json={"session_id": bound_old}
+        )
+    ).status_code == 200
+    assert (
+        await auth_client.post(
+            f"/v1/sessions/{bound_old}/subscriptions", json={"session_id": bob_worker_bound}
+        )
+    ).status_code == 200
+    assert (
+        await auth_client.post(
+            f"/v1/sessions/{first_old}/subscriptions", json={"session_id": bob_worker_first}
+        )
+    ).status_code == 200
+
+    # Revoke Alice's read access on both targets.
+    assert startup_permissions.revoke("alice@example.com", bob_worker_bound)
+    assert startup_permissions.revoke("alice@example.com", bob_worker_first)
+
+    # 1. Bound handover must fail with 403/404 and leave alias, subs, and forwarding unchanged.
+    bound_resp = await auth_client.post(
+        "/v1/session-aliases/role:revoked-bound/rebind",
+        json={"new_session_id": bound_new},
+    )
+    assert bound_resp.status_code in {403, 404}, bound_resp.text
+    assert (await auth_client.get("/v1/session-aliases/role:revoked-bound")).json()[
+        "session_id"
+    ] == bound_old
+    assert store.list_session_subscriptions(bound_old) == [bob_worker_bound]
+    assert store.list_session_subscriptions(bound_new) == []
+    assert store.get_session_supersession(bound_old) is None
+
+    bound_msg = await _send_peer_message(auth_client, sender, bound_old, "still bound old")
+    assert bound_msg.status_code == 202, bound_msg.text
+    assert "redirected_from" not in bound_msg.json()
+    assert any("still bound old" in msg for msg in runner.messages_for(bound_old))
+    assert runner.messages_for(bound_new) == []
+
+    # 2. First handover (previous_session_id) must fail with 403/404 and leave state unchanged.
+    first_resp = await auth_client.post(
+        "/v1/session-aliases/role:revoked-first/rebind",
+        json={"new_session_id": first_new, "previous_session_id": first_old},
+    )
+    assert first_resp.status_code in {403, 404}, first_resp.text
+    assert (await auth_client.get("/v1/session-aliases/role:revoked-first")).status_code == 404
+    assert store.list_session_subscriptions(first_old) == [bob_worker_first]
+    assert store.list_session_subscriptions(first_new) == []
+    assert store.get_session_supersession(first_old) is None
+
+    first_msg = await _send_peer_message(auth_client, sender, first_old, "still first old")
+    assert first_msg.status_code == 202, first_msg.text
+    assert "redirected_from" not in first_msg.json()
+    assert any("still first old" in msg for msg in runner.messages_for(first_old))
+    assert runner.messages_for(first_new) == []

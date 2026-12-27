@@ -30,6 +30,7 @@ from omnigent.server.schemas import (
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     MAX_SUBSCRIPTIONS_PER_SESSION,
+    SessionAliasConflictError,
     SessionRoleAlias,
     SessionSupersededError,
     SubscriptionCycleError,
@@ -205,6 +206,7 @@ def register_aliases_routes(
         ):
             handover_from = body.previous_session_id
 
+        validated_targets: set[str] | None = None
         if handover_from is not None:
             # Global handover mutates supersession and transfers subscriptions:
             # require owner access on both sessions and read access on every
@@ -228,6 +230,7 @@ def register_aliases_routes(
                     await _require_access(
                         user_id, target_id, LEVEL_READ, permission_store, conversation_store
                     )
+            validated_targets = set(old_targets)
         else:
             await _require_live_session(user_id, body.new_session_id, LEVEL_EDIT)
 
@@ -238,8 +241,10 @@ def register_aliases_routes(
                 canonical_alias,
                 body.new_session_id,
                 previous_session_id=body.previous_session_id,
+                expected_previous_session_id=existing.session_id if existing is not None else None,
+                expected_target_ids=validated_targets,
             )
-        except (SessionSupersededError, SupersessionCycleError) as exc:
+        except (SessionAliasConflictError, SessionSupersededError, SupersessionCycleError) as exc:
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from None
         except SubscriptionLimitError:
             raise session_subscriptions.subscription_limit_error(body.new_session_id) from None
@@ -267,8 +272,9 @@ def register_aliases_routes(
                     result.new_session_id, target_id
                 )
         elif result.old_session_id == result.new_session_id:
-            # Idempotent retry after a prior handover: ensure any pending prompts
-            # whose recording failed transiently after the DB commit are replayed.
+            # Idempotent retry after a prior handover: replay missing pending
+            # prompts only when the previous holder was superseded by this
+            # session, and never drop notices from a live subscriber.
             current_alias = (
                 existing
                 if existing is not None and existing.session_id == result.new_session_id
@@ -277,18 +283,23 @@ def register_aliases_routes(
                 )
             )
             if current_alias is not None and current_alias.previous_session_id is not None:
-                current_targets = await asyncio.to_thread(
-                    conversation_store.list_session_subscriptions,
-                    result.new_session_id,
-                    limit=MAX_SUBSCRIPTIONS_PER_SESSION,
+                supersession = await asyncio.to_thread(
+                    conversation_store.get_session_supersession,
+                    current_alias.previous_session_id,
                 )
-                for target_id in current_targets:
-                    await idle_queue.drop_subscription_notices(
-                        conversation_store, current_alias.previous_session_id, target_id
+                if (
+                    supersession is not None
+                    and supersession.new_session_id == result.new_session_id
+                ):
+                    current_targets = await asyncio.to_thread(
+                        conversation_store.list_session_subscriptions,
+                        result.new_session_id,
+                        limit=MAX_SUBSCRIPTIONS_PER_SESSION,
                     )
-                    await session_subscriptions.record_pending_prompts(
-                        result.new_session_id, target_id
-                    )
+                    for target_id in current_targets:
+                        await session_subscriptions.record_pending_prompts(
+                            result.new_session_id, target_id
+                        )
 
         return SessionRoleAliasRebindResponse(
             alias=result.alias,

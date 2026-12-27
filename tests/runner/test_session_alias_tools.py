@@ -143,3 +143,59 @@ async def test_execute_message_tool_rejects_invalid_or_disabled_role_alias(
         )
         assert disabled["delivery"] == "refused"
         assert "disabled" in disabled["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_sys_session_rebind_forwards_previous_session_id() -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    seen: list[tuple[str, str, dict[str, object]]] = []
+    old_id = "1" * 32
+    new_id = "2" * 32
+    worker_id = "3" * 32
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append((request.method, request.url.path, body))
+        return httpx.Response(
+            200,
+            json={
+                "alias": "role:coordinator",
+                "old_session_id": body["previous_session_id"],
+                "new_session_id": body["new_session_id"],
+                "transferred_subscriptions": [worker_id],
+                "deduplicated_subscriptions": [],
+                "skipped_self_subscriptions": [],
+                "superseded": True,
+                "updated_at": 1700000000,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_session_rebind",
+            arguments=json.dumps(
+                {
+                    "alias": "role:coordinator",
+                    "new_session_id": new_id,
+                    "previous_session_id": old_id,
+                }
+            ),
+            conversation_id=old_id,
+            server_client=client,
+        )
+
+    assert seen == [
+        (
+            "POST",
+            "/v1/session-aliases/role:coordinator/rebind",
+            {"new_session_id": new_id, "previous_session_id": old_id},
+        )
+    ]
+    result = json.loads(raw)
+    assert result["old_session_id"] == old_id
+    assert result["new_session_id"] == new_id
+    assert result["superseded"] is True
+    assert result["transferred_subscriptions"] == [worker_id]
