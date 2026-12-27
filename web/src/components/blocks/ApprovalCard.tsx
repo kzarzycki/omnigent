@@ -1194,8 +1194,9 @@ export function ApprovalCard({
   return (
     <Alert
       data-testid="approval-card"
+      data-approval-card=""
       data-state="pending"
-      className={cn("flex flex-col gap-2 py-3 px-4", className)}
+      className={cn("flex min-w-0 flex-col gap-2 py-3 px-4", className)}
     >
       <AlertTitle className="flex items-center gap-2 text-ui">
         {isCodexCommandApproval ? (
@@ -1221,14 +1222,14 @@ export function ApprovalCard({
           <span className="text-muted-foreground text-sm">({phase})</span>
         )}
       </AlertTitle>
-      <AlertDescription className="flex flex-col gap-2">
+      <AlertDescription className="flex min-w-0 flex-col gap-2">
         {requesterLine}
         {isExitPlanMode ? (
           <>
             <span>Claude finished planning and wants to proceed.</span>
             {readOnly ? (
               <>
-                <div className="text-ui text-foreground">
+                <div className="min-w-0 text-ui text-foreground">
                   <FilePathAwareMessageResponse>{planMarkdown}</FilePathAwareMessageResponse>
                 </div>
                 {readOnlyNotice}

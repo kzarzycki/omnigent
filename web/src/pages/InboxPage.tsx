@@ -1274,6 +1274,7 @@ function InboxCard({
   return (
     <div
       data-testid={testId}
+      data-inbox-card=""
       data-kind={dataKind}
       data-expanded={expanded}
       className={cn(
@@ -1323,7 +1324,9 @@ function InboxCard({
           <span aria-hidden className="w-1.5 shrink-0" />
         )}
       </button>
-      {expanded && <div className="flex flex-col gap-3 pr-4 pb-4 pl-[58px]">{children}</div>}
+      {expanded && (
+        <div className="flex min-w-0 flex-col gap-3 pr-4 pb-4 pl-[58px]">{children}</div>
+      )}
     </div>
   );
 }

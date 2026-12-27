@@ -2400,6 +2400,31 @@ body {
   max-width: 100%;
 }
 
+/* Tables inside Question, Approval, and Inbox cards fit within the card width
+ * first by wrapping long tokens (UUIDs, file paths) down to a readable minimum
+ * column width, and scroll horizontally inside the wrapper when still wider. */
+:is([data-inbox-card], [data-ask-user-question-form], [data-approval-card])
+  [data-streamdown="table-wrapper"] {
+  max-width: 100%;
+}
+
+:is([data-inbox-card], [data-ask-user-question-form], [data-approval-card])
+  :is([data-streamdown="table-cell"], [data-streamdown="table-header-cell"]) {
+  min-width: 6rem;
+  overflow-wrap: anywhere;
+}
+
+:is([data-inbox-card], [data-ask-user-question-form], [data-approval-card])
+  :is([data-streamdown="table-cell"], [data-streamdown="table-header-cell"])
+  :is([data-streamdown="link"], [data-pull-request-state]) {
+  overflow-wrap: anywhere;
+}
+
+:is([data-inbox-card], [data-ask-user-question-form], [data-approval-card])
+  [data-streamdown="table-header-cell"] {
+  white-space: normal;
+}
+
 /* Full-width chat (Appearance setting / lib/fullWidthChatPreferences.ts).
  * Unlayered, so it beats the column's Tailwind width utilities. */
 :root[data-full-width-chat] .chat-column {

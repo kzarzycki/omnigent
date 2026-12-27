@@ -971,6 +971,95 @@ describe("index.css chat table breakout", () => {
   });
 });
 
+describe("index.css question and inbox card table wrapping rules", () => {
+  const wrapperRule = cssBlocks.find(
+    ([block]) =>
+      block.includes("[data-inbox-card]") &&
+      block.includes('[data-streamdown="table-wrapper"]') &&
+      /max-width\s*:\s*100%/.test(block),
+  )?.[0];
+  const cellRule = cssBlocks.find(
+    ([block]) =>
+      block.includes("[data-inbox-card]") &&
+      block.includes('[data-streamdown="table-cell"]') &&
+      /min-width\s*:/.test(block),
+  )?.[0];
+  const linkRule = cssBlocks.find(
+    ([block]) =>
+      block.includes("[data-inbox-card]") &&
+      block.includes('[data-streamdown="link"]') &&
+      /overflow-wrap\s*:\s*anywhere/.test(block),
+  )?.[0];
+  const headerRule = cssBlocks.find(
+    ([block]) =>
+      block.includes("[data-inbox-card]") &&
+      block.includes('[data-streamdown="table-header-cell"]') &&
+      /white-space\s*:\s*normal/.test(block),
+  )?.[0];
+
+  it("declares card-scoped table containment, wrapping, and minimum column width rules", () => {
+    expect(wrapperRule, "card table-wrapper max-width rule is missing").toBeDefined();
+    expect(cellRule, "card table-cell wrapping/min-width rule is missing").toBeDefined();
+    expect(cellRule).toMatch(/min-width\s*:\s*6rem/);
+    expect(cellRule).toMatch(/overflow-wrap\s*:\s*anywhere/);
+    expect(linkRule, "card table-cell link wrapping rule is missing").toBeDefined();
+    expect(headerRule, "card table-header-cell white-space rule is missing").toBeDefined();
+  });
+
+  it.each(["data-inbox-card", "data-ask-user-question-form", "data-approval-card"])(
+    "matches table wrapper, cells, headers, and links inside [%s]",
+    (cardAttr) => {
+      const card = document.createElement("div");
+      card.setAttribute(cardAttr, "");
+      const wrapper = document.createElement("div");
+      wrapper.setAttribute("data-streamdown", "table-wrapper");
+      const headerCell = document.createElement("th");
+      headerCell.setAttribute("data-streamdown", "table-header-cell");
+      const bodyCell = document.createElement("td");
+      bodyCell.setAttribute("data-streamdown", "table-cell");
+      const link = document.createElement("a");
+      link.setAttribute("data-streamdown", "link");
+      bodyCell.appendChild(link);
+      wrapper.append(headerCell, bodyCell);
+      card.appendChild(wrapper);
+      document.body.appendChild(card);
+
+      try {
+        expect(wrapper.matches(selectorOf(wrapperRule!))).toBe(true);
+        expect(headerCell.matches(selectorOf(cellRule!))).toBe(true);
+        expect(bodyCell.matches(selectorOf(cellRule!))).toBe(true);
+        expect(link.matches(selectorOf(linkRule!))).toBe(true);
+        expect(headerCell.matches(selectorOf(headerRule!))).toBe(true);
+      } finally {
+        card.remove();
+      }
+    },
+  );
+
+  it("does not match ordinary chat tables outside question/inbox cards", () => {
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("data-streamdown", "table-wrapper");
+    const cell = document.createElement("td");
+    cell.setAttribute("data-streamdown", "table-cell");
+    const header = document.createElement("th");
+    header.setAttribute("data-streamdown", "table-header-cell");
+    const link = document.createElement("a");
+    link.setAttribute("data-streamdown", "link");
+    cell.appendChild(link);
+    wrapper.append(header, cell);
+    document.body.appendChild(wrapper);
+
+    try {
+      expect(wrapper.matches(selectorOf(wrapperRule!))).toBe(false);
+      expect(cell.matches(selectorOf(cellRule!))).toBe(false);
+      expect(header.matches(selectorOf(headerRule!))).toBe(false);
+      expect(link.matches(selectorOf(linkRule!))).toBe(false);
+    } finally {
+      wrapper.remove();
+    }
+  });
+});
+
 describe("index.css sidebar canvas", () => {
   const lightCanvasRule = indexCssSource.match(
     /:root:not\(\.dark\) \.conversations-sidebar \{[^}]*\}/,

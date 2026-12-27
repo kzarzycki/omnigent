@@ -482,7 +482,7 @@ export function AskUserQuestionForm({
   const renderBody = () => (
     <div
       ref={rootRef}
-      className="flex flex-col gap-2 text-foreground"
+      className="flex min-w-0 flex-col gap-2 text-foreground"
       data-ask-user-question-form=""
       data-testid="ask-user-question-form"
     >
@@ -513,7 +513,7 @@ export function AskUserQuestionForm({
           });
         }}
       >
-        <legend className="text-foreground text-ui font-medium mb-2">
+        <legend className="block w-full max-w-full min-w-0 text-foreground text-ui font-medium mb-2">
           <FilePathAwareMessageResponse literalHtml>
             {current.question}
           </FilePathAwareMessageResponse>
@@ -532,7 +532,7 @@ export function AskUserQuestionForm({
                 <div key={opt.label} className="flex items-start gap-2">
                   <label
                     htmlFor={inputId}
-                    className="flex flex-1 items-start gap-2 cursor-pointer text-ui text-foreground mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center"
+                    className="flex min-w-0 flex-1 items-start gap-2 cursor-pointer text-ui text-foreground mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center"
                   >
                     <input
                       type="checkbox"
@@ -541,11 +541,11 @@ export function AskUserQuestionForm({
                       onChange={() => handleMultiToggle(currentKey, opt.label)}
                       className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
                     />
-                    <span className="flex flex-col">
+                    <span className="flex min-w-0 flex-1 flex-col">
                       <span>{opt.label}</span>
                       {opt.description && (
                         <div
-                          className="text-muted-foreground text-sm"
+                          className="min-w-0 text-muted-foreground text-sm"
                           data-testid="ask-user-question-description"
                         >
                           <FilePathAwareMessageResponse literalHtml>
@@ -565,7 +565,7 @@ export function AskUserQuestionForm({
               <div key={opt.label} className="flex items-start gap-2">
                 <label
                   htmlFor={inputId}
-                  className="flex flex-1 items-start gap-2 cursor-pointer text-ui text-foreground mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center"
+                  className="flex min-w-0 flex-1 items-start gap-2 cursor-pointer text-ui text-foreground mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center"
                 >
                   <input
                     type="radio"
@@ -577,11 +577,11 @@ export function AskUserQuestionForm({
                     onClick={() => markPicked(currentKey)}
                     className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
                   />
-                  <span className="flex flex-col">
+                  <span className="flex min-w-0 flex-1 flex-col">
                     <span>{opt.label}</span>
                     {opt.description && (
                       <div
-                        className="text-muted-foreground text-sm"
+                        className="min-w-0 text-muted-foreground text-sm"
                         data-testid="ask-user-question-description"
                       >
                         <FilePathAwareMessageResponse literalHtml>
