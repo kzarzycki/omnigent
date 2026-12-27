@@ -17771,6 +17771,188 @@
         "title": "SessionRewindResponse",
         "type": "object"
       },
+      "SessionRoleAliasBindRequest": {
+        "description": "Request body for `PUT /v1/session-aliases/{alias}`.",
+        "properties": {
+          "session_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionRoleAliasBindRequest",
+        "type": "object"
+      },
+      "SessionRoleAliasList": {
+        "description": "One page of `GET /v1/session-aliases`, sorted by alias.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/SessionRoleAliasObject"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "has_more": {
+            "default": false,
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "last_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Id"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SessionRoleAliasList",
+        "type": "object"
+      },
+      "SessionRoleAliasObject": {
+        "description": "One owner-scoped named session role alias binding.",
+        "properties": {
+          "alias": {
+            "title": "Alias",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "previous_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Session Id"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "alias",
+          "session_id",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SessionRoleAliasObject",
+        "type": "object"
+      },
+      "SessionRoleAliasRebindRequest": {
+        "description": "Request body for `POST /v1/session-aliases/{alias}/rebind`.",
+        "properties": {
+          "new_session_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "New Session Id",
+            "type": "string"
+          },
+          "previous_session_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Session Id"
+          }
+        },
+        "required": [
+          "new_session_id"
+        ],
+        "title": "SessionRoleAliasRebindRequest",
+        "type": "object"
+      },
+      "SessionRoleAliasRebindResponse": {
+        "description": "Result of `POST /v1/session-aliases/{alias}/rebind`.",
+        "properties": {
+          "alias": {
+            "title": "Alias",
+            "type": "string"
+          },
+          "deduplicated_subscriptions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Deduplicated Subscriptions",
+            "type": "array"
+          },
+          "new_session_id": {
+            "title": "New Session Id",
+            "type": "string"
+          },
+          "old_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Old Session Id"
+          },
+          "skipped_self_subscriptions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Skipped Self Subscriptions",
+            "type": "array"
+          },
+          "superseded": {
+            "default": false,
+            "title": "Superseded",
+            "type": "boolean"
+          },
+          "transferred_subscriptions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Transferred Subscriptions",
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "alias",
+          "new_session_id",
+          "updated_at"
+        ],
+        "title": "SessionRoleAliasRebindResponse",
+        "type": "object"
+      },
       "SessionRoutingDecisionItem": {
         "description": "`routing_decision` item: common fields plus `RoutingDecisionData`.",
         "properties": {
@@ -18458,7 +18640,7 @@
           },
           "session_id": {
             "description": "The session to watch, e.g. `\"conv_abc123\"`.",
-            "maxLength": 64,
+            "maxLength": 69,
             "minLength": 1,
             "title": "Session Id",
             "type": "string"
@@ -30873,6 +31055,251 @@
         "summary": "Update Trigger Subscription",
         "tags": [
           "scheduled_tasks"
+        ]
+      }
+    },
+    "/v1/session-aliases": {
+      "get": {
+        "description": "List one page of the caller's named session role aliases.",
+        "operationId": "list_session_role_aliases_v1_session_aliases_get",
+        "parameters": [
+          {
+            "description": "Continuation key: the previous page's `last_id`.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Continuation key: the previous page's `last_id`.",
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRoleAliasList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Session Role Aliases",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/session-aliases/{alias}": {
+      "delete": {
+        "description": "Remove a `role:<slug>` alias binding. Idempotent.",
+        "operationId": "unbind_session_role_alias_v1_session_aliases__alias__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alias",
+            "required": true,
+            "schema": {
+              "title": "Alias",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unbind Session Role Alias",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "description": "Resolve one `role:<slug>` alias to its current session.",
+        "operationId": "resolve_session_role_alias_v1_session_aliases__alias__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alias",
+            "required": true,
+            "schema": {
+              "title": "Alias",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRoleAliasObject"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Session Role Alias",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "put": {
+        "description": "Bind or update a `role:<slug>` alias to `body.session_id`.",
+        "operationId": "bind_session_role_alias_v1_session_aliases__alias__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alias",
+            "required": true,
+            "schema": {
+              "title": "Alias",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRoleAliasBindRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRoleAliasObject"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Bind Session Role Alias",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/session-aliases/{alias}/rebind": {
+      "post": {
+        "description": "Atomically rebind a `role:<slug>` alias to a replacement session.\n\nUpdates `alias -> new_session_id`, transfers active subscriptions from\nthe previous holder (deduplicating), and marks the previous session\nsuperseded so late in-flight `sys_session_message` calls auto-forward.",
+        "operationId": "rebind_session_role_alias_v1_session_aliases__alias__rebind_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alias",
+            "required": true,
+            "schema": {
+              "title": "Alias",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRoleAliasRebindRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRoleAliasRebindResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rebind Session Role Alias",
+        "tags": [
+          "sessions"
         ]
       }
     },

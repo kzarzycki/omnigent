@@ -247,6 +247,7 @@ from omnigent.stores.conversation_store import (
     SessionRebindResult,
     SessionRoleAlias,
     SessionSubscription,
+    SessionSupersededError,
     SessionSupersession,
     SessionTodosUpdate,
     SpawnTreeUsage,
@@ -14204,6 +14205,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             key = (current_workspace_id(), subscriber_id, target_id)
             return session.get(SqlSessionSubscription, key) is not None
 
+    def _refuse_superseded_target(self, session: Session, ws: int, session_id: str) -> None:
+        """Refuse binding or handing over to a session that is already superseded."""
+        existing = session.get(SqlSessionSupersession, (ws, session_id))
+        if existing is not None:
+            raise SessionSupersededError(session_id, existing.new_session_id)
+
     def bind_session_role_alias(
         self, owner_id: str, alias: str, session_id: str
     ) -> SessionRoleAlias:
@@ -14212,6 +14219,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> SessionRoleAlias:
             ws = current_workspace_id()
             now = now_epoch()
+            self._refuse_superseded_target(session, ws, session_id)
             existing = session.get(SqlSessionRoleAlias, (ws, owner_id, alias))
             if existing is None:
                 row = SqlSessionRoleAlias(
@@ -14331,7 +14339,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             current = next_id
 
     def rebind_session_role_alias(
-        self, owner_id: str, alias: str, new_session_id: str
+        self,
+        owner_id: str,
+        alias: str,
+        new_session_id: str,
+        *,
+        previous_session_id: str | None = None,
     ) -> SessionRebindResult:
         """Atomically rebind *alias*, transfer subscriptions, and mark old session superseded."""
         from sqlalchemy.exc import DBAPIError
@@ -14341,26 +14354,30 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.connection(execution_options={"isolation_level": "SERIALIZABLE"})
             ws = current_workspace_id()
             now = now_epoch()
+            self._refuse_superseded_target(session, ws, new_session_id)
             existing = session.get(SqlSessionRoleAlias, (ws, owner_id, alias))
-            old_session_id = existing.session_id if existing is not None else None
-            if old_session_id is not None and old_session_id == new_session_id:
-                assert existing is not None
+            if existing is not None and existing.session_id == new_session_id:
                 existing.updated_at = now
                 return (
                     SessionRebindResult(
                         alias=alias,
                         owner_id=owner_id,
-                        old_session_id=old_session_id,
+                        old_session_id=existing.session_id,
                         new_session_id=new_session_id,
                         updated_at=now,
                     ),
                     [],
                 )
 
-            if old_session_id is not None:
-                self._check_supersession_cycle(session, old_session_id, new_session_id)
+            if existing is not None:
+                old_session_id: str | None = existing.session_id
+            elif previous_session_id is not None and previous_session_id != new_session_id:
+                self._refuse_superseded_target(session, ws, previous_session_id)
+                old_session_id = previous_session_id
+            else:
+                old_session_id = None
 
-            if existing is None:
+            if old_session_id is None:
                 session.add(
                     SqlSessionRoleAlias(
                         workspace_id=ws,
@@ -14384,9 +14401,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     [],
                 )
 
-            existing.previous_session_id = old_session_id
-            existing.session_id = new_session_id
-            existing.updated_at = now
+            self._check_supersession_cycle(session, old_session_id, new_session_id)
+
+            if existing is None:
+                session.add(
+                    SqlSessionRoleAlias(
+                        workspace_id=ws,
+                        owner_id=owner_id,
+                        alias=alias,
+                        session_id=new_session_id,
+                        previous_session_id=old_session_id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                existing.previous_session_id = old_session_id
+                existing.session_id = new_session_id
+                existing.updated_at = now
 
             assert old_session_id is not None
             old_subs = session.scalars(

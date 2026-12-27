@@ -5121,10 +5121,13 @@ class SessionRoleAliasRebindRequest(BaseModel):
     """Request body for ``POST /v1/session-aliases/{alias}/rebind``."""
 
     new_session_id: str = Field(min_length=1, max_length=64)
+    previous_session_id: str | None = Field(default=None, min_length=1, max_length=64)
 
-    @field_validator("new_session_id")
+    @field_validator("new_session_id", "previous_session_id")
     @classmethod
-    def _canonical_session_id(cls, value: str) -> str:
+    def _canonical_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return normalize_uuid(value) or value
 
 

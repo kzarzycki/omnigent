@@ -9549,10 +9549,18 @@ async def _session_alias_via_rest(
             new_session_id = args.get("new_session_id")
             if not isinstance(new_session_id, str) or not new_session_id.strip():
                 return json.dumps({"error": f"{tool_name} requires a string 'new_session_id'"})
+            payload: dict[str, str] = {"new_session_id": new_session_id.strip()}
+            previous_session_id = args.get("previous_session_id")
+            if previous_session_id is not None:
+                if not isinstance(previous_session_id, str) or not previous_session_id.strip():
+                    return json.dumps(
+                        {"error": f"{tool_name} 'previous_session_id' must be a non-empty string"}
+                    )
+                payload["previous_session_id"] = previous_session_id.strip()
             assert alias is not None
             response = await server_client.post(
                 f"{base}/{quote(alias, safe=':')}/rebind",
-                json={"new_session_id": new_session_id.strip()},
+                json=payload,
                 timeout=30.0,
             )
         else:

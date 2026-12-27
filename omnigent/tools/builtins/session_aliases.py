@@ -203,6 +203,14 @@ class SysSessionRebindTool(Tool):
                             "description": "Replacement session ID taking over the role.",
                             "minLength": 1,
                         },
+                        "previous_session_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional previous session ID to supersede and transfer "
+                                "subscriptions from on a first-time handover."
+                            ),
+                            "minLength": 1,
+                        },
                     },
                     "required": ["alias", "new_session_id"],
                     "additionalProperties": False,

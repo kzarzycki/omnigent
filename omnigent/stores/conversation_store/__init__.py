@@ -1144,6 +1144,18 @@ class SupersessionCycleError(Exception):
         self.bounded = bounded
 
 
+class SessionSupersededError(Exception):
+    """Raised when binding or rebinding targets a session that is already superseded."""
+
+    def __init__(self, session_id: str, superseded_by: str) -> None:
+        super().__init__(
+            f"Session {session_id!r} has already been superseded by {superseded_by!r} "
+            "and cannot be bound as an active role holder."
+        )
+        self.session_id = session_id
+        self.superseded_by = superseded_by
+
+
 @dataclass(frozen=True)
 class SessionRoleAlias:
     """One owner-scoped named session role alias (e.g. ``role:coordinator``)."""
@@ -4841,6 +4853,8 @@ class ConversationStore(ABC):
         owner_id: str,
         alias: str,
         new_session_id: str,
+        *,
+        previous_session_id: str | None = None,
     ) -> SessionRebindResult:
         """Atomically rebind *alias* to *new_session_id*, transfer subscriptions, and supersede."""
         raise NotImplementedError
