@@ -2728,6 +2728,115 @@ describe("ApprovalCard — ExitPlanMode plan review", () => {
       "Too risky, split it up.",
     );
   });
+
+  it("marks pending ApprovalCard and ExitPlanModeReview containers for wide 4-column tables", async () => {
+    const wideTablePlan = [
+      "| Task | Setting | Before | After |",
+      "| --- | --- | --- | --- |",
+      "| `nightly-sync` | `workspace` | `00000000000000000000000000000001` | `/workspace/project/worktrees/feature-branch` |",
+    ].join("\n");
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ApprovalCard
+          elicitationId="elic_plan_table"
+          status="pending"
+          response={null}
+          {...planProps}
+          exitPlanMode={{
+            plan: wideTablePlan,
+            planFilePath: "/Users/example/.claude/plans/migration.md",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("nightly-sync")).toBeInTheDocument();
+
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveAttribute("data-approval-card");
+    expect(card).toHaveClass("min-w-0");
+
+    const description = card.querySelector('[data-slot="alert-description"]') as HTMLElement;
+    expect(description).not.toBeNull();
+    expect(description).toHaveClass("min-w-0");
+
+    const review = screen.getByTestId("exit-plan-mode-review");
+    expect(review).toHaveClass("min-w-0");
+
+    const tableWrapper = review.querySelector('[data-streamdown="table-wrapper"]') as HTMLElement;
+    expect(tableWrapper).not.toBeNull();
+    expect(tableWrapper).toHaveClass("min-w-0", "max-w-full");
+
+    const planContainer = tableWrapper.closest(
+      '[data-testid="exit-plan-mode-review"] > div',
+    ) as HTMLElement;
+    expect(planContainer).not.toBeNull();
+    expect(planContainer).toHaveClass("min-w-0");
+
+    const table = tableWrapper.querySelector('[data-streamdown="table"]') as HTMLElement;
+    expect(table).not.toBeNull();
+    expect(table.parentElement).toHaveClass("min-w-0", "overflow-x-auto");
+    expect([...table.querySelectorAll("tbody td")].map((cell) => cell.textContent?.trim())).toEqual(
+      [
+        "nightly-sync",
+        "workspace",
+        "00000000000000000000000000000001",
+        "/workspace/project/worktrees/feature-branch",
+      ],
+    );
+  });
+
+  it("marks read-only pending ApprovalCard plan container with data-approval-card and min-w-0", async () => {
+    const wideTablePlan = [
+      "| Task | Setting | Before | After |",
+      "| --- | --- | --- | --- |",
+      "| `nightly-sync` | `workspace` | `00000000000000000000000000000001` | `/workspace/project/worktrees/feature-branch` |",
+    ].join("\n");
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ApprovalCard
+          elicitationId="elic_plan_readonly_table"
+          status="pending"
+          response={null}
+          answerable={false}
+          {...planProps}
+          exitPlanMode={{
+            plan: wideTablePlan,
+            planFilePath: "/Users/example/.claude/plans/migration.md",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("nightly-sync")).toBeInTheDocument();
+
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveAttribute("data-approval-card");
+    expect(card).toHaveClass("min-w-0");
+
+    const description = card.querySelector('[data-slot="alert-description"]') as HTMLElement;
+    expect(description).not.toBeNull();
+    expect(description).toHaveClass("min-w-0");
+    expect(screen.queryByTestId("exit-plan-mode-review")).toBeNull();
+
+    const tableWrapper = description.querySelector(
+      '[data-streamdown="table-wrapper"]',
+    ) as HTMLElement;
+    expect(tableWrapper).not.toBeNull();
+    expect(tableWrapper).toHaveClass("min-w-0", "max-w-full");
+
+    const planContainer = tableWrapper.closest(
+      '[data-slot="alert-description"] > div',
+    ) as HTMLElement;
+    expect(planContainer).not.toBeNull();
+    expect(planContainer).toHaveClass("min-w-0");
+
+    const table = tableWrapper.querySelector('[data-streamdown="table"]') as HTMLElement;
+    expect(table).not.toBeNull();
+    expect(table.parentElement).toHaveClass("min-w-0", "overflow-x-auto");
+  });
 });
 
 describe("ApprovalCard — file edit diff", () => {
