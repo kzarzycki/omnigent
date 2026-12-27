@@ -1216,13 +1216,21 @@ def test_concurrent_list_during_cleanup_conversation_leaves_no_stale_state(
         reader_in_probe = threading.Event()
         release_reader = threading.Event()
         reader_thread_id: list[int] = []
+        reader_probe_calls = 0
 
         def _gated_probe(path: Path) -> str:
-            result = real_probe(path)
+            nonlocal reader_probe_calls
             if reader_thread_id and threading.get_ident() == reader_thread_id[0]:
-                reader_in_probe.set()
-                assert release_reader.wait(5)
-            return result
+                reader_probe_calls += 1
+                if reader_probe_calls == 1:
+                    result = real_probe(path)
+                    reader_in_probe.set()
+                    assert release_reader.wait(5)
+                    return result
+                # Keep returning "alive" so the reader's post-rehydration liveness sweep
+                # cannot mask a stale publication by self-reaping it.
+                return "alive"
+            return real_probe(path)
 
         monkeypatch.setattr(registry_mod, "probe_tmux_server_live_session", _gated_probe)
 
@@ -1242,6 +1250,7 @@ def test_concurrent_list_during_cleanup_conversation_leaves_no_stale_state(
         reader.join(5)
 
         # Assert directly BEFORE any subsequent list/get call that might reap dead entries.
+        assert reader_probe_calls == 1
         assert reader_entries == []
         assert reg_after._by_conversation == {}
         assert reg_after._instance_locks == {}
@@ -1467,21 +1476,24 @@ def test_rehydrate_rejects_unsafe_or_mismatched_manifests(
         encoding="utf-8",
     )
 
-    # 5. Symlinked manifest file inside conv_dir pointing outside.
-    external_manifest_target = tmp_path / "external_manifest.json"
-    external_manifest_target.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "conversation_id": conv_id,
-                "terminal_name": "bash",
-                "session_key": "s_sym_manifest",
-                "socket_path": str(mismatch_dir / "tmux.sock"),
-                "private_dir": str(mismatch_dir),
-            }
-        ),
+    # 5. Symlinked manifest file inside conv_dir pointing at an otherwise completely valid
+    #    manifest + private_dir + marker pair.
+    valid_sym_dir = fake_tmp_root / f"{registry_mod._TERMINAL_DIR_PREFIX}symvalid"
+    valid_sym_dir.mkdir()
+    valid_sym_payload = {
+        "version": 1,
+        "conversation_id": conv_id,
+        "terminal_name": "bash",
+        "session_key": "s_sym_manifest",
+        "socket_path": str(valid_sym_dir / "tmux.sock"),
+        "private_dir": str(valid_sym_dir),
+    }
+    (valid_sym_dir / registry_mod.DURABLE_TERMINAL_MARKER).write_text(
+        json.dumps(valid_sym_payload),
         encoding="utf-8",
     )
+    external_manifest_target = tmp_path / "external_manifest.json"
+    external_manifest_target.write_text(json.dumps(valid_sym_payload), encoding="utf-8")
     symlink_manifest_file = conv_dir / "05_symlink_manifest.json"
     symlink_manifest_file.symlink_to(external_manifest_target)
 
@@ -1518,6 +1530,7 @@ def test_rehydrate_rejects_unsafe_or_mismatched_manifests(
     assert not (symlink_target / "owner.pid").exists()
     assert not (sym_marker_dir / "owner.pid").exists()
     assert not (mismatch_dir / "owner.pid").exists()
+    assert not (valid_sym_dir / "owner.pid").exists()
 
 
 @_needs_tmux
@@ -1770,6 +1783,236 @@ def test_cleanup_conversation_retains_unresolved_manifest_for_retry(
         asyncio.run(reg_after.cleanup_conversation(conv_id))
         assert not manifest_path.exists()
         assert real_probe(socket_path) == "dead"
+    finally:
+        monkeypatch.undo()
+        asyncio.run(reg_after.shutdown())
+        asyncio.run(reg_before.shutdown())
+
+
+@_needs_tmux
+def test_scan_invalid_manifest_unlink_does_not_delete_concurrent_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid-manifest scan must never unlink a concurrent replacement's valid manifest."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_scan_invalid_race"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    reg_restart = TerminalRegistry(state_dir=state_dir)
+    try:
+        manifest_path = reg._manifest_path(conv_id, "bash", "s1")
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_private = tmp_path / "missing_private_dir"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "conversation_id": conv_id,
+                    "terminal_name": "bash",
+                    "session_key": "s1",
+                    "socket_path": str(stale_private / "tmux.sock"),
+                    "private_dir": str(stale_private),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        scanner_before_unlink = threading.Event()
+        release_scanner = threading.Event()
+        scanner_tid: list[int] = []
+        real_remove_invalid = reg._remove_invalid_manifest_file
+
+        def _gated_remove_invalid(
+            cid: str,
+            manifest_file: Path,
+            *,
+            expected_private_dir: str | None = None,
+        ) -> bool:
+            if scanner_tid and threading.get_ident() == scanner_tid[0]:
+                scanner_before_unlink.set()
+                assert release_scanner.wait(5)
+            return real_remove_invalid(
+                cid, manifest_file, expected_private_dir=expected_private_dir
+            )
+
+        monkeypatch.setattr(reg, "_remove_invalid_manifest_file", _gated_remove_invalid)
+
+        def _scanner() -> None:
+            scanner_tid.append(threading.get_ident())
+            reg.list_for_conversation(conv_id)
+
+        scanner = threading.Thread(target=_scanner)
+        scanner.start()
+        assert scanner_before_unlink.wait(5)
+
+        # Concurrently launch a valid replacement terminal at the same key.
+        inst_new = asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        assert manifest_path.is_file()
+
+        release_scanner.set()
+        scanner.join(5)
+
+        assert manifest_path.is_file(), "replacement manifest was unlinked by stale invalid scan"
+        on_disk = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert on_disk["private_dir"] == str(inst_new.private_dir)
+
+        asyncio.run(reg.shutdown(preserve_durable=True))
+        rehydrated = reg_restart.list_for_conversation(conv_id)
+        assert len(rehydrated) == 1
+        assert rehydrated[0].instance.private_dir == inst_new.private_dir
+    finally:
+        monkeypatch.undo()
+        asyncio.run(reg_restart.shutdown())
+        asyncio.run(reg.shutdown())
+
+
+@_needs_tmux
+def test_inconclusive_close_marks_key_unresolved_and_blocks_overwrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inconclusive close retains manifest, marks key unresolved, and blocks overwrite."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_close_inconclusive"
+    src_conv = "conv_durable_close_inconclusive_src"
+    spec = TerminalEnvSpec(command="bash")
+    reg = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        src_inst = asyncio.run(reg.launch(src_conv, "bash", "s1", spec, agent_accessible=True))
+        manifest_path = reg._manifest_path(conv_id, "bash", "s1")
+        orig_private_dir = inst.private_dir
+        orig_socket = inst.socket_path
+
+        async def _timeout_close() -> None:
+            raise TimeoutError("simulated close timeout")
+
+        real_probe = registry_mod.probe_tmux_server_live_session
+
+        def _indeterminate_orig(path: Path) -> str:
+            if path == orig_socket:
+                return "indeterminate"
+            return real_probe(path)
+
+        monkeypatch.setattr(inst, "close", _timeout_close)
+        monkeypatch.setattr(registry_mod, "probe_tmux_server_live_session", _indeterminate_orig)
+
+        assert asyncio.run(reg.close(conv_id, "bash", "s1")) is True
+        assert manifest_path.is_file()
+        assert (conv_id, "bash", "s1") in reg._unresolved_keys
+        assert conv_id not in reg._rehydrated_conversations
+
+        # Subsequent launch and transfer must refuse overwrite while unresolved.
+        with pytest.raises(RuntimeError, match="unresolved durable session"):
+            asyncio.run(reg.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        assert reg.transfer(src_conv, conv_id, "bash", "s1") is False
+        assert reg.get(src_conv, "bash", "s1") is src_inst
+        assert json.loads(manifest_path.read_text(encoding="utf-8"))["private_dir"] == str(
+            orig_private_dir
+        )
+
+        # Once probes recover, discovery re-adopts the still-live shell and clears unresolved.
+        monkeypatch.setattr(registry_mod, "probe_tmux_server_live_session", real_probe)
+        entries = reg.list_for_conversation(conv_id)
+        assert len(entries) == 1
+        assert entries[0].instance.private_dir == orig_private_dir
+        assert (conv_id, "bash", "s1") not in reg._unresolved_keys
+    finally:
+        monkeypatch.undo()
+        asyncio.run(reg.shutdown())
+
+
+@_needs_tmux
+def test_late_indeterminate_scan_and_invalid_retirement_do_not_block_vacant_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Late indeterminate scans and retired invalid manifests must not strand _unresolved_keys."""
+    state_dir = tmp_path / "terminal_state"
+    conv_id = "conv_durable_late_indeterminate"
+    conv_id_invalid = "conv_durable_invalid_retire"
+    spec = TerminalEnvSpec(command="bash")
+    reg_before = TerminalRegistry(state_dir=state_dir)
+    reg_after = TerminalRegistry(state_dir=state_dir)
+    try:
+        inst = asyncio.run(reg_before.launch(conv_id, "bash", "s1", spec, agent_accessible=True))
+        inst_inv = asyncio.run(
+            reg_before.launch(conv_id_invalid, "bash", "s1", spec, agent_accessible=True)
+        )
+        inv_private_dir = inst_inv.private_dir
+        inv_socket = inst_inv.socket_path
+        inv_manifest = reg_before._manifest_path(conv_id_invalid, "bash", "s1")
+        asyncio.run(reg_before.shutdown(preserve_durable=True))
+
+        # Part A: Paused first scan returns "indeterminate" after a newer reader adopted s1.
+        real_probe = registry_mod.probe_tmux_server_live_session
+        reader1_in_probe = threading.Event()
+        release_reader1 = threading.Event()
+        reader1_tid: list[int] = []
+
+        def _late_indeterminate_probe(path: Path) -> str:
+            if reader1_tid and threading.get_ident() == reader1_tid[0]:
+                reader1_in_probe.set()
+                assert release_reader1.wait(5)
+                return "indeterminate"
+            return real_probe(path)
+
+        monkeypatch.setattr(
+            registry_mod, "probe_tmux_server_live_session", _late_indeterminate_probe
+        )
+
+        def _reader1() -> None:
+            reader1_tid.append(threading.get_ident())
+            reg_after.list_for_conversation(conv_id)
+
+        t1 = threading.Thread(target=_reader1)
+        t1.start()
+        assert reader1_in_probe.wait(5)
+
+        # Newer reader adopts s1 cleanly and caches completion.
+        entries = reg_after.list_for_conversation(conv_id)
+        assert len(entries) == 1
+        assert entries[0].instance.private_dir == inst.private_dir
+        assert conv_id in reg_after._rehydrated_conversations
+
+        # Late reader finishes with "indeterminate" — must NOT poison _unresolved_keys.
+        release_reader1.set()
+        t1.join(5)
+        assert (conv_id, "bash", "s1") not in reg_after._unresolved_keys
+
+        # Closing s1 leaves the key vacant and reusable by launch().
+        assert asyncio.run(reg_after.close(conv_id, "bash", "s1")) is True
+        assert (conv_id, "bash", "s1") not in reg_after._unresolved_keys
+        replacement = asyncio.run(
+            reg_after.launch(conv_id, "bash", "s1", spec, agent_accessible=True)
+        )
+        assert replacement.running is True
+
+        # Part B: Initial scan marks key unresolved; removing private_dir makes manifest invalid.
+        monkeypatch.setattr(
+            registry_mod,
+            "probe_tmux_server_live_session",
+            lambda path: "indeterminate" if path == inv_socket else real_probe(path),
+        )
+        assert reg_after.list_for_conversation(conv_id_invalid) == []
+        assert (conv_id_invalid, "bash", "s1") in reg_after._unresolved_keys
+
+        # Kill the old tmux server and remove its private_dir so validation returns invalid.
+        asyncio.run(inst_inv.close())
+        assert not inv_private_dir.exists()
+        assert inv_manifest.is_file()
+
+        monkeypatch.setattr(registry_mod, "probe_tmux_server_live_session", real_probe)
+        assert reg_after.list_for_conversation(conv_id_invalid) == []
+        assert not inv_manifest.exists()
+        assert conv_id_invalid in reg_after._rehydrated_conversations
+        assert (conv_id_invalid, "bash", "s1") not in reg_after._unresolved_keys
+
+        fresh = asyncio.run(
+            reg_after.launch(conv_id_invalid, "bash", "s1", spec, agent_accessible=True)
+        )
+        assert fresh.running is True
     finally:
         monkeypatch.undo()
         asyncio.run(reg_after.shutdown())
