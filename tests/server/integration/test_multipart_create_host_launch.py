@@ -495,13 +495,13 @@ _FORMS = ["json", "multipart"]
 
 
 async def _prepare_create(
-    client: httpx.AsyncClient, form: str, *, agent_name: str
+    client: httpx.AsyncClient, form: str, *, agent_name: str, **extra: object
 ) -> Callable[[], Awaitable[httpx.Response]]:
     """A create on the fake host through either form, ready to send.
 
     The JSON form's agent is uploaded here, which stores a session of its own.
     """
-    metadata: dict[str, object] = {"host_id": _HOST_ID, "workspace": _WORKSPACE}
+    metadata: dict[str, object] = {"host_id": _HOST_ID, "workspace": _WORKSPACE, **extra}
     if form == "multipart":
         return lambda: _multipart_create(client, metadata, agent_name=agent_name)
     agent = await create_test_agent(client, name=agent_name)
@@ -625,3 +625,29 @@ async def test_create_below_the_host_limits_stores_and_launches(
     session_id = resp.json()["session_id" if form == "multipart" else "id"]
     assert _session_ids(conv_store) - before == {session_id}
     assert [frame.session_id for frame in cap.launch] == [session_id]
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_child_on_its_parents_runner_is_created_on_a_full_host(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    form: str,
+) -> None:
+    """A child that launches no runner is not held to the host's limits."""
+    cap = register_host(max_load=4.0)
+    create_parent = await _prepare_create(client, "multipart", agent_name="capacity-parent")
+    parent = await create_parent()
+    assert parent.status_code == 201, parent.text
+    create_child = await _prepare_create(
+        client,
+        form,
+        agent_name="capacity-child",
+        parent_session_id=parent.json()["session_id"],
+    )
+    _report_load(app, 9.0)
+
+    resp = await create_child()
+
+    assert resp.status_code == 201, resp.text
+    assert len(cap.launch) == 1
