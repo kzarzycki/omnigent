@@ -1450,12 +1450,19 @@ async def _watch_for_rotation(
         if not isinstance(summaries, dict):
             continue
         if on_quiescent is not None:
-            if _cascade_is_idle(summaries, bound_cascade_id):
+            if turn_open is not None and not turn_open():
+                idle_ticks = 0
+                retry_quiescent = False
+            elif _cascade_is_idle(summaries, bound_cascade_id):
                 idle_ticks += 1
                 if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
                     retry_quiescent = await on_quiescent() is True
+                    if not retry_quiescent and turn_open is not None:
+                        idle_ticks = 0
                 elif idle_ticks > _QUIESCENT_TICKS_TO_CLOSE and retry_quiescent:
                     retry_quiescent = await on_quiescent(retry=True) is True
+                    if not retry_quiescent and turn_open is not None:
+                        idle_ticks = 0
             else:
                 idle_ticks = 0
                 retry_quiescent = False
@@ -1738,6 +1745,10 @@ async def supervise_reader(
         )
         turn_id = state.turn_id
         close_response_id = state.close_response_id
+        active_turn_cascade_id = state.active_turn_cascade_id
+        active_turn_input_at = state.active_turn_input_at
+        planner_seen_for_turn = state.planner_seen_for_turn
+        cancelled_tool_for_turn = state.cancelled_tool_for_turn
         # Finish the old turn's cleanup before awaiting the post: the body may open
         # a newer turn meanwhile, and its state must survive.
         state.turn_active = False
@@ -1754,11 +1765,21 @@ async def supervise_reader(
         )
         # Idle alone does not establish whether the terminal planner failed, so the
         # backstop records no completion; the idle marker still says whether it was cancelled.
-        await _post_event(
+        posted = await _post_event(
             client,
             session_id,
             _status_event(_STATUS_IDLE, turn_id, close_response_id, cancelled=cancelled),
         )
+        if not posted and not state.turn_active:
+            state.turn_active = True
+            state.turn_id = turn_id
+            state.close_response_id = close_response_id
+            state.active_turn_cascade_id = active_turn_cascade_id
+            state.active_turn_input_at = active_turn_input_at
+            state.planner_seen_for_turn = planner_seen_for_turn
+            state.cancelled_tool_for_turn = cancelled_tool_for_turn
+            deferred_turn.append(turn)
+            return True
         return False
 
     def _body_should_stop() -> bool:

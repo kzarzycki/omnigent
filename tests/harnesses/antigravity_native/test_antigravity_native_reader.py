@@ -4173,7 +4173,50 @@ async def test_a_first_idle_reading_is_confirmed_sooner_only_while_a_turn_is_ope
         )
     confirm = reader._QUIESCENT_CONFIRM_S if turn_open else 3.0
     assert sleeps == [3.0, confirm, 3.0]
-    assert closed_after == [2, 3]
+    assert closed_after == ([2] if turn_open else [])
+
+
+@pytest.mark.asyncio
+async def test_watch_for_rotation_closes_turn_opened_while_already_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn that opens while the cascade already reports IDLE still closes after two ticks."""
+    idle = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_IDLE"}}}
+    turn_is_open = False
+    tick = 0
+    closed_at_ticks: list[int] = []
+
+    async def _sleep(_seconds: float) -> None:
+        nonlocal tick, turn_is_open
+        if tick == 9:
+            raise asyncio.CancelledError
+        tick += 1
+        # Accumulate > _QUIESCENT_TICKS_TO_CLOSE idle ticks while no turn is open,
+        # then open two short turns while the cascade stays IDLE throughout.
+        if tick == 4 or tick == 7:
+            turn_is_open = True
+
+    async def _close(*, retry: bool = False) -> bool:
+        nonlocal turn_is_open
+        assert retry is False
+        closed_at_ticks.append(tick)
+        turn_is_open = False
+        return False
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda _port: idle)
+    monkeypatch.setattr(reader, "_sleep", _sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await reader._watch_for_rotation(
+            port=_PORT,
+            bound_cascade_id=_BOUND_CASCADE,
+            interval_s=3.0,
+            skip_cascade_ids=frozenset(),
+            on_rotation=_fail_rotation,
+            on_quiescent=_close,
+            turn_open=lambda: turn_is_open,
+        )
+
+    assert closed_at_ticks == [5, 8]
 
 
 # ---------------------------------------------------------------------------
@@ -6319,6 +6362,67 @@ async def test_backstop_retries_a_close_deferred_by_a_pending_stop_until_it_reso
         iterations=1,
     )
     assert pending_cleared.is_set()
+    assert sink.statuses().count("idle") == 1, sink.posts
+
+
+@pytest.mark.asyncio
+async def test_backstop_retries_idle_post_when_delivery_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A failed idle POST in the backstop restores the turn and retries on the next tick."""
+    bridge_dir = _bridge_dir(tmp_path)
+    input_at = "2026-06-01T12:00:01Z"
+    armed = threading.Event()
+    ticks = {"n": 0}
+    idle_attempts: list[dict[str, object]] = []
+
+    class _FailFirstIdleSink(_PostSink):
+        async def __call__(self, **kwargs: Any) -> httpx.Response | None:  # type: ignore[override]
+            payload = cast(dict[str, object], kwargs["payload"])
+            data = cast(dict[str, object], payload.get("data"))
+            if kwargs["event_type"] == "external_session_status" and data.get("status") == "idle":
+                idle_attempts.append(dict(data))
+                if len(idle_attempts) == 1:
+                    return None
+            return await super().__call__(**kwargs)
+
+    def _summaries(_port: int) -> dict[str, object]:
+        if armed.is_set():
+            ticks["n"] += 1
+        return {
+            "trajectorySummaries": {
+                _CASCADE_ID: {
+                    "status": f"CASCADE_RUN_STATUS_{'IDLE' if armed.is_set() else 'RUNNING'}",
+                    "lastUserInputTime": input_at,
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                }
+            }
+        }
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _summaries)
+    user_input = _load("user_input")
+    user_input["metadata"]["createdAt"] = input_at
+    sink = _FailFirstIdleSink()
+
+    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+        yield _frame([user_input])
+        armed.set()
+        await poll_until_async(lambda: "idle" in sink.statuses(), timeout_s=5)
+        start = ticks["n"]
+        await poll_until_async(lambda: ticks["n"] >= start + 3, timeout_s=5)
+
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=stream,
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert len(idle_attempts) == 2
+    assert idle_attempts[0] == idle_attempts[1]
     assert sink.statuses().count("idle") == 1, sink.posts
 
 
