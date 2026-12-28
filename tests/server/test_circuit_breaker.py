@@ -33,7 +33,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle
 
-PROJECT = "0123456789abcdef0123456789abcd02"
+PROJECT = "0123456789abcdef0123456789abcd02"  # pragma: allowlist secret
 
 
 class FakeClock:
@@ -1159,5 +1159,42 @@ async def test_acp_empty_arg_status_polls_with_distinct_outputs_do_not_trip_retr
         await breaker.drain()
         fence_pend = breaker.fence_for_root(stuck_pend.id)
         assert fence_pend is not None and fence_pend.signal == "retry_loop"
+    finally:
+        set_circuit_breaker(None)
+
+
+@pytest.mark.asyncio
+async def test_successful_repl_wait_polls_do_not_trip_retry_loop(small_harness: Harness) -> None:
+    """Waiting on a background REPL job is not a retry loop; failing waits still are."""
+    from omnigent.server.circuit_breaker import set_circuit_breaker
+    from omnigent.server.routes._sessions.orchestration import _observe_burn_rate_tool_call
+
+    breaker = small_harness.breaker
+    set_circuit_breaker(breaker)
+
+    async def _wait(session_id: str, call_id: str, output: str) -> None:
+        await _observe_burn_rate_tool_call(
+            session_id,
+            "function_call",
+            {"name": "mcp__code-mode__repl", "arguments": '{"wait": 1}', "call_id": call_id},
+        )
+        await _observe_burn_rate_tool_call(
+            session_id, "function_call_output", {"call_id": call_id, "output": output}
+        )
+
+    try:
+        polling = small_harness.session()
+        for idx in range(10):
+            await _wait(polling.id, f"w-{idx}", "ok")
+        await breaker.drain()
+        assert breaker.fence_for_root(polling.id) is None
+        assert small_harness.actions.warned == []
+
+        failing = small_harness.session()
+        for idx in range(8):
+            await _wait(failing.id, f"f-{idx}", "Error: no script #1")
+        await breaker.drain()
+        fence = breaker.fence_for_root(failing.id)
+        assert fence is not None and fence.signal == "retry_loop"
     finally:
         set_circuit_breaker(None)
