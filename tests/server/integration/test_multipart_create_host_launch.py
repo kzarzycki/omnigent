@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from omnigent.host.frames import (
     CAP_CODEX_PLAN_AT_LAUNCH,
     HostHelloFrame,
     HostLaunchRunnerFrame,
+    HostResourcesFrame,
     HostStatFrame,
     decode_host_frame,
 )
@@ -41,6 +42,8 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
+from omnigent.server.routes import _host_admission
+from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -158,13 +161,23 @@ async def register_host(
     """
     conns: list[HostConnection] = []
 
-    def _register(*, launch_status: str = "launched") -> _HostCapture:
+    def _register(
+        *,
+        launch_status: str = "launched",
+        max_load: float | None = None,
+        max_running_sessions: int | None = None,
+    ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "bundle-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
             host_id=_HOST_ID,
             ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
             hello=HostHelloFrame(
-                version="0.1.0-test", frame_protocol_version=1, name="bundle-host"
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="bundle-host",
+                placement="auto",
+                max_load=max_load,
+                max_running_sessions=max_running_sessions,
             ),
             owner=RESERVED_USER_LOCAL,
         )
@@ -476,3 +489,139 @@ async def test_multipart_create_rejects_workspace_missing_on_host(
     assert resp.status_code == 400, resp.text
     assert "does not exist" in resp.text
     assert not cap.launch, "no launch frame may be sent for a rejected workspace"
+
+
+_FORMS = ["json", "multipart"]
+
+
+async def _prepare_create(
+    client: httpx.AsyncClient, form: str, *, agent_name: str
+) -> Callable[[], Awaitable[httpx.Response]]:
+    """A create on the fake host through either form, ready to send.
+
+    The JSON form's agent is uploaded here, which stores a session of its own.
+    """
+    metadata: dict[str, object] = {"host_id": _HOST_ID, "workspace": _WORKSPACE}
+    if form == "multipart":
+        return lambda: _multipart_create(client, metadata, agent_name=agent_name)
+    agent = await create_test_agent(client, name=agent_name)
+    return lambda: client.post("/v1/sessions", json={"agent_id": agent["id"], **metadata})
+
+
+def _report_load(app: FastAPI, load: float) -> None:
+    """Make the fake host's last resources report carry *load*."""
+    conn = app.state.host_registry.get(_HOST_ID)
+    assert conn is not None
+    conn.resources = HostResourcesFrame(
+        load_1m=load, cpu_count=8, memory_total_mb=16000, memory_available_mb=8000
+    )
+
+
+def _session_ids(conv_store: SqlAlchemyConversationStore) -> set[str]:
+    """Every stored session id."""
+    return {conv.id for conv in conv_store.list_conversations(limit=100, kind=None).data}
+
+
+def _assert_at_capacity(resp: httpx.Response, limit: str) -> None:
+    """The structured 503 names the limit that refused the create."""
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == "host_at_capacity"
+    assert limit in resp.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_create_on_host_at_max_running_sessions_leaves_no_session(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    form: str,
+) -> None:
+    cap = register_host(max_running_sessions=1)
+    create_first = await _prepare_create(client, form, agent_name="capacity-first")
+    create_second = await _prepare_create(client, form, agent_name="capacity-second")
+    first = await create_first()
+    assert first.status_code == 201, first.text
+    before = _session_ids(conv_store)
+    running_id = first.json()["session_id" if form == "multipart" else "id"]
+    _session_status_cache[running_id] = "running"
+    try:
+        resp = await create_second()
+    finally:
+        _session_status_cache.pop(running_id, None)
+
+    _assert_at_capacity(resp, "max_running_sessions")
+    assert _session_ids(conv_store) == before
+    assert len(cap.launch) == 1
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_create_on_host_at_max_load_leaves_no_session(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    form: str,
+) -> None:
+    cap = register_host(max_load=4.0)
+    create = await _prepare_create(client, form, agent_name="capacity-load")
+    _report_load(app, 9.0)
+    before = _session_ids(conv_store)
+
+    resp = await create()
+
+    _assert_at_capacity(resp, "max_load")
+    assert _session_ids(conv_store) == before
+    assert cap.launch == []
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_create_on_host_filling_up_before_launch_deletes_the_session(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+) -> None:
+    cap = register_host(max_load=4.0)
+    _report_load(app, 1.0)
+    create = await _prepare_create(client, form, agent_name="capacity-race")
+    before = _session_ids(conv_store)
+    admit = _host_admission.require_host_capacity
+    stored_at_check: list[set[str]] = []
+
+    def _fill_up_after_first_check(**kwargs: object) -> None:
+        stored_at_check.append(_session_ids(conv_store))
+        admit(**kwargs)  # type: ignore[arg-type]
+        _report_load(app, 9.0)
+
+    monkeypatch.setattr(_host_admission, "require_host_capacity", _fill_up_after_first_check)
+
+    resp = await create()
+
+    _assert_at_capacity(resp, "max_load")
+    # Checked before the insert and again at launch, with the row stored in between.
+    assert [len(ids - before) for ids in stored_at_check] == [0, 1]
+    assert _session_ids(conv_store) == before
+    assert cap.launch == []
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_create_below_the_host_limits_stores_and_launches(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    form: str,
+) -> None:
+    cap = register_host(max_load=4.0, max_running_sessions=5)
+    create = await _prepare_create(client, form, agent_name="capacity-room")
+    _report_load(app, 1.0)
+    before = _session_ids(conv_store)
+
+    resp = await create()
+
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["session_id" if form == "multipart" else "id"]
+    assert _session_ids(conv_store) - before == {session_id}
+    assert [frame.session_id for frame in cap.launch] == [session_id]

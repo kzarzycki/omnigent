@@ -82,7 +82,7 @@ def require_host_capacity(
     conn: Any,
     host_registry: Any,
     conversation_store: Any,
-    session_id: str,
+    session_id: str | None,
 ) -> None:
     """Raise when *host* is at its ``max_load`` or ``max_running_sessions``.
 
@@ -90,7 +90,8 @@ def require_host_capacity(
     :param conn: The host's live connection, for its reported load.
     :param host_registry: Holds the limits the host reported.
     :param conversation_store: Counts the sessions running on the host.
-    :param session_id: The session being launched, not counted against the host.
+    :param session_id: The session being launched, not counted against the host, or
+        ``None`` before a create has stored one.
     :raises OmnigentError: ``HOST_AT_CAPACITY`` (503) naming the host, its current value
         and the configured limit.
     """

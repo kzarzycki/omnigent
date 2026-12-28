@@ -19703,6 +19703,17 @@ async def _create_session_from_existing_agent(
     )
     from omnigent.stores.conversation_store.overrides import encode_session_overrides
 
+    # Before the agent copy, worktree and row, so a full host leaves nothing behind. A
+    # child on its parent's runner launches none, and a managed host does not exist yet.
+    if body.host_id is not None and inherited_runner_id is None and body.host_type != "managed":
+        from omnigent.server.routes._host_launch import require_capacity_before_create
+
+        await require_capacity_before_create(
+            request.app.state,
+            user_id=user_id,
+            host_id=body.host_id,
+            conversation_store=conversation_store,
+        )
     # A new session from another user's agent runs on the caller's own copy, so
     # that user can never change code running here. A child reusing its parent's
     # agent stays on it: collaborators act in the owner's session. A failed create

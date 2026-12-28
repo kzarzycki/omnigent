@@ -3440,8 +3440,10 @@ def register_core_routes(
                     )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
             return resp
-        except (Exception, asyncio.CancelledError):
-            if role_session is not None:
+        except (Exception, asyncio.CancelledError) as exc:
+            # A host that filled up since the check before the insert refuses the launch.
+            at_capacity = isinstance(exc, OmnigentError) and exc.code == ErrorCode.HOST_AT_CAPACITY
+            if role_session is not None or at_capacity:
                 # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
                 activity.session_id = activity.result = activity.conversation = None
@@ -3848,6 +3850,17 @@ def register_core_routes(
             ):
                 parsed_metadata.labels = {**(parsed_metadata.labels or {}), **foreign}
 
+        # Before the worktree, bundle and row, so a full host leaves nothing behind.
+        if parsed_metadata.host_id is not None and inherited_runner_id is None:
+            from omnigent.server.routes._host_launch import require_capacity_before_create
+
+            await require_capacity_before_create(
+                request.app.state,
+                user_id=user_id,
+                host_id=parsed_metadata.host_id,
+                conversation_store=conversation_store,
+            )
+
         bundle_subscriber_id: str | None = None
         bundle_subscriber_status: str | None = None
         if parsed_metadata.subscribe:
@@ -4038,15 +4051,22 @@ def register_core_routes(
                 from omnigent.harness_aliases import canonicalize_harness
 
                 raw_harness = spec_harness(spec)
-                with creation_stage("create_host_launch_ms"):
-                    await _bind_and_launch_on_caller_host(
-                        request,
-                        user_id=user_id,
-                        session_id=result.session_id,
-                        host_id=parsed_metadata.host_id,
-                        workspace=parsed_metadata.workspace,
-                        harness=canonicalize_harness(raw_harness) or raw_harness,
-                    )
+                try:
+                    with creation_stage("create_host_launch_ms"):
+                        await _bind_and_launch_on_caller_host(
+                            request,
+                            user_id=user_id,
+                            session_id=result.session_id,
+                            host_id=parsed_metadata.host_id,
+                            workspace=parsed_metadata.workspace,
+                            harness=canonicalize_harness(raw_harness) or raw_harness,
+                        )
+                except OmnigentError as exc:
+                    # The host filled up since the check before the insert.
+                    if exc.code == ErrorCode.HOST_AT_CAPACITY:
+                        await _finish_undo(unreturned)
+                        activity.session_id = activity.result = None
+                    raise
             # Default-public grant only after the launch steps were accepted (see the
             # JSON path). Sub-agent children follow their parent's grants, whether or
             # not they inherited its runner.
