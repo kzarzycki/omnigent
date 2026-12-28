@@ -2444,13 +2444,18 @@ def register_events_routes(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
             )
         start_fire_stage("input_validation", session_id=session_id)
+        # Set for a peer message to a fenced tree: it is saved, and starts no turn yet.
+        held_by_fence = False
         if body.type in _TURN_STARTING_EVENT_TYPES:
             # A tripped burn-rate circuit breaker holds every follow-up on the fenced tree.
+            # Another session's message waits for the fence to clear; the rest are refused.
             breaker = get_circuit_breaker()
             fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
             if breaker is not None and fence is not None:
-                raise OmnigentError(breaker.deny_reason(fence), code=ErrorCode.CONFLICT)
-            if (conv.labels or {}).get(INTENTIONALLY_STOPPED_LABEL_KEY):
+                if body.type != "session_message":
+                    raise OmnigentError(breaker.deny_reason(fence), code=ErrorCode.CONFLICT)
+                held_by_fence = True
+            if not held_by_fence and (conv.labels or {}).get(INTENTIONALLY_STOPPED_LABEL_KEY):
                 await asyncio.to_thread(
                     session_revival.clear_session_intentionally_stopped,
                     session_id,
@@ -2961,7 +2966,8 @@ def register_events_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
         if (
-            (
+            not held_by_fence
+            and (
                 body.type == _RETRY_SESSION_TYPE
                 or (body.type == "message" and body.data.get("role", "user") == "user")
             )
@@ -3152,6 +3158,25 @@ def register_events_routes(
                 result.update(_peer_message_prompt_status(current.id))
             return result
 
+        if held_by_fence:
+            # A saved forward cannot be revalidated as a Slack one, so it is refused.
+            await refuse_forwarding_unavailable()
+            saved = await idle_queue.hold(
+                conversation_store,
+                session_id,
+                body,
+                user_id=factory_message_actor if factory_message_actor is not None else user_id,
+                headers=request.headers,
+                factory_level_cap=forwarding_cap,
+                factory_source_session_id=factory_source_session_id,
+            )
+            return {
+                "queued": True,
+                "held": True,
+                "delivery": "queue_on_idle",
+                "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+                **_peer_message_prompt_status(conv.id),
+            }
         if (held := await wait_for_startup(conv)) is not None:
             return held
         # People steer by default; server wakes ask for queue_on_idle explicitly.
