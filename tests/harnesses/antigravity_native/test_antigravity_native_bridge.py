@@ -859,6 +859,8 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
     monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_mod, "_REDRAW_BOUNCE_S", 0.0)
+    monkeypatch.setattr(_mod, "_REDRAW_WAIT_S", 0.05)
 
 
 def test_inject_user_message_via_tui_happy_path(
@@ -1652,6 +1654,10 @@ class _FakeAgyPane:
         # How ``capture-pane`` fails, if it does: ``"exit_status"`` or ``"timeout"``.
         self.capture_fault: str | None = None
         self.typed: list[list[str]] = []
+        # Window resizes, which type nothing into agy.
+        self.resizes: list[list[str]] = []
+        # Screen agy draws once its window is resized, if a redraw changes it.
+        self.redrawn: str | None = None
 
     def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Answer tmux queries; record every other command, which would type into agy."""
@@ -1663,8 +1669,14 @@ class _FakeAgyPane:
             if self.capture_fault == "exit_status":
                 return SimpleNamespace(returncode=1, stdout="", stderr="no server running")
             stdout = self.screen
+        elif "#{window_width} #{window_height} #{window-size}" in cmd:
+            stdout = "80 24 latest\n"
         elif "display-message" in cmd:
             stdout = f"{self.pane_pid}\t{self.workspace}\n"
+        elif "resize-window" in cmd:
+            self.resizes.append(cmd)
+            if self.redrawn is not None:
+                self.screen = self.redrawn
         elif "has-session" not in cmd:
             self.typed.append(cmd)
             for key, screen in self.reactions.items():
@@ -1684,6 +1696,275 @@ def agy_pane(monkeypatch: pytest.MonkeyPatch) -> _FakeAgyPane:
     pane = _FakeAgyPane(_AGY_IDLE_COMPOSER_PANE, workspace="/work/repo")
     monkeypatch.setattr("subprocess.run", pane.run)
     return pane
+
+
+_RULE_60 = "─" * 60
+# Past turns as agy draws them: each prompt ruled off, then its reply and tool rows.
+_AGY_PAST_TURNS_PANE = (
+    f"{_RULE_60}\n> list the files\n\n● Bash(ls)\n  README.md\n"
+    f"{_RULE_60}\n> now run the tests\n▸ Thought for 2s\n● Bash(pytest)\n  All tests passed.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        f"{_AGY_PAST_TURNS_PANE}{_RULE_60}",
+        f"{_RULE_60}\n> first\n● reply\n{_RULE_60}\n> second\n{_RULE_60}\n○ Read(a.py)",
+        f"{_RULE_60}\n> first\n  plain reply\n{_RULE_60}\n> second\n[SILENT]",
+        f"{_RULE_60}\n> first\n▸ Thought for 1s\n{_RULE_60}\n? for shortcuts",
+    ],
+    ids=["tool-rows", "transcript-below-the-rules", "silent-turn", "stale-footer"],
+)
+def test_past_turn_dividers_are_not_agys_input_box(pane: str) -> None:
+    """Ruled past turns in the transcript are neither the input box nor an earlier draft."""
+    assert _mod._agy_prompt_box(pane.splitlines()) is None
+    assert _mod._agy_input_box_rows(pane) is None
+    assert not _mod._agy_input_box_showing(pane)
+
+
+def test_live_input_box_below_past_turns_is_still_found() -> None:
+    """A draft's indented bullet rows and a task widget are not transcript rows."""
+    pane = (
+        f"{_AGY_PAST_TURNS_PANE}{_RULE_60}\n> a draft\n  ● its bullet\n{_RULE_60}\n"
+        f"  ● pytest running\n{_RULE_60}\n? for shortcuts"
+    )
+    assert _mod._agy_input_box_rows(pane) == "> a draft\n  ● its bullet"
+
+
+@pytest.mark.parametrize(
+    ("stale", "redraw_after_s", "timeout_s"),
+    [
+        (_AGY_PAST_TURNS_PANE, 60.0, 0.05),
+        (f"{_AGY_PAST_TURNS_PANE}? for shortcuts", 60.0, 0.05),
+        # Readiness nudges too, instead of waiting out its whole budget.
+        (_AGY_PAST_TURNS_PANE, 0.0, 30.0),
+    ],
+    ids=["footer-off-screen", "idle-footer", "during-readiness"],
+)
+def test_stale_screen_is_nudged_to_redraw_before_delivery(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    monkeypatch: pytest.MonkeyPatch,
+    stale: str,
+    redraw_after_s: float,
+    timeout_s: float,
+) -> None:
+    """A screen agy did not redraw is resized and restored, then takes the message."""
+    monkeypatch.setattr(_mod, "_REDRAW_AFTER_S", redraw_after_s)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = stale
+    agy_pane.redrawn = _AGY_IDLE_COMPOSER_PANE
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+    started = time.monotonic()
+
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=timeout_s)
+
+    assert time.monotonic() - started < 5.0
+    assert [cmd[3:] for cmd in agy_pane.resizes] == [
+        ["resize-window", "-t", "main", "-x", "79"],
+        [
+            *["resize-window", "-t", "main", "-x", "80", "-y", "24", ";"],
+            *["set-option", "-wu", "-t", "main", "window-size"],
+        ],
+    ]
+    assert agy_pane.typed[-1][-1] == "Enter"
+
+
+@pytest.mark.parametrize(
+    ("redraw_after_s", "bounces"), [(60.0, 1), (0.0, 2)], ids=["paste-time", "readiness-too"]
+)
+def test_input_box_that_never_returns_is_nudged_once_per_check_then_refused(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    monkeypatch: pytest.MonkeyPatch,
+    redraw_after_s: float,
+    bounces: int,
+) -> None:
+    """A redraw that brings nothing back fails cleanly, with nothing typed."""
+    monkeypatch.setattr(_mod, "_REDRAW_AFTER_S", redraw_after_s)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_PAST_TURNS_PANE
+
+    with pytest.raises(AgyMessageNotSentError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
+
+    # Each bounce is two resizes: narrow, then restore.
+    assert len(agy_pane.resizes) == 2 * bounces
+    assert agy_pane.typed == []
+
+
+def test_readiness_leaves_a_menu_unnudged(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither check resizes a pane whose approval menu explains the missing box."""
+    monkeypatch.setattr(_mod, "_REDRAW_AFTER_S", 0.0)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+
+    with pytest.raises(AgyMessageNotSentError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
+
+    assert agy_pane.resizes == []
+
+
+def test_queued_chip_under_the_composer_is_not_a_transcript_row() -> None:
+    """A queued message's row starts like a thinking row but ends with agy's send hint."""
+    pane = f"{_RULE_60}\n>\n{_RULE_60}\n▸ fix lint (alt+m to send immediately)\nesc to cancel"
+    assert _mod._agy_input_box_rows(pane) == ">"
+
+
+@pytest.mark.parametrize(
+    "menu",
+    [
+        _AGY_TRUST_MENU_PANE,
+        _AGY_BOXED_TRUST_MENU_PANE,
+        _AGY_TOOL_APPROVAL_PANE,
+        f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+        "Allow edit?\n  Yes\n  No\n  ↑/↓ Navigate · enter Confirm",
+        "Pick a model\n> 1. Fast\n  2. Deep",
+        "Context usage\n\nesc Close",
+        f"{'─' * 60}\n>\n{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+    ],
+    ids=[
+        *["trust", "boxed-trust", "approval", "running-approval", "key-hints", "picker"],
+        *["overlay", "under-the-input-box"],
+    ],
+)
+def test_menu_or_overlay_is_never_nudged(menu: str) -> None:
+    """The input box is off screen on purpose there, so the pane is left alone."""
+    assert not _mod._agy_redraw_may_reveal_input_box(menu)
+
+
+@pytest.mark.parametrize("policy_line", ["", "manual\n"], ids=["inherited", "window-level"])
+def test_redraw_nudge_restores_the_windows_own_size_policy(
+    monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None, policy_line: str
+) -> None:
+    """The bounce leaves the window's ``window-size`` as it found it, set or inherited."""
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        calls.append(cmd[3:])
+        return SimpleNamespace(returncode=0, stdout=f"80 24 manual\n{policy_line}", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+
+    assert _mod._nudge_agy_redraw(_AGY_SOCKET, "main")
+    restore = calls[-1][calls[-1].index(";") + 1 :]
+    assert restore == (
+        ["set-option", "-w", "-t", "main", "window-size", "manual"]
+        if policy_line
+        else ["set-option", "-wu", "-t", "main", "window-size"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [(1, ""), (1, "80 24 latest\n"), (0, ""), (0, "1 24 latest\n")],
+    ids=["tmux-error", "error-after-output", "no-output", "one-column"],
+)
+def test_redraw_nudge_resizes_nothing_it_cannot_restore(
+    monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        calls.append(cmd)
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+
+    assert not _mod._nudge_agy_redraw(_AGY_SOCKET, "main")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("redrawn", "error"),
+    [
+        (_AGY_TRUST_MENU_PANE, "agy is asking whether to trust"),
+        (_AGY_TOOL_APPROVAL_PANE, "input box is not showing"),
+    ],
+    ids=["trust-menu", "approval-menu"],
+)
+def test_menu_revealed_by_the_redraw_gets_no_keys(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, redrawn: str, error: str
+) -> None:
+    """A stale screen can hide a menu; once drawn, it gets the same checks as ever."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_PAST_TURNS_PANE
+    agy_pane.redrawn = redrawn
+
+    with pytest.raises(AgyMessageNotSentError, match=error):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
+
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    ("stop_after_resizes", "resizes"), [(0, 0), (2, 2)], ids=["before-nudge", "after-nudge"]
+)
+def test_stop_around_the_redraw_nudge_sends_nothing(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_after_resizes: int,
+    resizes: int,
+) -> None:
+    """An interrupted turn is not nudged, and one stopped mid-nudge still restores the size."""
+    stop = threading.Event()
+    real_before_typing = _mod._pane_before_typing
+
+    def before_typing(*args: object, **kwargs: object) -> str:
+        try:
+            return real_before_typing(*args, **kwargs)
+        finally:
+            if len(agy_pane.resizes) == stop_after_resizes:
+                stop.set()
+
+    monkeypatch.setattr(_mod, "_pane_before_typing", before_typing)
+    agy_pane.screen = _AGY_PAST_TURNS_PANE
+
+    with pytest.raises(_mod.AgyDeliveryStoppedError):
+        _mod._pane_with_input_box(tmp_path, _AGY_SOCKET, "main", stop=stop)
+
+    assert len(agy_pane.resizes) == resizes
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    ("failing", "nudged"), [("79", False), ("80", True)], ids=["narrow", "restore"]
+)
+def test_failed_resize_never_replaces_the_delivery_outcome(
+    monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None, failing: str, nudged: bool
+) -> None:
+    """The nudge is best effort: the restore still runs and no tmux error escapes it."""
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        del kwargs
+        calls.append(cmd[3:])
+        code = int("resize-window" in cmd and failing == cmd[cmd.index("-x") + 1])
+        return SimpleNamespace(returncode=code, stdout="80 24 latest\n", stderr="")
+
+    monkeypatch.setattr("subprocess.run", run)
+
+    assert _mod._nudge_agy_redraw(_AGY_SOCKET, "main") is nudged
+    assert [call[call.index("-x") + 1] for call in calls if "resize-window" in call] == [
+        "79",
+        "80",
+    ]
 
 
 def test_agy_trust_prompt_needs_the_menu_without_a_composer_footer() -> None:
