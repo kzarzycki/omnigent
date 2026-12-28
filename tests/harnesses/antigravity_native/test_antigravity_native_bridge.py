@@ -1832,8 +1832,12 @@ def test_queued_chip_under_the_composer_is_not_a_transcript_row() -> None:
         "Allow edit?\n  Yes\n  No\n  ↑/↓ Navigate · enter Confirm",
         "Pick a model\n> 1. Fast\n  2. Deep",
         "Context usage\n\nesc Close",
+        f"{'─' * 60}\n>\n{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
     ],
-    ids=["trust", "boxed-trust", "approval", "running-approval", "key-hints", "picker", "overlay"],
+    ids=[
+        *["trust", "boxed-trust", "approval", "running-approval", "key-hints", "picker"],
+        *["overlay", "under-the-input-box"],
+    ],
 )
 def test_menu_or_overlay_is_never_nudged(menu: str) -> None:
     """The input box is off screen on purpose there, so the pane is left alone."""
@@ -1865,8 +1869,8 @@ def test_redraw_nudge_restores_the_windows_own_size_policy(
 
 @pytest.mark.parametrize(
     ("returncode", "stdout"),
-    [(1, ""), (0, ""), (0, "1 24 latest\n")],
-    ids=["tmux-error", "no-output", "one-column"],
+    [(1, ""), (1, "80 24 latest\n"), (0, ""), (0, "1 24 latest\n")],
+    ids=["tmux-error", "error-after-output", "no-output", "one-column"],
 )
 def test_redraw_nudge_resizes_nothing_it_cannot_restore(
     monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
