@@ -2785,7 +2785,7 @@ def _agy_idle_footer_without_input_box(pane: str) -> bool:
 
 def _agy_redraw_may_reveal_input_box(pane: str) -> bool:
     """
-    Return whether *pane* lacks agy's input box for no visible reason, so a redraw may help.
+    Return whether nothing on *pane* explains a missing input box, so a redraw may help.
 
     A screen showing a trust, approval or other menu, or a dismissible overlay, is
     left alone: the box is off screen on purpose.
@@ -2793,9 +2793,7 @@ def _agy_redraw_may_reveal_input_box(pane: str) -> bool:
     :param pane: Captured pane text.
     :returns: ``True`` when nothing on screen explains the missing input box.
     """
-    if _agy_input_box_showing(pane) or _agy_trust_prompt_shown(pane):
-        return False
-    if _is_dismissible_agy_overlay(pane):
+    if _agy_trust_prompt_shown(pane) or _is_dismissible_agy_overlay(pane):
         return False
     lines = pane.splitlines()
     box = _agy_prompt_box_bounds(lines)

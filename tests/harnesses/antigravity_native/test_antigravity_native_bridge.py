@@ -1773,10 +1773,19 @@ def test_stale_screen_is_nudged_to_redraw_before_delivery(
     assert agy_pane.typed[-1][-1] == "Enter"
 
 
-def test_input_box_that_never_returns_is_nudged_once_then_refused(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+@pytest.mark.parametrize(
+    ("redraw_after_s", "bounces"), [(60.0, 1), (0.0, 2)], ids=["paste-time", "readiness-too"]
+)
+def test_input_box_that_never_returns_is_nudged_once_per_check_then_refused(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    monkeypatch: pytest.MonkeyPatch,
+    redraw_after_s: float,
+    bounces: int,
 ) -> None:
     """A redraw that brings nothing back fails cleanly, with nothing typed."""
+    monkeypatch.setattr(_mod, "_REDRAW_AFTER_S", redraw_after_s)
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = _AGY_PAST_TURNS_PANE
@@ -1784,8 +1793,33 @@ def test_input_box_that_never_returns_is_nudged_once_then_refused(
     with pytest.raises(AgyMessageNotSentError, match="input box is not showing"):
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
 
-    assert len(agy_pane.resizes) == 2
+    # Each bounce is two resizes: narrow, then restore.
+    assert len(agy_pane.resizes) == 2 * bounces
     assert agy_pane.typed == []
+
+
+def test_readiness_leaves_a_menu_unnudged(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither check resizes a pane whose approval menu explains the missing box."""
+    monkeypatch.setattr(_mod, "_REDRAW_AFTER_S", 0.0)
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TOOL_APPROVAL_PANE
+
+    with pytest.raises(AgyMessageNotSentError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.05)
+
+    assert agy_pane.resizes == []
+
+
+def test_queued_chip_under_the_composer_is_not_a_transcript_row() -> None:
+    """A queued message's row starts like a thinking row but ends with agy's send hint."""
+    pane = f"{_RULE_60}\n>\n{_RULE_60}\n▸ fix lint (alt+m to send immediately)\nesc to cancel"
+    assert _mod._agy_input_box_rows(pane) == ">"
 
 
 @pytest.mark.parametrize(
