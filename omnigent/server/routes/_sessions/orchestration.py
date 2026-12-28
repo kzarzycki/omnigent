@@ -3296,24 +3296,12 @@ async def _observe_burn_rate_tool_call(
                     stored_at=redelivered_from.created_at if redelivered_from else None,
                 )
             else:
-                started_at = fields.get("started_at")
-                completed_at = fields.get("completed_at")
-                exact_duration_s: float | None = None
-                if (
-                    isinstance(started_at, (int, float))
-                    and not isinstance(started_at, bool)
-                    and isinstance(completed_at, (int, float))
-                    and not isinstance(completed_at, bool)
-                    and math.isfinite(started_at)
-                    and math.isfinite(completed_at)
-                    and completed_at >= started_at
-                ):
-                    exact_duration_s = float(completed_at) - float(started_at)
                 activity_metrics.observe_tool_result(
                     session_id,
                     fields.get("call_id"),
                     is_error=tool_output_is_error(fields),
-                    duration_s=exact_duration_s,
+                    started_at=fields.get("started_at"),
+                    completed_at=fields.get("completed_at"),
                     output_bytes=output_bytes,
                     output=fields.get("output"),
                     already_stored=redelivered_from is not None,

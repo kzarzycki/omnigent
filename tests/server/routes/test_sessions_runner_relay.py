@@ -1046,7 +1046,7 @@ async def test_relay_records_a_result_that_arrives_after_a_restart_once(
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation().id
     await _relay_tool_frames(store, session_id, _tool_call("c1"))
-    [stored_call] = store.list_items(session_id).data
+    assert len(store.list_items(session_id).data) == 1
 
     activity_metrics.reset_state()
     turn = (_tool_call("c1"), _timed_tool_output("c1"))
@@ -1054,8 +1054,58 @@ async def test_relay_records_a_result_that_arrives_after_a_restart_once(
 
     assert relay_tool_telemetry.recorded(session_id) == (["c1"], 1, 7.0, len("ok"))
     [span] = relay_tool_telemetry.spans()
-    assert span.start_time == stored_call.created_at * 10**9
+    assert span.start_time == 100 * 10**9
     assert relay_tool_telemetry.breaker.seen == [("call", "c1"), ("result", "c1")]
+
+    # Without timestamps on the result, a restored call still starts at stored_call.created_at.
+    await _relay_tool_frames(store, session_id, _tool_call("c2"))
+    stored_c2 = store.list_items(session_id).data[-1]
+    activity_metrics.reset_state()
+    await _relay_tool_frames(store, session_id, _tool_call("c2"), _tool_output("c2"))
+    c2_span = relay_tool_telemetry.spans()[-1]
+    assert c2_span.start_time == stored_c2.created_at * 10**9
+
+
+@pytest.mark.asyncio
+async def test_relay_tool_span_starts_at_started_at_and_never_ends_in_the_future(
+    db_uri: str, relay_tool_telemetry: _RelayToolTelemetry
+) -> None:
+    """A timestamped result anchors the span at started_at and clamps future end times."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+
+    past_start = time.time() - 60.0
+    past_end = past_start + 12.5
+    past_output = _tool_output("c_past")
+    past_output["item"] |= {"started_at": past_start, "completed_at": past_end}
+
+    before_ns = time.time_ns()
+    await _relay_tool_frames(store, session_id, _tool_call("c_past"), past_output)
+    after_ns = time.time_ns()
+
+    [past_span] = relay_tool_telemetry.spans()
+    assert past_span.start_time == int(past_start * 1e9)
+    assert past_span.end_time == int(past_start * 1e9) + int(12.5 * 1e9)
+    assert past_span.end_time <= after_ns
+    past_attrs = dict(past_span.attributes or {})
+    assert past_attrs["omnigent.tool.duration_s"] == pytest.approx(12.5)
+    assert past_attrs["omnigent.tool.exclusive_s"] == pytest.approx(12.5)
+
+    # A result whose completed_at is ahead of the server clock is clamped to recorded time.
+    future_start = time.time() + 10.0
+    future_end = future_start + 5.0
+    future_output = _tool_output("c_future")
+    future_output["item"] |= {"started_at": future_start, "completed_at": future_end}
+
+    await _relay_tool_frames(store, session_id, _tool_call("c_future"), future_output)
+    after_future_ns = time.time_ns()
+
+    future_span = relay_tool_telemetry.spans()[-1]
+    assert future_span.end_time is not None
+    assert future_span.start_time is not None
+    assert before_ns <= future_span.end_time <= after_future_ns
+    assert future_span.end_time - future_span.start_time == 5_000_000_000
+    assert (future_span.attributes or {})["omnigent.tool.duration_s"] == pytest.approx(5.0)
 
 
 @pytest.mark.asyncio

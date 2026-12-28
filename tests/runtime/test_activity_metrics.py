@@ -909,6 +909,7 @@ def test_tool_call_span_matched_timed_error_and_no_raw_command_leakage(
         "omnigent.activity": "testing",
         "omnigent.subactivity": "unit",
         "omnigent.tool.duration_s": 4.25,
+        "omnigent.tool.exclusive_s": 4.25,
         "omnigent.tool.timed": True,
         "omnigent.tool.is_error": False,
         "omnigent.tool.output_bytes": 0,
@@ -1274,6 +1275,16 @@ def test_turn_split_caps_overlapping_tool_time_at_the_window(
     activity_metrics.observe_tool_result(sid, "b", now=9.0)
     activity_metrics.record_usage_cost(sid, 0.1, now=10.0)
     assert activity_metrics.take_turn_split(sid) == {
+        "llm_ms": 1_000,
+        "external_wait_ms": 9_000,
+        "idle_ms": 0,
+    }
+    # A call that began before the previous usage update still caps external wait at the window.
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "sleep 15"}, "c", now=10.0)
+    activity_metrics.record_usage_cost(sid, 0.1, now=15.0)
+    activity_metrics.observe_tool_result(sid, "c", now=25.0)
+    activity_metrics.record_usage_cost(sid, 0.1, now=25.0)
+    assert activity_metrics.take_turn_split(sid) == {
         "llm_ms": 0,
         "external_wait_ms": 10_000,
         "idle_ms": 0,
@@ -1510,3 +1521,141 @@ def test_only_a_restored_call_that_finishes_makes_the_window_a_tool_window(
     activity_metrics.observe_tool_call("s1", "Bash", {}, "c2", stored_at=1.0)
     activity_metrics.observe_tool_result("s1", "c2", duration_s=5.0)
     assert (list(state.pending_weights.values()), state.tool_seen) == ([5.0], True)
+
+
+@pytest.mark.parametrize(
+    ("intervals", "expected_exclusives", "expected_covered"),
+    [
+        # 1) three calls with one shared start that finish one after another
+        ([(1000.0, 1506.0), (1000.0, 1561.0), (1000.0, 1591.0)], [506.0, 55.0, 30.0], 591.0),
+        # 2) a short call inside a long one, finished first
+        ([(1010.0, 1020.0), (1000.0, 1050.0)], [10.0, 40.0], 50.0),
+        # 3) two calls that overlap in part
+        ([(1000.0, 1010.0), (1006.0, 1016.0)], [10.0, 6.0], 16.0),
+        # 4) calls that don't overlap (touching and disjoint): exclusive equals duration
+        ([(1000.0, 1010.0), (1010.0, 1025.0), (1030.0, 1040.0)], [10.0, 15.0, 10.0], 35.0),
+    ],
+    ids=[
+        "shared-start-sequential-finish",
+        "short-inside-long-finished-first",
+        "partial-overlap",
+        "non-overlapping",
+    ],
+)
+def test_overlapping_tool_calls_count_exclusive_time_once(
+    metric_reader: InMemoryMetricReader,
+    span_exporter: InMemorySpanExporter,
+    intervals: list[tuple[float, float]],
+    expected_exclusives: list[float],
+    expected_covered: float,
+) -> None:
+    """Exclusive parts sum to real covered time while duration_s and span length stay intact."""
+    sid = "s_excl_overlap"
+    activity_metrics.set_session_context(sid, labels={}, excluded=False)
+    for idx, (start_s, end_s) in enumerate(intervals):
+        cid = f"c{idx}"
+        activity_metrics.observe_tool_call(sid, "Bash", {"command": "pytest -q"}, cid, now=start_s)
+        elapsed = activity_metrics.observe_tool_result(
+            sid, cid, started_at=start_s, completed_at=end_s
+        )
+        assert elapsed == pytest.approx(end_s - start_s)
+
+    spans = span_exporter.get_finished_spans()
+    assert len(spans) == len(intervals)
+    for span, (start_s, end_s), expected_excl in zip(
+        spans, intervals, expected_exclusives, strict=True
+    ):
+        attrs = dict(span.attributes or {})
+        duration = end_s - start_s
+        assert attrs["omnigent.tool.duration_s"] == pytest.approx(duration)
+        assert attrs["omnigent.tool.exclusive_s"] == pytest.approx(expected_excl)
+        assert span.start_time == int(start_s * 1e9)
+        assert span.end_time == int(start_s * 1e9) + int(duration * 1e9)
+
+    pts = _points(metric_reader)
+    total_seconds = sum(v for _, v in pts[activity_metrics.SECONDS_METRIC_NAME])
+    assert total_seconds == pytest.approx(expected_covered)
+    state = activity_metrics._sessions[sid]
+    assert state.tool_wait_s == pytest.approx(expected_covered)
+    # Pending weight = 1.0 base floor per call + exclusive seconds.
+    assert state.pending_weights[("testing", "unit")] == pytest.approx(
+        len(intervals) * 1.0 + expected_covered
+    )
+
+
+def test_redelivered_result_adds_nothing_to_exclusive_time(
+    metric_reader: InMemoryMetricReader,
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    """A re-delivered result (already_stored or duplicate call id) adds nothing."""
+    sid = "s_redeliv_excl"
+    activity_metrics.set_session_context(sid, labels={}, excluded=False)
+
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "pytest -q"}, "c1", now=100.0)
+    activity_metrics.observe_tool_result(sid, "c1", started_at=1000.0, completed_at=1012.0)
+    # Duplicate result with same call id after completion is ignored.
+    assert (
+        activity_metrics.observe_tool_result(sid, "c1", started_at=1000.0, completed_at=1012.0)
+        is None
+    )
+    # Restored call + already_stored result records nothing and does not touch counted_intervals.
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "pytest -q"}, "c2", stored_at=1.0)
+    assert (
+        activity_metrics.observe_tool_result(
+            sid, "c2", started_at=1020.0, completed_at=1030.0, already_stored=True
+        )
+        is None
+    )
+
+    assert len(span_exporter.get_finished_spans()) == 1
+    pts = _points(metric_reader)
+    assert sum(v for _, v in pts[activity_metrics.SECONDS_METRIC_NAME]) == pytest.approx(12.0)
+    state = activity_metrics._sessions[sid]
+    assert state.tool_wait_s == pytest.approx(12.0)
+    assert state.counted_intervals == [(1000.0, 1012.0)]
+
+
+def test_counted_intervals_merge_touching_and_enforce_max_bound(
+    metric_reader: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Touching/overlapping ranges merge into one and the per-session list stays bounded."""
+    del metric_reader
+    monkeypatch.setattr(activity_metrics, "_MAX_COUNTED_INTERVALS_PER_SESSION", 3)
+    sid = "s_bound"
+    activity_metrics.set_session_context(sid, labels={}, excluded=False)
+
+    # Disjoint intervals fill up to the cap, then evict oldest.
+    for idx, (s, e) in enumerate([(10.0, 12.0), (20.0, 22.0), (30.0, 32.0), (40.0, 42.0)]):
+        activity_metrics.observe_tool_call(sid, "Read", {}, f"d{idx}")
+        activity_metrics.observe_tool_result(sid, f"d{idx}", started_at=s, completed_at=e)
+    state = activity_metrics._sessions[sid]
+    assert state.counted_intervals == [(20.0, 22.0), (30.0, 32.0), (40.0, 42.0)]
+
+    # Touching bridge [22.0, 30.0] collapses two intervals into one.
+    activity_metrics.observe_tool_call(sid, "Read", {}, "bridge")
+    activity_metrics.observe_tool_result(sid, "bridge", started_at=22.0, completed_at=30.0)
+    assert state.counted_intervals == [(20.0, 32.0), (40.0, 42.0)]
+
+
+def test_future_completed_at_is_clamped_to_recorded_time_keeping_duration(
+    span_exporter: InMemorySpanExporter,
+) -> None:
+    """A result whose completed_at is ahead of the server clock never ends in the future."""
+    sid = "s_clamp"
+    activity_metrics.set_session_context(sid, labels={}, excluded=False)
+    obs_ns = 1_700_000_010_000_000_000  # 1700000010.0s
+    activity_metrics.observe_tool_call(sid, "Bash", {"command": "pytest -q"}, "c1")
+    activity_metrics.observe_tool_result(
+        sid,
+        "c1",
+        started_at=1_700_000_005.0,
+        completed_at=1_700_000_012.0,  # 2s ahead of obs_ns
+        now_ns=obs_ns,
+    )
+    (span,) = span_exporter.get_finished_spans()
+    assert span.end_time == obs_ns
+    assert span.start_time == obs_ns - 7_000_000_000
+    attrs = dict(span.attributes or {})
+    assert attrs["omnigent.tool.duration_s"] == pytest.approx(7.0)
+    assert attrs["omnigent.tool.exclusive_s"] == pytest.approx(7.0)

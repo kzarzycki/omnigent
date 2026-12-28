@@ -54,9 +54,10 @@ SYNTHESIS_ACTIVITY = ("reasoning", "synthesis")
 # waiting for its user rather than for the model.
 _IDLE_GAP_S = 300.0
 
-# Bounded session and in-flight call caches; oldest entries are evicted past the cap.
+# Bounded session, in-flight, and counted-interval caches; oldest entries evict past the cap.
 _MAX_TRACKED_SESSIONS = 2048
 _MAX_INFLIGHT_PER_SESSION = 256
+_MAX_COUNTED_INTERVALS_PER_SESSION = 256
 # Longest inner MCP server or tool name recorded on a span.
 _MAX_MCP_NAME_CHARS = 128
 # The receipt a repl script that moved to the background returns. It opens a line of the
@@ -281,6 +282,8 @@ class _SessionState:
     tool_wait_s: float = 0.0
     tool_seen: bool = False
     last_split: dict[str, int] | None = None
+    # Sorted, disjoint, non-touching [start, end] intervals of already-counted tool time.
+    counted_intervals: list[tuple[float, float]] = field(default_factory=list)
 
 
 _sessions: OrderedDict[str, _SessionState] = OrderedDict()
@@ -323,6 +326,7 @@ def _emit_tool_call_span(
     start_ns: int,
     end_ns: int,
     duration_s: float,
+    exclusive_s: float,
     timed: bool,
     is_error: bool,
     labels: Mapping[str, str],
@@ -340,6 +344,7 @@ def _emit_tool_call_span(
         "omnigent.activity": activity,
         "omnigent.subactivity": subactivity,
         "omnigent.tool.duration_s": float(duration_s),
+        "omnigent.tool.exclusive_s": float(exclusive_s),
         "omnigent.tool.timed": bool(timed),
         "omnigent.tool.is_error": bool(is_error),
         "omnigent.tool.output_bytes": int(output_bytes),
@@ -385,6 +390,7 @@ def _emit_untimed_tool_call_span(
         start_ns=start_ns,
         end_ns=start_ns,
         duration_s=0.0,
+        exclusive_s=0.0,
         timed=False,
         is_error=False,
         labels=labels,
@@ -444,6 +450,7 @@ def set_session_context(
     if excluded:
         state.inflight.clear()
         state.pending_weights.clear()
+        state.counted_intervals.clear()
 
 
 def invalidate_session_context(session_id: str, *, excluded: bool | None = None) -> None:
@@ -458,6 +465,7 @@ def invalidate_session_context(session_id: str, *, excluded: bool | None = None)
         if excluded:
             state.inflight.clear()
             state.pending_weights.clear()
+            state.counted_intervals.clear()
 
 
 @lru_cache(maxsize=1)
@@ -1378,6 +1386,62 @@ def observe_tool_call(
     return (act, sub)
 
 
+def _valid_timestamp_pair(started_at: Any, completed_at: Any) -> tuple[float, float] | None:
+    """Return ``(started_at, completed_at)`` as finite epoch seconds when ordered and valid."""
+    if (
+        isinstance(started_at, (int, float))
+        and not isinstance(started_at, bool)
+        and isinstance(completed_at, (int, float))
+        and not isinstance(completed_at, bool)
+        and math.isfinite(started_at)
+        and math.isfinite(completed_at)
+        and started_at >= 0.0
+        and completed_at >= started_at
+    ):
+        return (float(started_at), float(completed_at))
+    return None
+
+
+def _claim_exclusive_interval(state: _SessionState, start: float, end: float) -> float:
+    """Return uncovered seconds in ``[start, end]`` and merge into ``state.counted_intervals``."""
+    if end <= start:
+        return 0.0
+    covered = 0.0
+    for iv_start, iv_end in state.counted_intervals:
+        if iv_end <= start:
+            continue
+        if iv_start >= end:
+            break
+        overlap_start = start if start > iv_start else iv_start
+        overlap_end = end if end < iv_end else iv_end
+        if overlap_end > overlap_start:
+            covered += overlap_end - overlap_start
+    exclusive = max(0.0, (end - start) - covered)
+
+    merged: list[tuple[float, float]] = []
+    inserted = False
+    new_start, new_end = start, end
+    for iv_start, iv_end in state.counted_intervals:
+        if iv_end < new_start:
+            merged.append((iv_start, iv_end))
+        elif iv_start > new_end:
+            if not inserted:
+                merged.append((new_start, new_end))
+                inserted = True
+            merged.append((iv_start, iv_end))
+        else:
+            if iv_start < new_start:
+                new_start = iv_start
+            if iv_end > new_end:
+                new_end = iv_end
+    if not inserted:
+        merged.append((new_start, new_end))
+    if len(merged) > _MAX_COUNTED_INTERVALS_PER_SESSION:
+        merged = merged[-_MAX_COUNTED_INTERVALS_PER_SESSION:]
+    state.counted_intervals = merged
+    return exclusive
+
+
 @telemetry_guarded
 def observe_tool_result(
     session_id: str,
@@ -1388,7 +1452,10 @@ def observe_tool_result(
     excluded: bool | None = None,
     is_error: bool = False,
     now: float | None = None,
+    now_ns: int | None = None,
     duration_s: float | None = None,
+    started_at: float | None = None,
+    completed_at: float | None = None,
     output_bytes: int = 0,
     output: Any = None,
     already_stored: bool = False,
@@ -1396,6 +1463,11 @@ def observe_tool_result(
     """
     Match a ``function_call_output`` to its start time and emit activity seconds and a span.
 
+    ``started_at`` and ``completed_at`` carry the call's real epoch timestamps when the harness
+    provides them; otherwise observed start/finish times are used. Only the part of the call's
+    interval not already covered by earlier-recorded calls of the session counts toward
+    ``omnigent.activity.seconds``, ``pending_weights``, ``tool_wait_s``, and
+    ``omnigent.tool.exclusive_s``, while ``omnigent.tool.duration_s`` keeps the full latency.
     ``output`` is read only for a ``repl`` background receipt and is never stored or emitted.
     ``already_stored`` marks a re-delivered result: it closes its in-flight entry and records
     nothing.
@@ -1427,37 +1499,69 @@ def observe_tool_result(
                 state.repl_scripts.popitem(last=False)
     if already_stored:
         return None
-    if (
+
+    obs_ns = time.time_ns() if now_ns is None else now_ns
+    ts_pair = _valid_timestamp_pair(started_at, completed_at)
+    if ts_pair is not None:
+        call_start, call_end = ts_pair
+        elapsed = call_end - call_start
+        duration_ns = int(elapsed * 1e9)
+        span_end_ns = min(int(call_start * 1e9) + duration_ns, obs_ns)
+        span_start_ns = span_end_ns - duration_ns
+        interval_start, interval_end = call_start, call_end
+    elif (
         duration_s is not None
         and not isinstance(duration_s, bool)
         and math.isfinite(duration_s)
         and duration_s >= 0
     ):
         elapsed = float(duration_s)
+        duration_ns = int(elapsed * 1e9)
+        span_end_ns = min(started.start_ns + duration_ns, obs_ns)
+        span_start_ns = span_end_ns - duration_ns
+        if now is None:
+            interval_start = span_start_ns / 1e9
+            interval_end = span_end_ns / 1e9
+        else:
+            interval_start = started.start_mono
+            interval_end = started.start_mono + elapsed
     else:
         ts = time.monotonic() if now is None else now
         elapsed = max(0.0, ts - started.start_mono)
+        duration_ns = int(elapsed * 1e9)
+        span_start_ns = started.start_ns
+        span_end_ns = started.start_ns + duration_ns
+        if now is None and span_end_ns > obs_ns:
+            span_end_ns = max(span_start_ns, obs_ns)
+        if now is None:
+            interval_start = span_start_ns / 1e9
+            interval_end = span_end_ns / 1e9
+        else:
+            interval_start = started.start_mono
+            interval_end = started.start_mono + elapsed
+
+    exclusive = _claim_exclusive_interval(state, interval_start, interval_end)
     base = state.labels if state.labels is not None else _normalize_labels(None)
-    state.tool_wait_s += elapsed
+    state.tool_wait_s += exclusive
     state.tool_seen = True
-    if elapsed > 0:
+    if exclusive > 0:
         _, seconds, _ = _instruments()
         seconds.add(
-            elapsed, {**base, "activity": started.activity, "subactivity": started.subactivity}
+            exclusive, {**base, "activity": started.activity, "subactivity": started.subactivity}
         )
         state.pending_weights[(started.activity, started.subactivity)] = (
-            state.pending_weights.get((started.activity, started.subactivity), 0.0) + elapsed
+            state.pending_weights.get((started.activity, started.subactivity), 0.0) + exclusive
         )
-    end_ns = started.start_ns + int(elapsed * 1e9)
     _emit_tool_call_span(
         session_id,
         tool_name=started.tool_name,
         call_id=call_id,
         activity=started.activity,
         subactivity=started.subactivity,
-        start_ns=started.start_ns,
-        end_ns=end_ns,
+        start_ns=span_start_ns,
+        end_ns=span_end_ns,
         duration_s=elapsed,
+        exclusive_s=exclusive,
         timed=True,
         is_error=is_error,
         labels=base,
