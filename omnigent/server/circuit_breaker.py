@@ -46,6 +46,7 @@ from omnigent.server.burn_rate_monitor import (
     UsageSample,
     hash_tool_arguments,
     hash_tool_output,
+    is_wait_poll,
     summarize_tool_arguments,
 )
 from omnigent.server.circuit_breaker_budget import (
@@ -522,6 +523,7 @@ class CircuitBreaker:
                 args_hash=hash_tool_arguments(arguments),
                 call_id=call_id,
                 args_summary=summarize_tool_arguments(arguments),
+                is_wait_poll=is_wait_poll(tool_name, arguments),
             )
         )
         self._evaluate(info)

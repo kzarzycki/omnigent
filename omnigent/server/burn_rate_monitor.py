@@ -73,6 +73,7 @@ class ToolCallSample:
     args_summary: str = ""
     cancelled: bool = False
     output_hash: str | None = None
+    is_wait_poll: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class ToolCallRecord:
     args_summary: str = ""
     cancelled: bool = False
     output_hash: str | None = None
+    is_wait_poll: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,27 @@ def _compact(value: Any) -> str:
         return repr(value)
 
 
+def is_wait_poll(tool_name: str, arguments: Any) -> bool:
+    """
+    Whether a call only waits on a background code-mode script, e.g. ``{"wait": 3}``.
+
+    :param tool_name: The called tool.
+    :param arguments: A JSON string or a mapping.
+    """
+    if tool_name != "mcp__code-mode__repl":
+        return False
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return False
+    return (
+        isinstance(arguments, Mapping)
+        and "wait" in arguments
+        and arguments.keys() <= {"wait", "seconds", "timeout"}
+    )
+
+
 def _canonical_hash(value: Any) -> str:
     if isinstance(value, str):
         if len(value) <= 65_536:
@@ -239,7 +262,7 @@ def _canonical_hash(value: Any) -> str:
 
 def hash_tool_arguments(arguments: Any) -> str:
     """
-    Stable short hash of a tool call's arguments, e.g. ``"3fa9c1b27d0e4a55"``.
+    Stable short hash of a tool call's arguments: 16 hex characters.
 
     :param arguments: A JSON string, a mapping, or anything else (hashed by ``repr``).
     """
@@ -248,7 +271,7 @@ def hash_tool_arguments(arguments: Any) -> str:
 
 def hash_tool_output(output: Any) -> str:
     """
-    Stable short hash of a tool call's output payload, e.g. ``"8c1e2a9b4f0d7123"``.
+    Stable short hash of a tool call's output payload: 16 hex characters.
 
     :param output: A tool result string, mapping, list, or other value.
     """
@@ -413,6 +436,7 @@ class InMemoryBurnRateBackend:
                                 existing.args_summary,
                                 cancelled=cancelled,
                                 output_hash=output_hash,
+                                is_wait_poll=existing.is_wait_poll,
                             )
                         return
             if call.tool_name:
@@ -426,6 +450,7 @@ class InMemoryBurnRateBackend:
                         call.args_summary,
                         cancelled=call.cancelled,
                         output_hash=None if call.cancelled else call.output_hash,
+                        is_wait_poll=call.is_wait_poll,
                     )
                 )
 
@@ -591,7 +616,8 @@ class InMemoryBurnRateBackend:
             window = [rec for rec in self._calls.get(session, ()) if rec.ts >= cutoff]
             counts: dict[tuple[str, str, str | None], int] = defaultdict(int)
             for rec in window:
-                if rec.cancelled:
+                # A successful wait on a background job is progress, however often it repeats.
+                if rec.cancelled or (rec.is_wait_poll and rec.is_error is False):
                     continue
                 # Completed non-error calls with distinct outputs show progress
                 # (e.g. status polls or empty-arg ACP calls), not a stuck loop.
