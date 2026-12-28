@@ -18,13 +18,14 @@ Centralizing the checks here keeps the two call sites from drifting
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, Request
 
@@ -300,6 +301,71 @@ def host_absent_error(
     if sharded and host_is_live(host, ttl_s=ttl_s):
         return WrongReplicaError("host is on another replica", host_id=host.host_id)
     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
+
+
+def require_new_session_capacity(
+    *,
+    user_id: str | None,
+    host_id: str,
+    host_store: HostStore,
+    host_registry: HostRegistry,
+    conversation_store: ConversationStore,
+    machine_access: MachineSessionAccess | None = None,
+) -> None:
+    """
+    Refuse a create on a full host before anything is stored for it.
+
+    :func:`resolve_host_launch` checks the limits again at launch, since the host can
+    fill up in between.
+
+    :raises HTTPException: 404/403 as :func:`resolve_host_owner` raises them.
+    :raises OmnigentError: ``HOST_AT_CAPACITY`` (503).
+    """
+    # Ownership first: a refusal reports the host's load and session count.
+    host = resolve_host_owner(
+        user_id=user_id,
+        host_id=host_id,
+        host_store=host_store,
+        machine_access=machine_access,
+    )
+    conn = host_registry.get(host_id)
+    # An absent host has reported no limits here; the launch reports it as absent.
+    if conn is None:
+        return
+
+    from omnigent.server.routes._host_admission import require_host_capacity
+
+    require_host_capacity(
+        host=host,
+        conn=conn,
+        host_registry=host_registry,
+        conversation_store=conversation_store,
+        session_id=None,
+    )
+
+
+async def require_capacity_before_create(
+    app_state: Any,
+    *,
+    user_id: str | None,
+    host_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """Run :func:`require_new_session_capacity` with the app's host registry and store."""
+    host_registry = getattr(app_state, "host_registry", None)
+    host_store = getattr(app_state, "host_store", None)
+    # A server without them launches nothing, so has no limits to enforce.
+    if host_registry is None or host_store is None:
+        return
+    await asyncio.to_thread(
+        require_new_session_capacity,
+        user_id=user_id,
+        host_id=host_id,
+        host_store=host_store,
+        host_registry=host_registry,
+        conversation_store=conversation_store,
+        machine_access=getattr(app_state, "machine_session_access", None),
+    )
 
 
 def resolve_host_launch(
