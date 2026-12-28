@@ -48,7 +48,7 @@ The values above are the defaults; each is a starting point to calibrate.
 | ``weighted_tokens`` | output + uncached input + ``cache_read`` × cache reads + ``cache_write`` × cache writes. |
 | ``raw_tokens`` | input + output + cache read + cache write. |
 | ``quota_velocity`` | Rise of a subscription window's ``used_percent`` over the window, never across a window reset (user scope only). |
-| ``retry_loop`` | ``identical_calls`` identical tool calls, or ``consecutive_errors`` failing results in a row, within the retry window. |
+| ``retry_loop`` | ``identical_calls`` identical tool calls, or ``consecutive_errors`` failing results in a row, within the retry window. Successful ``mcp__code-mode__repl`` ``wait`` calls are not counted as identical calls. |
 
 ## What a trip does
 
