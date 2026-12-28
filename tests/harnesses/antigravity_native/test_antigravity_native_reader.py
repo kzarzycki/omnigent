@@ -7371,6 +7371,93 @@ async def test_undelivered_idle_edge_is_reposted_with_the_same_response_id(
     assert _edges(sink)[-1] == ("idle", f"agy_{_CASCADE_ID}_2")
 
 
+def _unsettled_work(step_index: int) -> list[dict[str, Any]]:
+    """Three active-work steps that never settle: planner, tool call, system message."""
+    planner = _done_planner("Working", step_index=step_index)
+    planner["status"] = "CORTEX_STEP_STATUS_GENERATING"
+    tool = _at_index("stream_run_command_done", step_index + 1)
+    tool["status"] = "CORTEX_STEP_STATUS_RUNNING"
+    system = _at_index("checkpoint", step_index + 2)
+    system["type"] = "CORTEX_STEP_TYPE_SYSTEM_MESSAGE"
+    system["status"] = "CORTEX_STEP_STATUS_PENDING"
+    return [planner, tool, system]
+
+
+async def _poll_with_backstop(
+    sink: _PostSink,
+    monkeypatch: pytest.MonkeyPatch,
+    state: reader._ReaderState,
+    client: httpx.AsyncClient,
+    snapshots: list[list[dict[str, Any]]],
+    *,
+    polls: int,
+) -> None:
+    """Run ``_poll_loop`` with the turn-close backstop firing after every poll."""
+
+    async def _backstop(_seconds: float) -> None:
+        await reader._close_stranded_turn(
+            client=client, session_id=_SESSION_ID, cascade_id=_CASCADE_ID, state=state
+        )
+
+    async def _no_model_change(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript(snapshots))
+    monkeypatch.setattr(reader, "_maybe_emit_model_change", _no_model_change)
+    monkeypatch.setattr(reader, "_sleep", _backstop)
+    await reader._poll_loop(
+        port=1,
+        cascade_id=_CASCADE_ID,
+        client=client,
+        session_id=_SESSION_ID,
+        on_pending_interaction=_noop_pending_interaction,
+        state=state,
+        poll_interval_s=0.0,
+        stop=_stop_after(polls),
+    )
+
+
+@pytest.mark.asyncio
+async def test_resumed_unsettled_history_never_reopens_a_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsettled steps before the resume watermark are history, not new work."""
+    reply = _done_planner("All done.", step_index=5)
+    steps = [_load("user_input"), *_unsettled_work(2), reply]
+    persisted = reader._external_item_stable_id(
+        _SESSION_ID, reader._step_source_id(_CASCADE_ID, reply, "message")
+    )
+    state = reader._ReaderState(seen=set(), interacted=set(), resume_watermark_pending=True)
+    sink = _PostSink()
+
+    async with _items_mock_client([{"id": persisted}]) as client:
+        await _poll_with_backstop(sink, monkeypatch, state, client, [steps], polls=6)
+
+    assert sink.statuses() == []
+
+
+@pytest.mark.asyncio
+async def test_unsettled_burst_in_open_turn_does_not_trickle_reopen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steps first seen in an open turn cannot reopen it after it closes; a new step can."""
+    burst = [_load("user_input"), *_unsettled_work(2)]
+    new_work = [*burst, _at_index("stream_run_command_done", 5)]
+    state = reader._ReaderState(seen=set(), interacted=set())
+    sink = _PostSink()
+
+    async with httpx.AsyncClient(base_url="http://test") as client:
+        await _poll_with_backstop(
+            sink, monkeypatch, state, client, [burst, burst, burst, burst, new_work], polls=4
+        )
+        assert sink.statuses() == ["running", "idle"]
+
+        await _poll_with_backstop(sink, monkeypatch, state, client, [new_work], polls=4)
+
+    assert sink.statuses() == ["running", "idle", "running", "idle"]
+
+
 def test_turn_close_false_for_planner_with_progress_text_and_tool_calls() -> None:
     """Progress text beside ``toolCalls`` is not a close."""
     step = _load("planner_response_tool_call_run_command")

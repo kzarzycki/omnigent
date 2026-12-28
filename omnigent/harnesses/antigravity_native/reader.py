@@ -1961,8 +1961,9 @@ class _ReaderState:
         closes it.
     :param close_response_id: Response id of a closing edge that was not
         delivered, so the backstop re-posts it under the same identity.
-    :param resumed_by: ``(step key, status)`` of steps that already re-opened a
-        turn, so a step that never settles cannot re-open it on every re-read.
+    :param resumed_by: ``(step key, status)`` of active-work steps already seen
+        (and of unsettled steps before the resume watermark), so a step that
+        never settles cannot re-open a turn later.
     :param posted_model_enum: The last model enum already mirrored via
         ``external_model_change``. ``None`` = none posted yet.  Tracks the raw
         enum (NOT the displayName) so de-dup comparison is enum-stable.
@@ -2188,6 +2189,8 @@ async def _seed_resume_state_from_snapshot(
         if not isinstance(step, dict):
             continue
         if not _is_settled(step):
+            # History: it must not re-open a turn while its status stays the same.
+            state.resumed_by.add((_step_key(step), step.get("status")))
             unsettled_before_watermark.append(step)
             continue
         state.seen.add(_step_key(step))
@@ -3492,6 +3495,9 @@ async def _reopen_resumed_turn(
     (more tools, a background-task or sub-agent wakeup). Without this the final
     close and the idle backstop both see no open turn and never post.
 
+    A step seen at a given status is recorded even while a turn is open, so a
+    burst of unsettled steps cannot re-open one turn each after it closes.
+
     :param step: One new or not-yet-settled RPC step dict.
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id to mirror into.
@@ -3499,12 +3505,14 @@ async def _reopen_resumed_turn(
     :param state: Per-run shared trackers.
     :returns: None.
     """
-    if state.turn_active or not _is_active_work_step(step):
+    if not _is_active_work_step(step):
         return
     marker = (_step_key(step), step.get("status"))
     if marker in state.resumed_by:
         return
     state.resumed_by.add(marker)
+    if state.turn_active:
+        return
     state.turn_active = True
     state.turn_id = _step_source_id(cascade_id, step, "turn")
     state.close_response_id = None
