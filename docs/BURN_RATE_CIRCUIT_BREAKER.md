@@ -63,9 +63,9 @@ The values above are the defaults; each is a starting point to calibrate.
 * **trip** in ``enforce`` mode: a fence on the root session (a server-internal label, so it
   survives a restart) refuses new messages, scheduled prompts and the ``request`` and
   ``tool_call`` policy phases; the session and its active sub-agents are interrupted. A message
-  another session sends (``sys_session_message``) is not refused: it is saved, and delivered once
-  the fence is lifted or expires, unless it has expired by then or its sender has been closed,
-  archived or has failed. A per-user trip cuts only the highest-burning active roots, until the rest
+  another session sends (``sys_session_message``) and a session subscription notice are not
+  refused: each is saved, and delivered once the fence is lifted or expires. A message is dropped
+  if it has expired by then or its sender has been closed, archived or has failed. A per-user trip cuts only the highest-burning active roots, until the rest
   are under the warn level; idle sessions are untouched.
 * **escalation**: if the burn is still climbing after the settle window, the watchdog hard-stops
   the tree after ``escalation_grace_seconds``.

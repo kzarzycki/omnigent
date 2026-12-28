@@ -10,12 +10,13 @@ import httpx
 import pytest
 from starlette.datastructures import Headers
 
+from omnigent.entities.conversation import SubscriptionNotice
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server import factory_turn_cap, idle_queue
+from omnigent.server import factory_turn_cap, idle_queue, session_subscriptions
 from omnigent.server.burn_rate_config import burn_rate_setting
 from omnigent.server.circuit_breaker import (
     FENCE_LABEL_KEY,
@@ -390,3 +391,27 @@ async def test_a_fenced_session_keeps_one_expiry_timer(
 
     idle_queue.configure(None, None, None)
     assert idle_queue._fence_wakes == {}
+
+
+async def test_a_subscription_notice_to_a_fenced_session_is_held_once(
+    client: httpx.AsyncClient,
+    runner: _Runner,  # noqa: F811
+    breaker: CircuitBreaker,
+    db_uri: str,
+) -> None:
+    worker, parent = await _session(client), await _session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    _fence(breaker, db_uri, parent)
+    notice = SubscriptionNotice(target_id=worker, turn_outcome="completed")
+
+    for text in ("turn one ended", "turn two ended"):
+        result = await session_subscriptions._post_message(
+            parent, "alice@example.com", text, notice=notice
+        )
+        assert result["held"] is True
+        assert "pending_elicitations_count" not in result  # a peer sender's report
+    await _settle()
+
+    [saved] = store.list_pending_inputs(parent)
+    assert saved.data.startup_options.subscription_notice == notice
+    assert runner.texts(parent) == []

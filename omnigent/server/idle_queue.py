@@ -446,6 +446,15 @@ def _notice(item: ConversationItem) -> SubscriptionNotice | None:
     return options.subscription_notice if options is not None else None
 
 
+def _same_turn_end(
+    waiting: list[ConversationItem], notice: SubscriptionNotice | None
+) -> ConversationItem | None:
+    """The waiting turn-end notice that already covers *notice*, if any."""
+    if notice is None or notice.turn_outcome is None:
+        return None
+    return next((item for item in waiting if _notice(item) == notice), None)
+
+
 async def hold_or_admit(
     store: ConversationStore,
     session_id: str,
@@ -472,12 +481,7 @@ async def hold_or_admit(
     async with session_lock(session_id):
         waiting = await _held(store, session_id, status="in_progress")
         if waiting or await is_busy(session_id, conv):
-            same = (
-                next((item for item in waiting if _notice(item) == notice), None)
-                if notice is not None and notice.turn_outcome is not None
-                else None
-            )
-            saved = same or await enqueue(
+            saved = _same_turn_end(waiting, notice) or await enqueue(
                 store, session_id, event, user_id=user_id, headers=headers, notice=notice
             )
         else:
@@ -501,15 +505,22 @@ async def hold(
     headers: Headers,
     factory_level_cap: int | None = None,
     factory_source_session_id: str | None = None,
+    notice: SubscriptionNotice | None = None,
 ) -> ConversationItem:
-    """Save a message that may not be delivered yet, whether or not the session is busy."""
+    """
+    Save a message that may not be delivered yet, whether or not the session is busy.
+
+    A turn-end ``notice`` joins a waiting one, as in :func:`hold_or_admit`.
+    """
     async with session_lock(session_id):
-        saved = await enqueue(
+        waiting = await _held(store, session_id, status="in_progress")
+        saved = _same_turn_end(waiting, notice) or await enqueue(
             store,
             session_id,
             event,
             user_id=user_id,
             headers=headers,
+            notice=notice,
             factory_level_cap=factory_level_cap,
             factory_source_session_id=factory_source_session_id,
         )
