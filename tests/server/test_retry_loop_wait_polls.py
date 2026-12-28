@@ -72,6 +72,8 @@ def test_unanswered_wait_polls_still_count() -> None:
         (REPL, '{"code": "1"}'),
         (REPL, '{"code": "1", "wait": 3}'),
         (REPL, '{"cancel": 3}'),
+        (REPL, "{}"),
+        (REPL, '{"seconds": 60}'),
         (REPL, "not json"),
         (REPL, None),
         ("bash", '{"wait": 3}'),
