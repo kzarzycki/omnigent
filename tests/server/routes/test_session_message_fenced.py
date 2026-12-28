@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -14,7 +15,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server import idle_queue
+from omnigent.server import factory_turn_cap, idle_queue
 from omnigent.server.burn_rate_config import burn_rate_setting
 from omnigent.server.circuit_breaker import (
     FENCE_LABEL_KEY,
@@ -23,7 +24,9 @@ from omnigent.server.circuit_breaker import (
     set_circuit_breaker,
 )
 from omnigent.server.routes import sessions as sessions_facade
+from omnigent.server.routes.sessions import routes_events
 from omnigent.server.schemas import SessionEventInput
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.stores.conversation_store import INTENTIONALLY_STOPPED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until_async
@@ -55,6 +58,7 @@ def breaker(db_uri: str) -> Iterator[CircuitBreaker]:
 
 
 _RUNNER_TOKEN = "fenced-message-test-runner-token"
+_PROJECT = "0123456789abcdef0123456789abcd03"  # pragma: allowlist secret
 
 
 @pytest.fixture
@@ -117,6 +121,7 @@ async def test_a_peer_message_to_a_fenced_session_is_held_until_it_is_resumed(
 
     assert response.status_code == 202, response.text
     assert response.json()["held"] is True
+    assert response.json()["pending_elicitations_count"] == 0
     assert runner.texts(parent) == []
     # A person's (or the session's own) message is still refused.
     refused = await _send(client, parent, "keep going")
@@ -267,3 +272,121 @@ async def test_a_held_message_leaves_a_stopped_session_stopped(
     await _peer_send(client, worker, parent, "done")
 
     assert INTENTIONALLY_STOPPED_LABEL_KEY in store.get_conversation(parent).labels
+
+
+async def test_a_held_message_does_not_resume_a_codex_side_chat(
+    client: httpx.AsyncClient,
+    runner: _Runner,  # noqa: F811
+    breaker: CircuitBreaker,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, parent = await _worker(client, db_uri), await _session(client)
+    resume = AsyncMock()
+    monkeypatch.setattr(routes_events, "_codex_side_chat_thread_id", lambda _conv: "thread")
+    monkeypatch.setattr(routes_events, "is_side_chat_child", lambda _labels: True)
+    monkeypatch.setattr(routes_events, "_resume_codex_side_chat", resume)
+    _fence(breaker, db_uri, parent)
+
+    response = await _peer_send(client, worker, parent, "done")
+
+    assert response.json()["held"] is True
+    resume.assert_not_awaited()
+
+
+async def test_a_slack_forward_to_a_fenced_session_is_refused_not_saved(
+    client: httpx.AsyncClient,
+    runner: _Runner,  # noqa: F811
+    breaker: CircuitBreaker,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, parent = await _worker(client, db_uri), await _session(client)
+    monkeypatch.setattr(routes_events, "peer_message_context", lambda *_a, **_kw: "from Slack")
+    _fence(breaker, db_uri, parent)
+
+    response = await _peer_send(client, worker, parent, "done")
+
+    assert response.status_code == 403, response.text
+    assert SqlAlchemyConversationStore(db_uri).list_pending_inputs(parent) == []
+
+
+async def test_a_held_project_relay_is_saved_with_its_source_and_level_cap(
+    client: httpx.AsyncClient,
+    runner: _Runner,  # noqa: F811
+    breaker: CircuitBreaker,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, parent = await _worker(client, db_uri), await _session(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    for session_id in (worker, parent):
+        assert store.set_conversation_project(session_id, _PROJECT)
+    store.set_labels(worker, {TURN_LEVEL_CAP_LABEL: "2"})
+    real = routes_events.require_orchestration_source
+
+    def in_an_active_project(request, *args, **kwargs):
+        source = real(request, *args, **kwargs)
+        request.state.factory_message_project_active = True
+        return source
+
+    monkeypatch.setattr(routes_events, "require_orchestration_source", in_an_active_project)
+    monkeypatch.setattr(factory_turn_cap, "enabled", lambda *_a, **_kw: True)
+    monkeypatch.setattr(factory_turn_cap, "effective_level_cap", lambda *_a, **_kw: 2)
+    _fence(breaker, db_uri, parent)
+
+    response = await _peer_send(client, worker, parent, "done")
+
+    assert response.status_code == 202, response.text
+    [saved] = store.list_pending_inputs(parent)
+    context = idle_queue.startup_input_context(None, saved)
+    assert context.factory_level_cap == 2
+    assert context.factory_source_session_id == worker
+
+
+async def test_a_message_saved_as_the_fence_clears_goes_out_at_once(
+    client: httpx.AsyncClient,
+    runner: _Runner,  # noqa: F811
+    db_uri: str,
+) -> None:
+    parent = await _session(client)
+    event = SessionEventInput(
+        type="message", data={"role": "user", "content": [{"type": "input_text", "text": "x"}]}
+    )
+
+    await idle_queue.hold(
+        SqlAlchemyConversationStore(db_uri),
+        parent,
+        event,
+        user_id="alice@example.com",
+        headers=Headers(),
+    )
+    await _settle()
+
+    assert runner.texts(parent) == ["x"]
+
+
+async def test_a_fenced_session_keeps_one_expiry_timer(
+    client: httpx.AsyncClient,
+    breaker: CircuitBreaker,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = await _session(client)
+    _fence(breaker, db_uri, parent)
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(parent)
+    assert conv is not None
+    timers = []
+    monkeypatch.setattr(idle_queue, "_later", lambda delay, call: timers.append(call))
+
+    assert await idle_queue._fenced(parent, conv)
+    assert await idle_queue._fenced(parent, conv)
+    assert len(timers) == 1
+
+    # A timer that fired early sets the next one.
+    timers[0]()
+    assert await idle_queue._fenced(parent, conv)
+    assert len(timers) == 2
+
+    idle_queue.configure(None, None, None)
+    assert idle_queue._fence_wakes == {}
