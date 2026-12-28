@@ -1311,6 +1311,9 @@ class CircuitBreaker:
         )
         self._emit(root_conversation_id, "resume", None, "enforce", targets=[], reason="Resumed")
         await self._resolve_card(root_conversation_id, owner)
+        from omnigent.server import idle_queue
+
+        idle_queue.notify_fence_lifted()
         return had
 
     # -- per-tree budgets -----------------------------------------------

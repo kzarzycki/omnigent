@@ -6,6 +6,9 @@ survives a server restart) and is never pasted into the running turn. Each time 
 session's turn settles, the oldest held message is delivered through the ordinary
 message path as the next turn, and the next one waits for that turn to settle in turn.
 
+A peer message to a session the burn-rate circuit breaker fenced is held the same way, and
+nothing held is delivered until the fence is lifted or expires.
+
 Everything that decides, saves or delivers for one session runs under that session's lock.
 A message handed over reserves the session until its turn ends, so no second message
 enters that turn, and a message sent while earlier ones wait is saved behind them.
@@ -115,6 +118,9 @@ _edges = 0
 _quiet: dict[str, float] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
 _retries: dict[str, int] = {}
+# Sessions with a timer set for their fence's expiry, mapped to that expiry.
+# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
+_fence_wakes: dict[str, float] = {}
 
 
 def configure(app: Any, store: ConversationStore | None, dispatch: StartupDispatch | None) -> None:
@@ -127,6 +133,7 @@ def configure(app: Any, store: ConversationStore | None, dispatch: StartupDispat
         _quiet.clear()
         _retries.clear()
         _consumed.clear()
+        _fence_wakes.clear()
 
 
 def session_lock(session_id: str) -> asyncio.Lock:
@@ -439,6 +446,15 @@ def _notice(item: ConversationItem) -> SubscriptionNotice | None:
     return options.subscription_notice if options is not None else None
 
 
+def _same_turn_end(
+    waiting: list[ConversationItem], notice: SubscriptionNotice | None
+) -> ConversationItem | None:
+    """The waiting turn-end notice that already covers *notice*, if any."""
+    if notice is None or notice.turn_outcome is None:
+        return None
+    return next((item for item in waiting if _notice(item) == notice), None)
+
+
 async def hold_or_admit(
     store: ConversationStore,
     session_id: str,
@@ -465,12 +481,7 @@ async def hold_or_admit(
     async with session_lock(session_id):
         waiting = await _held(store, session_id, status="in_progress")
         if waiting or await is_busy(session_id, conv):
-            same = (
-                next((item for item in waiting if _notice(item) == notice), None)
-                if notice is not None and notice.turn_outcome is not None
-                else None
-            )
-            saved = same or await enqueue(
+            saved = _same_turn_end(waiting, notice) or await enqueue(
                 store, session_id, event, user_id=user_id, headers=headers, notice=notice
             )
         else:
@@ -483,6 +494,65 @@ async def hold_or_admit(
     # The turn may have ended just as this was saved: look again once the lock is free.
     notify_idle(session_id)
     return saved
+
+
+async def hold(
+    store: ConversationStore,
+    session_id: str,
+    event: SessionEventInput,
+    *,
+    user_id: str | None,
+    headers: Headers,
+    factory_level_cap: int | None = None,
+    factory_source_session_id: str | None = None,
+    notice: SubscriptionNotice | None = None,
+) -> ConversationItem:
+    """
+    Save a message that may not be delivered yet, whether or not the session is busy.
+
+    A turn-end ``notice`` joins a waiting one, as in :func:`hold_or_admit`.
+    """
+    async with session_lock(session_id):
+        waiting = await _held(store, session_id, status="in_progress")
+        saved = _same_turn_end(waiting, notice) or await enqueue(
+            store,
+            session_id,
+            event,
+            user_id=user_id,
+            headers=headers,
+            notice=notice,
+            factory_level_cap=factory_level_cap,
+            factory_source_session_id=factory_source_session_id,
+        )
+    # The fence may have cleared as this was saved.
+    notify_idle(session_id)
+    return saved
+
+
+def notify_fence_lifted() -> None:
+    """Try every session holding messages again: each delivery checks its own tree's fence."""
+    for session_id in list(_may_hold):
+        notify_idle(session_id)
+
+
+async def _fenced(session_id: str, conv: Conversation) -> bool:
+    """Whether the burn-rate breaker fences *conv*'s tree, waking the queue when it expires."""
+    from omnigent.server.circuit_breaker import get_circuit_breaker
+
+    breaker = get_circuit_breaker()
+    fence = await asyncio.to_thread(breaker.fence_for, conv) if breaker else None
+    if fence is None:
+        return False
+    if _fence_wakes.get(session_id) != fence.expires_at:
+        _fence_wakes[session_id] = fence.expires_at
+
+        def wake() -> None:
+            _fence_wakes.pop(session_id, None)
+            notify_idle(session_id)
+
+        # Past the expiry, since a timer may fire a clock tick early.
+        _later(max(0.0, fence.expires_at - time.time()) + 0.1, wake)
+    return True
 
 
 async def release_admission() -> None:
@@ -505,6 +575,8 @@ async def enqueue(
     user_id: str | None,
     headers: Headers,
     notice: SubscriptionNotice | None = None,
+    factory_level_cap: int | None = None,
+    factory_source_session_id: str | None = None,
 ) -> ConversationItem:
     """Save *event* as a held message behind the ones already waiting for this session."""
     from omnigent.server.background_session_titles import background_session_titles_enabled
@@ -531,6 +603,8 @@ async def enqueue(
                 sender_session_id=event.sender_session_id,
                 queue_on_idle=True,
                 subscription_notice=notice,
+                factory_level_cap=factory_level_cap,
+                factory_source_session_id=factory_source_session_id,
             )
         }
     )
@@ -787,7 +861,7 @@ async def _drain_locked(
                     await _stop_holding(store, session_id, failed=bool(held))
             return False
         _may_hold.add(session_id)
-        if conv.archived or await is_busy(session_id, conv):
+        if conv.archived or await _fenced(session_id, conv) or await is_busy(session_id, conv):
             return False
         item = waiting[0]
         data = item.data
@@ -843,6 +917,8 @@ async def _drain_locked(
                 return True
             _reserved.pop(session_id, None)
             await _persist(session_id)
+            if await _fenced(session_id, conv):
+                return False  # fenced during the hand-over: kept until the fence clears
             if _recoverable(exc):
                 _retry_later(session_id)  # kept in order, to go out when the runner is back
                 return False

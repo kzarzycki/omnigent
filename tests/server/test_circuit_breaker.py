@@ -381,11 +381,10 @@ async def test_fenced_session_refuses_new_messages(
     )
     set_circuit_breaker(breaker)
     try:
-        for event_type in ("message", "session_message"):
-            body = {"type": event_type, "data": {"role": "user", "content": "hello"}}
-            response = await client.post(f"/v1/sessions/{session_id}/events", json=body)
-            assert response.status_code == 409, (event_type, response.text)
-            assert "circuit breaker" in response.text
+        body = {"type": "message", "data": {"role": "user", "content": "hello"}}
+        response = await client.post(f"/v1/sessions/{session_id}/events", json=body)
+        assert response.status_code == 409, response.text
+        assert "circuit breaker" in response.text
         # Interrupts and other controls still pass.
         interrupt = await client.post(
             f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
