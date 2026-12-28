@@ -32,8 +32,10 @@ from fastapi import FastAPI
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_PLAN_AT_LAUNCH,
+    HostCreateWorktreeFrame,
     HostHelloFrame,
     HostLaunchRunnerFrame,
+    HostRemoveWorktreeFrame,
     HostResourcesFrame,
     HostStatFrame,
     decode_host_frame,
@@ -130,10 +132,14 @@ class _HostCapture:
 
     :param stats: ``host.stat`` frames received (workspace validation).
     :param launch: ``host.launch_runner`` frames received.
+    :param worktrees_created: ``host.create_worktree`` frames received.
+    :param worktrees_removed: ``host.remove_worktree`` frames received.
     """
 
     stats: list[HostStatFrame] = field(default_factory=list)
     launch: list[HostLaunchRunnerFrame] = field(default_factory=list)
+    worktrees_created: list[HostCreateWorktreeFrame] = field(default_factory=list)
+    worktrees_removed: list[HostRemoveWorktreeFrame] = field(default_factory=list)
 
 
 # register(*, launch_status=) -> _HostCapture
@@ -203,6 +209,23 @@ async def register_host(
                                 "error": None,
                             }
                         )
+                elif isinstance(frame, HostCreateWorktreeFrame):
+                    cap.worktrees_created.append(frame)
+                    fut = conn.pending_create_worktrees.pop(frame.request_id, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(
+                            {
+                                "status": "ok",
+                                "worktree_path": f"{_WORKSPACE}-worktrees/{frame.branch_name}",
+                                "branch": frame.branch_name,
+                                "error": None,
+                            }
+                        )
+                elif isinstance(frame, HostRemoveWorktreeFrame):
+                    cap.worktrees_removed.append(frame)
+                    fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result({"status": "ok", "error": None})
                 elif isinstance(frame, HostLaunchRunnerFrame):
                     cap.launch.append(frame)
                     fut = conn.pending_launches.pop(frame.request_id, None)
@@ -651,3 +674,59 @@ async def test_child_on_its_parents_runner_is_created_on_a_full_host(
 
     assert resp.status_code == 201, resp.text
     assert len(cap.launch) == 1
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_worktree_create_on_a_full_host_makes_no_worktree(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    form: str,
+) -> None:
+    cap = register_host(max_load=4.0)
+    create = await _prepare_create(
+        client, form, agent_name="capacity-worktree", git={"branch_name": "feature/full"}
+    )
+    _report_load(app, 9.0)
+    before = _session_ids(conv_store)
+
+    resp = await create()
+
+    _assert_at_capacity(resp, "max_load")
+    assert _session_ids(conv_store) == before
+    assert cap.worktrees_created == []
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_worktree_create_on_host_filling_up_before_launch_removes_the_worktree(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+) -> None:
+    cap = register_host(max_load=4.0)
+    _report_load(app, 1.0)
+    create = await _prepare_create(
+        client, form, agent_name="capacity-worktree-race", git={"branch_name": "feature/race"}
+    )
+    before = _session_ids(conv_store)
+    admit = _host_admission.require_host_capacity
+
+    def _fill_up_after_first_check(**kwargs: object) -> None:
+        admit(**kwargs)  # type: ignore[arg-type]
+        _report_load(app, 9.0)
+
+    monkeypatch.setattr(_host_admission, "require_host_capacity", _fill_up_after_first_check)
+
+    resp = await create()
+
+    _assert_at_capacity(resp, "max_load")
+    assert _session_ids(conv_store) == before
+    assert cap.launch == []
+    assert [frame.branch_name for frame in cap.worktrees_created] == ["feature/race"]
+    assert [(frame.branch, frame.delete_branch) for frame in cap.worktrees_removed] == [
+        ("feature/race", True)
+    ]
