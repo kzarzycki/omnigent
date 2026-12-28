@@ -2206,6 +2206,12 @@ _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long agy's input box is re-read while agy may still be redrawing it: a draft it is
 # clearing before a paste, or a box a redraw hid after one.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
+# How long readiness waits for the input box before nudging agy to redraw its screen.
+_REDRAW_AFTER_S = 3.0
+# How long the pane stays one column narrower, so agy handles that size before the restore.
+_REDRAW_BOUNCE_S = 0.2
+# How long a nudged screen is re-read for agy's input box.
+_REDRAW_WAIT_S = 2.0
 # Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
@@ -2272,6 +2278,9 @@ _AGY_MODE_PLACEHOLDERS = frozenset(
     }
 )
 _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
+# Glyphs opening agy's reply, tool and thinking rows at the screen's left edge. agy indents
+# a draft's continuation rows and its task widgets, so neither starts a row with one.
+_AGY_TRANSCRIPT_ROW_PREFIXES = ("● ", "○ ", "▸ ", "[SILENT]")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
@@ -2774,6 +2783,144 @@ def _agy_idle_footer_without_input_box(pane: str) -> bool:
     return any(_AGY_IDLE_MARKER in row for row in _agy_footer_rows(lines, None))
 
 
+def _agy_redraw_may_reveal_input_box(pane: str) -> bool:
+    """
+    Return whether nothing on *pane* explains a missing input box, so a redraw may help.
+
+    A screen showing a trust, approval or other menu, or a dismissible overlay, is
+    left alone: the box is off screen on purpose.
+
+    :param pane: Captured pane text.
+    :returns: ``True`` when nothing on screen explains the missing input box.
+    """
+    if _agy_trust_prompt_shown(pane) or _is_dismissible_agy_overlay(pane):
+        return False
+    lines = pane.splitlines()
+    box = _agy_prompt_box_bounds(lines)
+    if _agy_menu_on_screen(lines, box):
+        return False
+    return box is not None or not any(
+        _AGY_MENU_CURSOR_RE.match(row.strip()) or any(hint in row for hint in _AGY_MENU_KEY_HINTS)
+        for row in lines[-_AGY_MENU_ROWS:]
+    )
+
+
+def _nudge_agy_redraw(socket_path: str, tmux_target: str) -> bool:
+    """
+    Make agy redraw its screen by narrowing its window one column and restoring it.
+
+    The size change reaches agy as ``SIGWINCH``; no key is typed, so no menu can be
+    answered and no draft changed. The window's size and ``window-size`` policy are
+    restored, so an attached Terminal keeps sizing it.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: ``True`` when the window was resized.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{window_width} #{window_height} #{window-size}",
+                ";",
+                "show-options",
+                "-w",
+                "-v",
+                "-t",
+                tmux_target,
+                "window-size",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+        lines = proc.stdout.splitlines()
+        width, height, policy = lines[0].split()
+        columns = int(width)
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        return False
+    if proc.returncode != 0 or columns < 2:
+        return False
+    # A second line is the window's own ``window-size``; without one it is inherited.
+    restore_policy = (
+        ("set-option", "-w", "-t", tmux_target, "window-size", policy)
+        if len(lines) > 1
+        else ("set-option", "-wu", "-t", tmux_target, "window-size")
+    )
+    _logger.info("antigravity-native: agy's input box is off screen; nudging a redraw")
+    resized = False
+    try:
+        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-x", str(columns - 1))
+        resized = True
+        time.sleep(_REDRAW_BOUNCE_S)
+    except RuntimeError:
+        _logger.warning("antigravity-native: could not resize the agy pane", exc_info=True)
+    finally:
+        try:
+            _run_tmux(
+                socket_path,
+                "resize-window",
+                "-t",
+                tmux_target,
+                "-x",
+                width,
+                "-y",
+                height,
+                ";",
+                *restore_policy,
+            )
+        except RuntimeError:
+            _logger.warning("antigravity-native: could not restore the pane size", exc_info=True)
+    return resized
+
+
+def _pane_with_input_box(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    stop: threading.Event | None = None,
+) -> str:
+    """
+    Capture agy's pane before a paste, nudging one redraw when its input box is missing.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param stop: Set when the turn is interrupted; checked between reads.
+    :returns: A pane :func:`_pane_before_typing` accepted.
+    :raises _AgyInputBoxHiddenError: When the box is still missing after the nudge.
+    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    """
+    try:
+        return _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    except _AgyInputBoxHiddenError:
+        _raise_if_stopped(stop)
+        pane = _capture_pane(socket_path, tmux_target)
+        if (
+            pane is None
+            or not _agy_redraw_may_reveal_input_box(pane)
+            or not _nudge_agy_redraw(socket_path, tmux_target)
+        ):
+            raise
+    deadline = time.monotonic() + _REDRAW_WAIT_S
+    while True:
+        _raise_if_stopped(stop)
+        try:
+            return _pane_before_typing(bridge_dir, socket_path, tmux_target)
+        except _AgyInputBoxHiddenError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+
+
 def _pane_after_paste(
     bridge_dir: Path,
     socket_path: str,
@@ -3170,11 +3317,30 @@ def _agy_composer_context_row(line: str) -> bool:
     )
 
 
+def _agy_past_turn_prompt(lines: list[str], index: int) -> bool:
+    """
+    Return whether the ``>`` row at *index* is a past turn's prompt in agy's transcript.
+
+    agy rules off past turns like its composer, but their reply, tool and thinking rows
+    follow them; only footer, status and indented rows follow the live input box.
+
+    :param lines: Screen rows.
+    :param index: The prompt, paste-placeholder or scroll row.
+    :returns: Whether transcript rows are drawn below the row.
+    """
+    return any(
+        line.startswith(_AGY_TRANSCRIPT_ROW_PREFIXES)
+        and not line.rstrip().endswith(_AGY_SEND_IMMEDIATELY_HINT)
+        for line in lines[index + 1 :]
+    )
+
+
 def _agy_prompt_box(lines: list[str]) -> tuple[int, int, int] | None:
     """
     Find the bottom-most ruled box holding agy's ``>`` prompt.
 
-    A tall draft can scroll the prompt row away, leaving its ``↑ 3 more lines`` row.
+    A tall draft can scroll the prompt row away, leaving its ``↑ 3 more lines`` row. A
+    ruled past turn in the transcript is not a box (:func:`_agy_past_turn_prompt`).
 
     :param lines: Screen rows.
     :returns: The indexes of the top rule, the bottom rule and the box's first prompt,
@@ -3191,6 +3357,8 @@ def _agy_prompt_box(lines: list[str]) -> tuple[int, int, int] | None:
                 _agy_composer_context_row(lines[earlier]) for earlier in earlier_rows
             )
             if _agy_input_box_marker_at(lines, row, opens_box=opens_box):
+                if _agy_past_turn_prompt(lines, row):
+                    break
                 return top, bottom, row
     return None
 
@@ -3611,7 +3779,9 @@ def _wait_for_agy_prompt_ready(
     sends it into the running turn — so neither a steer nor a footer replaced by a
     status line waits out the whole budget. Falls through after *timeout_s* rather
     than raising; the paste then re-reads the pane and refuses to type unless it
-    shows agy's composer. The one exception is agy's workspace trust menu, which
+    shows agy's composer. A screen still without the box after
+    :data:`_REDRAW_AFTER_S`, with no menu to explain it, is nudged once to redraw.
+    The one exception is agy's workspace trust menu, which
     draws no footer; it is raised at once, not after the budget. A ready composer
     also settles a trust menu this bridge saw earlier. A failed capture is not ready.
 
@@ -3624,6 +3794,7 @@ def _wait_for_agy_prompt_ready(
     :raises RuntimeError: When agy is waiting on its workspace-trust menu.
     """
     deadline = time.monotonic() + timeout_s
+    nudge_at: float | None = time.monotonic() + _REDRAW_AFTER_S
     while time.monotonic() < deadline and not (stop is not None and stop.is_set()):
         pane = _capture_pane(socket_path, tmux_target)
         _raise_if_stopped(stop)
@@ -3634,6 +3805,13 @@ def _wait_for_agy_prompt_ready(
         if _agy_composer_ready(pane):
             _record_observed_agy_trust_decision(bridge_dir, socket_path, tmux_target)
             return
+        if (
+            nudge_at is not None
+            and time.monotonic() >= nudge_at
+            and _agy_redraw_may_reveal_input_box(pane)
+        ):
+            nudge_at = None
+            _nudge_agy_redraw(socket_path, tmux_target)
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
@@ -4074,7 +4252,8 @@ def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int
     return [
         index
         for index in range(len(lines))
-        if _agy_prompt_row_at(lines, index) or _agy_unframed_draft_row_at(lines, index, pasted)
+        if (_agy_prompt_row_at(lines, index) or _agy_unframed_draft_row_at(lines, index, pasted))
+        and not _agy_past_turn_prompt(lines, index)
     ]
 
 
@@ -4221,7 +4400,7 @@ def _paste_draft(
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, a tmux command fails, or the pasted draft never renders.
     """
-    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    pane = _pane_with_input_box(bridge_dir, socket_path, tmux_target, stop=stop)
     _raise_if_stopped(stop)
     # No clearing keys: agy's chat view binds Ctrl+K to approving a waiting sub-agent's step.
     empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane, stop=stop)
