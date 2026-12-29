@@ -42,6 +42,9 @@ export const ACTION_KIND_LABELS: Record<string, string> = {
   egress: "Network egress",
 };
 
+/** Warning codes that advise on how a command is written; they say nothing about the target's trust. */
+const ADVISORY_WARNING_CODES = new Set(["shell_output_filter"]);
+
 export interface HardApprovalCardProps {
   request: PendingHardApproval;
   onResolved?: (requestId: string, outcome: "approved" | "denied") => void;
@@ -160,7 +163,9 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
   const actionLabel = ACTION_KIND_LABELS[request.action_kind] ?? request.action_kind;
   const isSudo = request.action_kind === "sudo";
   const execConstraints = request.exec_constraints ?? null;
-  const riskWarnings = request.risk_warnings ?? [];
+  const allWarnings = request.risk_warnings ?? [];
+  const riskWarnings = allWarnings.filter((warning) => !ADVISORY_WARNING_CODES.has(warning.code));
+  const hints = allWarnings.filter((warning) => ADVISORY_WARNING_CODES.has(warning.code));
 
   return (
     <Alert data-testid="hard-approval-card" className={cn("flex flex-col gap-3", className)}>
@@ -184,6 +189,20 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
         )}
       </AlertTitle>
       <AlertDescription className="flex flex-col gap-3 text-sm">
+        {hints.length > 0 && (
+          <div
+            data-testid="hard-approval-hints"
+            className="flex flex-col gap-1 rounded-md border bg-muted/50 px-3 py-2 text-xs text-muted-foreground"
+          >
+            <span className="font-semibold">Hint</span>
+            {hints.map((hint) => (
+              <span key={hint.code} className="break-words">
+                {hint.message}
+              </span>
+            ))}
+          </div>
+        )}
+
         {riskWarnings.length > 0 && (
           <div
             role="alert"

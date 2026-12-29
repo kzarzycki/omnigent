@@ -70,7 +70,10 @@ Deciding between this and typing `sudo` in a session terminal? Start with
           the calling agent.
      5. Flags agent-writable or non-root executables, parent directories, and
         interpreter script arguments in `risk_warnings` (which renders a warning
-        banner on the Inbox card and restricts grants to `Once`).
+        banner on the Inbox card and restricts grants to `Once`). A `sh -c` /
+        `bash -c` command that pipes or filters output also gets an advisory
+        `shell_output_filter` entry, shown as a plain hint on the card and on
+        `osudo` stderr, which restricts nothing.
         - **Interpreter script arguments:** For interpreter invocations such as
           `python3 /home/agent/script.py`, `omnigent-sudo-gate` hashes and
           descriptor-binds `argv[0]` (`/usr/bin/python3`) and flags

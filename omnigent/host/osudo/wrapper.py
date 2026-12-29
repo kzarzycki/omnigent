@@ -12,7 +12,12 @@ from omnigent.host.osudo.constants import (
     DEFAULT_SUDO_BIN,
     EXIT_REFUSED,
 )
-from omnigent.host.osudo.security import SudoGateSecurityError, resolve_command_argv
+from omnigent.host.osudo.security import (
+    SHELL_FILTER_HINT,
+    SudoGateSecurityError,
+    has_privileged_shell_filter,
+    resolve_command_argv,
+)
 
 
 def build_sudo_argv(
@@ -45,6 +50,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SudoGateSecurityError as exc:
         print(f"osudo: {exc}", file=sys.stderr)
         return exc.exit_code
+
+    if has_privileged_shell_filter(user_argv):
+        print(f"osudo: hint: {SHELL_FILTER_HINT}", file=sys.stderr)
 
     try:
         os.execv(sudo_argv[0], sudo_argv)

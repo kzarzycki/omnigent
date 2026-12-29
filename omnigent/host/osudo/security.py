@@ -306,6 +306,60 @@ def _is_interpreter(executable_path: str) -> bool:
     return base in INTERPRETER_BASENAMES or bool(_PYTHON_VERSIONED_RE.match(base))
 
 
+_SHELL_BASENAMES = frozenset({"sh", "bash", "dash", "zsh"})
+# Escapes, quoted strings and comments, matched left to right so quotes pair up correctly.
+_SHELL_LITERAL_RE = re.compile(
+    r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;&|(])#[^\n]*""", re.DOTALL
+)
+_SHELL_FILTER_RE = re.compile(
+    r"(?<![|>])\|(?!\|)"  # a pipe, not `||` or the `>|` redirect
+    r"|(?<![\w])2>\s*/dev/null"
+    r"|(?:^|[;&\n(`])[ \t]*(?:[\w./-]*/)?(?:grep|sort|head|tail|awk|sed|cut|wc)(?![\w./=-])"
+)
+SHELL_FILTER_HINT = (
+    "The shell -c command pipes or filters output inside the privileged shell. Run only "
+    "the privileged command under osudo and filter outside, e.g. `osudo <cmd> | head -n 20`."
+)
+
+
+def _shell_command_string(argv: Sequence[str]) -> str | None:
+    """Return the command string of a ``sh|bash|dash|zsh -c`` argv, else ``None``."""
+    if not argv or os.path.basename(argv[0]) not in _SHELL_BASENAMES:
+        return None
+    has_c = False
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-", "--"):
+            index += 1
+            break
+        if len(arg) < 2 or arg[0] not in "-+":
+            break
+        if arg in ("--rcfile", "--init-file"):
+            index += 1
+        elif not arg.startswith("--"):
+            has_c = has_c or (arg[0] == "-" and "c" in arg)
+            index += arg.count("o") + arg.count("O")  # each takes the next word
+        index += 1
+    return argv[index] if has_c and index < len(argv) else None
+
+
+def _blank_literal(match: re.Match[str]) -> str:
+    text = match.group(0)
+    # Command substitution inside double quotes still runs, so keep it visible.
+    if text.startswith('"') and ("$(" in text or "`" in text):
+        return text
+    return "_"
+
+
+def has_privileged_shell_filter(argv: Sequence[str]) -> bool:
+    """Whether *argv* is a shell ``-c`` whose command pipes or filters output (advisory only)."""
+    command = _shell_command_string(argv)
+    if command is None:
+        return False
+    return _SHELL_FILTER_RE.search(_SHELL_LITERAL_RE.sub(_blank_literal, command)) is not None
+
+
 def detect_risk_warnings(
     resolved_argv: Sequence[str],
     *,
@@ -318,6 +372,11 @@ def detect_risk_warnings(
     warnings: list[dict[str, str]] = []
     if not resolved_argv:
         return warnings
+
+    if has_privileged_shell_filter(resolved_argv):
+        warnings.append(
+            {"code": "shell_output_filter", "severity": "warning", "message": SHELL_FILTER_HINT}
+        )
 
     caller_gids = {caller_gid, *(caller_groups or ())}
     exe_path = resolved_argv[0]
