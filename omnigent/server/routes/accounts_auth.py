@@ -55,7 +55,7 @@ from omnigent.server.mobile_handoff import (
     MobileHandoffCodes,
     is_s256_challenge,
 )
-from omnigent.server.oidc import mint_session_cookie
+from omnigent.server.oidc import mint_session_cookie, set_session_cookie
 from omnigent.server.passwords import (
     InvalidPasswordError,
     hash_password,
@@ -239,39 +239,6 @@ class _PasswordUpdated(NamedTuple):
     new_password: str | None = None
 
 
-def _set_session_cookie(
-    response: Response,
-    token: str,
-    *,
-    cookie_name: str,
-    secure: bool,
-    max_age_seconds: int,
-) -> None:
-    """Attach the session JWT to a response.
-
-    Centralized so every cookie-setting site (login, register,
-    magic redeem) uses the same attributes — divergence here is
-    a recipe for "works in one route but not another" auth bugs.
-    """
-    # samesite="lax" is the right CSRF-safe default for a standalone deploy
-    # (top-level navigation to the app's own domain). It does NOT work when the
-    # app is embedded in a cross-origin iframe — e.g. Hugging Face Spaces' preview
-    # pane — because browsers won't send a Lax cookie in a third-party frame, so
-    # login appears to loop. The validated workaround is to open the app at its
-    # direct URL (top-level tab). To support the embedded case, this would need a
-    # "samesite=none; Secure" option gated behind an opt-in env var — deferred, as
-    # it widens CSRF exposure and the direct-URL path already works.
-    response.set_cookie(
-        key=cookie_name,
-        value=token,
-        max_age=max_age_seconds,
-        httponly=True,
-        secure=secure,
-        samesite="lax",
-        path="/",
-    )
-
-
 def _clear_session_cookie(response: Response, *, cookie_name: str, secure: bool) -> None:
     """Delete the session cookie. Same attrs as the setter, by design."""
     response.delete_cookie(
@@ -397,7 +364,7 @@ def create_accounts_auth_router(
             provider="accounts",
             account_generation=generation,
         )
-        _set_session_cookie(
+        set_session_cookie(
             response,
             session_jwt,
             cookie_name=_session_cookie,
@@ -473,7 +440,7 @@ def create_accounts_auth_router(
         if generation is None or not account_store.accepts_generation(user_id, generation):
             return JSONResponse(status_code=401, content={"error": failure})
         resp = JSONResponse(status_code=200, content=body_payload)
-        _set_session_cookie(
+        set_session_cookie(
             resp,
             session_jwt,
             cookie_name=_session_cookie,
@@ -833,7 +800,7 @@ def create_accounts_auth_router(
                 "user": {"id": user.id, "is_admin": user.is_admin},
             },
         )
-        _set_session_cookie(
+        set_session_cookie(
             resp,
             session_jwt,
             cookie_name=_session_cookie,
@@ -940,7 +907,7 @@ def create_accounts_auth_router(
                 "user": {"id": user.id, "is_admin": user.is_admin},
             },
         )
-        _set_session_cookie(
+        set_session_cookie(
             resp,
             session_jwt,
             cookie_name=_session_cookie,
@@ -1026,7 +993,7 @@ def create_accounts_auth_router(
             account_generation=user.account_generation,
         )
         resp = RedirectResponse(url=f"{config.base_url}/", status_code=302)
-        _set_session_cookie(
+        set_session_cookie(
             resp,
             session_jwt,
             cookie_name=_session_cookie,
