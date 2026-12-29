@@ -75,6 +75,12 @@ export type SessionUpdatesFrame =
   // Sent only to a project's owner on a socket that opted in with `changes`.
   | { type: "settings_changed"; project_id: string };
 
+/** The server confirms a quiet feed and how often it will prove the connection alive. */
+interface QuietFrame {
+  type: "quiet";
+  heartbeat_s: number;
+}
+
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
 // The server pushes a heartbeat every 30 s when a watch-set is idle (see
@@ -89,6 +95,17 @@ type FrameListener = (frame: SessionUpdatesFrame) => void;
 // do. Exported so the watchdog test can advance fake timers to the exact
 // threshold rather than hard-coding the literal.
 export const HEARTBEAT_WATCHDOG_MS = 70_000;
+
+/**
+ * How the socket runs while its page is in the background on a phone: `full` as on
+ * screen, `quiet` for only what can notify, or `closed`.
+ */
+export type BackgroundFeed = "full" | "quiet" | "closed";
+
+// The heartbeat a server that confirmed the quiet feed is asked for when something on
+// the way keeps closing connections that stay silent longer.
+const NORMAL_HEARTBEAT_S = 30;
+const EARLY_QUIET_CLOSES = 2;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
@@ -184,6 +201,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private recoveredAtRefusals: number | null = null;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
+  private background: BackgroundFeed = "full";
+  // The heartbeat the server confirmed for this connection's quiet feed, or null.
+  private quietHeartbeatMs: number | null = null;
+  // Quiet connections in a row that closed before a heartbeat was due.
+  private earlyQuietCloses = 0;
   // Watch-sets sent on this connection that the server hasn't answered yet, oldest first.
   private unansweredWatches: string[][] = [];
   // The watch-set behind the server's latest snapshot on this connection.
@@ -224,6 +246,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
     this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
+    if (this.background === "closed") return;
     if (this.routedProjectId !== null) this.redial();
     else this.connect();
   }
@@ -240,6 +263,25 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     }
     this.unsubscribeRecovered?.();
     this.unsubscribeRecovered = null;
+    this.disconnect();
+  }
+
+  /** Change what the socket carries while the page is in the background; `full` on return. */
+  setBackground(feed: BackgroundFeed): void {
+    if (feed === this.background) return;
+    const previous = this.background;
+    this.background = feed;
+    if (!this.started) return;
+    if (feed === "closed") {
+      this.disconnect();
+      return;
+    }
+    if (previous === "closed") this.redial();
+    // The server answers with a snapshot, which restates whatever a quiet feed left out.
+    else this.sendWatch();
+  }
+
+  private disconnect(): void {
     this.clearWatchdog();
     this.clearReconnect();
     const ws = this.ws;
@@ -378,6 +420,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     // A new connection starts with the server watching nothing.
     this.unansweredWatches = [];
     this.serverWatched = new Set();
+    this.quietHeartbeatMs = null;
     ws.onopen = () => {
       this.openedAt = Date.now();
       if (projectId !== null) this.failedProjectOpens = 0;
@@ -402,6 +445,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;
+      if (this.quietHeartbeatMs !== null && this.openedAt !== null) {
+        const early = Date.now() - this.openedAt < this.quietHeartbeatMs;
+        this.earlyQuietCloses = early ? this.earlyQuietCloses + 1 : 0;
+      }
       this.ws = null;
       this.clearWatchdog();
       this.setConnected(false);
@@ -423,7 +470,13 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.watchdogTimer = setTimeout(() => {
       this.watchdogTimer = null;
       this.handleWatchdogExpiry();
-    }, HEARTBEAT_WATCHDOG_MS);
+    }, this.watchdogMs());
+  }
+
+  /** Two heartbeats at the rate the server confirmed, plus the usual slack. */
+  private watchdogMs(): number {
+    if (this.quietHeartbeatMs === null) return HEARTBEAT_WATCHDOG_MS;
+    return Math.max(HEARTBEAT_WATCHDOG_MS, 2 * this.quietHeartbeatMs + 10_000);
   }
 
   private clearWatchdog(): void {
@@ -442,7 +495,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private handleWatchdogExpiry(): void {
     if (!this.started || this.ws === null) return;
-    console.warn(`[session-updates] no frame in ${HEARTBEAT_WATCHDOG_MS} ms; reconnecting`);
+    console.warn(`[session-updates] no frame in ${this.watchdogMs()} ms; reconnecting`);
     // close() drives onclose → setConnected(false) → scheduleReconnect.
     this.ws.close();
   }
@@ -542,6 +595,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private sendWatch(): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
+      const quiet = this.background === "quiet";
+      if (!quiet && this.quietHeartbeatMs !== null) {
+        this.quietHeartbeatMs = null;
+        this.armWatchdog();
+      }
       this.ws.send(
         JSON.stringify({
           type: "watch",
@@ -551,6 +609,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
             : {}),
           ...(this.changes.length > 0 && this.routedProjectId !== null
             ? { changes: this.changes }
+            : {}),
+          ...(quiet ? { quiet: true } : {}),
+          ...(quiet && this.earlyQuietCloses >= EARLY_QUIET_CLOSES
+            ? { heartbeat_s: NORMAL_HEARTBEAT_S }
             : {}),
         }),
       );
@@ -563,12 +625,20 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     // the link is alive, so push the silence deadline out.
     this.armWatchdog();
     if (typeof event.data !== "string") return;
-    let frame: SessionUpdatesFrame;
+    let received: SessionUpdatesFrame | QuietFrame;
     try {
-      frame = JSON.parse(event.data) as SessionUpdatesFrame;
+      received = JSON.parse(event.data) as SessionUpdatesFrame | QuietFrame;
     } catch {
       return;
     }
+    if (received.type === "quiet") {
+      // One sent before the page came back no longer describes this feed.
+      if (this.background !== "quiet" || !(received.heartbeat_s > 0)) return;
+      this.quietHeartbeatMs = received.heartbeat_s * 1000;
+      this.armWatchdog();
+      return;
+    }
+    const frame = received;
     if (frame.type === "snapshot") {
       const answered = this.unansweredWatches.shift();
       if (answered !== undefined) this.serverWatched = new Set(answered);

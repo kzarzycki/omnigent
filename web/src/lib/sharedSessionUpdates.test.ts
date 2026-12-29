@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type OmnigentBackgroundTaskKind, setOmnigentHostConfig } from "./host";
 import type { SessionListWireItem } from "./sessionListCache";
-import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
+import type { BackgroundFeed, SessionUpdatesFrame } from "./sessionUpdatesSocket";
 import { SessionUpdatesSocket } from "./sessionUpdatesSocket";
 import {
   frameForTab,
@@ -155,6 +155,10 @@ class FakeTransport implements UpdatesTransport {
   tickets: TicketWatch[] = [];
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
     this.setWatched(this.watched, { tickets, forceTickets: options?.force });
+  }
+  background: BackgroundFeed = "full";
+  setBackground(feed: BackgroundFeed): void {
+    this.background = feed;
   }
   refreshes = 0;
   refreshRouting(): void {
@@ -319,6 +323,21 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.running).toBe(true);
     expect(second.transport.running).toBe(false);
     expect(first.transport.watched.toSorted()).toEqual(["a", "b", "c"]);
+  });
+
+  it("keeps a shared socket full in the background while another tab relies on it", async () => {
+    const first = openTab(["a"]);
+    await settle();
+    first.updates.setBackground("quiet");
+    expect(first.transport.background).toBe("quiet");
+
+    const second = openTab(["b"]);
+    await settle();
+    expect(first.transport.background).toBe("full");
+
+    second.updates.stop();
+    await settle();
+    expect(first.transport.background).toBe("quiet");
   });
 
   // Real watch acknowledgements must clear coverage even when no readable row remains for a tab.
