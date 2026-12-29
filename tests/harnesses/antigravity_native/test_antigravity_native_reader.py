@@ -8704,3 +8704,40 @@ def test_a_resumed_long_history_stays_out_of_memory() -> None:
     assert unmirrored == [work, steps[3]]
     assert isinstance(unmirrored, SpilledJsonList)
     assert asyncio.run(seed(steps)) == [work, steps[3]]
+
+
+async def test_an_older_reply_settling_late_does_not_hurry_the_idle_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a reply that ends the child's history does, though mirrored steps are left out."""
+    prompt, tool, _ = _child_transcript()
+    last = copy.deepcopy(tool)
+    last["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 8
+    early = [prompt, _generating_planner("Still", step_index=7), last]
+    settled = [prompt, _done_planner("Still going.", step_index=7), last]
+    script = _StepScript([early, settled])
+    monkeypatch.setattr(reader, "get_trajectory_steps", script)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 4)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"}}
+        },
+    )
+    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
+    client, _captured = _subagent_client()
+    async with client:
+        await asyncio.wait_for(
+            reader._mirror_subagent_cascade(
+                port=4242,
+                parent_cascade_id="parent",
+                child_cascade_id="child-aaa",
+                client=client,
+                child_session_id="conv_child_a",
+            ),
+            timeout=_MIRROR_HANG_GUARD_S,
+        )
+    # Two reads with news, four quiet ones, and the one the idle status allows to be the last.
+    assert script.calls == 7

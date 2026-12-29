@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import tempfile
+import weakref
 from pathlib import Path
 
 import pytest
@@ -151,3 +153,28 @@ def test_the_spill_file_has_no_name(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     spilled.append("private")
     assert spilled._store._file is not None
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_finished_reader_lets_go_of_its_elements() -> None:
+    """A snapshot's file is freed with it, not when garbage is next collected."""
+
+    class _Owner:
+        def __init__(self) -> None:
+            self.elements: SpilledJsonList[object] = SpilledJsonList()
+            self.reader = JsonArrayReader(("a",), elements=self.elements, on_element=self.add)
+
+        def add(self, _value: object, text: str, _siblings: dict[str, object]) -> None:
+            self.elements.append_text(text)
+
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        owner = _Owner()
+        owner.reader.feed(b'{"a": [1, 2]}')
+        assert owner.reader.close() == {"a": [1, 2]}
+        elements = weakref.ref(owner.elements)
+        del owner
+        assert elements() is None
+    finally:
+        if collecting:
+            gc.enable()
