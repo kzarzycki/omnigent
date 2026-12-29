@@ -51,6 +51,25 @@ const GRANTS: ApprovalGrant[] = [
       rgid: 0,
     },
   },
+  {
+    id: "grant_3",
+    user_id: "alice",
+    action_kind: "sudo",
+    target_pattern: "template:docker-ps@1",
+    template: { label: "docker ps", description: "List containers; from any directory" },
+    scope_type: "host",
+    scope_value: "host_alpha",
+    duration_kind: "until_revoked",
+    passkey_id: "pk_1",
+    request_id: "apr_3",
+    signed_token: "eyJ.sig.3",
+    created_at: 1700000300,
+    expires_at: null,
+    revoked_at: null,
+    last_used_at: null,
+    use_count: 0,
+    exec_constraints: { hid: "host_alpha", ruid: 0, rgid: 0 },
+  },
 ];
 
 const AUDIT_EVENTS: ApprovalAuditEvent[] = [
@@ -121,6 +140,12 @@ describe("GrantsPage", () => {
     expect(within(row2).getByText("/usr/bin/systemctl status nginx")).toBeTruthy();
     expect(within(row2).getByText("/srv/app")).toBeTruthy();
     expect(within(row2).getByText(/Until revoked/)).toBeTruthy();
+
+    // A template grant reads as the command it covers, with what that allows.
+    const row3 = screen.getByTestId("grant-row-grant_3");
+    expect(within(row3).getByText("docker ps")).toBeTruthy();
+    expect(within(row3).getByText("List containers; from any directory")).toBeTruthy();
+    expect(within(row3).queryByText(/cwd:/)).toBeNull();
 
     fireEvent.click(within(row1).getByRole("button", { name: /^revoke$/i }));
 

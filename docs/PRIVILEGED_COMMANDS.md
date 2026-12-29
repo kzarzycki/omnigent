@@ -19,7 +19,7 @@ choose and configure.
 | Best for | One-off admin work, troubleshooting at the keyboard | Repeated or remote tasks that agents run while you are away |
 | Setup | None, if your user already has `sudo` rights | Approval broker on the server, plus one install per host |
 | Unattended flows | No: someone has to type | Partly: a new command waits for your approval; a reusable grant lets the same command run again without a card |
-| What you authorize | The terminal: anything typed there while the ticket is valid | An exact command and working directory |
+| What you authorize | The terminal: anything typed there while the ticket is valid | An exact command and working directory, or a built-in template of a routine read-only or prune command |
 | Revocation | `sudo -k` in that terminal | Deny the card, revoke grants on the **Grants** page, or uninstall |
 | Audit trail | The host's system auth log | The approval broker's records and `/var/log/omnigent-sudo-gate/audit.jsonl` on the host |
 
@@ -126,6 +126,10 @@ production hosts or hosts that hold sensitive data.
 - **Duration.** The card preselects **1 hour** where it can. Pick **Once**
   unless you want the same command, in the same directory, to run again without
   asking. **Until revoked** lasts until you remove it on the **Grants** page.
+  Shells, interpreters and commands that run other programs only offer **Once**.
+- **Covers.** For routine commands such as `docker ps` or `df`, the card preselects
+  this exact command, once, and also offers a
+  [template](OSUDO.md#command-templates) that lets later variants run without a card.
 - **Scope.** In the default setup, where the agent and the runner share a Unix
   user, a reusable grant applies to the whole host: any session there can use
   it. See the [trust model](OSUDO.md#two-layer-trust-model).

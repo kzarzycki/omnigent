@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { HardApprovalCard } from "./HardApprovalCard";
 import type { PendingHardApproval } from "@/lib/approvalsApi";
@@ -570,5 +570,124 @@ describe("HardApprovalCard network egress", () => {
       scope: "session",
       target_pattern: "GET api.github.com/*",
     });
+  });
+});
+
+describe("HardApprovalCard command templates", () => {
+  const EXACT = "/usr/bin/docker ps -a";
+  const TEMPLATE = "template:docker-ps@1";
+  const MATCHED: PendingHardApproval = {
+    ...SAMPLE_REQUEST,
+    id: "apr_tpl1",
+    action_kind: "sudo",
+    target: EXACT,
+    available_scopes: ["session", "host"],
+    default_scope: "host",
+    allow_wildcard_lasting: false,
+    step_up_methods: ["password"],
+    target_options: [
+      {
+        kind: "exact",
+        label: "This exact command",
+        target_pattern: EXACT,
+        available_durations: ["once"],
+      },
+      {
+        kind: "template",
+        label: "docker ps",
+        description: "List containers; from any directory",
+        target_pattern: TEMPLATE,
+        available_durations: ["1h", "until_revoked"],
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    mockHostFetch.mockReset();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  function show(request: PendingHardApproval) {
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={request} />
+      </MemoryRouter>,
+    );
+  }
+
+  function options(group: string): string[] {
+    return within(screen.getByRole("radiogroup", { name: group }))
+      .getAllByRole("radio")
+      .map(
+        (node) => `${node.textContent}${node.getAttribute("aria-checked") === "true" ? "*" : ""}`,
+      );
+  }
+
+  async function approve(button: string) {
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    fireEvent.change(screen.getByLabelText("Account password"), { target: { value: "hunter2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(screen.getByTestId("hard-approval-resolved")).toBeTruthy());
+  }
+
+  it("preselects approving the exact command once, beside the template", async () => {
+    serveApproval();
+    show(MATCHED);
+    expect(options("Grant covers")).toEqual(["This exact command*", "docker ps"]);
+    expect(options("Grant duration")).toEqual(["Once*"]);
+    expect(screen.queryByTestId("hard-approval-target-description")).toBeNull();
+
+    await approve("Approve once with password");
+    expect(requests()[2][1]).toEqual({
+      duration: "once",
+      scope: "host",
+      target_pattern: EXACT,
+      reauth_proof: "proof_1",
+    });
+  });
+
+  it("grants the template for 1 hour or until revoked, never once", async () => {
+    serveApproval();
+    show(MATCHED);
+    fireEvent.click(screen.getByRole("radio", { name: "docker ps" }));
+    expect(options("Grant duration")).toEqual(["1 hour*", "Until revoked"]);
+    expect(options("Grant scope")).toEqual(["This session", "This host*"]);
+    expect(screen.getByTestId("hard-approval-target-description").textContent).toBe(
+      "List containers; from any directory",
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "Until revoked" }));
+
+    await approve("Approve docker ps with password");
+    const choice = { duration: "until_revoked", scope: "host", target_pattern: TEMPLATE };
+    expect(requests()[0][1]).toEqual({ purpose: "approval", request_id: "apr_tpl1", ...choice });
+    expect(requests()[2][1]).toEqual({ ...choice, reauth_proof: "proof_1" });
+    expect(screen.getByTestId("hard-approval-resolved").textContent).toBe(
+      "Approved (Until revoked, This host, docker ps)",
+    );
+  });
+
+  it("goes back to once when the choice returns to the exact command", () => {
+    show(MATCHED);
+    fireEvent.click(screen.getByRole("radio", { name: "docker ps" }));
+    fireEvent.click(screen.getByRole("radio", { name: "This exact command" }));
+    expect(options("Grant duration")).toEqual(["Once*"]);
+    expect(screen.getByRole("button", { name: "Approve once with password" })).toBeTruthy();
+  });
+
+  it("starts from a duration the exact command allows, whatever the card's default", () => {
+    show({ ...MATCHED, default_duration: "1h" });
+    expect(options("Grant duration")).toEqual(["Once*"]);
+  });
+
+  it("shows only exact options for a command no template matches", () => {
+    const { target_options: _none, ...unmatched } = MATCHED;
+    show({ ...unmatched, target: "/usr/bin/docker run alpine", default_duration: "1h" });
+    expect(screen.queryByRole("radiogroup", { name: "Grant covers" })).toBeNull();
+    expect(options("Grant duration")).toEqual(["Once", "1 hour*", "Until revoked"]);
+    expect(screen.getByRole("button", { name: "Approve with password" })).toBeTruthy();
   });
 });

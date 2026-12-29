@@ -331,6 +331,7 @@ class GateRun:
         attribution_fn: Any,
         argv: list[str] | None = None,
         config: dict[str, Any] | None = None,
+        cwd: Path | None = None,
     ) -> None:
         assert _ID_BIN, "needs /usr/bin/id"
         self.executed: list[tuple[str, list[str], dict[str, str]]] = []
@@ -344,7 +345,7 @@ class GateRun:
                 ["--", *(argv or [_ID_BIN])],
                 config_path=self.config_path,
                 env=_gate_env(),
-                cwd=str(stack.tmp_path),
+                cwd=str(cwd or stack.tmp_path),
                 check_root=False,
                 broker_client=HttpBrokerClient(
                     load_config(self.config_path, check_permissions=False)
@@ -488,6 +489,50 @@ def test_once_grant_is_single_use_a_repeat_needs_a_fresh_card(stack: Stack) -> N
     assert card2["id"] != card["id"]
     stack.owner.post(f"/v1/approvals/requests/{card2['id']}/deny", json={})
     assert run2.result() == EXIT_REFUSED
+
+
+@pytest.mark.skipif(
+    not Path("/usr/bin/df").exists() or Path(os.path.realpath("/usr/bin/df")).name != "df",
+    reason="needs a /usr/bin/df that is not a multi-call binary",
+)
+def test_template_grant_covers_variants_without_a_card_until_revoked(stack: Stack) -> None:
+    """#3902: approve `df` once as a template, then other flags, paths and directories run."""
+    attribution = _verified_attribution(stack.new_session())
+    first = GateRun(stack, attribution_fn=attribution, argv=["df", "-h", "/"])
+    (card,) = stack.wait_pending()
+    template = card["target_options"][1]
+    choice = {"duration": "1h", "scope": "host", "target_pattern": template["target_pattern"]}
+    proof = stack.reauth(approval(card["id"], **choice), password=_PASSWORD).json()["proof"]
+    granted = stack.owner.post(
+        f"/v1/approvals/requests/{card['id']}/approve", json={**choice, "reauth_proof": proof}
+    )
+    assert granted.status_code == 200, granted.text
+    assert first.result() == 0, first.stderr.getvalue()
+
+    variant = GateRun(
+        stack, attribution_fn=attribution, argv=["df", "-T", "/tmp", "--total"], cwd=Path("/")
+    )
+    assert variant.result() == 0, variant.stderr.getvalue()
+    ((_path, ran, _env),) = variant.executed
+    assert ran == [os.path.realpath("/usr/bin/df"), "-T", "/tmp", "--total"]
+    assert stack.pending() == []
+    entry = _audit(stack)[-1]
+    assert (entry["outcome"], entry["template_id"]) == ("exec", "df@1")
+    assert entry["resolved_argv"] == ran
+
+    outside = GateRun(stack, attribution_fn=attribution, argv=["df", "relative"])
+    (outside_card,) = stack.wait_pending()
+    assert "target_options" not in outside_card
+    stack.owner.post(f"/v1/approvals/requests/{outside_card['id']}/deny", json={})
+    assert outside.result() == EXIT_REFUSED
+
+    grant_id = granted.json()["grant"]["id"]
+    assert stack.owner.delete(f"/v1/approvals/grants/{grant_id}").status_code == 200
+    after = GateRun(stack, attribution_fn=attribution, argv=["df", "-h", "/"])
+    (again,) = stack.wait_pending()
+    stack.owner.post(f"/v1/approvals/requests/{again['id']}/deny", json={})
+    assert after.result() == EXIT_REFUSED
+    assert after.executed == []
 
 
 # ── Real caller attribution (#2471): managed tmux (agy) and a direct runner ─────────────
