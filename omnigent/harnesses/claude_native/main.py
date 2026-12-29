@@ -166,6 +166,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.native._native_resume_backup import keep_original_resume_transcript
 from omnigent.native._native_resume_hint import echo_native_resume_hint
+from omnigent.native.bounded_json import JsonArrayReader, SpilledJsonList
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
 from omnigent.native.native_terminal import (
     DAEMON_HOST_ONLINE_TIMEOUT_S as _DAEMON_HOST_ONLINE_TIMEOUT_S,
@@ -264,6 +265,7 @@ _CLAUDE_NONESSENTIAL_TRAFFIC_ENV = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
 #: same rows page fine at smaller sizes.
 _CLAUDE_RESUME_ITEMS_PAGE_LIMIT = 1000
 _CLAUDE_RESUME_ITEMS_PAGE_LIMIT_FLOOR = 100
+_RESPONSE_PIECE_BYTES = 64 * 1024
 # Configured launchers may bootstrap credentials and settings before Claude starts.
 _CLAUDE_MODEL_PROBE_TIMEOUT_S = 60.0
 #: Wall-clock cap for the per-alias resolution fan-out as a whole; aliases
@@ -6410,7 +6412,7 @@ async def _ensure_local_claude_resume_transcript(
     target = target_dir / f"{external_session_id}.jsonl"
 
     try:
-        items = await _fetch_all_session_items_for_claude_resume(client, session_id)
+        fetched = await _fetch_all_session_items_for_claude_resume(client, session_id, spill=True)
     except _ResumeHistoryUnavailableError:
         # After bounded read retries, an intact local transcript can recover
         # unavailable history. Permanent rejections bypass this fallback.
@@ -6430,7 +6432,12 @@ async def _ensure_local_claude_resume_transcript(
     # Items are persisted with unresolved file_id attachment blocks;
     # fetch the bytes back so the rebuilt transcript can reference a
     # live local file instead of silently dropping the attachment.
-    items = await resolve_session_item_file_references(client, session_id=session_id, items=items)
+    # One at a time, since the whole history can be far larger than the runner should be.
+    items: SpilledJsonList[_JsonObject] = SpilledJsonList()
+    for item in fetched:
+        await resolve_session_item_file_references(client, session_id=session_id, items=[item])
+        items.append(item)
+    del fetched
     records = _claude_transcript_records_from_session_items(
         items,
         session_id=session_id,
@@ -6439,6 +6446,7 @@ async def _ensure_local_claude_resume_transcript(
         bridge_dir=resolved_bridge_dir,
         seeded_origin=await _fetch_seeded_origin(client, session_id, session_record),
         reference_boundary=reference_boundary,
+        records=SpilledJsonList(),
     )
     # Empty transcript → ``claude --resume`` exits fatally ("No conversation
     # found"), killing the terminal-as-agent. Return None so the caller
@@ -6526,19 +6534,28 @@ class _ResumeHistoryUnavailableError(click.ClickException):
 async def _fetch_all_session_items_for_claude_resume(
     client: httpx.AsyncClient,
     session_id: str,
-) -> list[_JsonObject]:
+    *,
+    spill: bool = False,
+) -> Sequence[_JsonObject]:
     """
     Fetch committed session items in chronological order.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g.
         ``"conv_abc123"``.
+    :param spill: Hold all but the newest few megabytes of the history on disk.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises click.ClickException: If an item page cannot be fetched or
         parsed.
     """
-    items: list[_JsonObject] = []
+    items: list[_JsonObject] | SpilledJsonList[_JsonObject] = SpilledJsonList() if spill else []
+
+    def _add_item(item: object, _text: str, _siblings: dict[str, object]) -> None:
+        parsed_item = _json_object(item)
+        if parsed_item is not None:
+            items.append(parsed_item)
+
     after: str | None = None
     limit = _CLAUDE_RESUME_ITEMS_PAGE_LIMIT
     while True:
@@ -6596,8 +6613,12 @@ async def _fetch_all_session_items_for_claude_resume(
                 f"Failed to fetch history for {session_id!r} "
                 f"({resp.status_code}): {error_text(resp)}"
             )
+        # Decoded item by item: a page's text and items together are several times its size.
+        page = JsonArrayReader(("data",), elements=[], on_element=_add_item)
         try:
-            payload = _json_object(resp.json())
+            for start in range(0, len(resp.content), _RESPONSE_PIECE_BYTES):
+                page.feed(resp.content[start : start + _RESPONSE_PIECE_BYTES])
+            payload = _json_object(page.close())
         except ValueError as exc:
             raise click.ClickException(
                 f"History fetch for {session_id!r} returned non-JSON body: {exc}"
@@ -6607,10 +6628,6 @@ async def _fetch_all_session_items_for_claude_resume(
             raise click.ClickException(
                 f"History fetch for {session_id!r} returned an invalid item list."
             )
-        for item in data:
-            parsed_item = _json_object(item)
-            if parsed_item is not None:
-                items.append(parsed_item)
         if payload is None or not payload.get("has_more"):
             return items
         last_id = payload.get("last_id")
@@ -6619,6 +6636,10 @@ async def _fetch_all_session_items_for_claude_resume(
                 f"History fetch for {session_id!r} set has_more without last_id."
             )
         after = last_id
+        # The response and its stream refer to each other, which keeps a page's bytes in memory
+        # until a full garbage collection; without its stream it is freed here.
+        resp.stream = httpx.ByteStream(b"")
+        del resp, page
 
 
 _SIDE_CHAT_REFERENCE_BOUNDARY_ID = "side-chat-reference-boundary"
@@ -6681,7 +6702,7 @@ def _side_chat_reference_boundary_record(
     return record
 
 
-def _side_chat_copied_item_count(items: list[_JsonObject], session_id: str) -> int:
+def _side_chat_copied_item_count(items: Sequence[_JsonObject], session_id: str) -> int:
     """
     How many leading items a side chat copied from its parent.
 
@@ -6704,7 +6725,7 @@ def _side_chat_copied_item_count(items: list[_JsonObject], session_id: str) -> i
 
 
 def _append_side_chat_boundary_record(
-    records: list[_JsonObject],
+    records: list[_JsonObject] | SpilledJsonList[_JsonObject],
     *,
     text: str,
     session_id: str,
@@ -6748,7 +6769,7 @@ def _append_side_chat_boundary_record(
 
 
 def _claude_transcript_records_from_session_items(
-    items: list[_JsonObject],
+    items: Sequence[_JsonObject],
     *,
     session_id: str,
     external_session_id: str,
@@ -6756,7 +6777,8 @@ def _claude_transcript_records_from_session_items(
     bridge_dir: Path,
     seeded_origin: _JsonObject | None = None,
     reference_boundary: str | None = None,
-) -> list[_JsonObject]:
+    records: list[_JsonObject] | SpilledJsonList[_JsonObject] | None = None,
+) -> list[_JsonObject] | SpilledJsonList[_JsonObject]:
     """
     Convert Omnigent session items into Claude Code transcript records.
 
@@ -6785,9 +6807,12 @@ def _claude_transcript_records_from_session_items(
         something that reaches the model — any user or assistant record,
         hidden ones included, in the chain that will be resumed, compaction
         included.
+    :param records: Empty list to fill and return, for a history too long to hold in
+        memory. Records are finished when they are added to it.
     :returns: Claude JSONL record dictionaries.
     """
-    records: list[_JsonObject] = []
+    if records is None:
+        records = []
     parent_uuid: str | None = None
     tool_parent_by_call_id: dict[str, str] = {}
     batch_message_id: str | None = None
@@ -6922,7 +6947,6 @@ def _claude_transcript_records_from_session_items(
         )
         if record is None:
             continue
-        records.append(record)
         if index < copied_count and record.get("type") in ("user", "assistant"):
             # Any record that reaches the model counts — hidden messages
             # included, since they carry instructions as much as visible ones.
@@ -6936,6 +6960,7 @@ def _claude_transcript_records_from_session_items(
                 tool_parent_by_call_id[call_id] = record_uuid
         else:
             batch_message_id = None
+        records.append(record)
         parent_uuid = record_uuid
     if boundary_pending and copied_conversation:
         # The copied items were the whole history; the boundary still belongs
