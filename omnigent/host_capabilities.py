@@ -103,6 +103,8 @@ def load_host_placement(path: Path) -> HostPlacement:
     """Read the host's admission settings from its ``config.yaml``.
 
     Reads ``host.placement``, ``host.max_load`` and ``host.max_running_sessions``.
+    The last limits sessions that run on the host: a cloud bridge (``acp:claude-cloud``,
+    ``acp:agy-cloud``) neither takes a slot nor is refused one.
 
     :param path: The host's config file.
     :returns: The settings; ``auto`` and no limits when the file or a key is

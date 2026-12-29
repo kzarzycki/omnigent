@@ -24,19 +24,24 @@ _host_load = host_load_1m
 
 
 def _capacity_refusal_for(
-    host: Any, conn: Any, host_registry: Any, conversation_store: Any | None
+    host: Any,
+    conn: Any,
+    host_registry: Any,
+    conversation_store: Any | None,
+    cloud_bridge: bool,
 ) -> str | None:
     """Why *host* takes no new session (``max_load`` / ``max_running_sessions``), or ``None``."""
     placement = host_registry.host_placement(host.host_id)
+    max_running = None if cloud_bridge else placement.max_running_sessions
     running = 0
-    if placement.max_running_sessions is not None and conversation_store is not None:
+    if max_running is not None and conversation_store is not None:
         running = count_running_sessions(conversation_store, host.host_id)
     return capacity_refusal(
         host_name=host.name or host.host_id,
         load=host_load_1m(conn),
         running_sessions=running,
         max_load=placement.max_load,
-        max_running_sessions=placement.max_running_sessions,
+        max_running_sessions=max_running,
     )
 
 
@@ -50,6 +55,7 @@ async def resolve_capability_host(
     conversation_store: Any | None = None,
     machine_access: Any | None = None,
     host_check: Callable[[Any], None] | None = None,
+    cloud_bridge: bool = False,
 ) -> str:
     """Return the host id a create with ``required_capabilities`` lands on.
 
@@ -73,6 +79,8 @@ async def resolve_capability_host(
         orchestration-host allowlist). A picked host that fails it is skipped for the next
         candidate; when every candidate fails, the first refusal is raised as is, not a 422.
         A named host is not checked here.
+    :param cloud_bridge: The session is a cloud bridge, which ``max_running_sessions``
+        does not limit.
     :returns: The chosen host id.
     :raises HTTPException: 404/403 for a named host the caller may not use; 422
         naming the unmatched tags when no host qualifies.
@@ -115,6 +123,7 @@ async def resolve_capability_host(
             host_registry.get(host.host_id),
             host_registry,
             conversation_store,
+            cloud_bridge,
         )
         if refusal_reason is not None:
             raise HTTPException(
@@ -141,7 +150,7 @@ async def resolve_capability_host(
             continue
         load = _host_load(conn)
         refusal_reason = await asyncio.to_thread(
-            _capacity_refusal_for, host, conn, host_registry, conversation_store
+            _capacity_refusal_for, host, conn, host_registry, conversation_store, cloud_bridge
         )
         if refusal_reason is not None:
             continue

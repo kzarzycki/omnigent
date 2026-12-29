@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -172,6 +172,7 @@ async def register_host(
         launch_status: str = "launched",
         max_load: float | None = None,
         max_running_sessions: int | None = None,
+        host_capabilities: list[str] | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "bundle-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
@@ -184,6 +185,7 @@ async def register_host(
                 placement="auto",
                 max_load=max_load,
                 max_running_sessions=max_running_sessions,
+                host_capabilities=host_capabilities,
             ),
             owner=RESERVED_USER_LOCAL,
         )
@@ -518,7 +520,12 @@ _FORMS = ["json", "multipart"]
 
 
 async def _prepare_create(
-    client: httpx.AsyncClient, form: str, *, agent_name: str, **extra: object
+    client: httpx.AsyncClient,
+    form: str,
+    *,
+    agent_name: str,
+    executor: dict[str, object] | None = None,
+    **extra: object,
 ) -> Callable[[], Awaitable[httpx.Response]]:
     """A create on the fake host through either form, ready to send.
 
@@ -526,8 +533,10 @@ async def _prepare_create(
     """
     metadata: dict[str, object] = {"host_id": _HOST_ID, "workspace": _WORKSPACE, **extra}
     if form == "multipart":
-        return lambda: _multipart_create(client, metadata, agent_name=agent_name)
-    agent = await create_test_agent(client, name=agent_name)
+        return lambda: _multipart_create(
+            client, metadata, agent_name=agent_name, executor=executor
+        )
+    agent = await create_test_agent(client, name=agent_name, executor=executor)
     return lambda: client.post("/v1/sessions", json={"agent_id": agent["id"], **metadata})
 
 
@@ -730,3 +739,140 @@ async def test_worktree_create_on_host_filling_up_before_launch_removes_the_work
     assert [(frame.branch, frame.delete_branch) for frame in cap.worktrees_removed] == [
         ("feature/race", True)
     ]
+
+
+def _acp_executor(slug: str, **config: object) -> dict[str, object]:
+    return {"type": "omnigent", "config": {"harness": f"acp:{slug}", **config}}
+
+
+_BRIDGES = ["claude-cloud", "agy-cloud"]
+
+
+def _created_id(resp: httpx.Response, form: str) -> str:
+    assert resp.status_code == 201, resp.text
+    return resp.json()["session_id" if form == "multipart" else "id"]
+
+
+@pytest.fixture()
+def running() -> Iterator[Callable[[str], None]]:
+    """Mark sessions running in the status cache until the test ends."""
+    marked: list[str] = []
+
+    def _mark(session_id: str) -> None:
+        _session_status_cache[session_id] = "running"
+        marked.append(session_id)
+
+    yield _mark
+    for session_id in marked:
+        _session_status_cache.pop(session_id, None)
+
+
+@pytest.mark.parametrize("bridge", _BRIDGES)
+@pytest.mark.parametrize("form", _FORMS)
+async def test_running_cloud_bridges_leave_the_local_slots_free(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    running: Callable[[str], None],
+    form: str,
+    bridge: str,
+) -> None:
+    register_host(max_running_sessions=1)
+    create_bridge = await _prepare_create(
+        client, form, agent_name="slot-bridge", executor=_acp_executor(bridge)
+    )
+    create_local = await _prepare_create(client, form, agent_name="slot-local")
+    create_more = await _prepare_create(client, form, agent_name="slot-more")
+    running(_created_id(await create_bridge(), form))
+
+    running(_created_id(await create_local(), form))
+    resp = await create_more()
+
+    _assert_at_capacity(resp, "(running 1, max_running_sessions 1)")
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_a_host_full_of_local_sessions_still_takes_a_cloud_bridge(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    running: Callable[[str], None],
+    form: str,
+) -> None:
+    cap = register_host(max_running_sessions=1)
+    create_local = await _prepare_create(client, form, agent_name="full-local")
+    create_bridge = await _prepare_create(
+        client, form, agent_name="full-bridge", executor=_acp_executor("claude-cloud")
+    )
+    running(_created_id(await create_local(), form))
+
+    bridge_id = _created_id(await create_bridge(), form)
+
+    assert [frame.session_id for frame in cap.launch][-1] == bridge_id
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_max_load_still_refuses_a_cloud_bridge(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    form: str,
+) -> None:
+    cap = register_host(max_load=4.0, max_running_sessions=1)
+    create = await _prepare_create(
+        client, form, agent_name="loaded-bridge", executor=_acp_executor("claude-cloud")
+    )
+    _report_load(app, 9.0)
+
+    resp = await create()
+
+    _assert_at_capacity(resp, "max_load")
+    assert cap.launch == []
+
+
+@pytest.mark.parametrize("form", _FORMS)
+async def test_a_cloud_harness_with_its_own_local_command_takes_a_slot(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    running: Callable[[str], None],
+    form: str,
+) -> None:
+    register_host(max_running_sessions=1)
+    executor = _acp_executor("claude-cloud", acp_agent={"command": "local-agent"})
+    create_first = await _prepare_create(client, form, agent_name="own-first", executor=executor)
+    create_second = await _prepare_create(client, form, agent_name="own-second", executor=executor)
+    running(_created_id(await create_first(), form))
+
+    resp = await create_second()
+
+    _assert_at_capacity(resp, "max_running_sessions")
+
+
+@pytest.mark.parametrize("bridge", [True, False])
+async def test_a_capability_placed_create_skips_the_session_cap_only_for_a_bridge(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    running: Callable[[str], None],
+    bridge: bool,
+) -> None:
+    register_host(max_running_sessions=1, host_capabilities=["os:linux"])
+    create_local = await _prepare_create(client, "json", agent_name="placed-local")
+    running(_created_id(await create_local(), "json"))
+    agent = await create_test_agent(
+        client,
+        name="placed-next",
+        executor=_acp_executor("claude-cloud") if bridge else None,
+    )
+
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "workspace": _WORKSPACE,
+            "required_capabilities": ["os:linux"],
+        },
+    )
+
+    if bridge:
+        assert resp.status_code == 201, resp.text
+    else:
+        assert resp.status_code == 422, resp.text
+        assert "max_running_sessions" in resp.text

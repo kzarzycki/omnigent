@@ -9,15 +9,66 @@ cannot be saturated by explicit starts either.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.cloud_children import is_cloud_session
+
+_logger = logging.getLogger(__name__)
 
 
 def host_load_1m(conn: Any) -> float | None:
     """The host's last reported 1-minute load average, or ``None`` if it sent none."""
     resources = getattr(conn, "resources", None)
     return None if resources is None else float(resources.load_1m)
+
+
+def is_cloud_bridge(spec: Any, harness_override: str | None) -> bool:
+    """Whether a session of *spec* only relays to a remote cloud VM.
+
+    Such a session takes no ``max_running_sessions`` slot. A spec that embeds its own
+    ``acp_agent`` runs that command on the host, so it takes one like any local session.
+    """
+    return (
+        spec is not None
+        and is_cloud_session(spec, harness_override)
+        and "acp_agent" not in spec.executor.config
+    )
+
+
+def agent_is_cloud_bridge(
+    agent_id: str | None,
+    harness_override: str | None = None,
+    sub_agent_name: str | None = None,
+) -> bool:
+    """:func:`is_cloud_bridge` for a stored agent; ``False`` when its spec can't be read."""
+    from omnigent.runtime import _globals, get_agent_cache
+    from omnigent.runtime.workflow import _find_spec_by_name
+
+    store = _globals._agent_store
+    if store is None or agent_id is None:
+        return False
+    try:
+        agent = store.get(agent_id)
+        if agent is None:
+            return False
+        spec = get_agent_cache().load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+        if sub_agent_name:
+            spec = _find_spec_by_name(spec, sub_agent_name) or spec
+    except Exception:
+        _logger.warning("capacity: could not read the spec of agent %s", agent_id, exc_info=True)
+        return False
+    return is_cloud_bridge(spec, harness_override)
+
+
+def _takes_no_slot(conversation_store: Any, session_id: str) -> bool:
+    conv = conversation_store.get_conversation(session_id)
+    return conv is not None and agent_is_cloud_bridge(
+        conv.agent_id, conv.harness_override, conv.sub_agent_name
+    )
 
 
 def count_running_sessions(
@@ -27,6 +78,8 @@ def count_running_sessions(
     exclude_session_id: str | None = None,
 ) -> int:
     """Count the non-archived sessions running or waiting on *host_id*, whoever owns them.
+
+    Cloud bridges (:func:`is_cloud_bridge`) are left out.
 
     :param conversation_store: Store to read the host's sessions from.
     :param host_id: Host to count, e.g. ``"host_a1b2"``.
@@ -47,6 +100,7 @@ def count_running_sessions(
         for session_id, _root_id, _host_id, db_status in candidates
         if session_id != exclude_session_id
         and _session_status_from_cache(session_id, db_status) == "running"
+        and not _takes_no_slot(conversation_store, session_id)
     )
 
 
@@ -83,6 +137,7 @@ def require_host_capacity(
     host_registry: Any,
     conversation_store: Any,
     session_id: str | None,
+    cloud_bridge: bool = False,
 ) -> None:
     """Raise when *host* is at its ``max_load`` or ``max_running_sessions``.
 
@@ -92,6 +147,8 @@ def require_host_capacity(
     :param conversation_store: Counts the sessions running on the host.
     :param session_id: The session being launched, not counted against the host, or
         ``None`` before a create has stored one.
+    :param cloud_bridge: The session being launched is a cloud bridge, which
+        ``max_running_sessions`` does not limit.
     :raises OmnigentError: ``HOST_AT_CAPACITY`` (503) naming the host, its current value
         and the configured limit.
     """
@@ -100,11 +157,12 @@ def require_host_capacity(
     if host_placement is None:
         return
     placement = host_placement(host.host_id)
-    if placement.max_load is None and placement.max_running_sessions is None:
+    max_running = None if cloud_bridge else placement.max_running_sessions
+    if placement.max_load is None and max_running is None:
         return
     running = (
         count_running_sessions(conversation_store, host.host_id, exclude_session_id=session_id)
-        if placement.max_running_sessions is not None
+        if max_running is not None
         else 0
     )
     reason = capacity_refusal(
@@ -112,7 +170,7 @@ def require_host_capacity(
         load=host_load_1m(conn),
         running_sessions=running,
         max_load=placement.max_load,
-        max_running_sessions=placement.max_running_sessions,
+        max_running_sessions=max_running,
     )
     if reason is not None:
         raise OmnigentError(reason, code=ErrorCode.HOST_AT_CAPACITY)

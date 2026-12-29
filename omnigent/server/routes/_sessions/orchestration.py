@@ -19503,6 +19503,7 @@ async def _create_session_from_existing_agent(
     # Before the agent copy, worktree and row, so a full host leaves nothing behind. A
     # child on its parent's runner launches none. A managed create carries no host_id.
     if body.host_id is not None and inherited_runner_id is None:
+        from omnigent.server.routes._host_admission import is_cloud_bridge
         from omnigent.server.routes._host_launch import require_capacity_before_create
 
         await require_capacity_before_create(
@@ -19510,6 +19511,7 @@ async def _create_session_from_existing_agent(
             user_id=user_id,
             host_id=body.host_id,
             conversation_store=conversation_store,
+            cloud_bridge=is_cloud_bridge(selection_spec, harness_override),
         )
     await prepare_git_worktree()
 
