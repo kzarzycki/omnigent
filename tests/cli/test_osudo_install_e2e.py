@@ -11,6 +11,7 @@ root side, and a local install failure never prints the runner-tunnel "HTTP 401"
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import pty
@@ -20,11 +21,21 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import uuid
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
+import uvicorn
+import yaml
+from click.testing import CliRunner, Result
+
+import omnigent.host.osudo.installer as installer
+from omnigent.cli import host_osudo_install
+from tests.server.test_approval_sudo import _ORIGIN, _build_app
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="osudo is POSIX-only")
 
@@ -214,3 +225,75 @@ def test_local_install_failure_never_blames_the_runner_tunnel(
     assert "Server refused osudo token creation (HTTP 401)" in out
     assert "tunnel" not in out.lower() and "stale" not in out.lower()
     assert _leftover_tokens(home) == []
+
+
+def test_refresh_against_a_real_server_keeps_the_installed_token_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3931: a refresh mints nothing, so the installed token stays valid on the server."""
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", _ORIGIN)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    app, _broker, host_store, owner_headers = _build_app(tmp_path)
+    httpd = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    thread = threading.Thread(target=httpd.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not httpd.started:
+            assert thread.is_alive() and time.monotonic() < deadline, "server did not start"
+            time.sleep(0.05)
+        url = f"http://127.0.0.1:{httpd.servers[0].sockets[0].getsockname()[1]}"
+        host_id = uuid.uuid4().hex
+        minted = httpx.post(
+            f"{url}/v1/hosts/{host_id}/osudo-token", json={}, headers=owner_headers
+        )
+        token = minted.json()["token"]
+
+        # The root side installs for real, into a scratch tree instead of /etc and /usr.
+        paths = installer.OsudoPaths(
+            sudoers_path=tmp_path / "root" / "sudoers",
+            config_path=tmp_path / "root" / "sudo-gate.yaml",
+            gate_path=tmp_path / "root" / "gate",
+            runtime_dir=tmp_path / "root" / "runtime",
+            wrapper_path=tmp_path / "root" / "osudo",
+            audit_log_path=tmp_path / "root" / "log" / "audit.jsonl",
+            consumed_db_path=tmp_path / "root" / "state" / "consumed.db",
+        )
+        monkeypatch.setattr(installer, "DEFAULT_OSUDO_PATHS", paths)
+        monkeypatch.setattr(
+            installer,
+            "install_osudo",
+            functools.partial(
+                installer.install_osudo,
+                paths=paths,
+                allowed_uid=1000,
+                require_root=False,
+                validate_sudoers=False,
+            ),
+        )
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        token_file = tmp_path / "token"
+        token_file.write_text(token + "\n", encoding="utf-8")
+
+        def _root_install(*extra: str) -> Result:
+            return CliRunner().invoke(
+                host_osudo_install,
+                ["--server", url, "--host-id", host_id, "--user", "alice", "--allow-all", *extra],
+                obj={},
+            )
+
+        first = _root_install("--token-file", str(token_file))
+        assert first.exit_code == 0, first.output
+
+        refresh = _root_install()
+        assert refresh.exit_code == 0, refresh.output
+        config = yaml.safe_load(paths.config_path.read_text(encoding="utf-8"))
+        assert config["token"] == token
+        assert host_store.resolve_osudo_token(host_id, token) is not None
+
+        httpx.delete(f"{url}/v1/hosts/{host_id}/osudo-token", headers=owner_headers)
+        revoked = _root_install()
+        assert revoked.exit_code != 0 and "--new-token" in revoked.output
+    finally:
+        httpd.should_exit = True
+        thread.join(timeout=30)
