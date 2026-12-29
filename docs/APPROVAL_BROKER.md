@@ -98,7 +98,10 @@ OMNIGENT_FEATURES=approval_broker
   base64url 32-byte seed) used to sign approval grants. When unset, the server
   persists a `0600` key at `<data_dir>/approval-signing-key.pem` on first run.
 - `OMNIGENT_APPROVAL_TIMEOUT_SECONDS` — Optional timeout in seconds for pending
-  approval requests (default `300`).
+  approval requests (default `1800`, i.e. 30 minutes; maximum `14400`, i.e.
+  4 hours). A larger value is lowered to the maximum; an unreadable or
+  non-positive one falls back to the default. A request may set its own
+  `timeout_seconds` within the same range.
 - `OMNIGENT_APPROVAL_STEP_UP` — Unset by default (passkeys alongside the
   deployment's sign-in). `oidc` confirms approvals by a fresh SSO sign-in only:
   see [SSO-only step-up](#sso-only-step-up). The value is trimmed and

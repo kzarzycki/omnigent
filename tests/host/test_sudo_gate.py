@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
+from omnigent.host.osudo import gate as gate_module
 from omnigent.host.osudo.attribution import (
     CallerAttribution,
     ProcessInfo,
@@ -23,11 +24,13 @@ from omnigent.host.osudo.attribution import (
 )
 from omnigent.host.osudo.constants import (
     DARWIN_SECURE_PATH,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     EXIT_NOT_FOUND,
     EXIT_REFUSED,
     LINUX_SECURE_PATH,
+    MAX_REQUEST_TIMEOUT_SECONDS,
 )
-from omnigent.host.osudo.gate import run_gate
+from omnigent.host.osudo.gate import HttpBrokerClient, SudoGateConfig, load_config, run_gate
 from omnigent.host.osudo.installer import (
     OsudoInstallError,
     OsudoPaths,
@@ -1814,3 +1817,217 @@ def test_find_uv_binary_checks_sudo_user_home_and_rejects_writable(
     # Group/world-writable uv binary is rejected when trust checks are enabled.
     os.chmod(uv_path, 0o777)
     assert installer._find_uv_binary(enforce_trust=True) is None
+
+
+class _FakeClock:
+    """Stands in for the gate's ``time`` module; only waiting on the broker advances it."""
+
+    def __init__(self) -> None:
+        self.now = 1_700_000_000.0
+        self.waited = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.waited
+
+
+class _NeverDecidingBroker(_StubBrokerClient):
+    """Answers ``pending`` forever, each poll taking its full timeout on the fake clock."""
+
+    def __init__(self, clock: _FakeClock, pending: dict[str, Any]) -> None:
+        super().__init__(
+            signer=GrantSigner(),
+            host_id="a" * 32,
+            submit_handler=lambda _payload: (
+                202,
+                {"request_id": "apr_1", "status": "pending", **pending},
+            ),
+        )
+        self.clock = clock
+
+    def wait_for_request(
+        self, request_id: str, *, timeout_seconds: float
+    ) -> tuple[int, dict[str, Any]]:
+        _ = request_id
+        self.clock.waited += timeout_seconds
+        return 200, {"status": "pending"}
+
+
+def _wait_until_the_gate_gives_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pending: dict[str, Any],
+    *,
+    configured: float | None = None,
+) -> tuple[float, dict[str, Any]]:
+    """Run the gate against a card nobody answers; return the seconds waited and the payload."""
+    clock = _FakeClock()
+    monkeypatch.setattr(gate_module, "time", clock)
+    exe = _make_executable(tmp_path / "cmd.sh")
+    cfg = _write_gate_config(tmp_path, GrantSigner(), allow_unattributed=True)
+    if configured is not None:
+        with cfg.open("a", encoding="utf-8") as handle:
+            handle.write(f"timeout_seconds: {configured}\n")
+    broker = _NeverDecidingBroker(clock, pending)
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_path=cfg,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000"},
+        cwd=str(tmp_path),
+        check_root=False,
+        broker_client=broker,
+        attribution_fn=lambda _uid: None,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert "timed out" in err.getvalue()
+    return clock.waited, broker.submitted_payloads[0]
+
+
+_NOW = 1_700_000_000
+
+
+@pytest.mark.parametrize(
+    ("pending", "open_for"),
+    [
+        pytest.param({"expires_at": _NOW + 900}, 900, id="local-clock"),
+        pytest.param(
+            {"expires_at": _NOW + 1600, "_server_time": _NOW + 1000.0},
+            600,
+            id="server-clock-ahead",
+        ),
+        pytest.param(
+            {"expires_at": _NOW - 400, "_server_time": _NOW - 1000.0},
+            600,
+            id="server-clock-behind",
+        ),
+        pytest.param({"expires_at": _NOW + 14400}, 14400, id="four-hours"),
+        pytest.param({}, 1800, id="missing"),
+        pytest.param({"expires_at": "soon"}, 1800, id="not-a-number"),
+        pytest.param({"expires_at": True}, 1800, id="boolean"),
+        pytest.param({"expires_at": float("nan")}, 1800, id="nan"),
+        pytest.param({"expires_at": _NOW - 5}, 1800, id="already-past"),
+        pytest.param({"expires_at": _NOW + 90_000}, 1800, id="beyond-the-maximum"),
+    ],
+)
+def test_gate_omits_timeout_and_waits_until_the_cards_expires_at(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pending: dict[str, Any],
+    open_for: int,
+) -> None:
+    waited, payload = _wait_until_the_gate_gives_up(tmp_path, monkeypatch, pending)
+    assert "timeout_seconds" not in payload
+    assert waited == open_for + 5
+
+
+@pytest.mark.parametrize(
+    ("pending", "open_for"),
+    [({}, 120), ({"expires_at": _NOW + 300}, 300)],
+    ids=["no-expires_at", "expires_at-wins"],
+)
+def test_gate_sends_a_configured_timeout_and_falls_back_to_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pending: dict[str, Any],
+    open_for: int,
+) -> None:
+    waited, payload = _wait_until_the_gate_gives_up(tmp_path, monkeypatch, pending, configured=120)
+    assert payload["timeout_seconds"] == 120.0
+    assert waited == open_for + 5
+
+
+def test_default_request_timeout_is_thirty_minutes_capped_at_four_hours() -> None:
+    assert DEFAULT_REQUEST_TIMEOUT_SECONDS == 1800.0
+    assert MAX_REQUEST_TIMEOUT_SECONDS == 14400.0
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "14401", ".nan", ".inf", "soon", "[1]"])
+def test_load_config_refuses_an_unusable_timeout(tmp_path: Path, value: str) -> None:
+    cfg = _write_gate_config(tmp_path, GrantSigner())
+    with cfg.open("a", encoding="utf-8") as handle:
+        handle.write(f"timeout_seconds: {value}\n")
+    with pytest.raises(SudoGateSecurityError, match="timeout_seconds"):
+        load_config(cfg, check_permissions=False)
+
+
+@pytest.mark.parametrize(
+    ("date_header", "expected"),
+    [("Tue, 14 Nov 2023 22:13:20 GMT", 1_700_000_000.0), ("not a date", None), (None, None)],
+)
+def test_http_broker_client_reports_server_time_from_date_header_only(
+    monkeypatch: pytest.MonkeyPatch, date_header: str | None, expected: float | None
+) -> None:
+    class _Response:
+        status = 202
+        headers = {} if date_header is None else {"Date": date_header}
+
+        def read(self) -> bytes:
+            # A body cannot name the server's clock itself.
+            return b'{"expires_at": 5, "_server_time": 1.0}'
+
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda *_a, **_k: _Response())
+    client = HttpBrokerClient(
+        SudoGateConfig(
+            server_url="https://omnigent.example.com",
+            host_id="a" * 32,
+            token="t",
+            pinned_public_key="k",
+            pinned_kid=None,
+            allowed_uids=frozenset({1000}),
+        )
+    )
+    status, body = client.submit_sudo_request({})
+    assert status == 202
+    assert body.get("_server_time") == expected
+
+
+def _install_with_timeout(tmp_path: Path, **kwargs: Any) -> Path:
+    paths = OsudoPaths(
+        sudoers_path=tmp_path / "etc" / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "etc" / "omnigent" / "sudo-gate.yaml",
+        gate_path=tmp_path / "libexec" / "omnigent-sudo-gate",
+        runtime_dir=tmp_path / "lib" / "omnigent-sudo-gate",
+        wrapper_path=tmp_path / "bin" / "osudo",
+        audit_log_path=tmp_path / "log" / "audit.jsonl",
+        consumed_db_path=tmp_path / "state" / "consumed.db",
+    )
+    install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/systemctl *"],
+        server_url="https://omnigent.example.com",
+        host_id="a" * 32,
+        token="osudo-tok",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=False,
+        **kwargs,
+    )
+    return paths.config_path
+
+
+def test_install_writes_timeout_only_when_given(tmp_path: Path) -> None:
+    cfg = _install_with_timeout(tmp_path)
+    assert "timeout_seconds" not in yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert load_config(cfg, check_permissions=False).timeout_seconds is None
+
+    cfg = _install_with_timeout(tmp_path, timeout_seconds=14400)
+    assert load_config(cfg, check_permissions=False).timeout_seconds == 14400.0
+
+
+@pytest.mark.parametrize("value", [0, -1, 14401, float("nan")])
+def test_install_refuses_an_unusable_timeout(tmp_path: Path, value: float) -> None:
+    with pytest.raises(OsudoInstallError, match="timeout"):
+        _install_with_timeout(tmp_path, timeout_seconds=value)
+    assert not (tmp_path / "etc").exists()
