@@ -8706,15 +8706,34 @@ def test_a_resumed_long_history_stays_out_of_memory() -> None:
     assert asyncio.run(seed(steps)) == [work, steps[3]]
 
 
-async def test_an_older_reply_settling_late_does_not_hurry_the_idle_check(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("case", ["older-reply", "fired-timer"])
+async def test_a_mirrored_step_still_holds_back_the_idle_check(
+    monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Only a reply that ends the child's history does, though mirrored steps are left out."""
+    """
+    Steps already mirrored still say whether a child's new reply can be its last.
+
+    It is not when a later step was there before it, or a timer that fired earlier has yet
+    to wake the child.
+    """
     prompt, tool, _ = _child_transcript()
     last = copy.deepcopy(tool)
     last["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 8
     early = [prompt, _generating_planner("Still", step_index=7), last]
     settled = [prompt, _done_planner("Still going.", step_index=7), last]
+    if case == "fired-timer":
+        timer = {
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "taskDetails": {"id": "child-aaa/task-2"},
+            "generic": {"result": {"payload": {"mode": "timer", "outcome": "fired"}}},
+            "metadata": {
+                "toolCall": {"name": "schedule"},
+                "sourceTrajectoryStepInfo": {"stepIndex": 2},
+            },
+        }
+        early = [prompt, timer]
+        settled = [prompt, timer, _done_planner("Waiting.", step_index=7)]
     script = _StepScript([early, settled])
     monkeypatch.setattr(reader, "get_trajectory_steps", script)
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
