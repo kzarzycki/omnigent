@@ -349,9 +349,12 @@ never matches by name or as a cloud bridge, and a bundle that embeds its own
 `host_id` and `agents`, or a block with any key besides `rules`, makes the whole
 block malformed: it is logged and counts as no policy. The refusal names the host and
 agent and says the placement policy refused it. `GET /v1/info` reports
-`scripted_host_policy` (whether a policy is loaded); the runner's early check refuses
-with "no scripted host placement policy", naming the host and agent, when it is false,
-and leaves an older server that omits the field to its own check.
+`scripted_host_policy` (whether a policy is loaded). When it is false, the runner's
+early check refuses a create on a host other than its caller's with "no scripted host
+placement policy", naming the host and agent. A create on the caller's own host goes to
+the server. So does one whose caller's host the runner can't tell, unless it passes
+`project_name`, since a missing project is created before the server decides. An older
+server that omits the field is left to its own check.
 
 With `scripted_sessions` off, the policy is never consulted: every create shape that
 works today (child, same-host, an environment pinned to another host, managed, the
