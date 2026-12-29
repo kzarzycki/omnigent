@@ -376,6 +376,106 @@ function setPageHidden(hidden: boolean): void {
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
 }
 
+describe("SessionUpdatesSocket in the background", () => {
+  let socket: SessionUpdatesSocket;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    socket = new SessionUpdatesSocket();
+    socket.setWatched(["a"]);
+    socket.start();
+    latestWs().open();
+  });
+
+  afterEach(() => {
+    socket.stop();
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("asks for a quiet feed, then for a full one on return", () => {
+    socket.setBackground("quiet");
+    socket.setBackground("full");
+    expect(latestWs().sent).toEqual([
+      { type: "watch", session_ids: ["a"] },
+      { type: "watch", session_ids: ["a"], quiet: true },
+      { type: "watch", session_ids: ["a"] },
+    ]);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("allows the silence the server confirmed, and expects normal heartbeats again on return", () => {
+    socket.setBackground("quiet");
+    const received: string[] = [];
+    socket.subscribe((frame) => received.push(frame.type));
+    latestWs().emit({ type: "quiet", heartbeat_s: 240 });
+    vi.advanceTimersByTime(480_000);
+    expect(latestWs().closeCount).toBe(0);
+    expect(received).toEqual([]);
+
+    socket.setBackground("full");
+    vi.advanceTimersByTime(HEARTBEAT_WATCHDOG_MS);
+    expect(latestWs().closeCount).toBe(1);
+  });
+
+  it("keeps the usual watchdog with a server that ignores the quiet request", () => {
+    socket.setBackground("quiet");
+    for (let beat = 0; beat < 20; beat += 1) {
+      vi.advanceTimersByTime(30_000);
+      latestWs().emit({ type: "heartbeat" });
+    }
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(HEARTBEAT_WATCHDOG_MS);
+    expect(FakeWebSocket.instances[0].closeCount).toBe(1);
+  });
+
+  it("asks for normal heartbeats once quiet connections keep closing early", () => {
+    socket.setBackground("quiet");
+    for (let drop = 0; drop < 2; drop += 1) {
+      latestWs().emit({ type: "quiet", heartbeat_s: 240 });
+      vi.advanceTimersByTime(60_000);
+      latestWs().close();
+      vi.advanceTimersByTime(RECONNECT_BASE_MS);
+      latestWs().open();
+    }
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    expect(FakeWebSocket.instances[1].sent).toEqual([
+      { type: "watch", session_ids: ["a"], quiet: true },
+    ]);
+    expect(latestWs().sent).toEqual([
+      { type: "watch", session_ids: ["a"], quiet: true, heartbeat_s: 30 },
+    ]);
+  });
+
+  it("closes without redialing until the page returns", () => {
+    socket.setBackground("closed");
+    expect(socket.isConnected()).toBe(false);
+    expect(latestWs().closeCount).toBe(1);
+    // Neither time nor a new routing key may reopen it.
+    socket.stop();
+    socket.start();
+    vi.advanceTimersByTime(3_600_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    socket.setBackground("full");
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    latestWs().open();
+    expect(latestWs().sent).toEqual([{ type: "watch", session_ids: ["a"] }]);
+  });
+
+  it("drops a pending retry when it closes", () => {
+    latestWs().close();
+    socket.setBackground("closed");
+    vi.advanceTimersByTime(3_600_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+});
+
 describe("sessionUpdatesSocket visibility-aware reconnect", () => {
   const HIDDEN_FLOOR_MS = HIDDEN_RECONNECT_MS - HIDDEN_RECONNECT_JITTER_MS;
 
