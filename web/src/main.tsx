@@ -29,6 +29,7 @@ import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
+import { followSessionRenewalGate } from "./lib/sessionKeepalive";
 import { initBrowserTelemetry } from "./lib/telemetry";
 import {
   applyStoredUiFontSize,
@@ -154,6 +155,8 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(() => followServerInfo(bootServerInfo.settled, setInfo), []);
   // While the pull request metadata catalog is off, its database is deleted.
   useEffect(() => followPullRequestMetadataGate(info), [info]);
+  // While the server renews sessions, a page left open keeps its own alive.
+  useEffect(() => followSessionRenewalGate(info), [info]);
   useEffect(() => {
     if (info === "loading") return;
     // Stock servers keep their fixed theme-color, as before server themes existed.
