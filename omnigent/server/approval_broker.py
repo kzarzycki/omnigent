@@ -55,7 +55,8 @@ from omnigent.stores.approval_store import (
     SqlAlchemyApprovalStore,
 )
 
-DEFAULT_APPROVAL_TIMEOUT_SECONDS = 300.0
+DEFAULT_APPROVAL_TIMEOUT_SECONDS = 1800.0
+MAX_APPROVAL_TIMEOUT_SECONDS = 14400.0
 APPROVAL_TIMEOUT_ENV_VAR = "OMNIGENT_APPROVAL_TIMEOUT_SECONDS"
 ENROLMENT_PAGE_PATH = "/settings/passkeys"
 DEFAULT_MAX_PENDING_PER_HOST = 8
@@ -285,7 +286,9 @@ def _resolve_default_timeout() -> float:
         parsed = float(raw)
     except ValueError:
         return DEFAULT_APPROVAL_TIMEOUT_SECONDS
-    return parsed if parsed > 0 else DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    if not parsed > 0:  # also rejects NaN
+        return DEFAULT_APPROVAL_TIMEOUT_SECONDS
+    return min(parsed, MAX_APPROVAL_TIMEOUT_SECONDS)
 
 
 class ApprovalBroker:

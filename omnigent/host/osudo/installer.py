@@ -30,6 +30,7 @@ from omnigent.host.osudo.constants import (
     EXIT_REFUSED,
     GATE_RUNTIME_IMPORTS,
     GATE_RUNTIME_PACKAGES,
+    MAX_REQUEST_TIMEOUT_SECONDS,
 )
 from omnigent.host.osudo.security import SudoGateSecurityError, verify_root_owned_tree
 from omnigent.host.osudo.sudoers import (
@@ -816,6 +817,7 @@ def install_osudo(
     pinned_public_key: dict[str, Any],
     allow_unattributed: bool = False,
     ca_bundle: str | None = None,
+    timeout_seconds: float | None = None,
     paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
     visudo_bin: str | None = None,
     python_executable: str | None = None,
@@ -825,6 +827,10 @@ def install_osudo(
     provision_venv: bool | None = None,
 ) -> dict[str, Any]:
     """Install ``/etc/sudoers.d/omnigent``, ``omnigent-sudo-gate``, ``osudo``, and config."""
+    if timeout_seconds is not None and not 0 < timeout_seconds <= MAX_REQUEST_TIMEOUT_SECONDS:
+        raise OsudoInstallError(
+            f"Approval timeout must be > 0 and <= {MAX_REQUEST_TIMEOUT_SECONDS:.0f} seconds"
+        )
     system = platform.system()
     if system not in ("Linux", "Darwin"):
         raise OsudoInstallError(
@@ -898,6 +904,8 @@ def install_osudo(
     }
     if ca_bundle:
         config_payload["ca_bundle"] = ca_bundle
+    if timeout_seconds is not None:
+        config_payload["timeout_seconds"] = timeout_seconds
     config_bytes = yaml.safe_dump(config_payload, sort_keys=True).encode("utf-8")
 
     created_files: list[Path] = []

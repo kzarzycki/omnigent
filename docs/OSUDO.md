@@ -218,6 +218,26 @@ root-owned executables, scrubs the environment, requires session attribution,
 and writes the JSONL audit log. `osudo status` reports `allow_all`. Re-run
 install with `--allow` rules to narrow again.
 
+## How long an approval stays open
+
+A request waits **30 minutes** for your decision by default, and never more than
+**4 hours** (`14400` seconds). After that `osudo` exits non-zero and the command
+does not run.
+
+The server sets the wait for every host. Change it with
+`OMNIGENT_APPROVAL_TIMEOUT_SECONDS` in the server's environment (see
+[Approval broker](APPROVAL_BROKER.md)). The gate reads the card's `expires_at`
+from the server and waits that long.
+
+To give one host its own wait, pass `--timeout <seconds>` to
+`omnigent host osudo install`. It is written to
+`/etc/omnigent/sudo-gate.yaml` as `timeout_seconds`; a later install without the
+flag removes it. A server older than this setting's 4-hour maximum rejects a
+per-host value above `600`.
+
+Upgrade the installed gate by re-running `omnigent host osudo install`: a gate
+installed earlier keeps asking for 5 minutes.
+
 ## Inspecting and removing
 
 ```bash

@@ -538,3 +538,51 @@ def test_host_osudo_mint_writes_0600_output_file_without_echoing_secret(
     assert '"host_id": "target_host"' in res_json.stdout
     assert out_json.read_text(encoding="utf-8") == "osudo_file_secret\n"
     assert stat.S_IMODE(out_json.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("given", [None, "7200"], ids=["omitted", "given"])
+def test_timeout_reaches_both_the_sudo_command_and_install_osudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: str | None
+) -> None:
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", "host_1", None),
+    )
+
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {"keys": [{"kid": "k"}]}
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _Resp())
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "omnigent.host.osudo.installer.install_osudo",
+        lambda **kwargs: captured.update(kwargs) or {},
+    )
+    token = tmp_path / "tok"
+    token.write_text("tok\n", encoding="utf-8")
+    args = ["--user", "alice", "--allow-all", "--token-file", str(token)]
+    if given is not None:
+        args += ["--timeout", given]
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    printed = CliRunner().invoke(host_osudo_install, [*args, "--print-sudo"], obj={})
+    assert printed.exit_code == 0, printed.output
+    assert ("--timeout 7200.0" in printed.output) is (given is not None)
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    as_root = CliRunner().invoke(host_osudo_install, [*args, "--json"], obj={})
+    assert as_root.exit_code == 0, as_root.output
+    assert captured["timeout_seconds"] == (None if given is None else 7200.0)
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "14401"])
+def test_timeout_outside_the_range_is_a_usage_error(value: str) -> None:
+    result = CliRunner().invoke(
+        host_osudo_install, ["--user", "alice", "--allow-all", "--timeout", value], obj={}
+    )
+    assert result.exit_code == 2
+    assert "--timeout" in result.output

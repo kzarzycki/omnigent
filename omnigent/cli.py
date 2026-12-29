@@ -120,6 +120,7 @@ from omnigent.host.local_server import (
     stop_local_omnigent_server,
     stop_untracked_local_server,
 )
+from omnigent.host.osudo.constants import MAX_REQUEST_TIMEOUT_SECONDS
 from omnigent.inner import _proc, ui
 from omnigent.integration_daemon import IntegrationDaemon
 from omnigent.onboarding.sandboxes import available_providers as _sandbox_providers
@@ -13817,6 +13818,7 @@ def _osudo_sudo_install_args(
     token_file: str,
     delete_token_file: bool,
     allow_all: bool = False,
+    timeout_seconds: float | None = None,
 ) -> list[str]:
     """Arguments after the executable for the root-side ``host osudo install`` run."""
     args = ["host", "osudo", "install", "--server", server, "--host-id", host_id, "--user", user]
@@ -13830,6 +13832,8 @@ def _osudo_sudo_install_args(
         args += ["--python", python_executable]
     if ca_bundle:
         args += ["--ca-bundle", ca_bundle]
+    if timeout_seconds is not None:
+        args += ["--timeout", str(timeout_seconds)]
     if as_json:
         args.append("--json")
     args += ["--token-file", token_file]
@@ -14010,6 +14014,16 @@ def host_osudo_mint(
 )
 @click.option("--ca-bundle", default=None, help="Optional CA bundle path for TLS verification.")
 @click.option(
+    "--timeout",
+    "timeout_seconds",
+    type=click.FloatRange(min=0, max=MAX_REQUEST_TIMEOUT_SECONDS, min_open=True),
+    default=None,
+    help=(
+        "Seconds an osudo approval stays open on this host (max 14400). "
+        "Default: the server's setting."
+    ),
+)
+@click.option(
     "--python",
     "python_executable",
     default=None,
@@ -14047,6 +14061,7 @@ def host_osudo_install(
     allow_unattributed: bool,
     token_file: Path | None,
     ca_bundle: str | None,
+    timeout_seconds: float | None,
     python_executable: str | None,
     print_sudo: bool,
     delete_token_file: bool,
@@ -14108,6 +14123,7 @@ def host_osudo_install(
                 allow_unattributed=allow_unattributed,
                 python_executable=python_executable,
                 ca_bundle=ca_bundle,
+                timeout_seconds=timeout_seconds,
                 as_json=as_json,
                 token_file=tmp_name,
                 delete_token_file=not run_sudo,
@@ -14165,6 +14181,7 @@ def host_osudo_install(
         allow_all=allow_all,
         allow_unattributed=allow_unattributed,
         ca_bundle=ca_bundle,
+        timeout_seconds=timeout_seconds,
         python_executable=python_executable,
         as_json=as_json,
     )
@@ -14180,6 +14197,7 @@ def _host_osudo_install_as_root(
     allow_all: bool = False,
     allow_unattributed: bool,
     ca_bundle: str | None,
+    timeout_seconds: float | None = None,
     python_executable: str | None,
     as_json: bool,
 ) -> None:
@@ -14218,6 +14236,7 @@ def _host_osudo_install_as_root(
             pinned_public_key=pinned_jwk,
             allow_unattributed=allow_unattributed,
             ca_bundle=ca_bundle,
+            timeout_seconds=timeout_seconds,
             python_executable=python_executable,
         )
     except OsudoInstallError as exc:

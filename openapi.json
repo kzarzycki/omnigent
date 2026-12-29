@@ -1101,7 +1101,7 @@
               {
                 "exclusiveMinimum": 0.0,
                 "format": "double",
-                "maximum": 600.0,
+                "maximum": 14400.0,
                 "type": "number"
               },
               {
@@ -4533,7 +4533,7 @@
               {
                 "exclusiveMinimum": 0.0,
                 "format": "double",
-                "maximum": 600.0,
+                "maximum": 14400.0,
                 "type": "number"
               },
               {

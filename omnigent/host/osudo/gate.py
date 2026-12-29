@@ -16,6 +16,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -29,6 +30,7 @@ from omnigent.host.osudo.constants import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_WAIT_POLL_SECONDS,
     EXIT_REFUSED,
+    MAX_REQUEST_TIMEOUT_SECONDS,
     OSUDO_HOST_ID_HEADER,
     OSUDO_TEMPLATES_HEADER,
     OSUDO_TOKEN_HEADER,
@@ -47,6 +49,9 @@ from omnigent.host.osudo.security import (
 )
 from omnigent.host.osudo.templates import COMMAND_TEMPLATES
 
+# Added by ``HttpBrokerClient`` to a response body: the server's clock, from ``Date``.
+_SERVER_TIME_KEY = "_server_time"
+
 
 @dataclass(frozen=True)
 class SudoGateConfig:
@@ -61,7 +66,8 @@ class SudoGateConfig:
     require_session_attribution: bool = True
     audit_log_path: Path = DEFAULT_AUDIT_LOG_PATH
     consumed_db_path: Path = DEFAULT_CONSUMED_DB_PATH
-    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
+    # None: the server's own default decides how long the card stays open.
+    timeout_seconds: float | None = None
     poll_interval_seconds: float = DEFAULT_WAIT_POLL_SECONDS
     ca_bundle: str | None = None
 
@@ -115,7 +121,12 @@ class HttpBrokerClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
-                return int(resp.status), _safe_json_bytes(resp.read())
+                payload = _safe_json_bytes(resp.read())
+                payload.pop(_SERVER_TIME_KEY, None)
+                server_time = _parse_http_date(resp.headers.get("Date"))
+                if server_time is not None:
+                    payload[_SERVER_TIME_KEY] = server_time
+                return int(resp.status), payload
         except urllib.error.HTTPError as exc:
             try:
                 raw = exc.read()
@@ -164,6 +175,16 @@ class HttpBrokerClient:
             )
         except (urllib.error.URLError, TimeoutError, OSError):
             return
+
+
+def _parse_http_date(value: str | None) -> float | None:
+    """Return an HTTP ``Date`` header as a Unix timestamp, or ``None`` if unreadable."""
+    if not value:
+        return None
+    try:
+        return parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _safe_json_bytes(raw: bytes) -> dict[str, Any]:
@@ -232,7 +253,7 @@ def load_config(
 
     audit_log_path = Path(str(raw.get("audit_log_path") or DEFAULT_AUDIT_LOG_PATH))
     consumed_db_path = Path(str(raw.get("consumed_db_path") or DEFAULT_CONSUMED_DB_PATH))
-    timeout_seconds = float(raw.get("timeout_seconds") or DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    timeout_seconds = _parse_timeout(raw.get("timeout_seconds"))
     poll_interval = float(raw.get("poll_interval_seconds") or DEFAULT_WAIT_POLL_SECONDS)
     ca_bundle = str(raw["ca_bundle"]).strip() if raw.get("ca_bundle") else None
 
@@ -250,6 +271,43 @@ def load_config(
         poll_interval_seconds=poll_interval,
         ca_bundle=ca_bundle,
     )
+
+
+def _parse_timeout(value: object) -> float | None:
+    """Return the configured approval timeout, or ``None`` when the config sets none."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if not 0 < seconds <= MAX_REQUEST_TIMEOUT_SECONDS:
+        raise SudoGateSecurityError(
+            f"Invalid timeout_seconds {value!r} in config "
+            f"(must be > 0 and <= {MAX_REQUEST_TIMEOUT_SECONDS:.0f})"
+        )
+    return seconds
+
+
+def _seconds_until_expiry(
+    response_body: Mapping[str, Any], *, now: float, fallback: float
+) -> float:
+    """Seconds the approval card stays open, from the broker's ``expires_at``.
+
+    ``expires_at`` is on the server's clock, so it is compared with the server's own
+    time from the same response when there is one, and with ``now`` otherwise.
+    A missing or implausible value gives ``fallback``.
+    """
+    expires_at = response_body.get("expires_at")
+    server_time = response_body.get(_SERVER_TIME_KEY)
+    if not isinstance(expires_at, (int, float)):
+        return fallback
+    reference = server_time if isinstance(server_time, float) else now
+    remaining = expires_at - reference
+    # One second of slack: ``Date`` is truncated to whole seconds.
+    if not 0 < remaining <= MAX_REQUEST_TIMEOUT_SECONDS + 1:
+        return fallback
+    return float(remaining)
 
 
 def append_audit_entry(audit_log_path: Path, entry: dict[str, Any]) -> None:
@@ -432,8 +490,9 @@ def run_gate(
             "request_nonce": request_nonce,
             "argv0_sha256": exe_snapshot.sha256,
             "risk_warnings": risk_warnings,
-            "timeout_seconds": config.timeout_seconds,
         }
+        if config.timeout_seconds is not None:
+            submit_payload["timeout_seconds"] = config.timeout_seconds
 
         status_code, response_body = client.submit_sudo_request(submit_payload)
         if status_code not in (200, 202):
@@ -455,7 +514,11 @@ def run_gate(
                 client,
                 request_id=request_id,
                 poll_interval=config.poll_interval_seconds,
-                timeout_seconds=config.timeout_seconds,
+                timeout_seconds=_seconds_until_expiry(
+                    response_body,
+                    now=time.time(),
+                    fallback=config.timeout_seconds or DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                ),
             )
 
         decision_status = response_body.get("status")

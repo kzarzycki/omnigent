@@ -17,6 +17,7 @@ from omnigent.errors import OmnigentError
 from omnigent.host.osudo.constants import OSUDO_TEMPLATES_HEADER
 from omnigent.host.osudo.templates import COMMAND_TEMPLATES, match_template
 from omnigent.server.approval_broker import (
+    MAX_APPROVAL_TIMEOUT_SECONDS,
     ApprovalBroker,
     ApprovalConflictError,
     ApprovalForbiddenError,
@@ -81,7 +82,7 @@ class ApprovalSubmitRequest(BaseModel):
     request_nonce: str | None = Field(default=None, min_length=16, max_length=128)
     argv0_sha256: str | None = Field(default=None, min_length=64, max_length=64)
     risk_warnings: list[ApprovalRiskWarning] = Field(default_factory=list, max_length=32)
-    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=MAX_APPROVAL_TIMEOUT_SECONDS)
 
 
 class EgressApprovalSubmitRequest(BaseModel):
@@ -95,7 +96,7 @@ class EgressApprovalSubmitRequest(BaseModel):
     session_id: str = Field(min_length=1, max_length=128)
     host_id: str | None = Field(default=None, max_length=128)
     harness: str | None = Field(default=None, max_length=64)
-    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=MAX_APPROVAL_TIMEOUT_SECONDS)
 
 
 class ApprovalCancelRequest(BaseModel):
