@@ -1,5 +1,6 @@
 """An orchestrated create can start on the host and workspace a project pins."""
 
+import json
 from uuid import uuid4
 
 import pytest
@@ -7,6 +8,7 @@ from fastapi import FastAPI
 
 from omnigent.host.frames import HostLaunchRunnerFrame, HostStatFrame, decode_host_frame
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.feature_flags import (
     FEATURES_ENV_VAR,
     Feature,
@@ -434,3 +436,102 @@ async def test_sys_session_create_schema_offers_the_project_and_environment():
     properties = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
 
     assert {"project_id", "environment_id"} <= properties.keys()
+
+
+async def _cloud_caller(auth_client, db_uri, store, host_id):
+    """A session of a claude-cloud agent, bound to its own runner on the bridge host."""
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    bundle = build_agent_bundle(
+        name="cloud-lead",
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "acp:claude-cloud", "permission_mode": "bypassPermissions"},
+        },
+    )
+    uploaded = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
+    assert uploaded.status_code == 201, uploaded.text
+    caller = {"id": uploaded.json()["session_id"], "agent_id": uploaded.json()["agent_id"]}
+    if host_id is not None:
+        store.set_host_id(caller["id"], host_id, workspace="/bridge")
+    auth_client.headers.update(_bind_runner(db_uri, caller["id"]))
+    return caller
+
+
+async def _place_on_host(auth_client, caller, host_id, **options):
+    """Call the tool as the caller's runner does, against the real server routes."""
+    return json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": caller["agent_id"],
+                    "placement": "host",
+                    "host_id": host_id,
+                    "workspace": "/bridge",
+                    "permission_mode": "bypassPermissions",
+                    "cloud_environment_id": "env_01Example",
+                    "remote_url": "https://example.com/org/repo",
+                    "cloud_ref": "main",
+                    **options,
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=caller["id"],
+            effective_harness="acp:claude-cloud",
+        )
+    )
+
+
+async def _project_names(auth_client):
+    listed = await auth_client.get("/v1/projects")
+    assert listed.status_code == 200, listed.text
+    return {project["name"] for project in listed.json()["data"]}
+
+
+async def test_a_cloud_caller_starts_a_session_on_its_own_host_without_a_policy(
+    auth_client, auth_app, stack, db_uri
+):
+    source, _, store = stack
+    bridge_host = store.get_conversation(source["id"]).host_id
+    caller = await _cloud_caller(auth_client, db_uri, store, bridge_host)
+    auth_app.state.scripted_host_policy = None
+
+    result = await _place_on_host(auth_client, caller, bridge_host, project_name="Leads")
+
+    assert "error" not in result, result
+    created = store.get_conversation(result["conversation_id"])
+    assert (created.host_id, created.workspace) == (bridge_host, "/bridge")
+    assert created.parent_conversation_id is None
+    assert result["project_name"] == "Leads"
+    assert created.labels["omnigent.acp.permission_mode"] == "bypassPermissions"
+    assert created.labels["omnigent.acp.cloud_environment_id"] == "env_01Example"
+    assert created.labels["omnigent.acp.cloud_remote_url"] == "https://example.com/org/repo"
+    assert created.labels["omnigent.acp.cloud_ref"] == "main"
+
+
+@pytest.mark.parametrize("caller_host", ["known", "unknown"])
+@pytest.mark.parametrize("options", [{}, {"project_name": "Leads"}], ids=["unfiled", "project"])
+async def test_a_create_leaving_the_callers_host_without_a_policy_creates_nothing(
+    auth_client, auth_app, stack, db_uri, caller_host, options
+):
+    source, other_host, store = stack
+    bridge_host = store.get_conversation(source["id"]).host_id
+    caller = await _cloud_caller(
+        auth_client, db_uri, store, bridge_host if caller_host == "known" else None
+    )
+    auth_app.state.scripted_host_policy = None
+    sessions = {c.id for c in store.list_conversations().data}
+    projects = await _project_names(auth_client)
+    frames.clear()
+
+    result = await _place_on_host(auth_client, caller, other_host, **options)
+
+    if caller_host == "known" or options:
+        assert "no scripted host placement policy" in result["error"]
+    else:
+        assert "placement policy refused" in result["detail"], result
+    assert {c.id for c in store.list_conversations().data} == sessions
+    assert await _project_names(auth_client) == projects
+    assert not frames

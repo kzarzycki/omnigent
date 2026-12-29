@@ -28,10 +28,11 @@ NAME_A_HOST = (
 
 @dataclass(frozen=True)
 class CloudCaller:
-    """The calling cloud session's own agent and workspace, each ``None`` when unread."""
+    """The calling session's own agent, workspace and host, each ``None`` when unread."""
 
     agent_id: str | None
     workspace: str | None
+    host_id: str | None = None
 
 
 def is_cloud_session(agent_spec: AgentSpec | None, effective_harness: str | None = None) -> bool:
@@ -68,7 +69,7 @@ def dispatch_harness(
 
 
 async def read_caller(server_client: httpx.AsyncClient, conversation_id: str) -> CloudCaller:
-    """Read the calling session's agent id and workspace.
+    """Read the calling session's agent id, workspace and host id.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: The caller's session id.
@@ -82,9 +83,11 @@ async def read_caller(server_client: httpx.AsyncClient, conversation_id: str) ->
         return CloudCaller(None, None)
     snapshot = resp.json() if resp.status_code == 200 else {}
     agent_id, workspace = snapshot.get("agent_id"), snapshot.get("workspace")
+    host_id = snapshot.get("host_id")
     return CloudCaller(
         agent_id if isinstance(agent_id, str) and agent_id else None,
         workspace if isinstance(workspace, str) and workspace else None,
+        host_id if isinstance(host_id, str) and host_id else None,
     )
 
 

@@ -6056,8 +6056,6 @@ async def test_scripted_host_placement_policy(
     # The runner's early check names the missing policy; the server names its refusal.
     refusal = result.get("detail", "") + result["error"]
     assert "placement policy refused" in refusal or "no scripted host placement policy" in refusal
-    if scenario == "no_policy":
-        return
     assert {s.id for s in store.list_conversations().data} == before
     assert not frames
 
