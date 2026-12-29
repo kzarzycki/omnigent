@@ -44,6 +44,9 @@ class _RunningSessions:
     def __init__(self) -> None:
         self.by_host: dict[str, int] = {}
 
+    def get_conversation(self, conversation_id: str) -> None:
+        return None
+
     def list_unarchived_host_running_sessions(
         self, host_ids: list[str], *, extra_session_ids: object = ()
     ) -> list[tuple[str, str, str, str | None]]:
