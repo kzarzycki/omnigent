@@ -11,16 +11,31 @@ export const CHECK_EVERY_MS = 15 * 60 * 1000;
 
 // When the page last asked: its load, at first. Kept across flag changes.
 let askedAt = Date.now();
+let asking: Promise<void> | null = null;
+let signingOut = false;
 
-async function askIfDue(): Promise<void> {
+function askIfDue(): void {
+  if (signingOut) return;
   // A hidden page isn't in use, so its session may end.
   if (document.visibilityState === "hidden") return;
   if (Date.now() - askedAt < ASK_AGAIN_AFTER_MS) return;
   const previous = askedAt;
   askedAt = Date.now();
-  // No answer: due again at the next check.
-  const signedInAs = await fetchSignedInUserId().catch(() => undefined);
-  if (signedInAs === undefined) askedAt = previous;
+  asking = fetchSignedInUserId()
+    .catch(() => undefined)
+    .then((signedInAs) => {
+      // No answer: due again at the next check.
+      if (signedInAs === undefined) askedAt = previous;
+    });
+}
+
+/**
+ * Stop asking for good, once any answer on its way has arrived. Call it before signing out:
+ * an answer that lands after the sign-out would put a renewed session cookie back.
+ */
+export async function endSessionRenewal(): Promise<void> {
+  signingOut = true;
+  await asking;
 }
 
 /**
@@ -31,11 +46,10 @@ async function askIfDue(): Promise<void> {
  */
 export function followSessionRenewalGate(info: ServerInfo | "loading"): (() => void) | undefined {
   if (!isFeatureEnabled(info, "sliding_browser_sessions")) return undefined;
-  const check = () => void askIfDue();
-  const timer = setInterval(check, CHECK_EVERY_MS);
-  document.addEventListener("visibilitychange", check);
+  const timer = setInterval(askIfDue, CHECK_EVERY_MS);
+  document.addEventListener("visibilitychange", askIfDue);
   return () => {
     clearInterval(timer);
-    document.removeEventListener("visibilitychange", check);
+    document.removeEventListener("visibilitychange", askIfDue);
   };
 }

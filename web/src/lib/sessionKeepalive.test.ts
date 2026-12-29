@@ -76,6 +76,27 @@ describe("followSessionRenewalGate", () => {
     expect(fetchSignedInUserId).not.toHaveBeenCalled();
   });
 
+  it("waits for an answer on its way before a sign-out, then never asks again", async () => {
+    let answer!: (user: string) => void;
+    fetchSignedInUserId.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    await open();
+    await vi.advanceTimersByTimeAsync(12 * HOUR);
+    const { endSessionRenewal } = await import("./sessionKeepalive");
+    let ended = false;
+    const ending = endSessionRenewal().then(() => (ended = true));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ended).toBe(false);
+    answer("alice");
+    await ending;
+    await vi.advanceTimersByTimeAsync(48 * HOUR);
+    show("visible");
+    expect(fetchSignedInUserId).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps counting from the last ask when the server info is refreshed", async () => {
     const follow = await open();
     await vi.advanceTimersByTimeAsync(11 * HOUR);
