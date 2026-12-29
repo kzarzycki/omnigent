@@ -8,6 +8,7 @@ import {
   readJsonOrThrow,
   type ApprovalDuration,
   type ApprovalScope,
+  type ApprovalTemplate,
   type StepUpMethod,
 } from "./reauth";
 import type { SerializedRegistrationCredential, ServerRegistrationOptions } from "./webauthn";
@@ -38,20 +39,26 @@ export interface ApprovalRiskWarning {
 
 export interface ApprovalExecConstraints {
   hid: string;
-  argv: string[];
-  cwd: string;
+  /** Absent on a template grant, as `cwd` is when the template ignores it. */
+  argv?: string[];
+  cwd?: string;
   ruid: number;
   rgid: number;
   nonce?: string;
   argv0_sha256?: string;
 }
 
-/** One thing a card can grant for: this exact request, or its whole host for the same method. */
+/** One thing a card can grant for: this exact request, its whole host for the same method
+ * (network egress), or the command template it matches (sudo). */
 export interface ApprovalTargetOption {
-  kind: "exact" | "host";
+  kind: "exact" | "host" | "template";
   label: string;
-  /** Sent as `target_pattern`; exact, or ending in a single `*`. */
+  /** What a wider option allows, in one line. */
+  description?: string;
+  /** Sent as `target_pattern`; exact, ending in a single `*`, or `template:<id>`. */
   target_pattern: string;
+  /** The durations this option may be granted for; absent when the card's own list applies. */
+  available_durations?: ApprovalDuration[];
 }
 
 export interface PendingHardApproval {
@@ -72,7 +79,7 @@ export interface PendingHardApproval {
   default_duration: ApprovalDuration;
   default_scope: ApprovalScope;
   allow_wildcard_lasting: boolean;
-  /** Network egress cards only: what the grant may cover (never a wider HTTP method). */
+  /** What the grant may cover: network egress cards, and sudo cards that match a template. */
   target_options?: ApprovalTargetOption[];
   exec_constraints?: ApprovalExecConstraints | null;
   risk_warnings?: ApprovalRiskWarning[];
@@ -99,6 +106,8 @@ export interface ApprovalGrant {
   revoked_at: number | null;
   last_used_at: number | null;
   use_count: number;
+  /** Set on a grant for a command template rather than one exact command. */
+  template?: ApprovalTemplate;
   exec_constraints?: ApprovalExecConstraints | null;
 }
 

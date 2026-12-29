@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
 from omnigent.errors import OmnigentError
+from omnigent.host.osudo.constants import OSUDO_TEMPLATES_HEADER
+from omnigent.host.osudo.templates import COMMAND_TEMPLATES, match_template
 from omnigent.server.approval_broker import (
     ApprovalBroker,
     ApprovalConflictError,
@@ -151,6 +153,9 @@ def _grant_json(grant: ApprovalGrant) -> dict[str, Any]:
     }
     if grant.exec_constraints is not None:
         payload["exec_constraints"] = grant.exec_constraints
+        template = COMMAND_TEMPLATES.get(grant.exec_constraints.get("template_id", ""))
+        if template is not None:
+            payload["template"] = template.summary()
     return payload
 
 
@@ -347,6 +352,12 @@ def create_approvals_router(
             exec_constraints["nonce"] = body.request_nonce
         if body.argv0_sha256 is not None:
             exec_constraints["argv0_sha256"] = body.argv0_sha256
+            # Offer a template only to a gate that can verify it: an older one would refuse the
+            # grant after the owner approved it.
+            template = match_template(body.argv)
+            verifiable = request.headers.get(OSUDO_TEMPLATES_HEADER, "").split(",")
+            if template is not None and template.template_id in verifiable:
+                exec_constraints["template_id"] = template.template_id
 
         warnings_dicts: list[dict[str, str]] = []
         for warning in body.risk_warnings:

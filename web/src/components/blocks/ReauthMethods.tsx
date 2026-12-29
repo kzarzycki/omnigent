@@ -21,6 +21,9 @@ export interface ReauthMethodsProps {
   children?: ReactNode;
 }
 
+/** A verb may name what it approves, so the label wraps on a phone instead of overflowing. */
+const METHOD_BUTTON = "h-auto min-h-7 max-w-full shrink whitespace-normal";
+
 /** The ways to re-authenticate, fastest first: a passkey, an SSO sign-in, the account password. */
 export function ReauthMethods({
   methods,
@@ -81,6 +84,7 @@ export function ReauthMethods({
             size="sm"
             disabled={disabled}
             onClick={onPasskey}
+            className={METHOD_BUTTON}
             componentId={componentIdPrefix}
           >
             <KeyRoundIcon className="mr-1.5 size-3.5" />
@@ -94,6 +98,7 @@ export function ReauthMethods({
             variant={hasPasskey ? "outline" : "default"}
             disabled={disabled}
             onClick={onSignIn}
+            className={METHOD_BUTTON}
             componentId={`${componentIdPrefix}_oidc`}
           >
             <LogInIcon className="mr-1.5 size-3.5" />
@@ -107,6 +112,7 @@ export function ReauthMethods({
             variant={hasPasskey || hasSignIn ? "outline" : "default"}
             disabled={disabled}
             onClick={() => setShowPassword(true)}
+            className={METHOD_BUTTON}
             componentId={`${componentIdPrefix}_password`}
           >
             <LockKeyholeIcon className="mr-1.5 size-3.5" />

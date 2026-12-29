@@ -163,9 +163,12 @@ export function GrantsPage() {
                         {grant.action_kind}
                       </span>
                       <code className="break-all font-mono text-sm font-medium text-foreground">
-                        {grant.target_pattern}
+                        {grant.template?.label ?? grant.target_pattern}
                       </code>
                     </div>
+                    {grant.template && (
+                      <p className="text-xs text-muted-foreground">{grant.template.description}</p>
+                    )}
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                       <span>Scope: {formatScope(grant)}</span>
                       {grant.exec_constraints?.cwd && (

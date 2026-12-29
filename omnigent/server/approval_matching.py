@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.host.osudo.templates import COMMAND_TEMPLATES, TEMPLATE_DURATIONS, requires_one_shot
 from omnigent.stores.approval_store import ApprovalGrant, DurationKind, ScopeType
 
 VALID_DURATIONS: frozenset[str] = frozenset({"once", "1h", "until_revoked"})
@@ -18,6 +19,7 @@ VALID_SCOPES: frozenset[str] = frozenset({"session", "host", "everywhere"})
 ONE_HOUR_SECONDS = 3600
 SUDO_ONCE_EXPIRY_SECONDS = 120
 _SUDO_DURABLE_KEYS = ("hid", "argv", "cwd", "ruid", "rgid")
+_SUDO_TEMPLATE_KEYS = ("template_id", "hid", "ruid", "rgid", "argv0_sha256")
 
 
 def validate_target_pattern(pattern: str) -> str:
@@ -122,13 +124,17 @@ def validate_grant_parameters(
     has_writable_path_warning: bool = False,
     session_attribution_verified: bool = True,
     exact_only: bool = False,
+    template_pattern: str | None = None,
+    one_shot_only: bool = False,
 ) -> None:
     """Validate grant parameters before issuing a challenge or creating a grant.
 
     Enforces:
     - exact or trailing-``*`` target pattern (for non-sudo actions)
     - ``target_pattern`` covers ``target`` when tied to a specific request
-    - ``sudo`` grants require an exact command (no ``*`` wildcard overrides),
+    - ``sudo`` grants require an exact command (no ``*`` wildcard overrides) or
+      *template_pattern*, the command template this request matched, which is lasting only;
+      they disallow lasting durations for an interpreter or exec wrapper (*one_shot_only*),
       disallow ``everywhere`` scope, require verified session attribution for
       ``session`` scope, and disallow lasting durations when the target
       executable or script is agent-writable
@@ -144,7 +150,10 @@ def validate_grant_parameters(
         if not target_pattern or len(target_pattern) > 512:
             raise ValueError("Target pattern must be between 1 and 512 characters")
         if target is not None:
-            if target_pattern != target:
+            if template_pattern is not None and target_pattern == template_pattern:
+                if duration not in TEMPLATE_DURATIONS:
+                    raise ValueError("Approving once covers only the exact command")
+            elif target_pattern != target:
                 raise ValueError("A sudo grant requires the exact command without wildcards")
         elif target_pattern.endswith("*"):
             raise ValueError("A sudo grant requires an exact command without '*'")
@@ -158,6 +167,10 @@ def validate_grant_parameters(
         if has_writable_path_warning and duration != "once":
             raise ValueError(
                 "Lasting sudo grants are disallowed when the target path is writable by the caller"
+            )
+        if one_shot_only and duration != "once":
+            raise ValueError(
+                "Lasting sudo grants are disallowed for interpreters and commands that run others"
             )
     else:
         validate_target_pattern(target_pattern)
@@ -199,7 +212,13 @@ def _sudo_constraints_match(
 ) -> bool:
     if not isinstance(grant_constraints, dict) or not isinstance(request_constraints, dict):
         return False
-    for key in _SUDO_DURABLE_KEYS:
+    keys = _SUDO_DURABLE_KEYS
+    if "template_id" in grant_constraints:
+        template = COMMAND_TEMPLATES.get(grant_constraints["template_id"])
+        if template is None:
+            return False
+        keys = _SUDO_TEMPLATE_KEYS if template.ignore_cwd else (*_SUDO_TEMPLATE_KEYS, "cwd")
+    for key in keys:
         if key not in grant_constraints or key not in request_constraints:
             return False
         if grant_constraints[key] != request_constraints[key]:
@@ -237,9 +256,13 @@ def grant_matches_request(
     if action_kind == "sudo":
         if grant.scope_type == "everywhere":
             return False
-        if grant.target_pattern != target:
-            return False
         if not _sudo_constraints_match(grant.exec_constraints, exec_constraints):
+            return False
+        assert grant.exec_constraints is not None and exec_constraints is not None
+        # The gate refuses such a grant offline, so matching it would block the command for good.
+        if requires_one_shot(exec_constraints["argv"]):
+            return False
+        if "template_id" not in grant.exec_constraints and grant.target_pattern != target:
             return False
     else:
         try:

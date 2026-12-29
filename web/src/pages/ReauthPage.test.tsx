@@ -94,6 +94,20 @@ describe("ReauthPage", () => {
     expect(requests()).toEqual([["/auth/reauth/open", { challenge_id: "reauth_1" }]]);
   });
 
+  it("names the command template being approved instead of its id", async () => {
+    const template = { label: "systemctl status", description: "Show units; from any directory" };
+    const action = {
+      ...APPROVAL.action,
+      target_pattern: "template:systemctl-status@1",
+      template,
+    };
+    serve({ ...APPROVAL, action });
+    open();
+    expect(await screen.findByText("systemctl status")).toBeTruthy();
+    expect(screen.getByText(/Show units; from any directory/)).toBeTruthy();
+    expect(screen.queryByText("template:systemctl-status@1")).toBeNull();
+  });
+
   it("confirms with a passkey and follows the app's link", async () => {
     serve(APPROVAL);
     mockAssertion.mockResolvedValue({ id: "cred" });
