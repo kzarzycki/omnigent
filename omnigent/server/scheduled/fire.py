@@ -3854,13 +3854,18 @@ async def _resolve_launch_when_free(deps: FireDeps, task: ScheduledTask, **launc
     """
     from omnigent.server.routes._host_launch import resolve_host_launch
 
-    deadline = time.monotonic() + _CAPACITY_WAIT_S
+    deadline: float | None = None
     while True:
         try:
             return await asyncio.to_thread(resolve_host_launch, **launch)
         except OmnigentError as exc:
+            if exc.code != ErrorCode.HOST_AT_CAPACITY:
+                raise
+            # Timed from the first refusal: a host with room never reads the clock.
+            if deadline is None:
+                deadline = time.monotonic() + _CAPACITY_WAIT_S
             remaining = deadline - time.monotonic()
-            if exc.code != ErrorCode.HOST_AT_CAPACITY or remaining <= 0:
+            if remaining <= 0:
                 raise
             _logger.info("scheduled fire: task %s waits for its host: %s", task.id, exc)
         await asyncio.sleep(min(_CAPACITY_RETRY_S, remaining))
