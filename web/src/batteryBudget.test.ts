@@ -22,6 +22,7 @@ const REVIEWED: Record<string, Reviewed> = {
   "canvas/canvasSessions.ts": { intervals: 1, why: "skips its refresh while hidden" },
   "projectHome/FactoryTicketCardStatus.tsx": { intervals: 1, why: "does nothing while hidden" },
   "canvas/legacyPullRequests.ts": { intervals: 1, why: "slow refresh on an open canvas only" },
+  "lib/sessionKeepalive.ts": { intervals: 1, why: "15 min, and does nothing while hidden" },
   "lib/sharedSessionUpdates.ts": { intervals: 1, why: "30 s, only while tabs share a socket" },
   "store/sandboxResume.ts": { intervals: 1, why: "5 s, only while a sandbox resumes" },
   "lib/mcpRegistry.ts": { intervals: 1, why: "only while a sign-in window is open, 5 min at most" },
