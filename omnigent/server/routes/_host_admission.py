@@ -64,8 +64,7 @@ def agent_is_cloud_bridge(
     return is_cloud_bridge(spec, harness_override)
 
 
-def _takes_no_slot(conversation_store: Any, session_id: str) -> bool:
-    conv = conversation_store.get_conversation(session_id)
+def _takes_no_slot(conv: Any) -> bool:
     return conv is not None and agent_is_cloud_bridge(
         conv.agent_id, conv.harness_override, conv.sub_agent_name
     )
@@ -100,7 +99,7 @@ def count_running_sessions(
         for session_id, _root_id, _host_id, db_status in candidates
         if session_id != exclude_session_id
         and _session_status_from_cache(session_id, db_status) == "running"
-        and not _takes_no_slot(conversation_store, session_id)
+        and not _takes_no_slot(conversation_store.get_conversation(session_id))
     )
 
 
@@ -138,6 +137,7 @@ def require_host_capacity(
     conversation_store: Any,
     session_id: str | None,
     cloud_bridge: bool = False,
+    conversation: Any = None,
 ) -> None:
     """Raise when *host* is at its ``max_load`` or ``max_running_sessions``.
 
@@ -149,6 +149,8 @@ def require_host_capacity(
         ``None`` before a create has stored one.
     :param cloud_bridge: The session being launched is a cloud bridge, which
         ``max_running_sessions`` does not limit.
+    :param conversation: The stored session being launched, read for the same only on a
+        host that has that limit.
     :raises OmnigentError: ``HOST_AT_CAPACITY`` (503) naming the host, its current value
         and the configured limit.
     """
@@ -157,7 +159,9 @@ def require_host_capacity(
     if host_placement is None:
         return
     placement = host_placement(host.host_id)
-    max_running = None if cloud_bridge else placement.max_running_sessions
+    max_running = placement.max_running_sessions
+    if max_running is not None and (cloud_bridge or _takes_no_slot(conversation)):
+        max_running = None
     if placement.max_load is None and max_running is None:
         return
     running = (

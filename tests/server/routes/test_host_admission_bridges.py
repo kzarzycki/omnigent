@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from omnigent import runtime
+from omnigent.host_capabilities import HostPlacement
 from omnigent.runtime import _globals
 from omnigent.server.routes import _host_admission
 
@@ -88,3 +89,22 @@ def test_the_count_reads_each_sessions_override_and_sub_agent(
     )
 
     assert _host_admission.count_running_sessions(store, "host_1") == counted
+
+
+def test_a_launch_on_a_host_with_no_session_cap_reads_no_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reads: list[str] = []
+    monkeypatch.setattr(_globals, "_agent_store", SimpleNamespace(get=reads.append))
+    conv = SimpleNamespace(agent_id="ag_1", harness_override=None, sub_agent_name=None)
+
+    _host_admission.require_host_capacity(
+        host=SimpleNamespace(host_id="host_1", name="workstation"),
+        conn=SimpleNamespace(resources=None),
+        host_registry=SimpleNamespace(host_placement=lambda host_id: HostPlacement(max_load=4.0)),
+        conversation_store=None,
+        session_id="s_new",
+        conversation=conv,
+    )
+
+    assert reads == []

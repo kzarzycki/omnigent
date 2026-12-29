@@ -461,10 +461,7 @@ def resolve_host_launch(
 
     # The host's own limits (``host.max_load``, ``host.max_running_sessions``) apply to an
     # explicit-host start and a scheduled task as they do to capability placement.
-    from omnigent.server.routes._host_admission import (
-        agent_is_cloud_bridge,
-        require_host_capacity,
-    )
+    from omnigent.server.routes._host_admission import require_host_capacity
 
     require_host_capacity(
         host=host,
@@ -472,8 +469,7 @@ def resolve_host_launch(
         host_registry=host_registry,
         conversation_store=conversation_store,
         session_id=session_id,
-        cloud_bridge=conv is not None
-        and agent_is_cloud_bridge(conv.agent_id, conv.harness_override, conv.sub_agent_name),
+        conversation=conv,
     )
 
     if sandbox_profiles is not None:
