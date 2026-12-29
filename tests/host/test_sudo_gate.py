@@ -1110,7 +1110,8 @@ def test_resolve_trusted_python_provisions_standalone_with_uv(
         'bin="$2/cpython-3.12.1/bin"\n'
         'mkdir -p "$bin"\n'
         f"printf \"#!/bin/sh\\necho '%s'\\n\" '{probe}' > \"$bin/python3\"\n"
-        'chmod 700 "$bin/python3"\n',
+        'chmod 700 "$bin/python3"\n'
+        ': > "$bin/../lock"; chmod 666 "$bin/../lock"\n',
     )
     _trust_below(monkeypatch, tmp_path)
     monkeypatch.setattr(
@@ -1125,6 +1126,7 @@ def test_resolve_trusted_python_provisions_standalone_with_uv(
     assert result == str(standalone_dir / "cpython-3.12.1" / "bin" / "python3")
     for path in (Path(result), Path(result).parent, Path(result).parent.parent):
         assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    assert stat.S_IMODE((standalone_dir / "cpython-3.12.1" / "lock").stat().st_mode) == 0o644
 
 
 @pytest.mark.parametrize(
@@ -1166,6 +1168,67 @@ def test_resolve_trusted_python_never_downloads_into_untrusted_dir(
             None, require_root_owned=True, standalone_dir=runtime / "python", provision=True
         )
     assert not (runtime / "python").exists()
+
+
+def test_resolve_trusted_python_ignores_writable_site_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate venv doesn't inherit ``site-packages``, so its mode doesn't disqualify."""
+    import omnigent.host.osudo.installer as installer
+
+    site = tmp_path / "base" / "lib" / "site-packages"
+    python = _fake_runtime(tmp_path / "base" / "bin" / "python3", site)
+    site.chmod(0o775)
+    _trust_below(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_SYSTEM_PYTHON_CANDIDATES", (str(python),))
+
+    assert installer._resolve_trusted_python(None, require_root_owned=True) == str(python)
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["existing", "provisioned"])
+def test_install_uses_standalone_python_under_runtime_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    import omnigent.host.osudo.installer as installer
+
+    paths = OsudoPaths(
+        sudoers_path=tmp_path / "sudoers",
+        config_path=tmp_path / "config.yaml",
+        gate_path=tmp_path / "gate",
+        runtime_dir=tmp_path / "runtime",
+        wrapper_path=tmp_path / "osudo",
+        audit_log_path=tmp_path / "log" / "audit.jsonl",
+        consumed_db_path=tmp_path / "state" / "consumed.db",
+    )
+    build = paths.runtime_dir / "python" / "cpython-3.12.1"
+
+    def _write(*_args: object, **_kwargs: object) -> list[str]:
+        return [str(_fake_runtime(build / "bin" / "python3", build / "lib"))]
+
+    if existing:
+        _write()
+    monkeypatch.setattr(installer, "_provision_standalone_python", _write)
+    monkeypatch.setattr(installer, "_SYSTEM_PYTHON_CANDIDATES", ())
+    monkeypatch.setattr(installer, "verify_root_owned_tree", lambda *_a, **_k: None)
+    monkeypatch.setattr(sys, "executable", "")
+
+    installed = install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=[],
+        allow_all=True,
+        server_url="https://omnigent.example.com",
+        host_id="a" * 32,
+        token="osudo-tok",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        verify_root_trust=True,
+        provision_venv=not existing,
+        validate_sudoers=False,
+    )
+
+    assert installed["python_executable"] == str(build / "bin" / "python3")
 
 
 def test_inspect_python_runtime_enforces_python39_floor(tmp_path: Path) -> None:
