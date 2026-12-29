@@ -3232,6 +3232,72 @@ class SqlUserPasskey(OmnigentBase):
     )
 
 
+# Largest stored ``push_devices.token`` envelope: a token of up to 4,096 bytes, plus
+# framing and room for an encryption header.
+PUSH_TOKEN_MAX_STORED_BYTES = 4_608
+
+
+class SqlPushDevice(OmnigentBase):
+    """
+    A phone app installation that a user registered to receive push notices.
+
+    :param workspace_id: Tenant scope; stamped from :func:`current_workspace_id`.
+    :param installation_id: Random id the app creates when it is installed.
+    :param user_id: The user signed in to the app, whose sessions it is told about.
+    :param platform: ``PUSH_DEVICE_PLATFORM`` code.
+    :param token: Address the push service gave this installation, in an opaque
+        storage envelope.
+    :param token_sha256: SHA-256 of the token, so one phone has at most one row.
+    :param notify_filter: ``PUSH_NOTIFY_FILTER`` code.
+    :param hold_for_background_work: Whether to wait for background work to end
+        before saying that a turn ended.
+    :param created_at: Unix epoch seconds of the first registration.
+    :param updated_at: Unix epoch seconds of the last registration.
+    """
+
+    __tablename__ = "push_devices"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    installation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    # MySQL's default collation ignores case and accents, which would mix up owners.
+    user_id: Mapped[str] = mapped_column(
+        String(128).with_variant(
+            MySQLVarchar(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+        ),
+        nullable=False,
+    )
+    platform: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    token: Mapped[str] = mapped_column(EnvelopedText(PUSH_TOKEN_MAX_STORED_BYTES), nullable=False)
+    token_sha256: Mapped[bytes] = mapped_column(_CKSUM32, nullable=False)
+    notify_filter: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    hold_for_background_work: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("platform IN (1, 2)", name="ck_push_devices_platform"),
+        CheckConstraint("notify_filter IN (1, 2, 3)", name="ck_push_devices_notify_filter"),
+        *sqlite_value_checks(
+            "push_devices",
+            text_chars={"user_id": 128},
+            binary_bytes={"token": PUSH_TOKEN_MAX_STORED_BYTES, "token_sha256": 32},
+            uuids=("installation_id",),
+            integers=(
+                "workspace_id",
+                "platform",
+                "notify_filter",
+                "hold_for_background_work",
+                "created_at",
+                "updated_at",
+            ),
+        ),
+        Index("ix_push_devices_user", "workspace_id", "user_id", "installation_id"),
+        Index("uq_push_devices_token_sha256", "workspace_id", "token_sha256", unique=True),
+    )
+
+
 class SqlPasskeyEnrolmentCode(OmnigentBase):
     """Short-lived single-use server-minted code for first passkey enrolment without a password."""
 
