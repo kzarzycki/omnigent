@@ -282,6 +282,8 @@ def span_exporter(
         ("Bash", {"command": "{ scripts/gate.sh; }"}, "worker", ("verifying", "gate")),
         ("Bash", {"command": "cat scripts/gate.sh"}, "worker", ("research", "read")),
         ("Bash", {"command": "scripts/deploy.sh"}, "worker", ("other", "unknown")),
+        ("Bash", {"command": "gate.sh"}, "worker", ("verifying", "gate")),
+        ("Bash", {"command": "bin/gate"}, "worker", ("verifying", "gate")),
         ("UnknownCustomTool", {}, "worker", ("other", "unknown")),
     ],
 )
