@@ -13,11 +13,15 @@ import {
 const revokePullRequestMetadata = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({ revokePullRequestMetadata }));
 
+const endSessionRenewal = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("./sessionKeepalive", () => ({ endSessionRenewal }));
+
 const fetchMock = vi.fn();
 
 beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
   fetchMock.mockReset();
+  endSessionRenewal.mockClear();
   window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
 });
 
@@ -126,6 +130,26 @@ describe("signOutOfBrowserSession", () => {
     revokePullRequestMetadata.mockRejectedValueOnce(new Error("IndexedDB is unavailable"));
     await signOutOfBrowserSession(false);
     expect(window.location.href).toBe("/proxy/6767/auth/logout");
+  });
+
+  it.each([true, false])("lets a renewal finish first (accounts: %s)", async (accounts) => {
+    fetchMock.mockResolvedValue(jsonResponse(null));
+    let finish!: () => void;
+    endSessionRenewal.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const signingOut = signOutOfBrowserSession(accounts);
+    await vi.waitFor(() => expect(endSessionRenewal).toHaveBeenCalled());
+    await new Promise((resolve) => {
+      setTimeout(resolve);
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(window.location.href).toBe("");
+    finish();
+    await signingOut;
+    expect(window.location.href).toBe(`/proxy/6767${accounts ? "/login" : "/auth/logout"}`);
   });
 
   it("OIDC follows the server's logout redirect", async () => {

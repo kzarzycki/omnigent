@@ -198,6 +198,7 @@ from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
 from omnigent.server.mcp_pool import ServerMcpPool
 from omnigent.server.model_upgrade import ModelUpgrades
+from omnigent.server.oidc import set_session_cookie
 from omnigent.server.openapi_request_bodies import (
     SESSION_CREATE_BODY_MODELS,
     register_component_models,
@@ -217,6 +218,7 @@ from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
+from omnigent.server.routes._oauth import NO_STORE_HEADERS
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.approvals import create_approvals_router
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -6653,7 +6655,9 @@ def create_app(
         )
 
     @app.get("/v1/me", response_model=None)  # Union return type (dict | JSONResponse)
-    async def me(request: Request) -> dict[str, str | bool | None] | JSONResponse:
+    async def me(
+        request: Request, response: Response
+    ) -> dict[str, str | bool | None] | JSONResponse:
         """Return the current user's identity.
 
         Reads the user from the auth provider (same logic that
@@ -6691,6 +6695,19 @@ def create_app(
             )
         if user_id is None:
             return {"user_id": None, "is_admin": False}
+        if (
+            isinstance(auth_provider, UnifiedAuthProvider)
+            and app.state.feature_flags.enabled(Feature.SLIDING_BROWSER_SESSIONS)
+            and (renewed := auth_provider.renew_session(request)) is not None
+        ):
+            response.headers.update(NO_STORE_HEADERS)
+            set_session_cookie(
+                response,
+                renewed.token,
+                cookie_name=renewed.cookie_name,
+                secure=renewed.secure,
+                max_age_seconds=renewed.max_age_seconds,
+            )
         listed = admin_list.is_admin(user_id)
         flagged = permission_store is not None and await asyncio.to_thread(
             permission_store.is_admin, user_id
