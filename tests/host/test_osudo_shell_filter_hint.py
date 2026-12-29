@@ -41,6 +41,8 @@ from tests.host.test_sudo_gate import GrantSigner, _StubBrokerClient, _write_gat
         ["bash", "-c", "echo \\' | cat"],
         ["bash", "-c", "echo a#b | cat"],
         ["bash", "-c", "--", "-x | b"],
+        ["bash", "-c", "-", "a | b"],
+        ["bash", "--init-file", "/etc/rc", "-c", "a | b"],
         ["bash", "-c", 'echo "`head -1 /etc/shadow`"'],
         *(
             ["sh", "-c", f"{name} x"]
@@ -107,8 +109,8 @@ def test_gate_puts_hint_on_approval_request_without_blocking(
 
     assert executed
     sent = [ApprovalRiskWarning(**w) for w in broker.submitted_payloads[0]["risk_warnings"]]
-    assert [w.message for w in sent if w.code == "shell_output_filter"] == (
-        [SHELL_FILTER_HINT] if hinted else []
+    assert [(w.severity, w.message) for w in sent if w.code == "shell_output_filter"] == (
+        [("warning", SHELL_FILTER_HINT)] if hinted else []
     )
 
 
