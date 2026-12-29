@@ -584,13 +584,42 @@ def set_title(session_id: str, title: str) -> None:
     call_api(f"/v1/code/sessions/{session_id}", {"title": title}, method="PUT")
 
 
+def _obj(value: object) -> dict:
+    """*value* if it is a JSON object, else an empty one.
+
+    Cloud events are not always the shape expected: a field that is usually an object can
+    be a plain string, and a crash on it repeats on every replay of the session (#3909).
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _skip_event(event: object, exc: Exception) -> None:
+    """Log an event that could not be read: its type and keys, never a value."""
+    body = _obj(event)
+    log(
+        f"warning: skipped an unreadable cloud event (type={str(body.get('type'))[:40]!r}, "
+        f"keys={sorted(map(str, body))[:20]}): {type(exc).__name__}"
+    )
+
+
+def _sequenced(event: object) -> bool:
+    """Whether *event* is an object with a usable sequence number; log it if not."""
+    try:
+        int(_obj(event)["sequence_num"])
+    except (KeyError, TypeError, ValueError) as exc:
+        if event:  # a keepalive is empty
+            _skip_event(event, exc)
+        return False
+    return True
+
+
 def fetch_events(session_id: str, cursor: str | None) -> tuple[list[dict], str | None]:
     """Fetch every event after *cursor*; return them and the new tail cursor."""
     events: list[dict] = []
     while True:
         query = "sort_order=asc" + (f"&cursor={cursor}" if cursor else "")
         page = call_api(f"/v1/code/sessions/{session_id}/events?{query}")
-        events.extend(page.get("data") or [])
+        events.extend(e for e in page.get("data") or [] if _sequenced(e))
         if page.get("next_cursor"):
             cursor = page["next_cursor"]
             continue
@@ -627,8 +656,12 @@ def stream_events(session_id: str, after: int) -> Iterator[dict | Exception | No
                     wait, down = 1, False
                     line = raw.decode()
                     # ponytail: one-line ``data:`` fields only, which is all the server sends.
-                    event = json.loads(line[5:]) if line.startswith("data:") else {}
-                    if "sequence_num" in event:
+                    try:
+                        event = json.loads(line[5:]) if line.startswith("data:") else {}
+                    except ValueError as exc:  # reconnecting would only read it again
+                        _skip_event(None, exc)
+                        event = {}
+                    if _sequenced(event):
                         after = int(event["sequence_num"])
                         yield event
                     else:
@@ -1245,11 +1278,11 @@ def answer_control(s: Session, payload: dict) -> None:
     """
     if s.detached.is_set():
         return
-    request, request_id = payload.get("request") or {}, payload.get("request_id")
+    request, request_id = _obj(payload.get("request")), payload.get("request_id")
     subtype = request.get("subtype")
     if subtype == "mcp_message" and (proxy := s.mcp.get(request.get("server_name", ""))):
         try:
-            reply = once(request_id, request.get("message") or {}, proxy.handle)
+            reply = once(request_id, _obj(request.get("message")), proxy.handle)
         except (SessionDetached, CallCutShort):
             return
         if s.detached.is_set():
@@ -1262,8 +1295,10 @@ def answer_control(s: Session, payload: dict) -> None:
         # Omnigent applies its own policy when its relay runs an MCP tool. The
         # VM's built-ins ask here under the repo's `permissions.ask` rules and its
         # own sensitive-file check; approve() applies policy, then the session's mode.
-        allowed = any(tool.startswith(f"mcp__{name}__") for name in s.mcp) or approve(
-            s, tool, tool_input, request.get("tool_use_id") or request_id
+        # An input that is no object cannot be shown to the policy, so it is not allowed.
+        allowed = isinstance(tool_input, dict) and (
+            any(tool.startswith(f"mcp__{name}__") for name in s.mcp)
+            or approve(s, tool, tool_input, request.get("tool_use_id") or request_id)
         )
         if s.detached.is_set():
             return  # nobody decided
@@ -1355,6 +1390,7 @@ def to_updates(
     """
     if open_subagents is None:
         open_subagents = _open_subagents
+    payload = _obj(payload)
     kind = payload.get("type")
     # Sub-agent steps carry the id of the Agent tool call that started them. Their
     # tool calls go to the sub-agent's child session; their text stays inline, labelled.
@@ -1376,7 +1412,7 @@ def to_updates(
             for call_id, background in ended.items()
         ], True
     if kind == "control_response":
-        response = payload.get("response") or {}
+        response = _obj(payload.get("response"))
         request_id = str(response.get("request_id") or "")
         refused = response.get("subtype") == "error"
         if refused and request_id.startswith("set_permission_mode-"):
@@ -1401,7 +1437,8 @@ def to_updates(
             False,
         )
     if kind == "env_manager_log":
-        text = (payload.get("data") or {}).get("content")
+        data = payload.get("data")
+        text = data if isinstance(data, str) else _obj(data).get("content")
         return (
             [
                 {
@@ -1412,15 +1449,19 @@ def to_updates(
             if text
             else []
         ), False
-    message = payload.get("message") or {}
-    blocks = message.get("content")
+    blocks = _obj(payload.get("message")).get("content")
     if not isinstance(blocks, list):
         return [], False
     updates: list[dict] = []
     event_ts = _event_timestamp_seconds(payload)
     for block in blocks:
+        if isinstance(block, str) and kind == "assistant":
+            block = {"type": "text", "text": block}
+        block = _obj(block)
         btype = block.get("type")
-        if kind == "assistant" and btype == "text" and block.get("text"):
+        if kind == "assistant" and btype == "text" and isinstance(block.get("text"), str):
+            if not block["text"]:
+                continue
             updates.append(
                 {
                     "sessionUpdate": "agent_thought_chunk" if sub else "agent_message_chunk",
@@ -1428,6 +1469,8 @@ def to_updates(
                 }
             )
         elif kind == "assistant" and btype == "thinking" and block.get("thinking"):
+            if not isinstance(block["thinking"], str):
+                continue
             updates.append(
                 {
                     "sessionUpdate": "agent_thought_chunk",
@@ -1440,6 +1483,8 @@ def to_updates(
                 str(block.get("name")),
                 block.get("input") or {},
             )
+            if not isinstance(tool_input, dict):
+                tool_input = {"input": tool_input}
             upd = {
                 "sessionUpdate": "tool_call",
                 "toolCallId": call_id,
@@ -1591,8 +1636,9 @@ class UsageTracker:
         if kind == "system" and payload.get("subtype") == "init" and payload.get("model"):
             self.model = str(payload["model"])
         elif kind == "assistant":
-            usage = (payload.get("message") or {}).get("usage") or {}
-            self._note_partial(payload.get("message") or {}, usage)
+            message = _obj(payload.get("message"))
+            usage = _obj(message.get("usage"))
+            self._note_partial(message, usage)
             if payload.get("parent_tool_use_id"):
                 return  # a helper's window is not the session's
             fill = sum(
@@ -1702,7 +1748,7 @@ class UsageTracker:
             main = by_model.get(self.model) if self.model else None
             if main is None and len(by_model) == 1:
                 self.model, main = next(iter(by_model.items()))
-            window = (main or {}).get("contextWindow")
+            window = _obj(main).get("contextWindow")
             if isinstance(window, int) and window > 0:
                 self.context_window = window
         totals: dict[str, float] = {}
@@ -1888,11 +1934,16 @@ class Session:
                     continue
                 if not stop.is_set():
                     self.stream_error = None
-                payload = (event or {}).get("payload") or {}
-                if (
-                    payload.get("type") == "control_request"
-                    and payload.get("request_id") not in settled
-                ):
+                payload = _obj((event or {}).get("payload"))
+                try:
+                    asks = (
+                        payload.get("type") == "control_request"
+                        and payload.get("request_id") not in settled
+                    )
+                except TypeError as exc:  # a request id that cannot be looked up
+                    _skip_event(payload, exc)
+                    asks = False
+                if asks:
                     # Off the reader: a tool call can outlast the CLI's wait for other events.
                     threading.Thread(target=self.answer, args=(payload,), daemon=True).start()
                 if event is not None and not stop.is_set():
@@ -1902,7 +1953,7 @@ class Session:
         self.reader.start()
 
     def answer(self, payload: dict) -> None:
-        request_id = payload.get("request_id") or str(uuid.uuid4())
+        request_id = str(payload.get("request_id") or uuid.uuid4())
         self.answering.add(request_id)
         try:
             answer_control(self, payload)
@@ -1923,8 +1974,8 @@ class Session:
         if kind == "result" or self.interrupted:
             self.open_tools.clear()
             return
-        blocks = (payload.get("message") or {}).get("content")
-        for block in blocks if isinstance(blocks, list) else []:
+        blocks = _obj(payload.get("message")).get("content")
+        for block in map(_obj, blocks if isinstance(blocks, list) else []):
             if kind == "assistant" and block.get("type") == "tool_use" and block.get("id"):
                 self.open_tools[block["id"]] = str(block.get("name"))
             elif kind == "user" and block.get("type") == "tool_result":
@@ -1984,12 +2035,17 @@ class Session:
                 yield None
                 continue
             quiet, last = 0.0, time.monotonic()
-            payload = (event or {}).get("payload") or {}
-            self.note_tools(payload)
+            payload = _obj((event or {}).get("payload"))
+            try:
+                self.note_tools(payload)
+            except Exception as exc:  # noqa: BLE001 — one bad event must not end the turn
+                _skip_event(payload, exc)
             if payload.get("type") == "assistant":
                 self.progressed = True
             elif payload.get("type") == "env_manager_log":
-                self.setup_note = str((payload.get("data") or {}).get("content") or "")[-300:]
+                data = payload.get("data")
+                note = data if isinstance(data, str) else _obj(data).get("content")
+                self.setup_note = str(note or "")[-300:]
             if first_turn and payload.get("type") != "result":
                 if refusal := _capacity_refusal_from_payload(payload):
                     raise refusal
@@ -2259,8 +2315,8 @@ def stored_through(events: list[dict], first: int, prompt: str, own: str) -> int
         return 0
     history = "user: " + history.rsplit(REPLAY_TAIL, 1)[0]
     entries = re.split(r"\n(?=(?:user|assistant|system|developer|tool): )", history)
-    payloads = {int(e["sequence_num"]): e.get("payload") or {} for e in events}
-    asked = _text_of((payloads.get(first, {}).get("message") or {}).get("content")).strip()
+    payloads = {int(e["sequence_num"]): _obj(e.get("payload")) for e in events}
+    asked = _text_of(_obj(payloads.get(first, {}).get("message")).get("content")).strip()
     if own and asked == own.strip():
         return 0
     # Only from that message on, since an earlier turn may have ended on the same words. It is
@@ -2276,11 +2332,20 @@ def stored_through(events: list[dict], first: int, prompt: str, own: str) -> int
     said, through = "", 0
     for seq in sorted(seq for seq in payloads if seq > first):
         if payloads[seq].get("type") == "assistant":
-            updates, _ = to_updates(payloads[seq], {})
+            updates, _ = _mapped(payloads[seq], {})
             said += "".join("".join(map(_shown_text, updates)).split())
             if said and have.endswith(said):
                 through = seq
     return through
+
+
+def _mapped(payload: dict, open_subagents: dict[str, bool]) -> tuple[list[dict], bool]:
+    """:func:`to_updates`, skipping an event it cannot map; a turn's result still ends it."""
+    try:
+        return to_updates(payload, open_subagents)
+    except Exception as exc:  # noqa: BLE001 — a bad event must not poison the replay
+        _skip_event(payload, exc)
+        return [], payload.get("type") == "result" and not payload.get("parent_tool_use_id")
 
 
 def _shown_text(upd: dict) -> str:
@@ -2322,28 +2387,31 @@ def backlog(s: Session, text: str, prompt: str, shown_from: int | None = None) -
     asked: dict[str, int] = {}
     settled: set[str] = set()
     for event in sorted(events, key=lambda e: int(e["sequence_num"])):
-        seq, payload = int(event["sequence_num"]), event.get("payload") or {}
-        kind = payload.get("type")
-        if kind == "control_request":
-            asked[payload.get("request_id")] = seq
-        elif kind == "control_response":
-            settled.add((payload.get("response") or {}).get("request_id"))
-        elif kind == "control_cancel_request":  # a new CLI drops what the old one asked
-            settled.add(payload.get("request_id"))
-        elif payload.get("parent_tool_use_id"):
-            continue  # a sub-agent's step
-        elif kind == "result":
-            result = seq
-            settled |= asked.keys()  # a turn's requests end with it
-        elif kind == "user" and event.get("source", "client") == "client":
-            content = (payload.get("message") or {}).get("content")
-            # A tool result is a user event too, from the VM.
-            if isinstance(content, str) or not any(
-                b.get("type") == "tool_result" for b in content or []
-            ):
-                messages.append(seq)
-                if _text_of(content) != CONTINUE_PROMPT:  # it continues the message before
-                    posted = _text_of(content)
+        seq, payload = int(event["sequence_num"]), _obj(event.get("payload"))
+        try:
+            kind = payload.get("type")
+            if kind == "control_request":
+                asked[payload.get("request_id")] = seq
+            elif kind == "control_response":
+                settled.add(_obj(payload.get("response")).get("request_id"))
+            elif kind == "control_cancel_request":  # a new CLI drops what the old one asked
+                settled.add(payload.get("request_id"))
+            elif payload.get("parent_tool_use_id"):
+                continue  # a sub-agent's step
+            elif kind == "result":
+                result = seq
+                settled |= asked.keys()  # a turn's requests end with it
+            elif kind == "user" and event.get("source", "client") == "client":
+                content = _obj(payload.get("message")).get("content")
+                # A tool result is a user event too, from the VM.
+                if isinstance(content, str) or not any(
+                    _obj(b).get("type") == "tool_result" for b in content or []
+                ):
+                    messages.append(seq)
+                    if _text_of(content) != CONTINUE_PROMPT:  # it continues the message before
+                        posted = _text_of(content)
+        except Exception as exc:  # noqa: BLE001 — as in :func:`_mapped`
+            _skip_event(payload, exc)
     same = same_message(posted, text, prompt)
     seen = recall().get(f"seen:{s.cloud_id}")
     if shown_from is not None:
@@ -2755,17 +2823,20 @@ def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
         if seq <= after:
             continue  # from before this turn's message
         s.last_seq = max(s.last_seq, seq)
-        payload = event.get("payload") or {}
+        payload = _obj(event.get("payload"))
         if payload.get("type") == "assistant":
             began, quiet = True, None
         elif began and payload.get("subtype") == "turn_handoff_available":
             quiet = 0  # a CLI that starts before the turn does takes the message instead
         elif quiet is not None:
-            quiet = 0 if payload.get("type") in _NOT_TURN_LIFE else None
+            quiet = 0 if str(payload.get("type")) in _NOT_TURN_LIFE else None
         if s.cloud_id and not s.usage.loaded:  # adopted from the replay or the state file
             s.usage.load(s.cloud_id)
-        s.usage.note(payload)
-        updates, done = to_updates(payload, s.open_subagents)
+        try:
+            s.usage.note(payload)
+        except Exception as exc:  # noqa: BLE001 — as in :func:`_mapped`
+            _skip_event(payload, exc)
+        updates, done = _mapped(payload, s.open_subagents)
         for upd in updates:
             if int(event["sequence_num"]) > stored or not _shown_text(upd):
                 update(acp_id, upd)
@@ -2787,7 +2858,8 @@ def _drop_failed_start(acp_id: str, s: Session, result: dict) -> None:
 
     The cloud says to start a new session, so the next message makes one.
     """
-    errors = result.get("errors") or [str(result.get("result") or "unknown error")]
+    errors = result.get("errors") or str(result.get("result") or "unknown error")
+    errors = [str(e) for e in (errors if isinstance(errors, list) else [errors])]
     forget_unstarted(s)
     fresh = SESSIONS[acp_id] = Session(s.cwd, acp_id)
     fresh.mcp, fresh.model, fresh.effort, fresh.source = s.mcp, s.model, s.effort, s.source
