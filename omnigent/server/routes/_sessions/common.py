@@ -919,6 +919,11 @@ _SESSION_UPDATES_RESCAN_INTERVAL_S: float = 4.0
 _SESSION_UPDATES_HEARTBEAT_INTERVAL_S: float = 30.0
 
 
+# Heartbeat and ping interval of a stream whose client asked for a quiet feed, so a
+# backgrounded phone's radio can sleep between them.
+_SESSION_UPDATES_QUIET_HEARTBEAT_INTERVAL_S: float = 240.0
+
+
 _SESSION_UPDATES_MAX_WATCHED: int = 500
 
 
@@ -1565,6 +1570,7 @@ __all__ = [
     "_SESSION_TURN_END_HISTORY_LIMIT",
     "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S",
     "_SESSION_UPDATES_MAX_WATCHED",
+    "_SESSION_UPDATES_QUIET_HEARTBEAT_INTERVAL_S",
     "_SESSION_UPDATES_RESCAN_INTERVAL_S",
     "_SHARED_DISCOVERY_KEY",
     "_SLASH_COMMAND_TYPE",

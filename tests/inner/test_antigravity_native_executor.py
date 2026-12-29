@@ -225,7 +225,7 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
     )
     monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summaries)
 
-    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+    def _steps(port: int, cascade_id: str, **_options: object) -> list[dict[str, object]]:
         assert port == _PORT
         script.step_reads.append(cascade_id)
         if isinstance(script.steps, Exception):
@@ -978,7 +978,7 @@ def test_reader_history_completion_does_not_finish_a_new_turn(
     completed_snapshot = [*historical_snapshot, current_reply]
     poll_count = 0
 
-    def _get_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+    def _get_steps(port: int, cascade_id: str, **_options: object) -> list[dict[str, object]]:
         nonlocal poll_count
         assert port == _PORT
         assert cascade_id == _CONVERSATION_ID
@@ -1397,7 +1397,7 @@ def test_run_turn_rechecks_delivery_after_outcome_read(
             old_status_checked.set()
             assert release_recorded_status.wait(timeout=10)
 
-    def _steps(_port: int, cascade_id: str) -> list[dict[str, object]]:
+    def _steps(_port: int, cascade_id: str, **_options: object) -> list[dict[str, object]]:
         agy_status.step_reads.append(cascade_id)
         if len(agy_status.step_reads) == 1:
             steps_started.set()
@@ -1902,7 +1902,7 @@ def test_abandoned_status_read_cannot_clear_the_next_turns_target(
 
     monkeypatch.setattr(executor, "_read_agy_run_status", _read_status)
 
-    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+    def _steps(port: int, cascade_id: str, **_options: object) -> list[dict[str, object]]:
         assert (port, cascade_id) == (next_port, _NEXT_CASCADE_ID)
         new_steps_started.set()
         release_old_read.set()
@@ -2408,7 +2408,7 @@ def test_interrupt_abandons_the_final_outcome_read(
     reading = threading.Event()
     release = threading.Event()
 
-    def steps(_port: int, _cascade_id: str) -> list[dict[str, object]]:
+    def steps(_port: int, _cascade_id: str, **_options: object) -> list[dict[str, object]]:
         reading.set()
         assert release.wait(timeout=5)
         return [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE")]

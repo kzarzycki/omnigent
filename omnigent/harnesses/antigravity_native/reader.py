@@ -63,7 +63,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -89,6 +89,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 from omnigent.harnesses.antigravity_native.rpc import (
     AntigravityRpcError,
     ColdStartPortLog,
+    SkipStep,
     _candidate_agy_rpc_ports,
     _conversation_matches,
     _preferred_ports_for_session,
@@ -131,6 +132,7 @@ from omnigent.native._native_supersession import (
     post_clear_supersession,
     unfiled_clear_replacement_body,
 )
+from omnigent.native.bounded_json import SpilledJsonList
 from omnigent.runtime import attribution_spans
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
@@ -2140,13 +2142,13 @@ def _accumulate_step_usage(
 
 
 async def _seed_resume_state_from_snapshot(
-    steps: list[dict[str, object]],
+    steps: Sequence[dict[str, object]],
     *,
     client: httpx.AsyncClient,
     session_id: str,
     cascade_id: str,
     state: _ReaderState,
-) -> list[dict[str, object]]:
+) -> Sequence[dict[str, object]]:
     """
     Seed ``state`` from already-persisted historical steps on the first resumed snapshot.
 
@@ -2182,16 +2184,17 @@ async def _seed_resume_state_from_snapshot(
     if watermark is None:
         return steps
 
-    unsettled_before_watermark: list[dict[str, object]] = []
+    # Positions rather than steps, so a long unmirrored rest stays out of memory.
+    unmirrored: list[int] = []
     seeded_count = 0
     seeded_turn_active = False
-    for step in steps[: watermark + 1]:
+    for pos, step in enumerate(steps[: watermark + 1]):
         if not isinstance(step, dict):
             continue
         if not _is_settled(step):
             # History: it must not re-open a turn while its status stays the same.
             state.resumed_by.add((_step_key(step), step.get("status")))
-            unsettled_before_watermark.append(step)
+            unmirrored.append(pos)
             continue
         state.seen.add(_step_key(step))
         seeded_count += 1
@@ -2218,7 +2221,37 @@ async def _seed_resume_state_from_snapshot(
         seeded_count,
         len(steps),
     )
-    return [*unsettled_before_watermark, *steps[watermark + 1 :]]
+    unmirrored.extend(range(watermark + 1, len(steps)))
+    if isinstance(steps, SpilledJsonList):
+        return steps.select(unmirrored)
+    return [steps[pos] for pos in unmirrored]
+
+
+def _skip_mirrored_steps(state: _ReaderState) -> SkipStep:
+    """
+    Return the test for steps a snapshot repeats with nothing left to do.
+
+    agy sends the whole trajectory on every read. A step is dropped only when
+    :func:`_process_stream_step` would do nothing with it: its items are posted, it can
+    no longer change, and no approval card, live delta or sub-agent waits on it.
+    """
+
+    def _skip(step: object, index: object) -> bool:
+        if not isinstance(step, dict):
+            return True
+        step = _step_at_index(step, index)
+        key = _step_key(step)
+        return (
+            key in state.seen
+            and _is_settled(step)
+            and key not in state.surfaced_elicitations
+            and key[1] not in state.prefixes
+            and key[1] not in state.delta_chunks
+            and key[1] not in state.reasoning_prefixes
+            and "invokeSubagent" not in step
+        )
+
+    return _skip
 
 
 async def _poll_loop(
@@ -2301,7 +2334,9 @@ async def _poll_loop(
             continue
 
         try:
-            steps = await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
+            steps = await asyncio.to_thread(
+                get_trajectory_steps, port, cascade_id, skip=_skip_mirrored_steps(state)
+            )
         except httpx.ConnectError as exc:
             consecutive_connect_errors += 1
             _logger.warning(
@@ -2388,6 +2423,8 @@ async def _poll_loop(
                 on_pending_interaction=on_pending_interaction,
             )
 
+        # Free the snapshot's file while waiting.
+        del steps
         await _sleep(poll_interval_s)
     return None
 
@@ -2447,7 +2484,9 @@ async def _stream_loop(
     """
     while not stop():
         stream_opened_at = _monotonic()
-        async for frame in stream_agent_state_updates(port, cascade_id):
+        async for frame in stream_agent_state_updates(
+            port, cascade_id, skip=_skip_mirrored_steps(state)
+        ):
             # NOTE on /clear rotation: this stream is bound to ONE cascade and only
             # ever reports THAT cascade's id, so it can NEVER observe a sibling
             # conversation — a per-frame "did the conversation change?" guard here
@@ -2474,6 +2513,8 @@ async def _stream_loop(
                     state=state,
                     on_pending_interaction=on_pending_interaction,
                 )
+            # The next frame can be hours away: free this one's file meanwhile.
+            del frame, steps
         # Backoff before re-opening the stream so an immediate clean trailer
         # (no frames) cannot busy-spin re-POSTing at zero delay. Skipped when
         # asked to stop so a shutdown is not delayed by the settle backoff.
@@ -2497,7 +2538,16 @@ def _step_with_fallback_index(
     return {**step, "metadata": metadata}
 
 
-def _frame_steps(frame: dict[str, object]) -> list[dict[str, object]]:
+def _step_at_index(step: dict[str, object], index: object) -> dict[str, object]:
+    """Apply a step's ``stepsUpdate.indices[]`` entry, an integer or its string form."""
+    if isinstance(index, int) and not isinstance(index, bool):
+        return _step_with_fallback_index(step, index)
+    if isinstance(index, str) and index.isdigit():
+        return _step_with_fallback_index(step, int(index))
+    return step
+
+
+def _frame_steps(frame: dict[str, object]) -> Sequence[dict[str, object]]:
     """
     Extract the trajectory steps from one ``StreamAgentStateUpdates`` frame.
 
@@ -2518,22 +2568,17 @@ def _frame_steps(frame: dict[str, object]) -> list[dict[str, object]]:
     if not isinstance(steps_update, dict):
         return []
     steps = steps_update.get("steps")
-    if not isinstance(steps, list):
+    if not isinstance(steps, (list, SpilledJsonList)):
         return []
     raw_indices = steps_update.get("indices")
-    indices = raw_indices if isinstance(raw_indices, list) else None
-    result: list[dict[str, object]] = []
-    for pos, step in enumerate(steps):
-        if not isinstance(step, dict):
-            continue
-        if indices is not None and pos < len(indices):
-            idx = indices[pos]
-            if isinstance(idx, int) and not isinstance(idx, bool):
-                step = _step_with_fallback_index(step, idx)
-            elif isinstance(idx, str) and idx.isdigit():
-                step = _step_with_fallback_index(step, int(idx))
-        result.append(step)
-    return result
+    indices: list[object] = raw_indices if isinstance(raw_indices, list) else []
+
+    def _indexed(pos: int, step: dict[str, object]) -> dict[str, object]:
+        return _step_at_index(step, indices[pos]) if pos < len(indices) else step
+
+    if isinstance(steps, SpilledJsonList):
+        return steps.map(_indexed)
+    return [_indexed(pos, step) for pos, step in enumerate(steps) if isinstance(step, dict)]
 
 
 async def _needs_standalone_cancel_marker(cascade_id: str, state: _ReaderState) -> bool:
@@ -2856,7 +2901,7 @@ def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict
 
 
 def _subagent_schedule_state(
-    steps: list[dict[str, object]],
+    steps: Sequence[dict[str, object]],
 ) -> Literal["running", "awaiting_notification"] | None:
     """Find one-shot timers still running or waiting for their own wake notification."""
     fired: set[str] = set()
@@ -2930,6 +2975,19 @@ async def _mirror_subagent_cascade(
         interacted=set(),
         port=get_port() if get_port is not None else port,
     )
+    skip_mirrored = _skip_mirrored_steps(child_state)
+    last_step_mirrored = False
+
+    def _skip(step: object, index: object) -> bool:
+        """Drop mirrored steps, except those :func:`_subagent_schedule_state` reads."""
+        nonlocal last_step_mirrored
+        last_step_mirrored = isinstance(step, dict) and _step_key(step) in child_state.seen
+        if isinstance(step, dict) and (
+            "systemMessage" in step or (_tool_call_block(step) or {}).get("name") == "schedule"
+        ):
+            return False
+        return skip_mirrored(step, index)
+
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
@@ -2944,7 +3002,7 @@ async def _mirror_subagent_cascade(
             idle = check_idle and await _subagent_cascade_is_idle(active_port, child_cascade_id)
             try:
                 steps = await asyncio.to_thread(
-                    get_trajectory_steps, active_port, child_cascade_id
+                    get_trajectory_steps, active_port, child_cascade_id, skip=_skip
                 )
             except (httpx.HTTPError, ValueError) as exc:
                 _logger.warning(
@@ -2958,6 +3016,7 @@ async def _mirror_subagent_cascade(
             last_step = steps[-1] if steps else None
             new_reply = (
                 isinstance(last_step, dict)
+                and not last_step_mirrored
                 and _step_key(last_step) not in child_state.seen
                 and _is_assistant_text_close_step(last_step)
             )
@@ -3745,7 +3804,7 @@ async def _resurface_pending_interaction(
     :param state: Per-run reader state.
     :param on_pending_interaction: Async callback for a distinct interaction.
     """
-    steps: list[dict[str, object]] | None = None
+    steps: Sequence[dict[str, object]] | None = None
     for attempt in range(_INTERACTION_RESCAN_POLL_ATTEMPTS):
         try:
             steps = await asyncio.to_thread(get_trajectory_steps, state.port, cascade_id)
@@ -4603,7 +4662,7 @@ async def run_reader_with_bridge(
                     client, current["session_id"], elicitation_id=eid, params=params
                 )
 
-            async def _get_steps() -> list[dict[str, object]]:
+            async def _get_steps() -> Sequence[dict[str, object]]:
                 return await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
 
             await bridge_interaction(

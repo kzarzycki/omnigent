@@ -1415,6 +1415,77 @@ def test_projects_changed_event_forwards_to_client(
         assert frame["type"] == "projects_changed"
 
 
+def test_quiet_watch_sends_only_what_can_notify(app: FastAPI, stores, fast_rescan: None) -> None:
+    """A quiet stream carries a turn's start and end but not a rename, and a full watch
+    then restates the row with everything it left out."""
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    sessions_routes._session_status_cache[s1] = "running"
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            ws.send_json({"type": "watch", "session_ids": [s1], "quiet": True})
+            assert json.loads(ws.receive_text()) == {"type": "quiet", "heartbeat_s": 240.0}
+            assert json.loads(ws.receive_text())["type"] == "snapshot"
+
+            conversation_store.update_conversation(s1, title="renamed")
+            with pytest.raises(TimeoutError):
+                receive_json_before(ws, time.monotonic() + 0.6)
+
+            for status in ("idle", "running", "failed"):
+                sessions_routes._session_status_cache[s1] = status
+                changed = receive_json_before(ws, time.monotonic() + 5)
+                assert changed["type"] == "changed"
+                assert changed["items"][0]["status"] == status
+                assert changed["items"][0]["title"] == "renamed"
+
+            conversation_store.update_conversation(s1, title="again")
+            ws.send_json({"type": "watch", "session_ids": [s1]})
+            snapshot = _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+            assert snapshot["items"][0]["title"] == "again"
+            conversation_store.update_conversation(s1, title="full again")
+            changed = _recv_until(ws, {"changed"}, deadline=time.monotonic() + 5)
+            assert changed["items"][0]["title"] == "full again"
+    finally:
+        sessions_routes._session_status_cache.pop(s1, None)
+
+
+def test_quiet_watch_heartbeats_at_the_quiet_rate(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle quiet stream proves it is alive at its own, slower rate."""
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_QUIET_HEARTBEAT_INTERVAL_S", 1.0)
+    s1 = _seed_session(stores, owner=ALICE, title="idle")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [s1], "quiet": True})
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        started = time.monotonic()
+        assert receive_json_before(ws, started + 5) == {"type": "heartbeat"}
+        assert time.monotonic() - started >= 0.9
+
+
+def test_quiet_watch_holds_announcements_until_the_stream_is_full(
+    app: FastAPI, stores, fast_rescan: None
+) -> None:
+    """Host and project changes can't notify, so they wait, once each, for a full watch."""
+    s1 = _seed_session(stores, owner=ALICE, title="watched")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_json({"type": "watch", "session_ids": [s1], "quiet": True})
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        for event in ("projects_changed", "hosts_changed", "projects_changed"):
+            sessions_routes.user_session_stream.publish(ALICE, {"type": event})
+        with pytest.raises(TimeoutError):
+            receive_json_before(ws, time.monotonic() + 0.5)
+        ws.send_json({"type": "watch", "session_ids": [s1]})
+        frames = [receive_json_before(ws, time.monotonic() + 5)["type"] for _ in range(3)]
+        assert frames == ["snapshot", "hosts_changed", "projects_changed"]
+
+
 def test_updates_disconnect_does_not_close_a_socket_the_client_left(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
