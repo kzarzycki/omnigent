@@ -2,7 +2,7 @@
 // fall back to their own socket when the owner stops responding.
 
 import { runHostBackgroundTask } from "./host";
-import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
+import type { BackgroundFeed, SessionUpdatesFrame } from "./sessionUpdatesSocket";
 
 /** The server truncates a watch-set past this many ids. */
 export const SERVER_MAX_WATCHED = 500;
@@ -78,6 +78,8 @@ export interface UpdatesTransport {
   /** Reconnect if the routing key changed since the connection opened. */
   refreshRouting: () => void;
   subscribe: (listener: FrameListener) => () => void;
+  /** Change what the socket carries while its page is in the background. */
+  setBackground: (feed: BackgroundFeed) => void;
 }
 
 /** The part of BroadcastChannel this module uses. */
@@ -266,6 +268,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   private rejection: { leader: string; watchedKey: string; at: number } | null = null;
   // Attached, but still on this tab's own socket until the leader relays a snapshot.
   private handingOff = false;
+  private background: BackgroundFeed = "full";
 
   // Leader state: every other tab's ids, in the order the tabs joined.
   private readonly members = new Map<string, string[]>();
@@ -378,6 +381,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     this.members.clear();
     this.memberTickets.clear();
     this.ticketUnion = [];
+    this.syncBackground();
     this.presenceHeld = false;
     this.leaderId = null;
     this.leaderConnected = false;
@@ -495,6 +499,16 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   subscribe(listener: FrameListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  setBackground(feed: BackgroundFeed): void {
+    this.background = feed;
+    this.syncBackground();
+  }
+
+  /** Other tabs may be on screen and rely on the leader's frames, so a shared socket stays full. */
+  private syncBackground(): void {
+    this.transport.setBackground(this.members.size === 0 ? this.background : "full");
   }
 
   private tabLockName(tabId: string): string {
@@ -781,6 +795,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       tickets: this.ticketUnion.slice(0, SERVER_MAX_WATCHED_TICKETS),
       forceTickets,
     });
+    this.syncBackground();
   }
 
   private onFollowerMessage(message: Extract<TabMessage, { from: string }>): void {
