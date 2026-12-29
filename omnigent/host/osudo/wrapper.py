@@ -52,8 +52,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exc.exit_code
 
     if has_privileged_shell_filter(user_argv):
-        # Flushed because execv replaces the process with its buffers unwritten.
-        print(f"osudo: hint: {SHELL_FILTER_HINT}", file=sys.stderr, flush=True)
+        print(f"osudo: hint: {SHELL_FILTER_HINT}", file=sys.stderr)
 
     try:
         os.execv(sudo_argv[0], sudo_argv)

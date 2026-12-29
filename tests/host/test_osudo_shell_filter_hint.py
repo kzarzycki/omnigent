@@ -40,6 +40,12 @@ from tests.host.test_sudo_gate import GrantSigner, _StubBrokerClient, _write_gat
         ["bash", "-c", 'echo "$x" | tee "y"'],
         ["bash", "-c", "echo \\' | cat"],
         ["bash", "-c", "echo a#b | cat"],
+        ["bash", "-c", "--", "-x | b"],
+        ["bash", "-c", 'echo "`head -1 /etc/shadow`"'],
+        *(
+            ["sh", "-c", f"{name} x"]
+            for name in ("grep", "sort", "head", "tail", "awk", "sed", "cut", "wc")
+        ),
     ],
 )
 def test_flags_shell_commands_that_filter_output(argv: list[str]) -> None:
@@ -56,6 +62,9 @@ def test_flags_shell_commands_that_filter_output(argv: list[str]) -> None:
         ["bash", "-c"],
         ["bash", "script.sh", "-c", "a | b"],
         ["bash", "-x", "a | b"],
+        ["bash", "--norc", "a | b"],
+        ["bash", "--", "-c", "a | b"],
+        ["bash", "-", "-c", "a | b"],
         ["bash", "+c", "a | b"],
         ["python3", "-c", "print(1 | 2)"],
         ["bash", "-c", "systemctl daemon-reload"],

@@ -349,7 +349,7 @@ def _blank_literal(match: re.Match[str]) -> str:
     # Command substitution inside double quotes still runs, so keep it visible.
     if text.startswith('"') and ("$(" in text or "`" in text):
         return text
-    return " " if text.startswith("#") else "_"
+    return "_"
 
 
 def has_privileged_shell_filter(argv: Sequence[str]) -> bool:
