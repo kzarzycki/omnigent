@@ -1082,9 +1082,12 @@ def test_resolve_trusted_python_prefers_existing_standalone(
     standalone_dir = tmp_path / "python"
     build = standalone_dir / "cpython-3.12.1"
     standalone = _fake_runtime(build / "bin" / "python3", build / "lib")
+    system = _fake_runtime(tmp_path / "system" / "python3", tmp_path / "system" / "lib")
     _trust_below(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        installer, "_SYSTEM_PYTHON_CANDIDATES", (str(_applications_python(tmp_path)),)
+        installer,
+        "_SYSTEM_PYTHON_CANDIDATES",
+        (str(_applications_python(tmp_path)), str(system)),
     )
     monkeypatch.setattr(
         installer, "_find_uv_binary", lambda **_k: pytest.fail("must not download")
