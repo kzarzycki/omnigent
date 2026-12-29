@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -686,6 +687,22 @@ def _classify_task_runner(task: str) -> tuple[str, str]:
     return ("other", "unknown")
 
 
+def _classify_script_name(path: str) -> tuple[str, str] | None:
+    """Classify a shell script by its file name, run through a shell or directly."""
+    name = Path(path).name.lower()
+    if "android" in name and ("e2e" in name or "emulator" in name):
+        return ("e2e", "android_emulator")
+    if "accept" in name or "e2e" in name:
+        return ("e2e", "acceptance")
+    if "smoke" in name:
+        return ("testing", "smoke")
+    if "test" in name:
+        return ("testing", "unit")
+    if "gate" in name or "check" in name:
+        return ("verifying", "gate")
+    return None
+
+
 def _classify_known_script(base: str, rest: list[str]) -> tuple[str, str] | None:
     if base == "omnigent_agent.py":
         if any(tok in ("wait", "wait-for") for tok in rest):
@@ -695,6 +712,8 @@ def _classify_known_script(base: str, rest: list[str]) -> tuple[str, str] | None
         return ("verifying", "mutation")
     if base in ("gatekeeper.py", "approvals.py"):
         if any(tok in ("check", "status", "verify", "gate-record", "local-ci") for tok in rest):
+            return ("verifying", "gate")
+        if ("record", "checks") in pairwise(rest):
             return ("verifying", "gate")
         if "affected-tests" in rest:
             return ("testing", "unit")
@@ -737,7 +756,7 @@ def _classify_pipeline_stage_items(
     s = stage.strip()
     if not s:
         return []
-    s = re.sub(r"^(?:then|else|do|!|\()\s+", "", s)
+    s = re.sub(r"^(?:then|else|do|!|\(|\{)\s+", "", s)
     while True:
         m = re.match(
             r"^[A-Za-z_][A-Za-z0-9_]*=(?:\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)\s+(.*)$",
@@ -893,17 +912,9 @@ def _classify_pipeline_stage_items(
             if sub_items:
                 return sub_items
         if rest:
-            target = Path(rest[0]).name.lower()
-            if "android" in target and ("e2e" in target or "emulator" in target):
-                return [("e2e", "android_emulator", False)]
-            if "accept" in target or "e2e" in target:
-                return [("e2e", "acceptance", False)]
-            if "smoke" in target:
-                return [("testing", "smoke", False)]
-            if "test" in target:
-                return [("testing", "unit", False)]
-            if "gate" in target or "check" in target:
-                return [("verifying", "gate", False)]
+            script = _classify_script_name(rest[0])
+            if script is not None:
+                return [(script[0], script[1], False)]
         return [("research", "read", False)]
 
     if cmd == "ssh":
@@ -1064,6 +1075,10 @@ def _classify_pipeline_stage_items(
         if any(k in low for k in ("localhost", "127.0.0.1", ":6767", ":8000")):
             return [("testing", "smoke", False)]
         return [("research", "web", False)]
+    if "/" in raw_cmd or cmd.endswith(".sh"):
+        script = _classify_script_name(raw_cmd)
+        if script is not None:
+            return [(script[0], script[1], False)]
     return [("other", "unknown", False)]
 
 
