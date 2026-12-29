@@ -60,6 +60,8 @@ function callsItself(node: ts.CallExpression): boolean {
 /** Count the uses in one source file. */
 export function batteryUses(fileName: string, source: string): BatteryUses {
   const uses: BatteryUses = { intervals: 0, frameLoops: 0, backgroundPolls: 0 };
+  // Parsing is the slow part, and few files name any of these.
+  if (!/setInterval|requestAnimationFrame|refetchIntervalInBackground/.test(source)) return uses;
   const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {

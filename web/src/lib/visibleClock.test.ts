@@ -1,9 +1,15 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
+import { createElement, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useElapsedDuration } from "@/components/blocks/ToolCard";
+import {
+  CompactionLoadingIndicator,
+  RateLimitedSendNotice,
+} from "@/components/chat/chatBubbleParts";
 import { TICK_MS, useNow } from "@/hooks/useNow";
 import { ROTATE_MS, useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
+import { Elapsed } from "@/shell/TasksPanel";
 import { startVisibleClock } from "./visibleClock";
 
 function setHidden(hidden: boolean): void {
@@ -57,6 +63,13 @@ describe("startVisibleClock", () => {
     stop();
   });
 
+  it("leaves no timer when the tick on return stops the clock", () => {
+    const stop = startVisibleClock(() => stop(), 1000);
+    setHidden(true);
+    setHidden(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("keeps one timer when the page is reported visible twice", () => {
     const stop = startVisibleClock(vi.fn(), 1000);
     setHidden(false);
@@ -85,4 +98,57 @@ describe("clocks on a hidden page", () => {
     unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  const seconds = Date.UTC(2026, 0, 1) / 1000;
+  const labels: [string, () => ReactElement, string, string][] = [
+    ["a running step's time", () => createElement(Elapsed, { since: seconds }), "2s", "1m 2s"],
+    [
+      "a compaction's time",
+      () => createElement(CompactionLoadingIndicator, { createdAtS: seconds }),
+      "(2s)",
+      "(62s)",
+    ],
+    [
+      "a rate-limited message's countdown",
+      () =>
+        createElement(RateLimitedSendNotice, {
+          send: {
+            resendAt: (seconds + 100) * 1000,
+            refused: true,
+            waitsForRetry: false,
+            failed: false,
+            retry: () => {},
+            remove: () => {},
+          },
+        }),
+      "in 1m 38s",
+      "in 38s",
+    ],
+  ];
+
+  it.each(labels)(
+    "stops %s, then shows the current value at once",
+    (_label, element, before, after) => {
+      vi.setSystemTime(seconds * 1000);
+      const { container, unmount } = render(element());
+      const own = vi.getTimerCount();
+      expect(own).toBeGreaterThan(0);
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(container.textContent).toContain(before);
+
+      act(() => setHidden(true));
+      expect(vi.getTimerCount()).toBe(own - 1);
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(container.textContent).toContain(before);
+
+      act(() => setHidden(false));
+      expect(container.textContent).toContain(after);
+      unmount();
+      expect(vi.getTimerCount()).toBe(own - 1);
+    },
+  );
 });
