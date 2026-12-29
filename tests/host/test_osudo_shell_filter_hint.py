@@ -62,7 +62,7 @@ def test_flags_shell_commands_that_filter_output(argv: list[str]) -> None:
         ["bash", "-c"],
         ["bash", "script.sh", "-c", "a | b"],
         ["bash", "-x", "a | b"],
-        ["bash", "--norc", "a | b"],
+        ["zsh", "--xtrace", "a | b"],  # a long option's "c" is not -c
         ["bash", "--", "-c", "a | b"],
         ["bash", "-", "-c", "a | b"],
         ["bash", "+c", "a | b"],
