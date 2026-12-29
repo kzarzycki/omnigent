@@ -22,8 +22,12 @@ from urllib.parse import urlsplit
 
 import httpx
 import jwt
+from starlette.responses import Response
 
 _logger = logging.getLogger(__name__)
+
+# Applies to accounts and OIDC sessions alike.
+SESSION_MAX_LIFETIME_ENV = "OMNIGENT_SESSION_MAX_LIFETIME_DAYS"
 
 REAUTH_MAX_AGE_ENV = "OMNIGENT_OIDC_REAUTH_MAX_AGE"
 # Nonzero: Entra caps id_token exp at auth_time + max_age. Freshness is
@@ -56,6 +60,28 @@ def parse_reauth_max_age(raw: str | None) -> int:
         )
         return DEFAULT_REAUTH_MAX_AGE_SECONDS
     return seconds
+
+
+def session_max_lifetime_seconds() -> int | None:
+    """The longest a session may last from sign-in, or ``None`` for no maximum.
+
+    Read from ``OMNIGENT_SESSION_MAX_LIFETIME_DAYS``. A bad value raises, so a typo
+    can't leave sessions without the maximum the operator asked for.
+
+    :raises RuntimeError: When the value is not a positive whole number of days.
+    """
+    raw = os.environ.get(SESSION_MAX_LIFETIME_ENV, "").strip()
+    if not raw:
+        return None
+    if not (raw.isascii() and raw.isdigit()) or int(raw) == 0:
+        raise RuntimeError(f"{SESSION_MAX_LIFETIME_ENV} must be a positive whole number of days")
+    return int(raw) * 86400
+
+
+def capped_session_ttl_hours(ttl_hours: int) -> int:
+    """*ttl_hours*, shortened to the configured maximum session lifetime."""
+    maximum = session_max_lifetime_seconds()
+    return ttl_hours if maximum is None else min(ttl_hours, maximum // 3600)
 
 
 def _parse_strict_flag(name: str) -> bool:
@@ -107,6 +133,7 @@ def mint_session_token(
     account_generation: str | None = None,
     cli_login_ticket: str | None = None,
     actor: str | None = None,
+    signed_in_at: int | None = None,
 ) -> str:
     """
     Mint a signed session JWT with a second-granularity lifetime.
@@ -128,12 +155,15 @@ def mint_session_token(
     :param actor: Who the token is for when it is not the signed-in person, e.g.
         ``"runner"`` for a managed sandbox's bearer; recorded as the ``actor`` claim so a route
         reserved for the person can refuse it.
+    :param signed_in_at: Epoch second of the sign-in this token continues, for a renewed
+        session. It becomes ``iat``, which consent checks read as the last sign-in, so a
+        renewal must never move it. ``None`` for a new sign-in: now.
     :returns: An HS256-signed JWT string.
     """
     now = int(time.time())
     payload = {
         "sub": user_id,
-        "iat": now,
+        "iat": now if signed_in_at is None else signed_in_at,
         "exp": now + ttl_seconds,
         "provider": provider,
     }
@@ -144,6 +174,39 @@ def mint_session_token(
     if cli_login_ticket is not None:
         payload["cli_login_ticket"] = cli_login_ticket
     return jwt.encode(payload, cookie_secret, algorithm="HS256")
+
+
+def set_session_cookie(
+    response: Response,
+    token: str,
+    *,
+    cookie_name: str,
+    secure: bool,
+    max_age_seconds: int,
+) -> None:
+    """Attach the session JWT to a response.
+
+    Centralized so every cookie-setting site (login, register,
+    magic redeem, renewal) uses the same attributes — divergence here is
+    a recipe for "works in one route but not another" auth bugs.
+    """
+    # samesite="lax" is the right CSRF-safe default for a standalone deploy
+    # (top-level navigation to the app's own domain). It does NOT work when the
+    # app is embedded in a cross-origin iframe — e.g. Hugging Face Spaces' preview
+    # pane — because browsers won't send a Lax cookie in a third-party frame, so
+    # login appears to loop. The validated workaround is to open the app at its
+    # direct URL (top-level tab). To support the embedded case, this would need a
+    # "samesite=none; Secure" option gated behind an opt-in env var — deferred, as
+    # it widens CSRF exposure and the direct-URL path already works.
+    response.set_cookie(
+        key=cookie_name,
+        value=token,
+        max_age=max_age_seconds,
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+        path="/",
+    )
 
 
 def mint_session_cookie(
@@ -384,7 +447,9 @@ class OIDCConfig:
                 "OMNIGENT_OIDC_COOKIE_SECRET must be at least 32 bytes (64 hex chars)"
             )
 
-        session_ttl_hours = int(os.environ.get("OMNIGENT_OIDC_SESSION_TTL_HOURS", "8"))
+        session_ttl_hours = capped_session_ttl_hours(
+            int(os.environ.get("OMNIGENT_OIDC_SESSION_TTL_HOURS", "8"))
+        )
         reauth_max_age_seconds = parse_reauth_max_age(os.environ.get(REAUTH_MAX_AGE_ENV))
         logout_redirect_uri = (
             os.environ.get("OMNIGENT_OIDC_LOGOUT_REDIRECT_URI", "").strip() or None
