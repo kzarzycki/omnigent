@@ -56,6 +56,8 @@ _UV_SYSTEM_CANDIDATES: tuple[str, ...] = (
 # stock macOS `/usr/bin/python3` (3.9, root-owned) works out of the box. The installer
 # itself runs under the CLI's own (>= 3.12) interpreter.
 _MIN_PYTHON_VERSION = (3, 9)
+# Downloaded by ``uv`` when no existing interpreter is root-trusted.
+_STANDALONE_PYTHON_VERSION = "3.12"
 
 
 class OsudoInstallError(RuntimeError):
@@ -391,10 +393,78 @@ def verify_python_trust(
     return sys_paths
 
 
+def _check_base_python(candidate: str) -> None:
+    """Raise unless *candidate* and the stdlib it runs from are root-trusted.
+
+    The path alone is not enough: Apple's ``/usr/bin/python3`` is a root-owned shim that runs
+    an interpreter under the group-writable ``/Applications``, and a venv built from it would
+    link there. ``site-packages`` is skipped because an isolated venv does not inherit it.
+    """
+    verify_root_owned_tree(Path(candidate), check_owner=True)
+    _ver, sys_paths, _missing = _inspect_python_runtime(candidate)
+    for entry in sys_paths:
+        if os.path.basename(entry) not in ("site-packages", "dist-packages"):
+            verify_root_owned_tree(Path(entry), check_owner=True, allow_missing_leaf=True)
+
+
+def _provision_standalone_python(python_dir: Path, *, chown_root: bool) -> list[str]:
+    """Download a standalone CPython into *python_dir* with ``uv`` and return its interpreters."""
+    uv_bin = _find_uv_binary(enforce_trust=chown_root)
+    if not uv_bin:
+        raise OsudoInstallError("`uv` was not found to download a standalone Python")
+    # Never write an interpreter as root below a directory another user can change.
+    try:
+        verify_root_owned_tree(_deepest_existing_ancestor(python_dir), check_owner=True)
+    except SudoGateSecurityError as exc:
+        raise OsudoInstallError(
+            f"Refusing to install a standalone Python into {python_dir}: {exc}"
+        ) from exc
+    python_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="omnigent-osudo-uv-") as tmp_cache:
+        proc = _run_venv_subprocess(
+            [
+                uv_bin,
+                "python",
+                "install",
+                "--no-config",
+                "--no-bin",
+                "--install-dir",
+                str(python_dir),
+                "--cache-dir",
+                tmp_cache,
+                _STANDALONE_PYTHON_VERSION,
+            ],
+            timeout=600,
+            error_prefix=f"Failed to install a standalone Python into {python_dir}",
+        )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise OsudoInstallError(
+            f"Failed to install a standalone Python into {python_dir}: {detail}"
+        )
+    # The unprivileged ``osudo`` wrapper runs this interpreter, so a strict umask must not
+    # leave it readable by root only.
+    for root, dirs, files in os.walk(python_dir):
+        for path in (Path(root), *(Path(root) / name for name in (*dirs, *files))):
+            if not path.is_symlink():
+                mode = stat.S_IMODE(path.stat().st_mode)
+                executable = path.is_dir() or mode & stat.S_IXUSR
+                path.chmod(mode | 0o444 | (0o111 if executable else 0))
+    _harden_tree_permissions(python_dir, chown_root=chown_root)
+    return _standalone_pythons(python_dir)
+
+
+def _standalone_pythons(python_dir: Path) -> list[str]:
+    return [str(path) for path in sorted(python_dir.glob("*/bin/python3"), reverse=True)]
+
+
 def _resolve_trusted_python(
     python_executable: str | None,
     *,
     require_root_owned: bool,
+    standalone_dir: Path | None = None,
+    provision: bool = False,
+    chown_root: bool = False,
 ) -> str:
     """Resolve a Python 3.9+ interpreter, enforcing root ownership when *require_root_owned*."""
     if python_executable is not None:
@@ -419,22 +489,30 @@ def _resolve_trusted_python(
     if not require_root_owned:
         return sys.executable
 
-    candidates: list[str] = []
-    for cand in (sys.executable, *_SYSTEM_PYTHON_CANDIDATES):
-        if cand and cand not in candidates:
-            candidates.append(cand)
-
     errors: list[str] = []
-    for cand in candidates:
-        cand_path = Path(cand)
-        if not cand_path.exists() or not os.access(cand_path, os.X_OK):
-            continue
+
+    def _first_trusted(candidates: Sequence[str]) -> str | None:
+        for cand in dict.fromkeys(candidates):
+            if not cand or not Path(cand).exists() or not os.access(cand, os.X_OK):
+                continue
+            try:
+                _check_base_python(cand)
+                return cand
+            except (SudoGateSecurityError, OsudoInstallError) as exc:
+                errors.append(f"{cand}: {exc}")
+        return None
+
+    standalone = _standalone_pythons(standalone_dir) if standalone_dir else []
+    found = _first_trusted((sys.executable, *standalone, *_SYSTEM_PYTHON_CANDIDATES))
+    if found is None and provision and standalone_dir:
         try:
-            verify_root_owned_tree(cand_path, check_owner=True)
-            _inspect_python_runtime(cand)
-            return cand
-        except (SudoGateSecurityError, OsudoInstallError) as exc:
-            errors.append(f"{cand}: {exc}")
+            found = _first_trusted(
+                _provision_standalone_python(standalone_dir, chown_root=chown_root)
+            )
+        except OsudoInstallError as exc:
+            errors.append(str(exc))
+    if found is not None:
+        return found
     detail = "; ".join(errors) if errors else "no candidates found"
     raise OsudoInstallError(
         "No root-owned, non-writable Python 3.9+ interpreter found for omnigent-sudo-gate "
@@ -782,7 +860,13 @@ def install_osudo(
     trust_check = require_root if verify_root_trust is None else verify_root_trust
     should_provision_venv = require_root if provision_venv is None else provision_venv
 
-    base_python = _resolve_trusted_python(python_executable, require_root_owned=trust_check)
+    base_python = _resolve_trusted_python(
+        python_executable,
+        require_root_owned=trust_check,
+        standalone_dir=paths.runtime_dir / "python",
+        provision=should_provision_venv,
+        chown_root=require_root and os.geteuid() == 0,
+    )
 
     if trust_check:
         for privileged_target in (
