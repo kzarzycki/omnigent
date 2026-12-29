@@ -39,8 +39,8 @@ from omnigent.harnesses.claude_native.bridge import (
     ResumeCostBaseline,
     TranscriptReadResult,
     _display_text,
-    _JsonlReadResult,
-    _read_complete_jsonl_records,
+    _iter_complete_jsonl_records,
+    _JsonlCursor,
     _transcript_items_from_entry,
     compute_transcript_cumulative_usage,
     inject_interrupt,
@@ -3349,7 +3349,7 @@ def _tool_use_ids_in_transcript(
     transcript_path: Path,
     *,
     include_sidechains: bool,
-) -> tuple[frozenset[str], _JsonlReadResult] | None:
+) -> tuple[frozenset[str], _JsonlCursor] | None:
     """Return assistant spawn tool-use ids from a Claude transcript's complete records.
 
     Resumes after this path's spawn-id memo entry for the same sidechain mode,
@@ -3361,7 +3361,7 @@ def _tool_use_ids_in_transcript(
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Whether records mirrored from child agents
         belong to this transcript owner.
-    :returns: Every spawn tool-use id in the transcript and the read's result,
+    :returns: Every spawn tool-use id in the transcript and where the read ended,
         or ``None`` when the file could not be read so the caller retries on
         the next poll.
     """
@@ -3369,49 +3369,56 @@ def _tool_use_ids_in_transcript(
         previous = _SPAWN_TOOL_USE_ID_CACHE.get(transcript_path)
     if previous is not None and previous.include_sidechains != include_sidechains:
         previous = None
+    cursor = _JsonlCursor(line=0, byte_offset=previous.byte_offset if previous is not None else 0)
+    tool_use_ids: set[str] = set()
     try:
-        read_result = _read_complete_jsonl_records(
+        # One record at a time: the first scan reads the whole transcript.
+        for jsonl_record in _iter_complete_jsonl_records(
             transcript_path,
-            byte_offset=previous.byte_offset if previous is not None else 0,
-            start_line=0,
+            cursor,
             resume_check=previous.tail if previous is not None else b"",
-        )
+        ):
+            tool_use_ids |= _spawn_tool_use_ids(
+                jsonl_record.text, include_sidechains=include_sidechains
+            )
     except OSError:
         return None
-    if read_result.os_error is not None:
+    if cursor.os_error is not None:
         return None
+    if previous is not None and not cursor.restarted:
+        return previous.tool_use_ids | tool_use_ids, cursor
+    return frozenset(tool_use_ids), cursor
+
+
+def _spawn_tool_use_ids(text: str | None, *, include_sidechains: bool) -> set[str]:
+    """Return the spawn tool-use ids one transcript record holds."""
     tool_use_ids: set[str] = set()
-    for jsonl_record in read_result.records:
-        if jsonl_record.text is None:
+    if text is None:
+        return tool_use_ids
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError:
+        return tool_use_ids
+    if not isinstance(record, dict):
+        return tool_use_ids
+    if record.get("isSidechain") is True and not include_sidechains:
+        return tool_use_ids
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return tool_use_ids
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
             continue
-        try:
-            record = json.loads(jsonl_record.text)
-        except json.JSONDecodeError:
+        # Only the sub-agent spawn tool mints the ids in ``.meta.json``.
+        # Restricting to it keeps an unrelated tool-use id collision from
+        # making a legitimate spawn look ambiguous.
+        if block.get("name") not in _SUBAGENT_SPAWN_TOOL_NAMES:
             continue
-        if not isinstance(record, dict):
-            continue
-        if record.get("isSidechain") is True and not include_sidechains:
-            continue
-        message = record.get("message")
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "tool_use":
-                continue
-            # Only the sub-agent spawn tool mints the ids in ``.meta.json``.
-            # Restricting to it keeps an unrelated tool-use id collision from
-            # making a legitimate spawn look ambiguous.
-            if block.get("name") not in _SUBAGENT_SPAWN_TOOL_NAMES:
-                continue
-            tool_use_id = block.get("id")
-            if isinstance(tool_use_id, str) and tool_use_id:
-                tool_use_ids.add(tool_use_id)
-    if previous is not None and not read_result.restarted:
-        return previous.tool_use_ids | tool_use_ids, read_result
-    return frozenset(tool_use_ids), read_result
+        tool_use_id = block.get("id")
+        if isinstance(tool_use_id, str) and tool_use_id:
+            tool_use_ids.add(tool_use_id)
+    return tool_use_ids
 
 
 @dataclass(frozen=True)

@@ -3906,7 +3906,9 @@ async def test_auto_create_antigravity_wires_reader_task_and_interaction_bridge(
     # The shared ``run_reader_with_bridge`` helper's ``_get_steps`` closure binds
     # ``get_trajectory_steps`` from the reader module's top-level import, so patch
     # it there (matching how the reader's own poll-loop tests patch it).
-    monkeypatch.setattr(reader_mod, "get_trajectory_steps", lambda _port, _cid: [waiting_step])
+    monkeypatch.setattr(
+        reader_mod, "get_trajectory_steps", lambda _port, _cid, **_options: [waiting_step]
+    )
     delivered: list[dict[str, Any]] = []
 
     def _fake_deliver(

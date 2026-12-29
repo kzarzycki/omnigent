@@ -9528,7 +9528,7 @@ def _cursor_message_item_text(content: object) -> str:
 _CURSOR_FORK_ROLE_LABELS = {"user": "You", "assistant": "Assistant"}
 
 
-def _devin_has_replayable_history(items: list[_JsonObject]) -> bool:
+def _devin_has_replayable_history(items: Sequence[_JsonObject]) -> bool:
     """Whether *items* hold a finished exchange worth replaying to Devin.
 
     A launch with no Devin session to reattach to covers two very different
@@ -9548,7 +9548,7 @@ def _devin_has_replayable_history(items: list[_JsonObject]) -> bool:
     )
 
 
-def _cursor_fork_history_preamble(items: list[_JsonObject]) -> str:
+def _cursor_fork_history_preamble(items: Sequence[_JsonObject]) -> str:
     """Render copied fork items as a readable conversation transcript.
 
     cursor's conversation is server-backed, so a fork can't seed a local store
