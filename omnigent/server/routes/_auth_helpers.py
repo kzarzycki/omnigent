@@ -479,7 +479,7 @@ def require_access_and_level_sync(
         # check_session_access's admin short-circuit, which never reads the
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
-        if effective_admin(access.is_admin):
+        if session_admin(access.is_admin):
             report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(
                 level=level,
