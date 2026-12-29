@@ -9,6 +9,7 @@ import {
   RECONNECT_STRETCH_AFTER,
   RECONNECT_STRETCHED_MAX_MS,
 } from "./reconnectBackoff";
+import { restoreNetwork, serveFromRemoteHost, setOnline } from "@/test/network";
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 function setPageHidden(hidden: boolean): void {
@@ -52,6 +53,38 @@ describe("nextReconnectDelay", () => {
     setPageHidden(false);
     expect(nextReconnectDelay(1)).toBeLessThanOrEqual(RECONNECT_BASE_MS);
   });
+});
+
+describe("nextReconnectDelay while offline", () => {
+  afterEach(restoreNetwork);
+
+  it("waits the stretched cadence, and the normal ramp once online", () => {
+    serveFromRemoteHost();
+    setOnline(false);
+    expect(nextReconnectDelay(1, false)).toBeGreaterThanOrEqual(
+      HIDDEN_RECONNECT_MS - HIDDEN_RECONNECT_JITTER_MS,
+    );
+    setOnline(true);
+    expect(nextReconnectDelay(1, false)).toBeLessThanOrEqual(RECONNECT_BASE_MS);
+  });
+
+  it.each(["localhost", "app.localhost", "127.0.0.1", "127.8.0.1", "[::1]"])(
+    "keeps the normal ramp for a server on this machine at %s",
+    (hostname) => {
+      vi.stubGlobal("location", new URL(`http://${hostname}:8000/`));
+      setOnline(false);
+      expect(nextReconnectDelay(1, false)).toBeLessThanOrEqual(RECONNECT_BASE_MS);
+    },
+  );
+
+  it.each(["localhost.example", "10.0.0.5", "127.example"])(
+    "treats %s as needing the network",
+    (hostname) => {
+      vi.stubGlobal("location", new URL(`http://${hostname}/`));
+      setOnline(false);
+      expect(nextReconnectDelay(1, false)).toBeGreaterThan(RECONNECT_MAX_MS);
+    },
+  );
 });
 
 describe("nextReconnectDelay for a socket that never connects", () => {
@@ -126,6 +159,49 @@ describe("awaitReconnectDelay", () => {
     expect(await settled(second)).toBe(false);
     await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS / 2);
     expect(await settled(second)).toBe(true);
+  });
+
+  describe("while offline", () => {
+    beforeEach(serveFromRemoteHost);
+    afterEach(() => {
+      restoreNetwork();
+      resetRateLimitWindowForTests();
+    });
+
+    it("ends within the first normal delay once the network returns", async () => {
+      setOnline(false);
+      const wait = awaitReconnectDelay(9, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(RECONNECT_MAX_MS);
+      expect(await settled(wait)).toBe(false);
+      setOnline(true);
+      await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+      expect(await settled(wait)).toBe(true);
+    });
+
+    it("needs the page both visible and online", async () => {
+      setOnline(false);
+      setPageHidden(true);
+      const wait = awaitReconnectDelay(1, new AbortController().signal);
+      setPageHidden(false);
+      fireVisibilityChange();
+      await vi.advanceTimersByTimeAsync(RECONNECT_MAX_MS);
+      expect(await settled(wait)).toBe(false);
+      setOnline(true);
+      await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+      expect(await settled(wait)).toBe(true);
+    });
+
+    it("still waits out a rate limit after the network returns", async () => {
+      setOnline(false);
+      const wait = awaitReconnectDelay(1, new AbortController().signal);
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      noteRateLimited(20_000);
+      setOnline(true);
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(await settled(wait)).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await settled(wait)).toBe(true);
+    });
   });
 
   it("lets a hidden wait run out on its own timer when the page stays hidden", async () => {
