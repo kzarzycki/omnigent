@@ -147,7 +147,8 @@ def test_replay_of_a_stored_log_skips_malformed_events(monkeypatch):
 
 def test_the_stream_skips_a_line_it_cannot_read(monkeypatch, logged):
     good = {"sequence_num": "3", "payload": {"type": "result"}}
-    lines = [b"data: {broken", b'data: "a plain string"', b"data: " + json.dumps(good).encode()]
+    bad = [b"{broken", b'"sequence_num in a string"', b'{"sequence_num": "x"}']
+    lines = [b"data: " + line for line in (*bad, json.dumps(good).encode())]
 
     class Response:
         def __enter__(self):
@@ -159,7 +160,7 @@ def test_the_stream_skips_a_line_it_cannot_read(monkeypatch, logged):
     monkeypatch.setattr(bridge, "_headers", dict)
     monkeypatch.setattr(bridge.urllib.request, "urlopen", lambda *_, **__: Response())
     stream = bridge.stream_events("session_01Malformed", 0)
-    assert [next(stream) for _ in range(3)] == [None, None, good]
+    assert [next(stream) for _ in range(4)] == [None, None, None, good]
 
 
 def test_a_tool_input_that_is_no_object_is_not_approved(monkeypatch):
@@ -169,3 +170,74 @@ def test_a_tool_input_that_is_no_object_is_not_approved(monkeypatch):
     request = {"subtype": "can_use_tool", "tool_name": "Bash", "input": "rm -rf /"}
     bridge.answer_control(bridge.Session("/repo"), {"request_id": "r", "request": request})
     assert delivered[0]["behavior"] == "deny"
+
+
+def test_a_failed_start_names_errors_of_any_shape(monkeypatch):
+    for errors, expected in (("no setup", "no setup"), ([{"code": 7}], "'code': 7")):
+        session = bridge.SESSIONS["acp-a"] = bridge.Session("/repo", "acp-a")
+        with pytest.raises(RuntimeError, match=f"setup failed: .*{expected}"):
+            bridge._drop_failed_start("acp-a", session, {"errors": errors})
+
+
+@pytest.mark.parametrize(("data", "note"), [("cloning", "cloning"), ({"content": "ok"}, "ok")])
+def test_the_live_stream_keeps_the_setup_note_and_survives_a_bad_event(data, note, logged):
+    session = bridge.Session("/repo")
+    block = {"type": "tool_use", "id": {"not": "hashable"}, "name": "Bash"}
+    bad = {"type": "assistant", "message": {"content": [block]}}
+    for payload in (bad, {"type": "env_manager_log", "data": data}, "a plain string"):
+        session.events.put({"sequence_num": "1", "payload": payload})
+    events = session.events_while_alive()
+    for _ in range(3):
+        next(events)
+    assert session.setup_note == note
+    assert any("skipped" in line for line in logged)
+
+
+def test_usage_that_raises_does_not_end_the_turn(monkeypatch, sent, logged):
+    def broken(*_):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(bridge.UsageTracker, "note", broken)
+    assert _mirror([{"type": "result"}]) == "end_turn"
+    assert any("skipped" in line for line in logged)
+
+
+def test_stored_text_is_found_past_a_malformed_message():
+    said = {"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}
+    events = [
+        {"sequence_num": "1", "payload": {"type": "user", "message": "a plain string"}},
+        {"sequence_num": "2", "payload": "a plain string"},
+        {"sequence_num": "3", "payload": said},
+    ]
+    prompt = f"{bridge.REPLAY_HEAD}user: \n\nassistant: done{bridge.REPLAY_TAIL}next"
+    assert bridge.stored_through(events, 1, prompt, "") == 3
+
+
+def test_the_reader_keeps_reading_past_a_request_id_it_cannot_look_up(monkeypatch, logged):
+    events = [
+        {"sequence_num": "1", "payload": "a plain string"},
+        {"sequence_num": "2", "payload": {"type": "control_request", "request_id": {}}},
+        {"sequence_num": "3", "payload": {"type": "result"}},
+    ]
+    monkeypatch.setattr(bridge, "stream_events", lambda *_: iter(events))
+    session = bridge.Session("/repo")
+    session.follow(0)
+    session.reader.join(timeout=10)
+    assert [session.events.get_nowait() for _ in events] == events
+
+
+def test_an_mcp_request_whose_message_is_no_object_reaches_the_server_empty(monkeypatch):
+    delivered: list[dict] = []
+    seen: list[object] = []
+
+    class Proxy:
+        def handle(self, message):
+            seen.append(message)
+            return {}
+
+    monkeypatch.setattr(bridge, "deliver", lambda _s, _r, response: delivered.append(response))
+    session = bridge.Session("/repo")
+    session.mcp = {"omni": Proxy()}
+    request = {"subtype": "mcp_message", "server_name": "omni", "message": "a plain string"}
+    bridge.answer_control(session, {"request_id": "r", "request": request})
+    assert seen == [{}] and delivered == [{"mcp_response": {}}]
