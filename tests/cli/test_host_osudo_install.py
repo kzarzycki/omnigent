@@ -17,9 +17,11 @@ from typing import Any
 import click
 import httpx
 import pytest
+import yaml
 from click.testing import CliRunner
 
 import omnigent.cli as cli_mod
+import omnigent.host.osudo.installer as installer_mod
 from omnigent.cli import (
     _osudo_executable_argv,
     _osudo_sudo_argv,
@@ -52,6 +54,11 @@ def non_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
         lambda ctx, server, host_id: ("https://srv.example", "host_1", "box"),
     )
     monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
+    monkeypatch.setattr(
+        installer_mod,
+        "DEFAULT_OSUDO_PATHS",
+        installer_mod.OsudoPaths(config_path=tmp_path / "sudo-gate.yaml"),
+    )
 
     class _Resp:
         status_code = 200
@@ -586,3 +593,122 @@ def test_timeout_outside_the_range_is_a_usage_error(value: str) -> None:
     )
     assert result.exit_code == 2
     assert "--timeout" in result.output
+
+
+def _installed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **overrides: str) -> Path:
+    """Point the installer at a ``sudo-gate.yaml`` that already holds a token."""
+    config = {"server_url": "https://srv.example", "host_id": "host_1", "token": "tok_old"}
+    path = tmp_path / "sudo-gate.yaml"
+    path.write_text(yaml.safe_dump(config | overrides), encoding="utf-8")
+    monkeypatch.setattr(
+        installer_mod, "DEFAULT_OSUDO_PATHS", installer_mod.OsudoPaths(config_path=path)
+    )
+    return path
+
+
+def _no_mint(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("a refresh must not mint a token")
+
+
+def test_refresh_print_sudo_mints_nothing(
+    fake_omnigent: Path, non_root: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _installed(monkeypatch, tmp_path)
+    monkeypatch.setattr(httpx, "post", _no_mint)
+
+    result = _invoke("--print-sudo")
+
+    assert result.exit_code == 0, result.output
+    assert str(fake_omnigent) in result.output
+    assert "--token-file" not in result.output and "--delete-token-file" not in result.output
+    assert non_root == []
+
+
+def test_new_token_mints_over_an_existing_install(
+    fake_omnigent: Path, non_root: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _installed(monkeypatch, tmp_path)
+
+    result = _invoke("--print-sudo", "--new-token")
+
+    assert result.exit_code == 0, result.output
+    assert Path(non_root[0]).read_text(encoding="utf-8") == "tok_secret\n"
+    assert "--token-file" in result.output
+
+
+def test_new_token_and_token_file_are_mutually_exclusive(
+    fake_omnigent: Path, non_root: list[str], tmp_path: Path
+) -> None:
+    result = _invoke("--new-token", "--token-file", str(tmp_path / "tok"))
+
+    assert result.exit_code != 0
+    assert "--new-token" in result.output
+
+
+def _root_refresh(
+    monkeypatch: pytest.MonkeyPatch, check_status: int
+) -> tuple[Any, dict[str, Any], list[dict[str, str]]]:
+    """Run the root side with no token file against a stubbed server."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", "host_1", None),
+    )
+    monkeypatch.setattr(httpx, "post", _no_mint)
+    checked: list[dict[str, str]] = []
+
+    def _get(url: str, **kwargs: Any) -> Any:
+        if url.endswith("/public-key"):
+            return httpx.Response(200, json={"keys": [{"kid": "k"}]})
+        checked.append(kwargs["headers"])
+        return httpx.Response(check_status)
+
+    monkeypatch.setattr(httpx, "get", _get)
+    captured: dict[str, Any] = {}
+
+    def _install(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"installed": True}
+
+    monkeypatch.setattr(installer_mod, "install_osudo", _install)
+    return _invoke("--json"), captured, checked
+
+
+def test_refresh_reuses_the_installed_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _installed(monkeypatch, tmp_path)
+
+    result, captured, checked = _root_refresh(monkeypatch, 404)
+
+    assert result.exit_code == 0, result.output
+    assert captured["token"] == "tok_old"
+    assert checked == [{"X-Omnigent-Osudo-Token": "tok_old", "X-Omnigent-Host-Id": "host_1"}]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "status"),
+    [
+        ({}, 401),
+        ({"server_url": "https://other.example"}, 404),
+        ({"host_id": "host_2"}, 404),
+        ({"token": ""}, 404),
+    ],
+)
+def test_refresh_refuses_a_token_it_cannot_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    overrides: dict[str, str],
+    status: int,
+) -> None:
+    path = _installed(monkeypatch, tmp_path, **overrides)
+    before = path.read_bytes()
+
+    result, captured, checked = _root_refresh(monkeypatch, status)
+
+    assert result.exit_code != 0
+    assert "--new-token" in result.output
+    assert captured == {} and path.read_bytes() == before
+    if overrides:
+        assert checked == [], "a token must not be sent for another server or host"
