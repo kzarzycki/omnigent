@@ -560,9 +560,27 @@ overrides this auto-selection.
 > `403` even though the host connects. Framework-level; applies to every sandbox
 > provider (Modal / Daytona / Islo / Kubernetes / …).
 
+### Keeping browsers signed in
+
+A browser session ends a fixed time after sign-in: `OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS`
+or `OMNIGENT_OIDC_SESSION_TTL_HOURS` (default 8). To end it after that long *without use*
+instead, add `sliding_browser_sessions` to `OMNIGENT_FEATURES` (off by default):
+
+- Loading the app in the second half of a session's lifetime renews it for a full one.
+- A page left open and visible renews too, but it asks only every 12 hours, so give
+  sessions at least 24 hours. A hidden page doesn't renew.
+- `OMNIGENT_SESSION_MAX_LIFETIME_DAYS` sets a maximum from sign-in (default: none). It
+  also shortens a longer session lifetime, with or without renewal. A value that isn't a
+  positive whole number stops the server at startup.
+- A renewed session isn't a fresh sign-in: approving a device login still asks for one.
+
+In `oidc` mode, renewal doesn't ask the identity provider again, so someone it has since
+removed stays signed in while they keep using the app. Set the maximum there.
+
 ### Ending accounts sessions
 
-An `accounts` session lasts `OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS` (default 8).
+An `accounts` session lasts `OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS` (default 8);
+[renewal by use](#keeping-browsers-signed-in) can extend it.
 To end one user's sessions sooner, change the password (Account menu → Change
 password) or have an admin reset it (Members → Reset). Either one invalidates
 the browser sessions, CLI logins, refresh tokens, and unused sign-in links
