@@ -224,7 +224,7 @@ def test_offline_grant_verification_rejects_mismatches_and_replay(tmp_path: Path
     consumed_db = tmp_path / "consumed.db"
     argv = ["/usr/bin/systemctl", "status", "nginx"]
     cwd = "/srv/app"
-    nonce = "abcdef0123456789abcdef0123456789"
+    nonce = "abcdef0123456789abcdef0123456789"  # pragma: allowlist secret
     sha = "a" * 64
 
     def _mint(
@@ -1017,6 +1017,155 @@ def test_resolve_trusted_python_accepts_stock_macos_python39(
     monkeypatch.setattr(sys, "executable", str(user_owned_py))
 
     assert installer._resolve_trusted_python(None, require_root_owned=True) == str(system_py39)
+
+
+def _fake_runtime(path: Path, stdlib: Path) -> Path:
+    """Write a fake interpreter at *path* that reports *stdlib* on its ``sys.path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stdlib.mkdir(parents=True, exist_ok=True)
+    probe = json.dumps({"version": [3, 12], "sys_path": [str(stdlib)], "missing": []})
+    return _make_executable(path, f"#!/bin/sh\necho '{probe}'\n")
+
+
+def _trust_below(monkeypatch: pytest.MonkeyPatch, top: Path) -> None:
+    """Apply the write-bit rule to resolved paths below *top* (tests can't chown to root)."""
+    import omnigent.host.osudo.installer as installer
+
+    def _verify(path: Path, **_kwargs: object) -> None:
+        resolved = Path(path).resolve()
+        for part in (resolved, *resolved.parents):
+            if part == top.resolve():
+                return
+            if part.exists() and part.stat().st_mode & 0o022:
+                raise SudoGateSecurityError(f"Privileged path {part} is group-writable")
+        raise SudoGateSecurityError(f"{path} is outside the trusted test tree")
+
+    monkeypatch.setattr(installer, "verify_root_owned_tree", _verify)
+    monkeypatch.setattr(sys, "executable", "")
+
+
+def _applications_python(tmp_path: Path) -> Path:
+    """An interpreter and stdlib below a ``0o775`` directory, like Xcode's on macOS."""
+    apps = tmp_path / "Applications"
+    python = _fake_runtime(apps / "Xcode" / "bin" / "python3", apps / "Xcode" / "lib")
+    apps.chmod(0o775)
+    return python
+
+
+@pytest.mark.parametrize("shim", [False, True], ids=["symlink", "shim"])
+def test_resolve_trusted_python_skips_runtime_under_group_writable_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shim: bool
+) -> None:
+    """Skipped whether the candidate links there or is a shim that only runs from there."""
+    import omnigent.host.osudo.installer as installer
+
+    xcode = _applications_python(tmp_path)
+    candidate = tmp_path / "usr" / "bin" / "python3"
+    candidate.parent.mkdir(parents=True)
+    if shim:
+        _fake_runtime(candidate, xcode.parent.parent / "lib")
+    else:
+        candidate.symlink_to(xcode)
+    good = _fake_runtime(tmp_path / "good" / "python3", tmp_path / "good" / "lib")
+    _trust_below(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_SYSTEM_PYTHON_CANDIDATES", (str(candidate), str(good)))
+
+    assert installer._resolve_trusted_python(None, require_root_owned=True) == str(good)
+
+
+def test_resolve_trusted_python_prefers_existing_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provisioned standalone Python wins over a system candidate, without a download."""
+    import omnigent.host.osudo.installer as installer
+
+    standalone_dir = tmp_path / "python"
+    build = standalone_dir / "cpython-3.12.1"
+    standalone = _fake_runtime(build / "bin" / "python3", build / "lib")
+    _trust_below(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        installer, "_SYSTEM_PYTHON_CANDIDATES", (str(_applications_python(tmp_path)),)
+    )
+    monkeypatch.setattr(
+        installer, "_find_uv_binary", lambda **_k: pytest.fail("must not download")
+    )
+
+    assert installer._resolve_trusted_python(
+        None, require_root_owned=True, standalone_dir=standalone_dir, provision=True
+    ) == str(standalone)
+
+
+def test_resolve_trusted_python_provisions_standalone_with_uv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no trusted interpreter, ``uv`` installs one that every user can execute."""
+    import omnigent.host.osudo.installer as installer
+
+    standalone_dir = tmp_path / "python"
+    probe = json.dumps({"version": [3, 12], "sys_path": [], "missing": []})
+    uv = _make_executable(
+        tmp_path / "uv",
+        "#!/bin/sh\numask 077\n"
+        'while [ "$1" != --install-dir ]; do shift; done\n'
+        'bin="$2/cpython-3.12.1/bin"\n'
+        'mkdir -p "$bin"\n'
+        f"printf \"#!/bin/sh\\necho '%s'\\n\" '{probe}' > \"$bin/python3\"\n"
+        'chmod 700 "$bin/python3"\n',
+    )
+    _trust_below(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        installer, "_SYSTEM_PYTHON_CANDIDATES", (str(_applications_python(tmp_path)),)
+    )
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda **_k: str(uv))
+
+    result = installer._resolve_trusted_python(
+        None, require_root_owned=True, standalone_dir=standalone_dir, provision=True
+    )
+
+    assert result == str(standalone_dir / "cpython-3.12.1" / "bin" / "python3")
+    for path in (Path(result), Path(result).parent, Path(result).parent.parent):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize(
+    ("uv_script", "message"),
+    [(None, "`uv` was not found"), ("#!/bin/sh\necho offline >&2\nexit 1\n", "offline")],
+    ids=["no-uv", "uv-fails"],
+)
+def test_resolve_trusted_python_reports_why_provisioning_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uv_script: str | None, message: str
+) -> None:
+    import omnigent.host.osudo.installer as installer
+
+    uv = str(_make_executable(tmp_path / "uv", uv_script)) if uv_script else None
+    _trust_below(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_SYSTEM_PYTHON_CANDIDATES", ())
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda **_k: uv)
+
+    with pytest.raises(OsudoInstallError, match=message):
+        installer._resolve_trusted_python(
+            None, require_root_owned=True, standalone_dir=tmp_path / "python", provision=True
+        )
+
+
+def test_resolve_trusted_python_never_downloads_into_untrusted_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.host.osudo.installer as installer
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o775)
+    uv = str(_make_executable(tmp_path / "uv", "#!/bin/sh\nexit 0\n"))
+    _trust_below(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_SYSTEM_PYTHON_CANDIDATES", ())
+    monkeypatch.setattr(installer, "_find_uv_binary", lambda **_k: uv)
+
+    with pytest.raises(OsudoInstallError, match="Refusing to install a standalone Python"):
+        installer._resolve_trusted_python(
+            None, require_root_owned=True, standalone_dir=runtime / "python", provision=True
+        )
+    assert not (runtime / "python").exists()
 
 
 def test_inspect_python_runtime_enforces_python39_floor(tmp_path: Path) -> None:
