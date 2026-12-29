@@ -79,6 +79,7 @@ import { Link, useLocation, useNavigate } from "@/lib/routing";
 import { readTaskActivity, taskMarkerId, taskMarkerTarget } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
 import type { TaskAction } from "@/lib/workflow";
+import { startVisibleClock } from "@/lib/visibleClock";
 import { PlanRunButton } from "@/shell/PlanRunButton";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 
@@ -137,8 +138,7 @@ function Elapsed({ since }: { since: number }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     // Twice a second, so the count turns over close to each whole second.
-    const timer = window.setInterval(() => setNow(Date.now()), 500);
-    return () => window.clearInterval(timer);
+    return startVisibleClock(() => setNow(Date.now()), 500);
   }, []);
   return <>{formatDuration(now / 1000 - since)}</>;
 }

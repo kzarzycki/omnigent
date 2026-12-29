@@ -158,6 +158,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import type { BackgroundTaskInfo, PendingInput, SessionStatus } from "@/lib/types";
+import { startVisibleClock } from "@/lib/visibleClock";
 import {
   TRANSCRIPT_SCROLLBAR_DRAG_EVENT,
   type TranscriptScrollbarDragDetail,
@@ -417,8 +418,7 @@ function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
   const counting = send.resendAt !== null && !send.waitsForRetry;
   useEffect(() => {
     if (!counting) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
+    return startVisibleClock(() => setNow(Date.now()), 1_000);
   }, [counting]);
   const seconds = send.resendAt === null ? 0 : Math.ceil((send.resendAt - now) / 1_000);
   const action = "h-auto px-1 text-[11px] underline underline-offset-2";
@@ -1094,8 +1094,7 @@ function CompactionLoadingIndicator({ createdAtS }: { createdAtS?: number }) {
     };
 
     updateElapsed();
-    const id = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(id);
+    return startVisibleClock(updateElapsed, 1000);
   }, [createdAtS]);
 
   return (

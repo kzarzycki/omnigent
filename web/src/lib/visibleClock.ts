@@ -1,0 +1,32 @@
+/**
+ * Run `tick` every `intervalMs` while the page is visible, and once right away when it is
+ * shown again. For labels that show passing time: nobody reads them on a hidden page, so
+ * unlike {@link startVisibleInterval}'s polls they always stop there.
+ *
+ * @returns Stops the clock.
+ */
+export function startVisibleClock(tick: () => void, intervalMs: number): () => void {
+  if (typeof document === "undefined") return () => {};
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stop = (): void => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const start = (): void => {
+    if (timer === undefined) timer = setInterval(tick, intervalMs);
+  };
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === "hidden") {
+      stop();
+    } else if (timer === undefined) {
+      tick();
+      start();
+    }
+  };
+  if (document.visibilityState !== "hidden") start();
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  return () => {
+    stop();
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+}
