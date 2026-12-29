@@ -19,6 +19,7 @@ from collections.abc import (
     Callable,
     Coroutine,
     Hashable,
+    Iterable,
     Mapping,
     Sequence,
 )
@@ -197,6 +198,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.quiet_session_updates import notification_key, quiet_heartbeat_s
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -435,6 +437,7 @@ from omnigent.server.session_updates_hub import (
     SessionUpdatesHub,
     serialize_ws_frame,
 )
+from omnigent.server.websocket_protocol import set_ping_interval
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -6032,6 +6035,10 @@ def register_core_routes(
           whenever the visible set changes (scroll / filter /
           pagination); it fully replaces the prior watch-set. Unknown
           message shapes are ignored for forward compatibility.
+          With ``"quiet": true`` (a phone app in the background) the
+          server answers ``{"type": "quiet", "heartbeat_s": n}``, then sends
+          only changes that can notify or change the badge, and a heartbeat
+          every n seconds, until a ``watch`` without it.
         - **server → client**:
           ``{"type": "snapshot", "items": [SessionListItem, ...]}`` once
           per ``watch`` (full state for the new set), then
@@ -6078,6 +6085,12 @@ def register_core_routes(
         last_sent_rev: dict[str, int] = {}
         last_sent_scoped: dict[str, dict[str, Any]] = {}
         last_send_monotonic = time.monotonic()
+        # The heartbeat interval of a quiet stream; None while it is a full one.
+        quiet_heartbeat: float | None = None
+        # What notifications saw of each watched row, last sent on a quiet stream.
+        last_sent_key: dict[str, Hashable] = {}
+        # Announcements a quiet stream held back, sent when it turns full again.
+        held_frames: set[str] = set()
         # Serializes the read-diff-send-update critical section between the
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent_rev``.
@@ -6138,6 +6151,41 @@ def register_core_routes(
                     )
                     await asyncio.sleep(1)
 
+        def _quietly_unchanged(cid: str, dump: dict[str, Any]) -> bool:
+            """Whether a quiet stream can keep this row's change to itself."""
+            if quiet_heartbeat is None:
+                return False
+            key = notification_key(dump)
+            if last_sent_key.get(cid) == key:
+                return True
+            last_sent_key[cid] = key
+            return False
+
+        def _reset_quiet_baseline(dumps: Iterable[tuple[str, dict[str, Any]]]) -> None:
+            last_sent_key.clear()
+            if quiet_heartbeat is not None:
+                last_sent_key.update((cid, notification_key(dump)) for cid, dump in dumps)
+
+        async def _set_quiet(msg: dict[str, Any]) -> None:
+            """Switch between a quiet and a full stream as the client's watch asks."""
+            nonlocal quiet_heartbeat
+            from omnigent.server.routes import sessions as _sf
+
+            normal_s = _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S
+            wanted: float | None = None
+            if msg.get("quiet") is True:
+                wanted = quiet_heartbeat_s(
+                    msg.get("heartbeat_s"),
+                    normal_s=normal_s,
+                    quiet_s=_sf._SESSION_UPDATES_QUIET_HEARTBEAT_INTERVAL_S,
+                )
+            if wanted != quiet_heartbeat:
+                quiet_heartbeat = wanted
+                # The protocol's own pings would wake the phone just as often.
+                set_ping_interval(websocket.scope, wanted)
+            if wanted is not None:
+                await _send({"type": "quiet", "heartbeat_s": wanted})
+
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
@@ -6147,6 +6195,7 @@ def register_core_routes(
                 dumps = {item["id"]: item for item in items}
                 last_sent_scoped.clear()
                 last_sent_scoped.update(dumps)
+                _reset_quiet_baseline(dumps.items())
                 await _send({"type": "snapshot", "items": list(dumps.values())})
                 return
             from omnigent.runtime import telemetry
@@ -6165,6 +6214,11 @@ def register_core_routes(
                 fresh=True,
                 state_generation=state_gen,
                 incremental=_incremental_source(user_id),
+            )
+            _reset_quiet_baseline(
+                (cid, row.dump)
+                for cid in watched
+                if (row := rows.get(cid)) is not None and row.dump is not None
             )
             trace_probe: dict[str, Any] = {}
             telemetry.inject_trace_context(trace_probe)
@@ -6203,7 +6257,9 @@ def register_core_routes(
                     items = await _fetch_watched_items(watched, user_id, connection=websocket)
                     current = {item["id"]: item for item in items}
                     changed = [
-                        dump for cid, dump in current.items() if last_sent_scoped.get(cid) != dump
+                        dump
+                        for cid, dump in current.items()
+                        if last_sent_scoped.get(cid) != dump and not _quietly_unchanged(cid, dump)
                     ]
                     # Removed = a still-watched id that no longer resolves (lost
                     # access or deleted). De-watched ids are pruned silently
@@ -6235,7 +6291,9 @@ def register_core_routes(
                         row = rows.get(cid)
                         if row is not None and row.dump is not None:
                             next_rev[cid] = row.revision
-                            if last_sent_rev.get(cid) != row.revision:
+                            if last_sent_rev.get(cid) != row.revision and not _quietly_unchanged(
+                                cid, row.dump
+                            ):
                                 changed.append(row.dump)
                         elif cid in last_sent_rev:
                             removed.append(cid)
@@ -6246,7 +6304,8 @@ def register_core_routes(
                 if removed:
                     await _send({"type": "removed", "ids": removed})
 
-            if time.monotonic() - last_send_monotonic >= _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S:
+            heartbeat_s = quiet_heartbeat or _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S
+            if time.monotonic() - last_send_monotonic >= heartbeat_s:
                 await _send({"type": "heartbeat"})
 
         async def _reader() -> None:
@@ -6305,7 +6364,12 @@ def register_core_routes(
                         # can't surface as spurious "removed" later.
                         for stale in [cid for cid in last_sent_rev if cid not in watched_set]:
                             del last_sent_rev[stale]
+                        await _set_quiet(msg)
                         await _emit_snapshot()
+                        if quiet_heartbeat is None:
+                            for frame_type in sorted(held_frames):
+                                await _send({"type": frame_type})
+                            held_frames.clear()
                         if extension is None and extension_factory is not None:
                             try:
                                 extension = extension_factory(websocket, user_id, msg)
@@ -6398,6 +6462,9 @@ def register_core_routes(
                 elif evt_type == "hosts_changed":
                     updates_hub.invalidate_user(current_workspace_id(), user_id)
                     async with emit_lock:
+                        if quiet_heartbeat is not None:
+                            held_frames.add("hosts_changed")
+                            continue
                         try:
                             await _send({"type": "hosts_changed"})
                         except WebSocketDisconnect:
@@ -6409,6 +6476,9 @@ def register_core_routes(
                             )
                 elif evt_type == "projects_changed":
                     async with emit_lock:
+                        if quiet_heartbeat is not None:
+                            held_frames.add("projects_changed")
+                            continue
                         try:
                             await _send({"type": "projects_changed"})
                         except WebSocketDisconnect:
