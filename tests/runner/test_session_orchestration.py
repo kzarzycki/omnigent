@@ -1704,10 +1704,25 @@ async def test_explicit_host_create_preserves_worktree_and_project(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_loaded", [False, True, None])
-async def test_host_placement_refused_early_when_server_has_no_policy(policy_loaded):
-    """`/v1/info` saying no policy is loaded stops the create before any POST."""
+@pytest.mark.parametrize(
+    ("policy_loaded", "caller_host", "refused"),
+    [
+        (False, "other", True),
+        (False, "same", False),
+        # The runner can't tell the caller's host, or an older server omits the
+        # policy field: the server's own check decides.
+        (False, None, False),
+        (False, "unreadable", False),
+        (True, "other", False),
+        (None, "other", False),
+    ],
+)
+async def test_host_placement_refused_early_when_server_has_no_policy(
+    policy_loaded, caller_host, refused
+):
+    """With no policy loaded, a create leaving the caller's host stops before any POST."""
     posts = []
+    destination = uuid4().hex
 
     def respond(request):
         if request.url.path == "/v1/info":
@@ -1715,6 +1730,11 @@ async def test_host_placement_refused_early_when_server_has_no_policy(policy_loa
             if policy_loaded is not None:
                 info["scripted_host_policy"] = policy_loaded
             return httpx.Response(200, json=info)
+        if request.method == "GET" and request.url.path == "/v1/sessions/manager":
+            if caller_host == "unreadable":
+                return httpx.Response(503)
+            host_id = {"same": destination, "other": uuid4().hex}.get(caller_host)
+            return httpx.Response(200, json={"id": "manager", "host_id": host_id})
         if request.method == "POST" and not request.url.path.endswith("/events"):
             posts.append(request)
         return httpx.Response(201, json={"id": uuid4().hex})
@@ -1729,7 +1749,7 @@ async def test_host_placement_refused_early_when_server_has_no_policy(policy_loa
                     {
                         "agent_id": "worker",
                         "placement": "host",
-                        "host_id": uuid4().hex,
+                        "host_id": destination,
                         "workspace": "/repos/example",
                     }
                 ),
@@ -1737,12 +1757,11 @@ async def test_host_placement_refused_early_when_server_has_no_policy(policy_loa
                 conversation_id="manager",
             )
         )
-    if policy_loaded is False:
+    if refused:
         assert "no scripted host placement policy" in result["error"]
         assert "host" in result["error"] and "worker" in result["error"]
         assert not posts
     else:
-        # An older server omits the field; its own check decides.
         assert posts
 
 
