@@ -142,6 +142,12 @@ is saved.
   `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
   the failure time, or one second after the failed run's own if the startup
   failed within that second, so a retry always sorts after the run it retries.
+- **Full host.** A connected-host run whose new session's host is at its
+  `max_load` or `max_running_sessions` waits in its own startup, asking again
+  every 30 seconds for up to 10 minutes, whatever `max_retries` allows. It keeps
+  one session and one run, and holds a startup slot meanwhile. Still full, it
+  fails `launch_failed` with the host's reading and limit, which `max_retries`
+  retries like any other. Every other launch refusal fails at once.
 - **Deferred starts.** With the `automation_deferred_starts` release feature, a
   startup whose runner launched but never connected while its host still
   reported it alive, as under a rate limit, fails with `rate_limited`. It never
