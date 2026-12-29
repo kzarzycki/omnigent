@@ -102,6 +102,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "github_read_budget": True,
         "inbox_subagent_read_only": False,
         "session_agent_move": True,
+        "sliding_browser_sessions": False,
     }
 
 
