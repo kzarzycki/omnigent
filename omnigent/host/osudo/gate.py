@@ -300,7 +300,7 @@ def _seconds_until_expiry(
     """
     expires_at = response_body.get("expires_at")
     server_time = response_body.get(_SERVER_TIME_KEY)
-    if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
+    if not isinstance(expires_at, (int, float)):
         return fallback
     reference = server_time if isinstance(server_time, float) else now
     remaining = expires_at - reference
