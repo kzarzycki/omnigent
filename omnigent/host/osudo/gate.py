@@ -30,6 +30,7 @@ from omnigent.host.osudo.constants import (
     DEFAULT_WAIT_POLL_SECONDS,
     EXIT_REFUSED,
     OSUDO_HOST_ID_HEADER,
+    OSUDO_TEMPLATES_HEADER,
     OSUDO_TOKEN_HEADER,
     WRITABLE_WARNING_CODES,
 )
@@ -44,6 +45,7 @@ from omnigent.host.osudo.security import (
     verify_root_owned_path,
     verify_sudo_grant_offline,
 )
+from omnigent.host.osudo.templates import COMMAND_TEMPLATES
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class HttpBrokerClient:
         self._headers = {
             OSUDO_TOKEN_HEADER: config.token,
             OSUDO_HOST_ID_HEADER: config.host_id,
+            OSUDO_TEMPLATES_HEADER: ",".join(COMMAND_TEMPLATES),
             "Accept": "application/json",
         }
         self._ssl_context = (
@@ -486,6 +489,8 @@ def run_gate(
         audit_base["grant_id"] = claims.get("jti")
         audit_base["duration"] = claims.get("dur")
         audit_base["scope"] = claims.get("scp")
+        template_id = claims.get("template_id")
+        audit_base["template_id"] = template_id
 
         verified_fd, is_shebang = open_verified_executable(exe_snapshot)
         try:
@@ -497,6 +502,8 @@ def run_gate(
                 caller_user=caller_user,
                 session_id=session_id if attribution_verified else None,
             )
+            if template_id is not None:
+                clean_env.update(COMMAND_TEMPLATES[template_id].env)
             append_audit_entry(audit_path, {**audit_base, "outcome": "exec"})
 
             if exec_fn is not None:

@@ -71,6 +71,9 @@ Deciding between this and typing `sudo` in a session terminal? Start with
      5. Flags agent-writable or non-root executables, parent directories, and
         interpreter script arguments in `risk_warnings` (which renders a warning
         banner on the Inbox card and restricts grants to `Once`).
+        Interpreters and commands that run other programs (`bash`, `python3`, `env`,
+        `xargs`, `sudo`, `find -exec` and the like) are `Once` only as well, for the
+        exact command, whatever the warnings.
         - **Interpreter script arguments:** For interpreter invocations such as
           `python3 /home/agent/script.py`, `omnigent-sudo-gate` hashes and
           descriptor-binds `argv[0]` (`/usr/bin/python3`) and flags
@@ -84,7 +87,9 @@ Deciding between this and typing `sudo` in a session terminal? Start with
         proxy-safe `GET /v1/approvals/requests/{id}/wait`), then verifies the
         returned Ed25519 JWT **offline** against the pinned public key for exact
         `(host_id, argv, cwd, ruid=0, rgid=0, caller_uid)` plus anti-replay
-        SQLite `jti` tracking for `"once"` grants.
+        SQLite `jti` tracking for `"once"` grants. A
+        [template grant](#command-templates) is checked against the gate's own
+        catalog instead of one `argv`.
      7. Re-opens `argv[0]` `O_RDONLY`, re-verifies `(dev, ino, sha256)` on the
         open file descriptor, constructs a clean root environment from a strict
         allowlist (`TERM`, plain `LANG`/`LC_*` without `/` or `..`, standard
@@ -94,6 +99,45 @@ Deciding between this and typing `sudo` in a session terminal? Start with
         `/var/log/omnigent-sudo-gate/audit.jsonl`, and executes the exact
         approved `argv` via `fexecve` (`os.execve(fd, ...)`) on Linux (or
         `execve` on macOS).
+
+## Command templates
+
+Routine commands differ in small ways (`df -h`, then `df -h /var`), and an exact
+grant covers only one of them. When a request matches a template of the built-in
+catalog, its Inbox card offers two choices:
+
+- **This exact command**, once. This is preselected.
+- **The template**, for 1 hour or until revoked, for this session or this host.
+  Later commands that fit the template then run without a card.
+
+| Template | Allows | Working directory |
+| --- | --- | --- |
+| `docker ps`, `docker images`, `docker system df` | display and filter options | any |
+| `docker stats` | display options, and `--no-stream` is required | any |
+| `docker builder prune`, `docker image prune`, `docker system prune` | `-f` and `--filter until=<age>`; never `-a`, `--all` or `--volumes` | any |
+| `df` | display options and absolute paths | any |
+| `du` | display options and absolute paths; never `--files0-from` or `--exclude-from` | the approved one |
+| `systemctl status` | display options and unit names | any |
+| `journalctl` | read-only query options; never `--vacuum-*`, `--rotate`, `--flush` or `--relinquish-var` | any |
+
+Anything a template does not name is outside it and asks with a card, as before.
+How it stays safe:
+
+- The catalog is code in the root-owned gate runtime. The grant signs only the
+  template's id, and the gate checks the resolved `argv` against its own copy
+  offline: an unknown id, an option or argument the template does not list, or a
+  changed directory (where it counts) is refused.
+- The grant binds the executable's SHA-256, so after a package upgrade the next
+  command asks again. The `fexecve` check still blocks a binary swapped after
+  approval.
+- Interpreters and exec wrappers can never be templates.
+- Under a template grant `systemctl` and `journalctl` run with
+  `SYSTEMD_PAGER=cat`, since a pager running as root can start a shell.
+- The host's audit log records `template_id` beside the exact `resolved_argv`, and
+  the **Grants** page revokes a template grant like any other.
+
+A gate installed before templates existed keeps working and gets exact cards only.
+Upgrade the server first, then re-run `omnigent host osudo install` on each host.
 
 ## Installation
 

@@ -54,10 +54,17 @@ function ApprovalDetails({ action }: { action: ApprovalSummary }) {
       <Detail label="Grant">
         {ACTION_KIND_LABELS[action.action_kind] ?? action.action_kind},{" "}
         {DURATION_LABELS[action.duration]}, {SCOPE_LABELS[action.scope]}
-        {action.target_pattern !== action.target && (
+        {action.template ? (
           <>
-            , <code className="break-all font-mono">{action.target_pattern}</code>
+            , any <code className="font-mono">{action.template.label}</code> command (
+            {action.template.description})
           </>
+        ) : (
+          action.target_pattern !== action.target && (
+            <>
+              , <code className="break-all font-mono">{action.target_pattern}</code>
+            </>
+          )
         )}
       </Detail>
       {action.risk_warnings.length > 0 && (

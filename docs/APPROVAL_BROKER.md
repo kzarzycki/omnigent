@@ -189,7 +189,7 @@ Host-side `sudo` gating uses stock `/usr/bin/sudo` (`/etc/sudoers.d/omnigent`)
 together with `/usr/local/libexec/omnigent-sudo-gate` and a dedicated
 least-privilege per-host `osudo` token (`POST/DELETE /v1/hosts/{host_id}/osudo-token`).
 See [`docs/OSUDO.md`](OSUDO.md) for the two-layer trust model, installation,
-and verification details.
+[command templates](OSUDO.md#command-templates) and verification details.
 
 ## Stage 3: network egress asks the owner (`egress_ask_owner`)
 

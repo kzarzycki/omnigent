@@ -236,6 +236,7 @@ def _stage_runtime_package(runtime_dir: Path, *, chown_root: bool = False) -> No
         Path("host/osudo/__init__.py"),
         Path("host/osudo/constants.py"),
         Path("host/osudo/security.py"),
+        Path("host/osudo/templates.py"),
         Path("host/osudo/attribution.py"),
         Path("host/osudo/sudoers.py"),
         Path("host/osudo/gate.py"),

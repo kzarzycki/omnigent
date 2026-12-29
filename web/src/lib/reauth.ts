@@ -47,10 +47,18 @@ export interface OpenedReauth extends ReauthChallenge {
   sso_verified: boolean;
 }
 
+/** A built-in command template a lasting sudo grant may cover. */
+export interface ApprovalTemplate {
+  label: string;
+  description: string;
+}
+
 export interface ApprovalSummary {
   action_kind: string;
   target: string;
   target_pattern: string;
+  /** Set when approving a command template rather than the exact command. */
+  template?: ApprovalTemplate;
   cwd: string | null;
   reason: string;
   duration: ApprovalDuration;

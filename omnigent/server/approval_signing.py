@@ -29,6 +29,16 @@ _logger = logging.getLogger(__name__)
 
 SIGNING_KEY_ENV_VAR = "OMNIGENT_APPROVAL_SIGNING_KEY"
 _SIGNING_KEY_FILENAME = "approval-signing-key.pem"
+_VERIFIED_CONSTRAINT_KEYS = (
+    "hid",
+    "argv",
+    "cwd",
+    "ruid",
+    "rgid",
+    "cuid",
+    "argv0_sha256",
+    "template_id",
+)
 _REQUIRED_GRANT_CLAIMS = ["jti", "sub", "act", "tgt", "scp", "dur", "iat"]
 
 
@@ -240,7 +250,7 @@ class GrantSigner:
         if expires_at is not None:
             payload["exp"] = expires_at
         if exec_constraints is not None:
-            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid"):
+            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid", "template_id"):
                 if key in exec_constraints:
                     payload[key] = exec_constraints[key]
             if duration_kind == "once" and exec_constraints.get("nonce"):
@@ -274,7 +284,7 @@ class GrantSigner:
         ):
             return False
         if grant.exec_constraints is not None:
-            for key in ("hid", "argv", "cwd", "ruid", "rgid", "cuid"):
+            for key in _VERIFIED_CONSTRAINT_KEYS:
                 if (
                     key in grant.exec_constraints
                     and claims.get(key) != grant.exec_constraints[key]
