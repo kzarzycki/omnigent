@@ -7542,6 +7542,8 @@ async def test_a_permanent_refusal_is_not_waited_for(monkeypatch: pytest.MonkeyP
 
     on_fire, store, _, _, _ = _capacity_fire(monkeypatch, [1.0])
     monkeypatch.setattr(host_launch, "resolve_host_launch", _refuse)
+    # Short, so a refusal wrongly waited for ends here instead of after ten minutes.
+    monkeypatch.setattr(fire_mod, "_CAPACITY_WAIT_S", 0.05)
 
     await on_fire(0, "task_1")
     await _drain()
