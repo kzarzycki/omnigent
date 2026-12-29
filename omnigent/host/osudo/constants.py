@@ -34,6 +34,9 @@ EXIT_NOT_FOUND = 127
 
 OSUDO_TOKEN_HEADER = "X-Omnigent-Osudo-Token"
 OSUDO_HOST_ID_HEADER = "X-Omnigent-Host-Id"
+# The template ids this gate can verify. A header, not a body field, because a server older than
+# templates refuses unknown body fields but ignores a header.
+OSUDO_TEMPLATES_HEADER = "X-Omnigent-Osudo-Templates"
 
 ALLOWLISTED_ENV_EXACT: frozenset[str] = frozenset(
     {

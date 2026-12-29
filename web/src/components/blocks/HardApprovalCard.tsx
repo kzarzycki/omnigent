@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import {
   approveHardApproval,
   denyHardApproval,
+  type ApprovalTargetOption,
   type PendingHardApproval,
 } from "@/lib/approvalsApi";
 import {
@@ -54,7 +55,7 @@ export interface HardApprovalCardProps {
 type Busy = StepUpMethod | "denying" | null;
 
 export function HardApprovalCard({ request, onResolved, className }: HardApprovalCardProps) {
-  const durations: ApprovalDuration[] =
+  const cardDurations: ApprovalDuration[] =
     request.available_durations?.length > 0
       ? request.available_durations
       : ["once", "1h", "until_revoked"];
@@ -69,21 +70,36 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
           ? ["session", "host", "everywhere"]
           : ["session", "everywhere"];
 
-  const initialDuration: ApprovalDuration = durations.includes(request.default_duration)
+  // Network cards offer this exact request or the whole host for the same method, and sudo cards
+  // the exact command or the template it matches; the first option (the exact request) is
+  // preselected so a wider grant is a deliberate tap.
+  const targetOptions = request.target_options ?? [];
+  const firstDurations = targetOptions[0]?.available_durations ?? cardDurations;
+  const initialDuration: ApprovalDuration = firstDurations.includes(request.default_duration)
     ? request.default_duration
-    : durations[0];
+    : firstDurations[0];
   const initialScope: ApprovalScope = scopes.includes(request.default_scope)
     ? request.default_scope
     : scopes[0];
 
   const [duration, setDuration] = useState<ApprovalDuration>(initialDuration);
   const [scope, setScope] = useState<ApprovalScope>(initialScope);
-  // Network cards offer this exact request or the whole host for the same method; the first
-  // option (the exact request) is preselected so a wider grant is a deliberate tap.
-  const targetOptions = request.target_options ?? [];
   const [targetPattern, setTargetPattern] = useState<string | undefined>(
     targetOptions[0]?.target_pattern,
   );
+  const target = targetOptions.find((option) => option.target_pattern === targetPattern);
+  const durations = target?.available_durations ?? cardDurations;
+  const chooseTarget = (option: ApprovalTargetOption) => {
+    setTargetPattern(option.target_pattern);
+    const offered = option.available_durations ?? cardDurations;
+    if (!offered.includes(duration)) setDuration(offered[0]);
+  };
+  const hasTemplate = targetOptions.some((option) => option.kind === "template");
+  const verb = !hasTemplate
+    ? "Approve"
+    : target?.kind === "template"
+      ? `Approve ${target.label}`
+      : "Approve once";
   const targetBody = targetPattern ? { target_pattern: targetPattern } : {};
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
@@ -312,7 +328,9 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
           >
             {resolved === "approved"
               ? `Approved (${DURATION_LABELS[duration]}, ${SCOPE_LABELS[scope]}${
-                  targetPattern ? `, ${targetPattern}` : ""
+                  targetPattern
+                    ? `, ${target?.kind === "template" ? target.label : targetPattern}`
+                    : ""
                 })`
               : "Denied"}
           </p>
@@ -335,13 +353,21 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
                       role="radio"
                       aria-checked={targetPattern === option.target_pattern}
                       disabled={busy !== null}
-                      onClick={() => setTargetPattern(option.target_pattern)}
+                      onClick={() => chooseTarget(option)}
                       componentId={`hard_approval.target.${option.kind}`}
                     >
                       {option.label}
                     </Button>
                   ))}
                 </div>
+              )}
+              {target?.description && (
+                <p
+                  data-testid="hard-approval-target-description"
+                  className="text-xs text-muted-foreground"
+                >
+                  {target.description}
+                </p>
               )}
               <div
                 role="radiogroup"
@@ -398,7 +424,7 @@ export function HardApprovalCard({ request, onResolved, className }: HardApprova
 
             <ReauthMethods
               methods={methods}
-              verb="Approve"
+              verb={verb}
               busy={busy === "denying" ? null : busy}
               disabled={busy !== null}
               id={request.id}

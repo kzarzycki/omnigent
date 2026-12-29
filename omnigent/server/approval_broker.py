@@ -25,6 +25,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from omnigent.host.osudo.templates import (
+    COMMAND_TEMPLATES,
+    TEMPLATE_DURATIONS,
+    CommandTemplate,
+    requires_one_shot,
+)
 from omnigent.server.approval_matching import (
     EGRESS_ACTION_KIND,
     EGRESS_EXACT_ONLY_KEY,
@@ -67,6 +73,7 @@ _WRITABLE_RISK_CODES = frozenset(
     }
 )
 _SUDO_DURABLE_CONSTRAINT_KEYS = ("hid", "argv", "cwd", "ruid", "rgid", "cuid")
+_SUDO_TEMPLATE_CONSTRAINT_KEYS = ("template_id", "hid", "ruid", "rgid", "cuid", "argv0_sha256")
 
 RequestState = Literal["pending", "approved", "denied", "timed_out", "cancelled"]
 
@@ -157,7 +164,19 @@ class PendingApprovalRequest:
         """Return True if any warning flags an agent-writable or non-root target path."""
         return any(warning.get("code") in _WRITABLE_RISK_CODES for warning in self.risk_warnings)
 
+    def one_shot_only(self) -> bool:
+        """Return True for an interpreter or exec wrapper, which no lasting grant may cover."""
+        argv = (self.exec_constraints or {}).get("argv")
+        return self.action_kind == "sudo" and bool(argv) and requires_one_shot(argv)
+
+    def template(self) -> CommandTemplate | None:
+        """The command template the card offers beside the exact command, if any."""
+        if self.action_kind != "sudo" or self.has_writable_path_warning():
+            return None
+        return COMMAND_TEMPLATES.get((self.exec_constraints or {}).get("template_id", ""))
+
     def to_dict(self) -> dict[str, Any]:
+        template = self.template()
         if self.action_kind == "sudo":
             available_scopes: list[ScopeType] = []
             if self.session_id and self.session_attribution_verified:
@@ -168,7 +187,9 @@ class PendingApprovalRequest:
                 "session" if (self.session_id and self.session_attribution_verified) else "host"
             )
             available_durations: list[DurationKind] = (
-                ["once"] if self.has_writable_path_warning() else ["once", "1h", "until_revoked"]
+                ["once"]
+                if self.has_writable_path_warning() or self.one_shot_only()
+                else ["once", "1h", "until_revoked"]
             )
         else:
             available_scopes = ["session"] if self.session_id else []
@@ -178,10 +199,13 @@ class PendingApprovalRequest:
             default_scope = "session" if self.session_id else "everywhere"
             available_durations = ["once", "1h", "until_revoked"]
         # One `pip install` or `git fetch` makes dozens of requests, and a `sudo` command is
-        # often rerun, so those cards preselect a one-hour grant where it is offered.
+        # often rerun, so those cards preselect a one-hour grant where it is offered. A card with
+        # a template preselects the exact command, once: the wider grant is a deliberate tap.
         default_duration: DurationKind = (
             "1h"
-            if self.action_kind in (EGRESS_ACTION_KIND, "sudo") and "1h" in available_durations
+            if self.action_kind in (EGRESS_ACTION_KIND, "sudo")
+            and "1h" in available_durations
+            and template is None
             else "once"
         )
         payload: dict[str, Any] = {
@@ -215,6 +239,21 @@ class PendingApprovalRequest:
             payload["session_attribution_verified"] = self.session_attribution_verified
         if self.action_kind == EGRESS_ACTION_KIND:
             payload["target_options"] = self._egress_target_options()
+        if template is not None:
+            payload["target_options"] = [
+                {
+                    "kind": "exact",
+                    "label": "This exact command",
+                    "target_pattern": self.target,
+                    "available_durations": ["once"],
+                },
+                {
+                    "kind": "template",
+                    **template.summary(),
+                    "target_pattern": template.target_pattern,
+                    "available_durations": list(TEMPLATE_DURATIONS),
+                },
+            ]
         return payload
 
     def _egress_target_options(self) -> list[dict[str, str]]:
@@ -1165,6 +1204,7 @@ class ApprovalBroker:
     ) -> tuple[str, str | None]:
         resolved_pattern = target_pattern if target_pattern is not None else req.target
         scope_value = self._resolve_scope_value(req, scope)
+        template = req.template()
         try:
             validate_grant_parameters(
                 action_kind=req.action_kind,
@@ -1176,6 +1216,8 @@ class ApprovalBroker:
                 has_writable_path_warning=req.has_writable_path_warning(),
                 session_attribution_verified=req.session_attribution_verified,
                 exact_only=bool((req.exec_constraints or {}).get(EGRESS_EXACT_ONLY_KEY)),
+                template_pattern=template.target_pattern if template is not None else None,
+                one_shot_only=req.one_shot_only(),
             )
         except ValueError as exc:
             raise ApprovalInvalidInputError(str(exc)) from exc
@@ -1205,6 +1247,12 @@ class ApprovalBroker:
         scope: ScopeType,
         scope_value: str | None,
     ) -> StepUpAction:
+        template = req.template()
+        covers = (
+            {"template": template.summary()}
+            if template is not None and resolved_pattern == template.target_pattern
+            else {}
+        )
         return approval_action(
             request_id=req.id,
             action_kind=req.action_kind,
@@ -1222,6 +1270,7 @@ class ApprovalBroker:
                 "duration": duration,
                 "scope": scope,
                 "risk_warnings": req.risk_warnings,
+                **covers,
             },
         )
 
@@ -1299,8 +1348,19 @@ class ApprovalBroker:
                     for k in _SUDO_DURABLE_CONSTRAINT_KEYS
                     if k in req.exec_constraints
                 }
-                if duration == "once":
+                template = req.template()
+                if template is not None and resolved_pattern == template.target_pattern:
+                    keys = _SUDO_TEMPLATE_CONSTRAINT_KEYS
+                    if not template.ignore_cwd:
+                        keys = (*keys, "cwd")
+                    signing_constraints = {
+                        k: req.exec_constraints[k] for k in keys if k in req.exec_constraints
+                    }
+                    stored_constraints = dict(signing_constraints)
+                elif duration == "once":
                     signing_constraints = dict(req.exec_constraints)
+                    # An exact grant must not read as a template grant offline.
+                    signing_constraints.pop("template_id", None)
                     stored_constraints = dict(durable)
                     if req.exec_constraints.get("argv0_sha256"):
                         stored_constraints["argv0_sha256"] = req.exec_constraints["argv0_sha256"]

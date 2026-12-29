@@ -26,6 +26,12 @@ from omnigent.host.osudo.constants import (
     LINUX_SECURE_PATH,
     MAX_CLOCK_SKEW_SECONDS,
 )
+from omnigent.host.osudo.templates import (
+    COMMAND_TEMPLATES,
+    TEMPLATE_DURATIONS,
+    TemplateMismatchError,
+    requires_one_shot,
+)
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -702,6 +708,33 @@ def record_consumed_jti(
         conn.close()
 
 
+def _verify_template_claims(
+    claims: Mapping[str, Any],
+    *,
+    expected_argv: Sequence[str],
+    expected_cwd: str,
+    expected_argv0_sha256: str | None,
+) -> None:
+    """Check a template grant against this host's own catalog, never the server's word."""
+    template_id = claims["template_id"]
+    template = COMMAND_TEMPLATES.get(template_id) if isinstance(template_id, str) else None
+    if template is None:
+        raise SudoGateSecurityError(f"Grant names an unknown command template {template_id!r}")
+    try:
+        template.check_argv(expected_argv)
+    except TemplateMismatchError as exc:
+        raise SudoGateSecurityError(
+            f"Command is outside the granted template {template_id!r}: {exc}"
+        ) from exc
+    if not template.ignore_cwd and claims.get("cwd") != expected_cwd:
+        raise SudoGateSecurityError("Grant cwd does not match the current working directory")
+    if claims.get("dur") not in TEMPLATE_DURATIONS:
+        raise SudoGateSecurityError("A template grant must be a lasting grant")
+    # An exact grant may omit the digest; a template grant must bind the approved binary.
+    if not expected_argv0_sha256 or claims.get("argv0_sha256") != expected_argv0_sha256:
+        raise SudoGateSecurityError("Grant argv0_sha256 does not match the executable on disk")
+
+
 def verify_sudo_grant_offline(
     signed_token: str,
     *,
@@ -721,7 +754,11 @@ def verify_sudo_grant_offline(
     consumed_db_path: Path | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """Verify an Ed25519 ``sudo`` grant offline against the pinned server public key."""
+    """Verify an Ed25519 ``sudo`` grant offline against the pinned server public key.
+
+    A grant covers one exact ``argv`` and ``cwd``, or, when it carries ``template_id``, whatever
+    that template of the built-in catalog allows.
+    """
     import jwt
 
     check_now = now if now is not None else int(time.time())
@@ -754,10 +791,18 @@ def verify_sudo_grant_offline(
         )
     if claims.get("hid") != expected_host_id:
         raise SudoGateSecurityError("Grant host_id does not match this host")
-    if claims.get("argv") != list(expected_argv):
-        raise SudoGateSecurityError("Grant argv does not match the requested command")
-    if claims.get("cwd") != expected_cwd:
-        raise SudoGateSecurityError("Grant cwd does not match the current working directory")
+    if "template_id" in claims:
+        _verify_template_claims(
+            claims,
+            expected_argv=expected_argv,
+            expected_cwd=expected_cwd,
+            expected_argv0_sha256=expected_argv0_sha256,
+        )
+    else:
+        if claims.get("argv") != list(expected_argv):
+            raise SudoGateSecurityError("Grant argv does not match the requested command")
+        if claims.get("cwd") != expected_cwd:
+            raise SudoGateSecurityError("Grant cwd does not match the current working directory")
     if claims.get("ruid") != expected_ruid or claims.get("rgid") != expected_rgid:
         raise SudoGateSecurityError("Grant target uid/gid does not match")
 
@@ -789,6 +834,10 @@ def verify_sudo_grant_offline(
     if has_writable_warning and duration != "once":
         raise SudoGateSecurityError(
             "Refusing lasting grant for an agent-writable or non-root executable/script"
+        )
+    if duration != "once" and requires_one_shot(expected_argv):
+        raise SudoGateSecurityError(
+            "Refusing lasting grant for an interpreter or a command that runs other programs"
         )
 
     exp = claims.get("exp")
