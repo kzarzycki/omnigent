@@ -266,6 +266,49 @@ describe("HardApprovalCard", () => {
   });
 });
 
+describe("HardApprovalCard advisory hints", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const hint = {
+    code: "shell_output_filter",
+    severity: "warning" as const,
+    message: "Filter outside.",
+  };
+  const attribution = {
+    code: "unattributed_caller",
+    severity: "warning" as const,
+    message: "Caller could not be traced.",
+  };
+
+  const show = (risk_warnings: (typeof hint)[]) =>
+    render(
+      <MemoryRouter>
+        <HardApprovalCard request={{ ...SAMPLE_REQUEST, risk_warnings }} />
+      </MemoryRouter>,
+    );
+
+  it("shows a lone hint without the security warning banner", () => {
+    show([hint]);
+    expect(screen.getByTestId("hard-approval-hints").textContent).toContain("Filter outside.");
+    expect(screen.queryByTestId("hard-approval-risk-warnings")).toBeNull();
+  });
+
+  it("keeps the hint out of the security warning banner beside a real warning", () => {
+    show([hint, attribution]);
+    const banner = screen.getByTestId("hard-approval-risk-warnings");
+    expect(banner.textContent).toContain("Caller could not be traced.");
+    expect(banner.textContent).not.toContain("Filter outside.");
+    expect(screen.getByTestId("hard-approval-hints").textContent).toContain("Filter outside.");
+  });
+
+  it("shows no hint box for security warnings alone", () => {
+    show([attribution]);
+    expect(screen.queryByTestId("hard-approval-hints")).toBeNull();
+  });
+});
+
 describe("HardApprovalCard step-up without a passkey", () => {
   beforeEach(() => {
     mockHostFetch.mockReset();

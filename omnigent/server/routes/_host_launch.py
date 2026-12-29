@@ -311,6 +311,7 @@ def require_new_session_capacity(
     host_registry: HostRegistry,
     conversation_store: ConversationStore,
     machine_access: MachineSessionAccess | None = None,
+    cloud_bridge: bool = False,
 ) -> None:
     """
     Refuse a create on a full host before anything is stored for it.
@@ -341,6 +342,7 @@ def require_new_session_capacity(
         host_registry=host_registry,
         conversation_store=conversation_store,
         session_id=None,
+        cloud_bridge=cloud_bridge,
     )
 
 
@@ -350,6 +352,7 @@ async def require_capacity_before_create(
     user_id: str | None,
     host_id: str,
     conversation_store: ConversationStore,
+    cloud_bridge: bool = False,
 ) -> None:
     """Run :func:`require_new_session_capacity` with the app's host registry and store."""
     host_registry = getattr(app_state, "host_registry", None)
@@ -365,6 +368,7 @@ async def require_capacity_before_create(
         host_registry=host_registry,
         conversation_store=conversation_store,
         machine_access=getattr(app_state, "machine_session_access", None),
+        cloud_bridge=cloud_bridge,
     )
 
 
@@ -465,6 +469,7 @@ def resolve_host_launch(
         host_registry=host_registry,
         conversation_store=conversation_store,
         session_id=session_id,
+        conversation=conv,
     )
 
     if sandbox_profiles is not None:

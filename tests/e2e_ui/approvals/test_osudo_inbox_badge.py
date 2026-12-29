@@ -22,6 +22,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
+from omnigent.host.osudo.security import SHELL_FILTER_HINT
 from tests.e2e_ui.auth._accounts_server import (
     ADMIN_PASSWORD,
     ADMIN_USERNAME,
@@ -45,7 +46,12 @@ def accounts_server(
     yield from spawn_accounts_server(mock_llm_server_url, server_tmp)
 
 
-def _raise_sudo_request(base: str, headers: dict[str, str], argv: list[str]) -> str:
+def _raise_sudo_request(
+    base: str,
+    headers: dict[str, str],
+    argv: list[str],
+    risk_warnings: list[dict[str, str]] | None = None,
+) -> str:
     resp = httpx.post(
         f"{base}/v1/approvals/requests",
         headers=headers,
@@ -57,6 +63,7 @@ def _raise_sudo_request(base: str, headers: dict[str, str], argv: list[str]) -> 
             "unattributed": True,
             "request_nonce": uuid.uuid4().hex,
             "argv0_sha256": "a" * 64,
+            "risk_warnings": risk_warnings or [],
         },
     )
     assert resp.status_code == 202, resp.text
@@ -154,3 +161,32 @@ def test_osudo_request_raises_and_drains_the_inbox_badge(
     assert status == 200, denied
     _expect_badge(page, 0)
     expect(cards).to_have_count(0, timeout=_BADGE_TIMEOUT_MS)
+
+
+def test_lone_shell_filter_hint_is_not_shown_as_a_security_warning(
+    page: Page, accounts_server: AccountsServer
+) -> None:
+    base, public = accounts_server.base_url, accounts_server.public_url
+    page.goto(f"{public}/login")
+    page.locator("#login-username").fill(ADMIN_USERNAME)
+    page.locator("#login-password").fill(ADMIN_PASSWORD)
+    page.get_by_role("button", name="Sign in").click()
+    expect(page.get_by_test_id("inbox-button")).to_be_visible(timeout=20_000)
+
+    host_id = uuid.uuid4().hex
+    status, minted = _browser_post(page, f"/v1/hosts/{host_id}/osudo-token", {"name": _HOST_NAME})
+    assert status == 200, minted
+    headers = {"X-Omnigent-Osudo-Token": minted["token"], "X-Omnigent-Host-Id": host_id}
+    _raise_sudo_request(
+        base,
+        headers,
+        ["/usr/bin/bash", "-c", "docker ps -a | head"],
+        [{"code": "shell_output_filter", "severity": "warning", "message": SHELL_FILTER_HINT}],
+    )
+
+    page.get_by_test_id("inbox-button").click()
+    card = page.get_by_test_id("hard-approval-card")
+    expect(card.get_by_test_id("hard-approval-hints")).to_contain_text(
+        SHELL_FILTER_HINT, timeout=_BADGE_TIMEOUT_MS
+    )
+    expect(card.get_by_test_id("hard-approval-risk-warnings")).to_have_count(0)

@@ -3776,6 +3776,11 @@ class RunnerConnectRateLimited(RuntimeError):
     """A launched runner that its host still reports alive never connected, as under a limit."""
 
 
+# How long a run waits for a full host (``max_load``, ``max_running_sessions``) to free up,
+# and how often it asks again.
+_CAPACITY_WAIT_S = 600.0
+_CAPACITY_RETRY_S = 30.0
+
 _RATE_LIMITED_START_ERROR = (
     "the runner started but couldn't connect to the server (likely rate limited); "
     "the run starts again once it can"
@@ -3835,7 +3840,41 @@ def _launch_failure(exc: Exception) -> dict[str, str]:
         return {"error": str(exc), "error_code": exc.error_code}
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+    if isinstance(exc, OmnigentError) and exc.code == ErrorCode.HOST_AT_CAPACITY:
+        # The refusal names the host's load or session count and the limit it is at.
+        return {"error": str(exc), "error_code": "launch_failed"}
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
+
+
+async def _resolve_launch_when_free(deps: FireDeps, task: ScheduledTask, **launch: Any) -> Any:
+    """:func:`resolve_host_launch`, waiting out a host that is at its capacity.
+
+    A full host is transient, so it is asked again for up to ``_CAPACITY_WAIT_S``, whatever
+    ``max_retries`` allows. Every other refusal raises at once.
+    """
+    from omnigent.server.routes._host_launch import resolve_host_launch
+
+    deadline: float | None = None
+    while True:
+        try:
+            return await asyncio.to_thread(resolve_host_launch, **launch)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.HOST_AT_CAPACITY:
+                raise
+            # Timed from the first refusal: a host with room never reads the clock.
+            if deadline is None:
+                deadline = time.monotonic() + _CAPACITY_WAIT_S
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            _logger.info("scheduled fire: task %s waits for its host: %s", task.id, exc)
+        await asyncio.sleep(min(_CAPACITY_RETRY_S, remaining))
+        current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
+        if current is None or current.state == "deleted":
+            raise _CannotLaunchScheduledFire(
+                "The automation was deleted while waiting for its host.",
+                error_code="task_unavailable",
+            )
 
 
 def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
@@ -3846,7 +3885,6 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
     """
 
     async def _dispatch(conv: Conversation, task: ScheduledTask) -> None:
-        from omnigent.server.routes._host_launch import resolve_host_launch
         from omnigent.server.routes.sessions import (
             _launch_runner_on_host,
             _wait_for_runner_client,
@@ -3863,8 +3901,9 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
 
             # Authorize + resolve the live host connection (owner check skipped when
             # auth is disabled, consistent with single-user behavior).
-            target = await asyncio.to_thread(
-                resolve_host_launch,
+            target = await _resolve_launch_when_free(
+                deps,
+                task,
                 user_id=owner,
                 host_id=host_id,
                 session_id=conv.id,

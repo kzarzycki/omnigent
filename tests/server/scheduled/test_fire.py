@@ -46,9 +46,12 @@ from omnigent.entities import (
     StoredFile,
 )
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host_capabilities import HostPlacement
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+from omnigent.server.routes import _host_admission as host_admission
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
@@ -579,6 +582,7 @@ class _FakeHost:
     sandbox_provider: str | None = None
     # A dormant managed host still has its provider, even without a sandbox id.
     sandbox_id: str | None = None
+    name: str = "workstation"
 
 
 class _FakeSandboxConfig:
@@ -7426,3 +7430,147 @@ def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access
         assert problem is not None and problem[1] == "permission_mode_not_allowed"
     else:
         assert problem is None
+
+
+def _capacity_fire(
+    monkeypatch: pytest.MonkeyPatch, loads: list[float], **task: Any
+) -> tuple[Any, FakeScheduledTaskStore, FakeConversationStore, list[float], list[str]]:
+    """A real connected-host fire on a host with ``max_load: 6`` reporting *loads* in turn.
+
+    The last load repeats. Returns the fire callback, the stores, the loads asked for and
+    the runners launched.
+    """
+    import omnigent.server.routes.sessions as sessions_routes
+
+    asked: list[float] = []
+    launched: list[str] = []
+
+    class _Registry(FakeHostRegistry):
+        def host_placement(self, host_id: str) -> HostPlacement:
+            return HostPlacement("auto", max_load=6.0)
+
+        def get(self, host_id: str) -> Any:
+            conn: Any = super().get(host_id)
+            if conn is not None:
+                load = loads[min(len(asked), len(loads) - 1)]
+                conn.resources = SimpleNamespace(load_1m=load)
+            return conn
+
+    def _load(conn: Any) -> float:
+        asked.append(conn.resources.load_1m)
+        return conn.resources.load_1m
+
+    async def _launch_runner(conv: Any, *args: Any) -> Any:
+        launched.append(conv.id)
+        return SimpleNamespace(error=None, runner_id="runner_1")
+
+    async def _connected(*args: Any, **kwargs: Any) -> object:
+        return object()
+
+    async def _sent(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(host_admission, "host_load_1m", _load)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", _launch_runner)
+    monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", _connected)
+    monkeypatch.setattr(fire_mod, "_send_prompt", _sent)
+    monkeypatch.setattr(fire_mod, "_CAPACITY_RETRY_S", 0.001)
+
+    async def _valid(deps: Any, *args: Any, **kwargs: Any) -> Any:
+        return deps.agent_store.get("ag_1")
+
+    monkeypatch.setattr(fire_mod, "_validate_fire_session_inputs", _valid)
+    store = FakeScheduledTaskStore(rows={"task_1": _task(**task)})
+    conversations = FakeConversationStore()
+    conversations.get_conversation = lambda session_id: _FakeConversation(  # type: ignore[method-assign]
+        id=session_id, agent_id="ag_1", workspace="/repo"
+    )
+    on_fire = build_on_fire(
+        _deps(
+            store,
+            conversation_store=conversations,
+            permission_store=None,
+            host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
+            host_registry=_Registry(online={"host_1"}),
+            agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1")}),
+        )
+    )
+    return on_fire, store, conversations, asked, launched
+
+
+@pytest.mark.asyncio
+async def test_a_full_host_is_waited_for_in_one_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_fire, store, conversations, asked, launched = _capacity_fire(monkeypatch, [6.46, 6.2, 1.0])
+
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert asked == [6.46, 6.2, 1.0]
+    assert [run["status"] for run in store.runs] == ["running"]
+    assert len(conversations.created) == 1
+    assert conversations.deleted == []
+    assert launched == ["conv_1"]
+
+
+@pytest.mark.asyncio
+async def test_a_host_full_past_the_wait_budget_fails_with_its_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    on_fire, store, conversations, asked, launched = _capacity_fire(monkeypatch, [6.46])
+    monkeypatch.setattr(fire_mod, "_CAPACITY_WAIT_S", 0.05)
+
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert len(asked) > 1
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "launch_failed")
+    assert "load 6.46, max_load 6" in run["error"]
+    assert len(conversations.created) == 1
+    assert launched == []
+
+
+@pytest.mark.asyncio
+async def test_a_permanent_refusal_is_not_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    import omnigent.server.routes._host_launch as host_launch
+
+    calls: list[str] = []
+
+    def _refuse(**kwargs: Any) -> Any:
+        calls.append(kwargs["host_id"])
+        raise OmnigentError("host is offline", code=ErrorCode.CONFLICT)
+
+    on_fire, store, _, _, _ = _capacity_fire(monkeypatch, [1.0])
+    monkeypatch.setattr(host_launch, "resolve_host_launch", _refuse)
+    # Short, so a refusal wrongly waited for ends here instead of after ten minutes.
+    monkeypatch.setattr(fire_mod, "_CAPACITY_WAIT_S", 0.05)
+
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert calls == ["host_1"]
+    [run] = store.runs
+    assert (run["status"], run["error"]) == ("failed", "runner launch/dispatch failed")
+
+
+@pytest.mark.asyncio
+async def test_a_task_deleted_while_waiting_for_its_host_launches_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    on_fire, store, _, asked, launched = _capacity_fire(monkeypatch, [6.46, 1.0])
+    real_sleep = asyncio.sleep
+
+    async def _delete_then_sleep(delay: float, *args: Any) -> None:
+        if asked:
+            store._rows["task_1"] = replace(store._rows["task_1"], state="deleted")
+        await real_sleep(delay, *args)
+
+    monkeypatch.setattr(fire_mod.asyncio, "sleep", _delete_then_sleep)
+
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert launched == []
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        ("failed", "task_unavailable")
+    ]

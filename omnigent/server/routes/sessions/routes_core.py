@@ -2666,6 +2666,7 @@ def register_core_routes(
             # allowlist, the scripted placement policy, workspace validation), so a
             # picked host is treated exactly as a named one and a refusal leaves no
             # stored session.
+            from omnigent.server.routes._host_admission import agent_is_cloud_bridge
             from omnigent.server.routes._host_capability_placement import resolve_capability_host
 
             body = body.model_copy(
@@ -2679,6 +2680,12 @@ def register_core_routes(
                         conversation_store=conversation_store,
                         machine_access=machine_access_for(request, user_id),
                         host_check=await _capability_host_check(request, body),
+                        cloud_bridge=await asyncio.to_thread(
+                            agent_is_cloud_bridge,
+                            body.agent_id,
+                            body.harness_override,
+                            body.sub_agent_name,
+                        ),
                     )
                 }
             )
@@ -3852,6 +3859,7 @@ def register_core_routes(
 
         # Before the worktree, bundle and row, so a full host leaves nothing behind.
         if parsed_metadata.host_id is not None and inherited_runner_id is None:
+            from omnigent.server.routes._host_admission import is_cloud_bridge
             from omnigent.server.routes._host_launch import require_capacity_before_create
 
             await require_capacity_before_create(
@@ -3859,6 +3867,7 @@ def register_core_routes(
                 user_id=user_id,
                 host_id=parsed_metadata.host_id,
                 conversation_store=conversation_store,
+                cloud_bridge=is_cloud_bridge(spec, None),
             )
 
         bundle_subscriber_id: str | None = None
