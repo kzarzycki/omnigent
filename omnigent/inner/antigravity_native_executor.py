@@ -65,7 +65,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -197,7 +197,7 @@ class _AgyRunStatus:
     running_root_input_at: datetime | None = None
 
 
-def _turn_error(steps: list[dict[str, object]]) -> str | None:
+def _turn_error(steps: Sequence[dict[str, object]]) -> str | None:
     """
     Return why agy's latest turn failed, from the steps of its cascade.
 
@@ -224,7 +224,7 @@ def _turn_error(steps: list[dict[str, object]]) -> str | None:
     return "agy's model ended the turn with an error"
 
 
-def _turn_cancelled(steps: list[dict[str, object]]) -> bool:
+def _turn_cancelled(steps: Sequence[dict[str, object]]) -> bool:
     """Recognize a cancellation closing the latest user turn."""
     for step in reversed(steps):
         if _is_user_turn_step(step):
@@ -929,7 +929,7 @@ class AntigravityNativeExecutor(Executor):
             running_root_input_at=running_input_at,
         )
 
-    def _read_agy_steps(self, cascade_id: str) -> list[dict[str, object]] | None:
+    def _read_agy_steps(self, cascade_id: str) -> Sequence[dict[str, object]] | None:
         """
         Read the steps of a cascade from the agy whose status was last read.
 
@@ -1163,7 +1163,7 @@ def _session_is_active(session_id: str, request_session_id: str | None) -> bool:
     return request_session_id is None or request_session_id == session_id
 
 
-def _latest_requested_model(steps: list[dict[str, object]]) -> str | None:
+def _latest_requested_model(steps: Sequence[dict[str, object]]) -> str | None:
     """
     Return the model from the latest ``USER_INPUT`` step, echoing agy's choice.
 

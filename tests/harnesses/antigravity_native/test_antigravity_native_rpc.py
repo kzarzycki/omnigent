@@ -3231,3 +3231,81 @@ def test_cold_start_single_agy_does_not_poll_on_its_own_port(
         port = rpc.resolve_cold_start_agy_rpc_port(Path("/tmp/agy/tmux.sock"), "main")
     assert port == 43000
     assert "another agy's port" not in caplog.text
+
+
+_THREE_STEPS: list[dict[str, object]] = [
+    {"type": "a", "text": "é"},
+    {"type": "b"},
+    {"type": "c"},
+]
+
+
+def test_get_trajectory_steps_leaves_out_skipped_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Steps come back in order without the skipped ones, and all of them by default."""
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda _request: httpx.Response(200, json={"steps": _THREE_STEPS})),
+    )
+    assert rpc.get_trajectory_steps(52548, "conv-uuid") == _THREE_STEPS
+    steps = rpc.get_trajectory_steps(
+        52548, "conv-uuid", skip=lambda step, _index: step == {"type": "b"}
+    )
+    assert steps == [_THREE_STEPS[0], _THREE_STEPS[2]]
+
+
+@pytest.mark.parametrize("body", [{}, {"steps": None}, {"steps": {}}, [], None])
+def test_get_trajectory_steps_without_a_step_list_is_empty(
+    monkeypatch: pytest.MonkeyPatch, body: object
+) -> None:
+    raw = json.dumps(body).encode()
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda _request: httpx.Response(200, content=raw)),
+    )
+    assert len(rpc.get_trajectory_steps(52548, "conv-uuid")) == 0
+
+
+def test_get_trajectory_steps_refuses_a_cut_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A body that ends early is an error the poll retries, not a shorter history."""
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda _r: httpx.Response(200, content=b'{"steps": [{"type": "a"}')),
+    )
+    with pytest.raises(ValueError):
+        rpc.get_trajectory_steps(52548, "conv-uuid")
+
+
+@pytest.mark.parametrize("indices_first", [True, False])
+async def test_stream_keeps_indices_with_their_steps(
+    monkeypatch: pytest.MonkeyPatch, indices_first: bool
+) -> None:
+    """A skipped step takes its indices entry with it, whichever array agy sends first."""
+    members: list[tuple[str, object]] = [("indices", [7, 8, 9]), ("steps", _THREE_STEPS)]
+    steps_update = dict(members if indices_first else reversed(members))
+    frame = _data_frame({"mainTrajectoryUpdate": {"stepsUpdate": steps_update}})
+    chunks = [bytes([byte]) for byte in frame] + [_frame(0x02, b"")]
+    monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", _stream_transport(chunks, {}))
+    offered: list[object] = []
+
+    def skip(step: object, index: object) -> bool:
+        offered.append(index)
+        return step == {"type": "b"}
+
+    updates = [
+        update
+        async for update in rpc.stream_agent_state_updates(52548, _CONVERSATION_ID, skip=skip)
+    ]
+    assert offered == ([7, 8, 9] if indices_first else [None] * 3)
+    assert updates == [
+        {
+            "mainTrajectoryUpdate": {
+                "stepsUpdate": {
+                    "indices": [7, 9],
+                    "steps": [_THREE_STEPS[0], _THREE_STEPS[2]],
+                }
+            }
+        }
+    ]

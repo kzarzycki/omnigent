@@ -54,7 +54,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -95,7 +95,7 @@ _DEFAULT_MAX_RETRIES = 5
 
 # A re-reader of the freshest trajectory steps (production wraps
 # ``get_trajectory_steps(port, cascade_id)``).
-GetSteps = Callable[[], Awaitable[list[dict[str, object]]]]
+GetSteps = Callable[[], Awaitable[Sequence[dict[str, object]]]]
 
 # Publishes one elicitation under ``elicitation_id`` and long-poll-awaits the
 # user's verdict; ``None`` means timeout/cancel.
@@ -254,7 +254,7 @@ async def _deliver_via_rpc(
 
 
 def _freshest_waiting(
-    steps: list[dict[str, object]],
+    steps: Sequence[dict[str, object]],
     *,
     kind: str,
     after_index: int | None = None,
@@ -295,7 +295,7 @@ def _freshest_waiting(
 
 
 def _waiting_step_at(
-    steps: list[dict[str, object]],
+    steps: Sequence[dict[str, object]],
     *,
     trajectory_id: str,
     step_index: int,
