@@ -101,6 +101,7 @@ from omnigent.runtime.content_resolver import _resolve_message_content
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import (
     idle_queue,
+    phone_push,
     pr_watches,
     presence,
     session_revival,
@@ -2489,6 +2490,8 @@ def register_events_routes(
         user_authored = human_input or (
             isinstance(request, StartupInputContext) and request.user_authored
         )
+        if human_input:
+            phone_push.session_opened(session_id, user_id)
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)

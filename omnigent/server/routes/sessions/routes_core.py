@@ -126,6 +126,7 @@ from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import try_load_session_usage_cached
 from omnigent.server import (
     open_questions,
+    phone_push,
     session_live_state,
     session_subscriptions,
     session_wait_telemetry,
@@ -4209,6 +4210,8 @@ def register_core_routes(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
         revision = _set_read_state(user_id, session_id, body.last_seen, body.unread)
+        if not body.unread:
+            phone_push.session_opened(session_id, user_id)
         return Response(
             status_code=204,
             headers={

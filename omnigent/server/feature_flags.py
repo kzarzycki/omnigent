@@ -136,6 +136,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    PHONE_PUSH = "phone_push"
 
 
 class FeatureIntent(StrEnum):
@@ -1060,6 +1061,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PHONE_PUSH,
+        description=(
+            "Notify a session owner's registered phones through Google when an agent finishes "
+            "or needs input; also needs phone_push.google_service_account in the server config"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        # Clients read phone_push_available in GET /v1/info.
+        frontend_visible=False,
     ),
 )
 

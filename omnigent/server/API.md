@@ -1396,6 +1396,44 @@ push holds a count and a web UI link, never anything from the card. A failed
 push is logged without URLs, counted in the OpenTelemetry counter
 `owner_notify_failures_total`, and tried again; it never blocks the card.
 
+### Phone Push
+
+```
+PUT /v1/push/devices/{installation_id}
+{"platform": "android", "token": "<Google token>",
+ "filter": "all", "hold_for_background_work": false}
+
+204 No Content
+404 Not Found — push is off on this server
+409 Conflict — the installation id is another user's
+
+DELETE /v1/push/devices/{installation_id}
+
+204 No Content
+```
+
+Registers the signed-in user's phone for notices about sessions they own.
+`installation_id` is a UUID the app makes up. `filter` is `all`, `questions` or
+`off`. A user has at most 20 phones; the one registered longest ago is dropped.
+A phone sends the same request again when its token or settings change.
+
+The phone hears when an agent finished or stopped with an error (once, after 10
+idle seconds, and again only after the owner opens the session or writes to it)
+and at once when an agent asks something. Child, archived and muted sessions, and
+those in a muted project, are never told about. A notice holds a generic title and
+the session id, and goes through Google, which passes an iPhone's on to Apple.
+
+Push is off unless the `phone_push` feature is on and the server config names a
+Google service-account key. `phone_push_available` in `GET /v1/info` says so:
+
+```yaml
+phone_push:
+  google_service_account: /path/to/service-account.json   # mode 0600
+```
+
+Waiting notices live in server memory, so run one server process. A restart can
+lose a notice in its 10 seconds.
+
 ### Read a Question's Answer (sys_read_answer)
 
 ```

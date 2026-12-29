@@ -35,6 +35,7 @@ from omnigent.db.db_models import (
     SqlInboxItem,
     SqlPreference,
     SqlProject,
+    SqlPushDevice,
     SqlScheduledTask,
     SqlSessionPermission,
     SqlUser,
@@ -130,6 +131,11 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     """
     workspace_id = current_workspace_id()
     _delete_passkeys(session, user_id)
+    session.execute(
+        delete(SqlPushDevice).where(
+            SqlPushDevice.workspace_id == workspace_id, SqlPushDevice.user_id == user_id
+        )
+    )
     session.execute(
         delete(SqlUserDailyCost).where(
             SqlUserDailyCost.workspace_id == workspace_id,

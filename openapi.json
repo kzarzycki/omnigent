@@ -9738,6 +9738,48 @@
         "title": "PullRequestCommentAnchor",
         "type": "object"
       },
+      "PushDeviceRequest": {
+        "additionalProperties": false,
+        "description": "One phone's push token and what it wants to be told.",
+        "properties": {
+          "filter": {
+            "default": "all",
+            "enum": [
+              "all",
+              "questions",
+              "off"
+            ],
+            "title": "Filter",
+            "type": "string"
+          },
+          "hold_for_background_work": {
+            "default": false,
+            "title": "Hold For Background Work",
+            "type": "boolean"
+          },
+          "platform": {
+            "enum": [
+              "android",
+              "ios"
+            ],
+            "title": "Platform",
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "pattern": "^[!-~]+$",
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "token"
+        ],
+        "title": "PushDeviceRequest",
+        "type": "object"
+      },
       "QueuedEvent": {
         "description": "Optional event emitted between `created` and `in_progress`\nfor background tasks that are queued before they start.\n\nForeground streaming responses skip this event.",
         "properties": {
@@ -11434,6 +11476,11 @@
           },
           "needs_setup": {
             "title": "Needs Setup",
+            "type": "boolean"
+          },
+          "phone_push_available": {
+            "default": false,
+            "title": "Phone Push Available",
             "type": "boolean"
           },
           "picker": {
@@ -29892,6 +29939,88 @@
         "summary": "Update Project",
         "tags": [
           "projects"
+        ]
+      }
+    },
+    "/v1/push/devices/{installation_id}": {
+      "delete": {
+        "description": "Forget the caller's phone. Works while push is off, so sign-out always can.",
+        "operationId": "unregister_device_v1_push_devices__installation_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Installation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unregister Device",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Add the caller's phone, or replace its token and settings.",
+        "operationId": "register_device_v1_push_devices__installation_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Installation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushDeviceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register Device",
+        "tags": [
+          "settings"
         ]
       }
     },
