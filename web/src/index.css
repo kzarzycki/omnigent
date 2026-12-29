@@ -2749,6 +2749,12 @@ body {
 
 .text-shimmer {
   animation: shimmer-sweep var(--shimmer-duration, 2s) linear infinite;
+
+  /* The sweep repaints the text on every frame, for as long as an agent works. On a phone
+   * that costs battery, so the label rests on its base color, as with reduced motion. */
+  @variant max-md {
+    animation: none;
+  }
 }
 
 /* Otto working indicator: periodic blink (see OttoIcon.tsx).
@@ -2771,6 +2777,11 @@ body {
   transform-box: fill-box;
   transform-origin: center;
   animation: otto-blink 3.4s ease-in-out infinite;
+
+  /* An svg part repaints on every frame too, though the blink is brief. */
+  @variant max-md {
+    animation: none;
+  }
 }
 
 @keyframes compaction-slide {
