@@ -53,7 +53,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,7 +62,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
-from omnigent.harnesses.antigravity_native import bridge, reader
+from omnigent.harnesses.antigravity_native import bridge, reader, rpc
 from omnigent.harnesses.antigravity_native.bridge import (
     agy_gemini_dir,
     read_bridge_state,
@@ -70,6 +70,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 )
 from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction
+from omnigent.native.bounded_json import SpilledJsonList
 from tests._helpers.polling import poll_until_async
 
 # ---------------------------------------------------------------------------
@@ -160,6 +161,15 @@ class _PostSink:
         return [event_type for event_type, _data in self.posts]
 
 
+def _decoded_steps(
+    steps: list[dict[str, Any]], skip: rpc.SkipStep | None
+) -> Sequence[dict[str, object]]:
+    """Return *steps* as ``get_trajectory_steps`` does, without those the reader skips."""
+    decoder = rpc._StepsDecoder(("steps",), skip)
+    decoder.feed(json.dumps({"steps": steps}).encode())
+    return cast(dict[str, Any], decoder.close())["steps"]
+
+
 class _StepScript:
     """A scripted ``get_trajectory_steps`` returning one snapshot per call.
 
@@ -171,11 +181,12 @@ class _StepScript:
         self._snapshots = snapshots
         self.calls = 0
 
-    def __call__(self, port: int, cascade_id: str) -> list[dict[str, object]]:
+    def __call__(
+        self, port: int, cascade_id: str, *, skip: rpc.SkipStep | None = None
+    ) -> Sequence[dict[str, object]]:
         self.calls += 1
         idx = min(self.calls - 1, len(self._snapshots) - 1)
-        # Return a deep-ish copy so the reader cannot mutate the script.
-        return [dict(step) for step in self._snapshots[idx]]
+        return _decoded_steps(self._snapshots[idx], skip)
 
 
 class _RaisingThenOk:
@@ -186,11 +197,13 @@ class _RaisingThenOk:
         self._snapshot = snapshot
         self.calls = 0
 
-    def __call__(self, port: int, cascade_id: str) -> list[dict[str, object]]:
+    def __call__(
+        self, port: int, cascade_id: str, *, skip: rpc.SkipStep | None = None
+    ) -> Sequence[dict[str, object]]:
         self.calls += 1
         if self.calls == 1:
             raise self._exc
-        return [dict(step) for step in self._snapshot]
+        return _decoded_steps(self._snapshot, skip)
 
 
 # ---------------------------------------------------------------------------
@@ -281,12 +294,18 @@ class _FrameScript:
         self._frames = frames
         self.calls = 0
 
-    def __call__(self, port: int, conversation_id: str) -> AsyncIterator[dict[str, object]]:
+    def __call__(
+        self, port: int, conversation_id: str, *, skip: rpc.SkipStep | None = None
+    ) -> AsyncIterator[dict[str, object]]:
         self.calls += 1
 
         async def _gen() -> AsyncIterator[dict[str, object]]:
             for frame in self._frames:
-                yield copy.deepcopy(frame)
+                decoder = rpc._StepsDecoder(rpc._STREAM_STEPS_PATH, skip)
+                decoder.feed(json.dumps({"update": frame}).encode())
+                update = rpc._decoded_update(decoder)
+                assert update is not None
+                yield update
 
         return _gen()
 
@@ -298,7 +317,9 @@ class _RaisingStream:
         self._exc = exc
         self.calls = 0
 
-    def __call__(self, port: int, conversation_id: str) -> AsyncIterator[dict[str, object]]:
+    def __call__(
+        self, port: int, conversation_id: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         self.calls += 1
 
         async def _gen() -> AsyncIterator[dict[str, object]]:
@@ -712,7 +733,7 @@ async def test_interaction_done_callback_clears_slot(monkeypatch: pytest.MonkeyP
     interaction can fire."""
     # The clear now ALSO re-scans the freshest steps (#1472); keep that a no-op here
     # so this test stays focused on slot-clearing + the manual re-fire.
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _port, _cascade_id: [])
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _port, _cascade_id, **_options: [])
     state = reader._ReaderState(
         seen=set(),
         interacted=set(),
@@ -794,7 +815,9 @@ async def test_clear_slot_resurfaces_deferred_gate(monkeypatch: pytest.MonkeyPat
     # the dedup-race case: its verdict landed but the DONE transition has not yet
     # propagated to the snapshot, so ``state.interacted`` (not status) is what stops
     # it re-firing. gate2 is the newly-arrived, deferred gate.
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _port, _cascade_id: [gate1, gate2])
+    monkeypatch.setattr(
+        reader, "get_trajectory_steps", lambda _port, _cascade_id, **_options: [gate1, gate2]
+    )
 
     fired: list[int] = []
 
@@ -842,7 +865,9 @@ async def test_clear_slot_rescan_empty_then_stream_frame_surfaces(
     gate2["runCommand"]["commandLine"] = "ls"
     # Re-scan snapshot: gate-1 resolved (DONE), gate-2 not present yet → the re-scan
     # surfaces nothing and must leave the slot open.
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _port, _cascade_id: [gate1_done])
+    monkeypatch.setattr(
+        reader, "get_trajectory_steps", lambda _port, _cascade_id, **_options: [gate1_done]
+    )
 
     fired: list[int] = []
 
@@ -910,7 +935,9 @@ async def test_rescan_skips_auto_allowed_step_and_surfaces_next_gate(
     gate2["runCommand"]["commandLine"] = "rm b"
     # Re-scan snapshot: gate-1 resolved, the allowed command DONE (no gate), gate-2 WAITING.
     monkeypatch.setattr(
-        reader, "get_trajectory_steps", lambda _port, _cascade_id: [gate1_done, allowed, gate2]
+        reader,
+        "get_trajectory_steps",
+        lambda _port, _cascade_id, **_options: [gate1_done, allowed, gate2],
     )
 
     fired: list[int] = []
@@ -943,7 +970,7 @@ async def test_resurface_pending_interaction_swallows_poll_error(
     (#1472 review: the re-scan is the sole backstop on the healthy-stream path)."""
     calls = 0
 
-    def _boom(_port: int, _cascade_id: str) -> list[dict[str, Any]]:
+    def _boom(_port: int, _cascade_id: str, **_options: object) -> list[dict[str, Any]]:
         nonlocal calls
         calls += 1
         raise httpx.ConnectError("refused")
@@ -985,7 +1012,7 @@ async def test_resurface_pending_interaction_retries_transient_poll_error(
     gate = _load("run_command_waiting")  # stepIndex 6 — the deferred gate
     failed_once = False
 
-    def _flaky(_port: int, _cascade_id: str) -> list[dict[str, Any]]:
+    def _flaky(_port: int, _cascade_id: str, **_options: object) -> list[dict[str, Any]]:
         nonlocal failed_once
         if not failed_once:
             failed_once = True
@@ -1934,7 +1961,9 @@ async def test_committed_turn_leaves_nothing_in_flight_on_the_server(
         which is where the commit lands. This interleaving is the one that
         regressed: the close lived only in the stream handler."""
 
-        def __call__(self, port: int, conversation_id: str) -> AsyncIterator[dict[str, object]]:
+        def __call__(
+            self, port: int, conversation_id: str, **_options: object
+        ) -> AsyncIterator[dict[str, object]]:
             async def _gen() -> AsyncIterator[dict[str, object]]:
                 yield _frame([_generating_planner("apple banana")])
                 raise httpx.ReadError("mid-stream drop")
@@ -2502,7 +2531,9 @@ async def test_stream_error_midway_falls_back_without_losing_prior_deltas(
         def __init__(self) -> None:
             self.calls = 0
 
-        def __call__(self, port: int, conversation_id: str) -> AsyncIterator[dict[str, object]]:
+        def __call__(
+            self, port: int, conversation_id: str, **_options: object
+        ) -> AsyncIterator[dict[str, object]]:
             self.calls += 1
 
             async def _gen() -> AsyncIterator[dict[str, object]]:
@@ -3683,7 +3714,9 @@ async def test_confirmed_approval_cancel_closes_without_reopening(
     monkeypatch.setattr(reader, "_post_external_elicitation_resolved", resolved)
     monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
 
-    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+    async def stream(
+        _port: int, _cascade: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         if late_input:
             yield _frame([waiting])
             assert sink.statuses() == []
@@ -3737,7 +3770,9 @@ async def test_unconfirmed_cancelled_tool_does_not_close_recovery_turn(
     sink = _PostSink()
     monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
 
-    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+    async def stream(
+        _port: int, _cascade: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         yield _frame([user, cancelled])
         assert sink.statuses() == ["running"]
         yield _frame([reply])
@@ -3785,7 +3820,9 @@ async def test_cancelled_approval_step_waits_for_pending_confirmation(
 
     monkeypatch.setattr(reader, "read_confirmed_agy_interrupt", observed_confirmation)
 
-    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+    async def stream(
+        _port: int, _cascade: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         yield _frame([user, waiting])
         assert bridge.record_pending_agy_interrupt(
             bridge_dir,
@@ -3887,7 +3924,9 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
     opened = asyncio.Event()
     ended = asyncio.Event()
 
-    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+    async def stream(
+        _port: int, _cascade: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         yield _frame([user_input])
         if cancelled_tool:
             step = _running_run_command()
@@ -4108,7 +4147,7 @@ async def test_a_settled_stream_reopens_at_once_and_mirrors_each_step_once(
     snapshots = [first, first + second]
     entries = 0
 
-    async def _stream(_port: int, _cascade: str) -> Any:
+    async def _stream(_port: int, _cascade: str, **_options: object) -> Any:
         nonlocal entries
         entries += 1
         yield _frame(snapshots[entries - 1])
@@ -5882,7 +5921,7 @@ async def test_run_reader_with_bridge_keeps_the_old_root_after_a_failed_divergen
     planner = _load("planner_response_text")
     fetched: list[str] = []
 
-    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+    def _steps(port: int, cascade_id: str, **_options: object) -> list[dict[str, object]]:
         del port
         fetched.append(cascade_id)
         return [dict(planner)] if cascade_id == _DIVERGENT_ROOT else []
@@ -6102,7 +6141,9 @@ class _BlockingStream:
         self.calls = 0
         self.cancelled = False
 
-    def __call__(self, port: int, conversation_id: str) -> AsyncIterator[dict[str, object]]:
+    def __call__(
+        self, port: int, conversation_id: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         self.calls += 1
 
         async def _gen() -> AsyncIterator[dict[str, object]]:
@@ -6337,7 +6378,9 @@ async def test_backstop_retries_a_close_deferred_by_a_pending_stop_until_it_reso
     user_input["metadata"]["createdAt"] = input_at
     sink = _PostSink()
 
-    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+    async def stream(
+        _port: int, _cascade: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         yield _frame([user_input])
         expires = (datetime.now(UTC) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
         assert bridge.record_pending_agy_interrupt(
@@ -6406,7 +6449,9 @@ async def test_backstop_retries_idle_post_when_delivery_fails(
     user_input["metadata"]["createdAt"] = input_at
     sink = _FailFirstIdleSink()
 
-    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+    async def stream(
+        _port: int, _cascade: str, **_options: object
+    ) -> AsyncIterator[dict[str, object]]:
         yield _frame([user_input])
         armed.set()
         await poll_until_async(lambda: "idle" in sink.statuses(), timeout_s=5)
@@ -6704,7 +6749,7 @@ async def test_mirror_posts_the_child_cascade_into_the_child_session(
                 },
             },
         )
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: transcript)
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c, **_options: transcript)
     monkeypatch.setattr(
         reader,
         "get_all_cascade_trajectories",
@@ -6843,11 +6888,13 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         snapshots = [sleeping] * 4 + [fired, fired, waking, waking, [*waking, final]]
     script = _StepScript(snapshots)
 
-    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+    def _steps(
+        port: int, cascade_id: str, *, skip: rpc.SkipStep | None = None
+    ) -> Sequence[dict[str, object]]:
         if scenario in ("scheduled-wake", "planner-failure") and script.calls == 3:
             assert sink.statuses() == ["running"]
             assert sink.message_roles() == ["user", "assistant"]
-        return script(port, cascade_id)
+        return script(port, cascade_id, skip=skip)
 
     def _status(_port: int) -> dict[str, Any]:
         # Native IDLE before the wake and just before the final reply becomes visible.
@@ -6910,7 +6957,9 @@ async def test_a_child_that_goes_quiet_without_closing_is_closed_from_agy_status
     of the session and the row spinning forever. agy's run status is the
     authority for that stall.
     """
-    monkeypatch.setattr(reader, "get_trajectory_steps", lambda _p, _c: [_load("user_input")])
+    monkeypatch.setattr(
+        reader, "get_trajectory_steps", lambda _p, _c, **_options: [_load("user_input")]
+    )
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
     monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
     monkeypatch.setattr(
@@ -6958,7 +7007,7 @@ async def test_a_quiet_child_agy_still_reports_running_is_not_closed(
     polls = 0
     idle_checks = 0
 
-    def _steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
+    def _steps(_port: int, _cascade: str, **_options: object) -> list[dict[str, Any]]:
         nonlocal polls
         polls += 1
         return working if polls <= _QUIET_POLLS_BEFORE_FINISHING else finished
@@ -7014,7 +7063,7 @@ async def test_the_quiescence_recheck_backs_off_after_agy_vetoes_a_close(
     reached_target = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    def _steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
+    def _steps(_port: int, _cascade: str, **_options: object) -> list[dict[str, Any]]:
         nonlocal polls
         polls += 1
         if polls == 30:
@@ -7077,7 +7126,7 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
     """
     grandchild_polls = 0
 
-    def _steps(_port: int, cascade: str) -> list[dict[str, Any]]:
+    def _steps(_port: int, cascade: str, **_options: object) -> list[dict[str, Any]]:
         if cascade == "grand-ccc":
             nonlocal grandchild_polls
             grandchild_polls += 1
@@ -8160,7 +8209,7 @@ async def test_poll_loop_rebinds_after_consecutive_connect_errors_and_updates_st
     poll_calls: list[int] = []
     resolve_calls = 0
 
-    def _fake_steps(port: int, _cascade: str) -> list[dict[str, object]]:
+    def _fake_steps(port: int, _cascade: str, **_options: object) -> list[dict[str, object]]:
         poll_calls.append(port)
         raise httpx.ConnectError("[Errno 111] Connection refused")
 
@@ -8210,7 +8259,7 @@ async def test_poll_loop_backs_off_while_port_lost_and_recovers_when_new_port_ap
     sleeps: list[float] = []
     resolve_results: list[int | None] = [None, None, recovered_port]
 
-    def _fake_steps(port: int, _cascade: str) -> list[dict[str, object]]:
+    def _fake_steps(port: int, _cascade: str, **_options: object) -> list[dict[str, object]]:
         poll_calls.append(port)
         raise httpx.ConnectError("[Errno 111] Connection refused")
 
@@ -8262,7 +8311,7 @@ async def test_poll_loop_stays_in_poll_when_rebind_returns_same_port(
     poll_calls: list[int] = []
     resolve_calls = 0
 
-    def _fake_steps(port: int, _cascade: str) -> list[dict[str, object]]:
+    def _fake_steps(port: int, _cascade: str, **_options: object) -> list[dict[str, object]]:
         poll_calls.append(port)
         raise httpx.ConnectError("[Errno 111] Connection refused")
 
@@ -8332,7 +8381,7 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
         await asyncio.wait_for(saw_live_rotation.wait(), timeout=2.0)
         stop_flag["done"] = True
 
-    def _fake_steps(port: int, _cascade: str) -> list[dict[str, object]]:
+    def _fake_steps(port: int, _cascade: str, **_options: object) -> list[dict[str, object]]:
         assert port == stale_port
         raise httpx.ConnectError("[Errno 111] Connection refused")
 
@@ -8443,7 +8492,7 @@ async def test_subagent_mirror_follows_parent_port_rebind(
         "userConfig": {"plannerConfig": {"requestedModel": {"model": "MODEL_AFTER"}}},
     }
 
-    def _fake_steps(port: int, cid: str) -> list[dict[str, object]]:
+    def _fake_steps(port: int, cid: str, **_options: object) -> list[dict[str, object]]:
         assert cid == child_cascade
         step_ports.append(port)
         if port == dead_port:
@@ -8586,3 +8635,72 @@ async def test_declined_permission_continues_to_mirrored_reply(
         )
         for rescan in state.interaction_rescans:
             rescan.cancel()
+
+
+_FINISHED = _done_planner("Finished.", step_index=7)
+
+
+@pytest.mark.parametrize(
+    ("step", "changes", "skipped"),
+    [
+        (_FINISHED, {}, True),
+        ("not a step", {}, True),
+        (_FINISHED, {"seen": set()}, False),
+        ({**_FINISHED, "status": "CORTEX_STEP_STATUS_GENERATING"}, {}, False),
+        # Each of these still waits on the finished step.
+        (_FINISHED, {"surfaced_elicitations": {reader._step_key(_FINISHED): "card"}}, False),
+        (_FINISHED, {"prefixes": {7: "Fin"}}, False),
+        (_FINISHED, {"delta_chunks": {7: 1}}, False),
+        (_FINISHED, {"reasoning_prefixes": {7: "Hm"}}, False),
+        # A child's id can appear after the step that spawned it is done.
+        ({**_FINISHED, "invokeSubagent": {"subagents": [{}]}}, {}, False),
+    ],
+)
+def test_only_a_mirrored_step_nothing_waits_on_is_skipped(
+    step: object, changes: dict[str, Any], skipped: bool
+) -> None:
+    state = reader._ReaderState(seen={reader._step_key(_FINISHED)}, interacted=set())
+    for name, value in changes.items():
+        setattr(state, name, value)
+    assert reader._skip_mirrored_steps(state)(step, None) is skipped
+
+
+def test_a_mirrored_step_is_known_by_its_place_in_the_frame() -> None:
+    """A step that lacks its own index takes the frame's, as the mirrored one did."""
+    unindexed = copy.deepcopy(_FINISHED)
+    del unindexed["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"]
+    state = reader._ReaderState(seen={reader._step_key(_FINISHED)}, interacted=set())
+    skip = reader._skip_mirrored_steps(state)
+    assert skip(unindexed, 7) and skip(unindexed, "7")
+    assert not skip(unindexed, 8)
+    assert not skip(unindexed, None)
+
+
+def test_a_resumed_long_history_stays_out_of_memory() -> None:
+    """Seeding hands back the unmirrored steps in order, still in the snapshot's file."""
+    work = _unsettled_work(1)[0]
+    steps = [
+        _load("user_input"),
+        work,
+        _done_planner("Mirrored.", step_index=5),
+        _done_planner("New.", step_index=6),
+    ]
+    persisted = reader._external_item_stable_id(
+        _SESSION_ID, reader._step_source_id(_CASCADE_ID, steps[2], "message")
+    )
+    state = reader._ReaderState(seen=set(), interacted=set(), resume_watermark_pending=True)
+
+    async def seed(snapshot: Sequence[dict[str, object]]) -> Sequence[dict[str, object]]:
+        async with _items_mock_client([{"id": persisted}]) as client:
+            return await reader._seed_resume_state_from_snapshot(
+                snapshot,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+            )
+
+    unmirrored = asyncio.run(seed(_decoded_steps(steps, None)))
+    assert unmirrored == [work, steps[3]]
+    assert isinstance(unmirrored, SpilledJsonList)
+    assert asyncio.run(seed(steps)) == [work, steps[3]]

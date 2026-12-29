@@ -88,8 +88,13 @@ import httpx
 import psutil
 
 from omnigent.harnesses.antigravity_native.launch import AGY_CSRF_TOKEN_ENV
+from omnigent.native.bounded_json import JsonArrayReader, SpilledJsonList
 
 _logger = logging.getLogger(__name__)
+
+# Says whether a decoded step can be dropped at once. Takes the step and the entry
+# ``indices[]`` has for it, or ``None`` when the response has not named one yet.
+SkipStep = Callable[[object, object], bool]
 
 # connect-RPC service + methods on agy's RPC port.
 _LS_SERVICE = "exa.language_server_pb.LanguageServerService"
@@ -107,6 +112,8 @@ _METHOD_START_CASCADE = "StartCascade"
 _METHOD_GET_AVAILABLE_MODELS = "GetAvailableModels"
 _METHOD_GET_ALL_CASCADE_TRAJECTORIES = "GetAllCascadeTrajectories"
 _METHOD_STREAM_AGENT_STATE_UPDATES = "StreamAgentStateUpdates"
+# Where a stream frame holds its steps, connect envelope included.
+_STREAM_STEPS_PATH = ("update", "mainTrajectoryUpdate", "stepsUpdate", "steps")
 
 _LOOPBACK = "127.0.0.1"
 
@@ -798,18 +805,78 @@ def _conversation_matches(
     return metadata.get("rootConversationId") == conversation_id
 
 
-def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+class _StepsDecoder:
+    """
+    Decode a response's steps one at a time, whatever the length of the trajectory.
+
+    agy answers with every step of the conversation, nearly all of which a running
+    reader has already mirrored. Those are dropped as they are decoded, and the rest
+    are held in a :class:`SpilledJsonList`.
+
+    :param path: Object keys leading to the steps array.
+    :param skip: Which steps to drop; ``None`` keeps them all.
+    """
+
+    def __init__(self, path: tuple[str, ...], skip: SkipStep | None) -> None:
+        self._skip = skip
+        self._steps: SpilledJsonList[dict[str, object]] = SpilledJsonList()
+        # Positions in the response's array, to keep ``indices[]`` aligned with the steps kept.
+        self._kept: list[int] = []
+        self._count = 0
+        self._reader = JsonArrayReader(path, elements=self._steps, on_element=self._add)
+
+    def _add(self, step: object, text: str, siblings: dict[str, object]) -> None:
+        position = self._count
+        self._count += 1
+        if self._skip is not None:
+            indices = siblings.get("indices")
+            index = (
+                indices[position]
+                if isinstance(indices, list) and position < len(indices)
+                else None
+            )
+            if self._skip(step, index):
+                return
+        self._kept.append(position)
+        self._steps.append_text(text)
+
+    def feed(self, data: bytes) -> None:
+        """
+        Decode the response's next bytes, cut anywhere.
+
+        :raises ValueError: If the response is already known not to be JSON.
+        """
+        self._reader.feed(data)
+
+    def close(self) -> object:
+        """
+        Return the decoded response, holding only the steps kept.
+
+        :raises ValueError: If it is not valid JSON.
+        """
+        return self._reader.close()
+
+    def align(self, indices: list[object]) -> list[object]:
+        """Return the entries of ``indices[]`` that belong to the steps kept."""
+        return [indices[position] for position in self._kept if position < len(indices)]
+
+
+def get_trajectory_steps(
+    port: int, cascade_id: str, *, skip: SkipStep | None = None
+) -> Sequence[dict[str, object]]:
     """
     Return the trajectory steps for ``cascade_id`` from the agy on ``port``.
 
     POSTs ``{"cascadeId": cascade_id}`` to ``GetCascadeTrajectorySteps`` and
-    returns the ``steps`` list from the response body (empty list when the key
-    is absent). Used by the read driver to poll incremental step progress.
+    returns the ``steps`` from the response body (empty when the key is absent).
+    Used by the read driver to poll incremental step progress. The body holds the
+    whole trajectory, so it is decoded as it arrives and never held at once.
 
     :param port: Validated connect-RPC port, e.g. ``52548``.
     :param cascade_id: agy cascade id (equal to the conversation id) to query.
-    :returns: List of step dicts, each containing at least ``stepIndex`` and
-        ``status`` (may be empty when no steps have been recorded yet).
+    :param skip: Steps to leave out of the result; ``None`` returns them all.
+    :returns: The step dicts, decoded again on every access, each containing at least
+        ``stepIndex`` and ``status`` (may be empty when no steps have been recorded yet).
     :raises httpx.HTTPError: On transport errors or non-2xx responses; the
         Task 6 read driver is responsible for retry/backoff. Intentionally NOT
         fail-open (unlike ``_conversation_matches`` which is a discovery probe);
@@ -819,18 +886,24 @@ def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
     """
     url = _rpc_url(port, _METHOD_GET_CASCADE_TRAJECTORY_STEPS)
     _assert_loopback_url(url)
-    with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
-        response = client.post(
+    decoder = _StepsDecoder(("steps",), skip)
+    with (
+        _sync_client(_RPC_CALL_TIMEOUT_S) as client,
+        client.stream(
+            "POST",
             url,
             headers=_rpc_headers(port),
             content=json.dumps({"cascadeId": cascade_id}).encode("utf-8"),
-        )
-    # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
-    # the body is never decoded on error paths (which may not be JSON).
-    response.raise_for_status()
-    body = response.json()  # ValueError on non-JSON 200 propagates (documented)
+        ) as response,
+    ):
+        # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
+        # the body is never decoded on error paths (which may not be JSON).
+        response.raise_for_status()
+        for chunk in response.iter_bytes():
+            decoder.feed(chunk)
+    body = decoder.close()  # ValueError on non-JSON 200 propagates (documented)
     steps = body.get("steps") if isinstance(body, dict) else None
-    return list(steps) if isinstance(steps, list) else []
+    return steps if isinstance(steps, SpilledJsonList) else []
 
 
 def cancel_cascade_steps(port: int, cascade_id: str) -> bool:
@@ -1275,8 +1348,32 @@ def _connect_trailer_error(payload: bytes) -> object | None:
     return error if error else None
 
 
+def _decoded_update(decoder: _StepsDecoder) -> dict[str, object] | None:
+    """
+    Return the update a whole DATA frame carries, or ``None`` when it is no object.
+
+    Each DATA frame is a connect envelope ``{"update": {...}}``; unwrap it so the
+    reader's ``_frame_steps`` sees ``mainTrajectoryUpdate`` at the top level. Fall back
+    to the frame itself if a future agy ever drops the envelope (defensive — keeps the
+    reader working).
+
+    :raises ValueError: If the frame is not valid JSON.
+    """
+    parsed = decoder.close()
+    if not isinstance(parsed, dict):
+        return None
+    inner = parsed.get("update")
+    if not isinstance(inner, dict):
+        return parsed
+    main = inner.get("mainTrajectoryUpdate")
+    steps_update = main.get("stepsUpdate") if isinstance(main, dict) else None
+    if isinstance(steps_update, dict) and isinstance(steps_update.get("indices"), list):
+        steps_update["indices"] = decoder.align(steps_update["indices"])
+    return inner
+
+
 async def stream_agent_state_updates(
-    port: int, conversation_id: str
+    port: int, conversation_id: str, *, skip: SkipStep | None = None
 ) -> AsyncIterator[dict[str, object]]:
     """
     Stream agent-state updates for ``conversation_id`` over connect server-stream.
@@ -1310,11 +1407,10 @@ async def stream_agent_state_updates(
       :class:`AntigravityRpcError` rather than feeding compressed bytes to the
       JSON parser.
 
-    Reassembly is buffer-based because frames can be split across network chunks
-    AND several frames can arrive in one chunk: a ``bytearray`` accumulates bytes
-    and, each pass, a frame is sliced out only when the buffer holds the full
-    5-byte header AND the full declared payload — otherwise the loop awaits more
-    bytes. One chunk is never assumed to equal one frame.
+    Frames can be split across network chunks AND several frames can arrive in one
+    chunk, so one chunk is never assumed to equal one frame. A DATA frame's payload is
+    decoded as it arrives, since a snapshot holds the whole trajectory, but its update
+    is only yielded once the frame is complete.
 
     The stream uses :data:`_STREAM_TIMEOUT` (no read deadline) because the
     long-poll idles between turns; a tight per-read timeout would abort it during
@@ -1323,6 +1419,8 @@ async def stream_agent_state_updates(
     :param port: Validated connect-RPC port, e.g. ``52548``.
     :param conversation_id: agy conversation id (equal to the cascade id) to
         stream updates for.
+    :param skip: Steps to leave out of the updates, with their ``indices[]`` entries;
+        ``None`` keeps them all.
     :returns: An async iterator over DATA frames' parsed JSON dicts, in arrival
         order, ending when the trailer frame is seen or the stream closes.
     :raises AntigravityRpcError: On a non-2xx HTTP status (httpx ``stream()`` does
@@ -1354,47 +1452,62 @@ async def stream_agent_state_updates(
         # reading the (lazy) streaming body, so this does not consume the stream.
         if response.status_code >= 400:
             raise AntigravityRpcError(f"agy connect-stream returned HTTP {response.status_code}")
-        buffer = bytearray()
+        header = bytearray()
+        flag = 0
+        payload_left = 0
+        frame: _StepsDecoder | bytearray = bytearray()
         async for chunk in response.aiter_bytes():
-            buffer.extend(chunk)
-            while len(buffer) >= _FRAME_HEADER_LEN:
-                flag = buffer[0]
-                (length,) = struct.unpack(">I", buffer[1:_FRAME_HEADER_LEN])
-                frame_end = _FRAME_HEADER_LEN + length
-                if len(buffer) < frame_end:
-                    break  # full payload not arrived yet — await more bytes
-                payload = bytes(buffer[_FRAME_HEADER_LEN:frame_end])
-                del buffer[:frame_end]
-                if flag & _FRAME_FLAG_COMPRESSED:
-                    raise AntigravityRpcError(
-                        f"agy sent a compressed connect-stream frame (flag={flag:#04x}); "
-                        "compression is unsupported"
+            position = 0
+            while True:
+                if len(header) < _FRAME_HEADER_LEN:
+                    part = chunk[position : position + _FRAME_HEADER_LEN - len(header)]
+                    header += part
+                    position += len(part)
+                    if len(header) < _FRAME_HEADER_LEN:
+                        break  # full header not arrived yet — await more bytes
+                    flag, payload_left = struct.unpack(">BI", header)
+                    if flag & _FRAME_FLAG_COMPRESSED:
+                        raise AntigravityRpcError(
+                            f"agy sent a compressed connect-stream frame (flag={flag:#04x}); "
+                            "compression is unsupported"
+                        )
+                    frame = (
+                        bytearray()
+                        if flag & _FRAME_FLAG_TRAILER
+                        else _StepsDecoder(_STREAM_STEPS_PATH, skip)
                     )
-                if flag & _FRAME_FLAG_TRAILER:
+                part = chunk[position : position + payload_left]
+                position += len(part)
+                payload_left -= len(part)
+                if isinstance(frame, bytearray):
+                    frame += part
+                    if payload_left:
+                        break
                     # End-of-stream trailer. In connect streaming a mid-stream
                     # failure is reported HERE as ``{"error": {...}}`` (not via
                     # HTTP status — the 200 + headers were already flushed), so a
                     # trailer error must be raised rather than treated as a clean
                     # stop (which would silently truncate the turn). An empty /
                     # non-error / unparseable trailer is a normal end-of-stream.
-                    error = _connect_trailer_error(payload)
+                    error = _connect_trailer_error(bytes(frame))
                     if error is not None:
                         raise AntigravityRpcError(f"agy connect-stream error: {error}")
                     return
                 try:
-                    parsed = json.loads(payload)
-                except json.JSONDecodeError as e:
+                    frame.feed(part)
+                    if payload_left:
+                        break  # full payload not arrived yet — await more bytes
+                    update = _decoded_update(frame)
+                except ValueError as e:
                     raise AntigravityRpcError(
                         f"malformed JSON in agy connect-stream DATA frame: {e}"
                     ) from e
-                if isinstance(parsed, dict):
-                    # Each DATA frame is a connect envelope ``{"update": {...}}``;
-                    # unwrap it so the reader's ``_frame_steps`` sees
-                    # ``mainTrajectoryUpdate`` at the top level. Fall back to the
-                    # parsed dict if a future agy ever drops the envelope
-                    # (defensive — keeps the reader working).
-                    inner = parsed.get("update")
-                    yield inner if isinstance(inner, dict) else parsed
+                header.clear()
+                # The stream idles between turns: hold no snapshot meanwhile.
+                frame = bytearray()
+                if update is not None:
+                    yield update
+                    del update
 
 
 def _list_agy_pids() -> list[int]:
