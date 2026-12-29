@@ -122,6 +122,7 @@ export type FeatureKey =
   | "github_read_budget"
   | "inbox_subagent_read_only"
   | "session_agent_move"
+  | "sliding_browser_sessions"
   | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */

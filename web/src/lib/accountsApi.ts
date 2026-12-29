@@ -20,6 +20,7 @@ import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
 import type { HandoffLoginFields } from "./mobileHandoff";
 import { observeServerResponse } from "./serverRestart";
+import { endSessionRenewal } from "./sessionKeepalive";
 import type { SerializedAuthenticationCredential, ServerAuthenticationOptions } from "./webauthn";
 
 // Standalone accounts endpoints skip the embed transport, so they add the routing key here.
@@ -198,6 +199,7 @@ export async function signOutOfBrowserSession(accountsEnabled: boolean): Promise
   } catch {
     // Revoking is best effort: sign-out goes ahead, and the next load cleans up.
   }
+  await endSessionRenewal();
   if (accountsEnabled) {
     await logout();
     window.location.href = withBasePath("/login");

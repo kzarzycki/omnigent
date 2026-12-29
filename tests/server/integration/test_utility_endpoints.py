@@ -138,6 +138,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "github_read_budget": True,
         "inbox_subagent_read_only": False,
         "session_agent_move": True,
+        "sliding_browser_sessions": False,
     }
     assert data["sibling_sessions"] is True
     # The Chrome browser's setup routes follow its flag.

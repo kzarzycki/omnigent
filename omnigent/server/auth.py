@@ -37,7 +37,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -573,6 +573,23 @@ def _account_check_ttl_seconds() -> float:
         return _DEFAULT_ACCOUNT_CHECK_TTL_SECONDS
 
 
+# Every claim a browser sign-in may put in its session token. A token with any other claim
+# belongs to a runner, a grant or a client, and is never renewed.
+_BROWSER_SESSION_CLAIMS = frozenset(
+    {"sub", "iat", "exp", "provider", "account_generation", "cli_login_ticket"}
+)
+
+
+@dataclass(frozen=True)
+class RenewedSession:
+    """A renewed session token and the cookie attributes to send it with."""
+
+    token: str = field(repr=False)
+    cookie_name: str
+    secure: bool
+    max_age_seconds: int
+
+
 class UnifiedAuthProvider(AuthProvider):
     """Unified authentication provider that supports header-based,
     OIDC, and accounts cookie-based identity extraction.
@@ -660,6 +677,9 @@ class UnifiedAuthProvider(AuthProvider):
             SingleFlightGroup()
         )
         self._account_check_ttl = _account_check_ttl_seconds()
+        from omnigent.server.oidc import session_max_lifetime_seconds
+
+        self._session_max_lifetime = session_max_lifetime_seconds()
 
     def set_grant_revocation_check(self, check: Callable[[str], bool]) -> None:
         """Wire the device-grant revocation lookup.
@@ -864,6 +884,61 @@ class UnifiedAuthProvider(AuthProvider):
         except jwt.InvalidTokenError:
             return False
         return payload.get("actor") == RUNNER_TOKEN_ACTOR
+
+    def renew_session(self, request: HTTPConnection) -> RenewedSession | None:
+        """A fresh session for the person whose cookie *request* carries, or ``None``.
+
+        Renews once more than half of the session's lifetime is over, for one more lifetime
+        but never past ``OMNIGENT_SESSION_MAX_LIFETIME_DAYS`` after the sign-in. Call it only
+        after :meth:`get_user_id` accepted the request, which reads this same cookie first: this
+        checks the signature again, not whether the account still stands.
+
+        A bearer token never renews, and neither does a cookie holding a token with any claim
+        a browser sign-in doesn't set (runner, delegated, grant-derived), known or new.
+        """
+        import jwt
+
+        from omnigent.server.oidc import mint_session_token
+
+        config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        if config is None:
+            return None
+        token = request.cookies.get(config.session_cookie_name)
+        if not token:
+            return None
+        try:
+            payload = jwt.decode(token, config.cookie_secret, algorithms=["HS256"])
+        except jwt.InvalidTokenError:
+            return None
+        signed_in_at, expires_at = payload.get("iat"), payload.get("exp")
+        if (
+            not payload.keys() <= _BROWSER_SESSION_CLAIMS
+            or not isinstance(signed_in_at, int)
+            or not isinstance(expires_at, int)
+        ):
+            return None
+        now = int(time.time())
+        lifetime = config.session_ttl_hours * 3600
+        if (expires_at - now) * 2 > lifetime:
+            return None
+        renewed_until = now + lifetime
+        if self._session_max_lifetime is not None:
+            renewed_until = min(renewed_until, signed_in_at + self._session_max_lifetime)
+        if renewed_until <= expires_at:
+            return None
+        return RenewedSession(
+            token=mint_session_token(
+                payload["sub"],
+                config.cookie_secret,
+                renewed_until - now,
+                payload.get("provider", self._source),
+                account_generation=payload.get("account_generation"),
+                signed_in_at=signed_in_at,
+            ),
+            cookie_name=config.session_cookie_name,
+            secure=config.secure_cookies,
+            max_age_seconds=renewed_until - now,
+        )
 
     def _extract_cookie_token(self, request: HTTPConnection) -> tuple[str | None, bytes | None]:
         cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
