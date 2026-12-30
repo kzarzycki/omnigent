@@ -919,7 +919,12 @@ describe("SessionUpdatesProvider project folders", () => {
       folders.unmount();
     });
 
-    it("refetches only the folder a new session's project_id names", async () => {
+    const folderIds = (client: QueryClient, name: string) =>
+      client
+        .getQueryData<ConversationsInfiniteData>(["project-sessions", name, "updated_at", false])!
+        .pages[0].data.map((row) => row.id);
+
+    it("lists a new session in the folder its project_id names, without a refetch", async () => {
       const client = new QueryClient();
       const folders = mountExpandedFolders(client);
       renderProvider(client, ["/"]);
@@ -933,11 +938,12 @@ describe("SessionUpdatesProvider project folders", () => {
       );
       await settle();
 
-      expect(folders.refetched).toEqual(["proj-5"]);
+      expect(folderIds(client, "proj-5")).toEqual(["conv_new", "conv_5"]);
+      expect(folders.refetched).toEqual([]);
       folders.unmount();
     });
 
-    it("refetches only the folders a session moves between", async () => {
+    it("refetches only the folder a session leaves, and lists it in the other", async () => {
       const client = new QueryClient();
       const folders = mountExpandedFolders(client);
       renderProvider(client, ["/"]);
@@ -945,7 +951,8 @@ describe("SessionUpdatesProvider project folders", () => {
       act(() => frameHandler()({ type: "changed", items: [filedConv("conv_1", "proj-2")] }));
       await settle();
 
-      expect([...folders.refetched].sort()).toEqual(["proj-1", "proj-2"]);
+      expect(folderIds(client, "proj-2").toSorted()).toEqual(["conv_1", "conv_2"]);
+      expect(folders.refetched).toEqual(["proj-1"]);
       folders.unmount();
     });
 
