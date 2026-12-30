@@ -410,10 +410,6 @@ MANAGED_MCP_RELAY_MISSING_WARNING = (
 # If that timeout changes, use this same constant for it and the deadline.
 _CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
-# A new session's relay is advertised only after its MCP tools are listed, which the
-# runner bounds by TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting at that bound.
-_RELAY_SESSION_SETTLE_TIMEOUT_S = TOOLS_CHANGED_READY_TIMEOUT_S
-_RELAY_SESSION_SETTLE_POLL_S = 0.1
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # A tool's own longer timeout raises its budget, plus time for the result to
 # return, up to the runner's 7200 s execution ceiling.

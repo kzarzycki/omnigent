@@ -112,6 +112,14 @@ _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
 # Active dispatch budget; each call excludes its own bounded approval waits.
 _TOOL_CALL_TIMEOUT_S = 300.0
 
+# A new session's relay is advertised only after its MCP tools are listed, which the
+# runner bounds by the bridge's TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting then.
+_RELAY_SESSION_SETTLE_TIMEOUT_S = 30.0
+_RELAY_SESSION_SETTLE_POLL_S = 0.1
+
+# Folder that holds every Claude-native bridge directory; their configs always name a session.
+_CLAUDE_NATIVE_ROOT_NAME = "claude-native"
+
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
 )
@@ -964,11 +972,15 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     name = tool_spec.get("name")
     description = tool_spec.get("description")
     parameters = tool_spec.get("parameters")
-    return {
+    schema: _JsonObject = {
         "name": name if isinstance(name, str) else "",
         "description": description if isinstance(description, str) else "",
         "inputSchema": parameters if isinstance(parameters, dict) else _empty_object_schema(),
     }
+    annotations = tool_spec.get("annotations")
+    if isinstance(annotations, dict):
+        schema["annotations"] = annotations
+    return schema
 
 
 def _warn_lost_connection(
@@ -1146,6 +1158,54 @@ def _open_relay(url: str, body: bytes, token: str) -> _RelayResponse:
     return response
 
 
+def _bridge_session_id(bridge_dir: Path) -> str | None:
+    """Return the session ``bridge.json`` serves, or ``None`` when it names none."""
+    config = _read_json_file(bridge_dir / _CONFIG_FILE)
+    for key in ("active_session_id", "conversation_id"):
+        value = config.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _await_relay_serving_bridge_session(
+    bridge_dir: Path, cancelled: threading.Event | None
+) -> _JsonObject | None:
+    """
+    Return the advertised relay once it serves the bridge's active session.
+
+    After a terminal transfer such as ``/clear`` the relay file can still name the previous
+    session, whose relay refuses the call. A relay that names a session is used only when the
+    bridge names the same one, or, outside the Claude-native root, when the bridge names none,
+    which is what the relay itself accepts. Both files are re-read until they agree, the settle
+    timeout passes, or the call is cancelled.
+
+    :param bridge_dir: Bridge directory path used to read ``tool_relay.json``
+        and ``bridge.json``.
+    :param cancelled: The call's cancel event, or ``None`` when it has none.
+    :returns: The ``tool_relay.json`` contents, or ``None`` when the relay
+        never caught up or the call was cancelled first.
+    """
+    deadline = time.monotonic() + _RELAY_SESSION_SETTLE_TIMEOUT_S
+    while cancelled is None or not cancelled.is_set():
+        relay = _read_tool_relay(bridge_dir)
+        relay_session_id = relay.get("session_id")
+        if not isinstance(relay_session_id, str) or not relay_session_id:
+            return relay
+        active_session_id = _bridge_session_id(bridge_dir)
+        if active_session_id == relay_session_id:
+            return relay
+        if active_session_id is None and bridge_dir.parent.name != _CLAUDE_NATIVE_ROOT_NAME:
+            return relay
+        if time.monotonic() >= deadline:
+            return None
+        if cancelled is not None:
+            cancelled.wait(_RELAY_SESSION_SETTLE_POLL_S)
+        else:
+            time.sleep(_RELAY_SESSION_SETTLE_POLL_S)
+    return None
+
+
 def _call_relay_tool(
     bridge_dir: Path,
     name: str,
@@ -1164,7 +1224,14 @@ def _call_relay_tool(
         chat's forked thread; ``None`` when the harness sent none.
     :returns: MCP tool-call result.
     """
-    relay = _read_tool_relay(bridge_dir)
+    cancelled = _MCP_CALL_CANCEL_EVENT.get()
+    relay = _await_relay_serving_bridge_session(bridge_dir, cancelled)
+    if relay is None:
+        if cancelled is not None and cancelled.is_set():
+            return _mcp_error("Omnigent tool call cancelled before dispatch")
+        return _mcp_error(
+            "active Omnigent tool relay does not serve the current session yet; retry shortly"
+        )
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
@@ -1175,7 +1242,6 @@ def _call_relay_tool(
     payload = json.dumps(body).encode("utf-8")
     first_connection = False
     try:
-        cancelled = _MCP_CALL_CANCEL_EVENT.get()
         if cancelled is not None and cancelled.is_set():
             return _mcp_error("Omnigent tool call cancelled before dispatch")
         first_connection = _record_startup_phase("relay_connection_attempt")
