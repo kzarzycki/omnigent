@@ -5003,7 +5003,8 @@ def register_core_routes(
                     expand=expand_families and not normalized_query,
                     include_archived=include_archived_param,
                     archived_only=archived_only_param,
-                    grants_by_session=grants_by_session,
+                    # An agent-scoped page reads its grants itself, bounded per session.
+                    grants_by_session=None if scope_can_filter else grants_by_session,
                 )
                 user_is_admin = (
                     permission_store.is_admin(user_id)
