@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import delete, event, insert, or_, select, text, update
 from sqlalchemy.engine import ExceptionContext
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 
 from omnigent.db import change_tracking
 from omnigent.db.db_models import (
@@ -178,7 +178,7 @@ def test_a_lost_connection_reports_what_it_was_lost_to(db_uri: str) -> None:
 
     event.listen(engine, "handle_error", lose_the_connection)
     try:
-        with pytest.raises(OperationalError, match="missing_table"), engine.begin() as connection:
+        with pytest.raises(DBAPIError, match="missing_table"), engine.begin() as connection:
             connection.execute(text("SELECT id FROM missing_table"))
     finally:
         event.remove(engine, "handle_error", lose_the_connection)
