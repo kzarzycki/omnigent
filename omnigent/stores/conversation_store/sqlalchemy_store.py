@@ -10396,8 +10396,14 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def list_spawn_tree_usage_page(
         self, root_conversation_id: str, *, limit: int, after: str | None = None
-    ) -> PagedList[SpawnTreeUsage]:
-        """Delegate paged spawn-tree usage reads to the single-query implementation."""
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """Delegate paged spawn-tree usage reads to the single-query implementation.
+
+        A subclass opts in as :meth:`list_spawn_tree_for_policy_page` says, since it may
+        list its sessions, or name them, in its own way.
+        """
+        if not type(self).__dict__.get("_POLICY_TREE_WALK", False):
+            return None
         return self.list_spawn_tree_usage(root_conversation_id, limit=limit, after=after)
 
     @staticmethod
