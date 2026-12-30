@@ -148,6 +148,7 @@ from omnigent.server.agent_session_scope import (
     scope_session_create,
 )
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -167,6 +168,7 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
     validate_cross_user_agent,
 )
+from omnigent.server.client_capabilities import client_permission_level
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature, factory_enabled
@@ -405,7 +407,6 @@ from omnigent.server.schemas import (
     SessionListItem,
     SessionManagedHostRequest,
     SessionProjectSummary,
-    SessionPullRequestSummary,
     SessionResponse,
     SessionRewindAttachment,
     SessionRewindRequest,
@@ -1091,8 +1092,7 @@ class _CachedListRowMeta:
     grants: list[SessionPermission]
     child_session_ids: list[str]
     comments_fingerprint: CommentsFingerprint | None
-    pull_request: SessionPullRequestSummary | None
-    pull_requests_synced: bool | None
+    pull_requests: SessionSummary | None
     family: SessionFamily | None
     project_level: int | None = None
 
@@ -5167,15 +5167,15 @@ def register_core_routes(
                 pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                     conv_ids
                 )
-                pull_requests, batch_refresh_ids = _shape_pull_requests_from_summaries(
-                    batch.pull_request_summaries, conversations=list_batch
+                batch_refresh_ids = _stale_pull_request_sessions(
+                    batch.pull_request_summaries, list_batch
                 )
                 if batch_refresh_ids:
                     pr_refresh_ids.extend(batch_refresh_ids)
                 for conv in list_batch:
                     if conv.agent_id is None or conv.id in hidden_ids:
                         continue
-                    pr_entry = pull_requests.get(conv.id, (None, None))
+                    pull_requests = batch.pull_request_summaries.get(conv.id)
                     grants = perms_by_conv.get(conv.id, [])
                     harness = harnesses_by_id.get(conv.id)
                     child_ids = child_ids_by_parent[conv.id]
@@ -5202,8 +5202,7 @@ def register_core_routes(
                             project_level=proj_level,
                             child_session_ids=child_ids,
                             comments_fingerprint=cfp,
-                            pull_request=pr_entry[0],
-                            pull_requests_synced=pr_entry[1],
+                            pull_requests=pull_requests,
                             family=fam,
                             exclude_none=True,
                         )
@@ -5219,8 +5218,7 @@ def register_core_routes(
                                 grants=grants,
                                 child_session_ids=child_ids,
                                 comments_fingerprint=cfp,
-                                pull_request=pr_entry[0],
-                                pull_requests_synced=pr_entry[1],
+                                pull_requests=pull_requests,
                                 family=fam,
                                 project_level=proj_level,
                             )
@@ -5364,8 +5362,7 @@ def register_core_routes(
                                 project_level=meta.project_level,
                                 child_session_ids=meta.child_session_ids,
                                 comments_fingerprint=meta.comments_fingerprint,
-                                pull_request=meta.pull_request,
-                                pull_requests_synced=meta.pull_requests_synced,
+                                pull_requests=meta.pull_requests,
                                 family=meta.family,
                                 exclude_none=True,
                             ),
@@ -5589,6 +5586,8 @@ def register_core_routes(
         cache_key = (
             current_workspace_id(),
             user_id,
+            # A client that predates the comment level is told "read" instead.
+            client_permission_level(LEVEL_COMMENT),
             admin_view_enabled(),
             limit,
             after,
@@ -5686,56 +5685,24 @@ def register_core_routes(
             and host_registry.get(conv.host_id) is not None
         )
 
-    def _shape_pull_requests_from_summaries(
-        summaries: dict[str, SessionSummary],
-        *,
-        conversations: Sequence[Conversation] | None = None,
-    ) -> tuple[dict[str, tuple[SessionPullRequestSummary | None, bool]], list[str]]:
-        """Thread-safe PR summary shaping; returns ``(shaped_map, ids_to_refresh)``."""
+    def _stale_pull_request_sessions(
+        summaries: dict[str, SessionSummary], conversations: Sequence[Conversation]
+    ) -> list[str]:
+        """Sessions whose PRs should be refreshed, leaving out any this replica can't reach."""
+        if pull_request_refresher is None:
+            return []
         now = time.time()
+        convs_by_id = {conv.id: conv for conv in conversations}
+        gate_on_local_tunnel = _has_local_tunnel_registry()
         refresh_ids: list[str] = []
-        if pull_request_refresher is not None:
-            convs_by_id = {conv.id: conv for conv in conversations} if conversations else {}
-            gate_on_local_tunnel = _has_local_tunnel_registry()
-            for conv_id, summary in summaries.items():
-                if not server_prs.needs_refresh(summary, now=now):
-                    continue
-                conv = convs_by_id.get(conv_id)
-                if conv is not None and gate_on_local_tunnel and not _tunnel_is_local(conv):
-                    continue
-                refresh_ids.append(conv_id)
-        shaped = {
-            conv_id: (
-                SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
-                if summary.primary is not None
-                else None,
-                summary.synced,
-            )
-            for conv_id, summary in summaries.items()
-        }
-        return shaped, refresh_ids
-
-    def _pull_requests_from_summaries(
-        summaries: dict[str, SessionSummary],
-        *,
-        conversations: Sequence[Conversation] | None = None,
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """Shape store summaries for list items, requesting refreshes of stale ones.
-
-        :param summaries: Output of :func:`_pull_request_summaries_sync`.
-        :param conversations: Optional conversations matching ``summaries``; when
-            provided, skips scheduling refreshes for sessions that cannot refresh
-            on this replica (no local tunnel or non-git synced empty).
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced.
-        """
-        shaped, refresh_ids = _shape_pull_requests_from_summaries(
-            summaries, conversations=conversations
-        )
-        if refresh_ids and pull_request_refresher is not None:
-            for conv_id in refresh_ids:
-                pull_request_refresher.request(conv_id)
-        return shaped
+        for conv_id, summary in summaries.items():
+            if not server_prs.needs_refresh(summary, now=now):
+                continue
+            conv = convs_by_id.get(conv_id)
+            if conv is not None and gate_on_local_tunnel and not _tunnel_is_local(conv):
+                continue
+            refresh_ids.append(conv_id)
+        return refresh_ids
 
     def _refresh_pull_requests(
         summaries: dict[str, SessionSummary],
@@ -5878,9 +5845,7 @@ def register_core_routes(
                 agent_names_by_id, harnesses_by_id = cached_meta
             else:
                 agent_names_by_id, harnesses_by_id = _session_agent_metadata(convs, agents_by_id)
-            pull_requests, pr_refresh_ids = _shape_pull_requests_from_summaries(
-                pull_request_summaries, conversations=convs
-            )
+            pr_refresh_ids = _stale_pull_request_sessions(pull_request_summaries, convs)
             open_questions.restore(convs)
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                 conv_ids
@@ -5909,7 +5874,6 @@ def register_core_routes(
                     )
 
             for conv in convs:
-                pr_entry = pull_requests.get(conv.id, (None, None))
                 runner_online: bool | None = None
                 host_online: bool | None = None
                 override_pending: int | None = None
@@ -5939,8 +5903,7 @@ def register_core_routes(
                         project_level=project_levels.get(conv.id),
                         child_session_ids=child_ids_by_parent[conv.id],
                         comments_fingerprint=comments_fingerprints.get(conv.id),
-                        pull_request=pr_entry[0],
-                        pull_requests_synced=pr_entry[1],
+                        pull_requests=pull_request_summaries.get(conv.id),
                         family=family_info.get(conv.id),
                         runner_online=runner_online,
                         host_online=host_online,

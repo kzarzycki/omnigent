@@ -264,6 +264,7 @@ from omnigent.server.circuit_breaker import (
     tool_output_is_cancelled,
     tool_output_is_error,
 )
+from omnigent.server.client_capabilities import client_permission_level
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
@@ -687,7 +688,7 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
-from omnigent.stores.session_pull_request_store import SessionSummary
+from omnigent.stores.session_pull_request_store import SessionSummary, StoredPullRequest
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon
@@ -2053,39 +2054,13 @@ def _dump_session_family_dict(
 
 
 def _dump_pull_request_summary_dict(
-    pull_request: SessionPullRequestSummary,
-    *,
-    exclude_none: bool,
+    entry: StoredPullRequest, *, exclude_none: bool
 ) -> dict[str, Any]:
-    """Serialize :class:`SessionPullRequestSummary` directly to a plain JSON-ready dict."""
+    """Serialize a session's first PR as :class:`SessionPullRequestSummary` does."""
+    summary = session_pull_requests.primary_summary(entry)
     if not exclude_none:
-        return {
-            "url": pull_request.url,
-            "provider": pull_request.provider,
-            "provider_display": pull_request.provider_display,
-            "repository": pull_request.repository,
-            "number": pull_request.number,
-            "title": pull_request.title,
-            "state": pull_request.state,
-            "is_draft": pull_request.is_draft,
-            "state_checked_at": pull_request.state_checked_at,
-        }
-    out: dict[str, Any] = {
-        "url": pull_request.url,
-        "provider": pull_request.provider,
-        "repository": pull_request.repository,
-        "number": pull_request.number,
-        "is_draft": pull_request.is_draft,
-    }
-    if pull_request.provider_display is not None:
-        out["provider_display"] = pull_request.provider_display
-    if pull_request.title is not None:
-        out["title"] = pull_request.title
-    if pull_request.state is not None:
-        out["state"] = pull_request.state
-    if pull_request.state_checked_at is not None:
-        out["state_checked_at"] = pull_request.state_checked_at
-    return out
+        return summary
+    return {key: value for key, value in summary.items() if value is not None}
 
 
 def _build_session_list_item_dict(
@@ -2100,8 +2075,7 @@ def _build_session_list_item_dict(
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
-    pull_request: SessionPullRequestSummary | None = None,
-    pull_requests_synced: bool | None = None,
+    pull_requests: SessionSummary | None = None,
     family: SessionFamily | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
@@ -2121,13 +2095,16 @@ def _build_session_list_item_dict(
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
     if project_level is not None:
         level = project_level if level is None else max(level, project_level)
+    level = client_permission_level(level)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     shared_with_others = (
         any(g.user_id not in (owner, RESERVED_USER_PUBLIC) for g in grants)
         if owner is not None and owner == user_id
         else None
     )
-    viewer_last_seen, viewer_unread, _ = _read_state_entry(user_id, conv.id)
+    viewer_last_seen, viewer_unread, viewer_read_state_revision = _read_state_entry(
+        user_id, conv.id
+    )
     labels = labels_with_closed_status(
         _labels_for_viewer(conv.labels, user_id), conv.title, conversation_id=conv.id
     )
@@ -2163,10 +2140,14 @@ def _build_session_list_item_dict(
         else None
     )
     pr_dict = (
-        _dump_pull_request_summary_dict(pull_request, exclude_none=exclude_none)
-        if pull_request is not None
+        _dump_pull_request_summary_dict(pull_requests.primary, exclude_none=exclude_none)
+        if pull_requests is not None and pull_requests.primary is not None
         else None
     )
+    additional_pull_requests = (
+        (pull_requests.additional_numbers or None) if pull_requests else None
+    )
+    pull_requests_synced = pull_requests.synced if pull_requests else None
 
     if not exclude_none:
         out: dict[str, Any] = {
@@ -2201,9 +2182,11 @@ def _build_session_list_item_dict(
             "comments_updated_at": comments_updated_at,
             "viewer_last_seen": viewer_last_seen,
             "viewer_unread": viewer_unread,
+            "viewer_read_state_revision": viewer_read_state_revision,
             "parent_session_id": conv.parent_conversation_id,
             "project_id": conv.project_id,
             "pull_request": pr_dict,
+            "additional_pull_request_numbers": additional_pull_requests,
             "pull_requests_synced": pull_requests_synced,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -2266,6 +2249,8 @@ def _build_session_list_item_dict(
         out["comments_updated_at"] = comments_updated_at
     if viewer_last_seen is not None:
         out["viewer_last_seen"] = viewer_last_seen
+    if viewer_read_state_revision is not None:
+        out["viewer_read_state_revision"] = viewer_read_state_revision
     if include_search_snippet and conv.search_snippet is not None:
         out["search_snippet"] = conv.search_snippet
     if conv.parent_conversation_id is not None:
@@ -2274,6 +2259,8 @@ def _build_session_list_item_dict(
         out["project_id"] = conv.project_id
     if pr_dict is not None:
         out["pull_request"] = pr_dict
+    if additional_pull_requests is not None:
+        out["additional_pull_request_numbers"] = additional_pull_requests
     if pull_requests_synced is not None:
         out["pull_requests_synced"] = pull_requests_synced
     return out

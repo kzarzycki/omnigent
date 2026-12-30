@@ -446,9 +446,10 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         _build_session_list_item,
         _build_session_list_item_dict,
     )
-    from omnigent.server.schemas import SessionFamily, SessionPullRequestSummary
+    from omnigent.server.schemas import SessionFamily
     from omnigent.stores.comment_store import CommentsFingerprint
     from omnigent.stores.permission_store import SessionPermission
+    from omnigent.stores.session_pull_request_store import SessionSummary, StoredPullRequest
 
     conv = Conversation(
         id="conv_1",
@@ -476,14 +477,22 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pinned=True,
         pinned_at="1700000000",
     )
-    pr = SessionPullRequestSummary(
-        url="https://github.com/example/repo/pull/1",
-        provider="github",
-        repository="example/repo",
-        number=1,
-        title="Fix",
-        state="OPEN",
-        is_draft=False,
+    pull_requests = SessionSummary(
+        primary=StoredPullRequest(
+            url="https://github.com/example/repo/pull/1",
+            provider="github",
+            repository="example/repo",
+            number=1,
+            title="Fix",
+            state="OPEN",
+            is_draft=False,
+            host="github.com",
+            relationship="created",
+            first_seen_at=1.0,
+            last_seen_at=1.0,
+        ),
+        synced=True,
+        additional_numbers=(7,),
     )
     fp = CommentsFingerprint(count=2, last_updated_at=999999)
 
@@ -498,8 +507,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pending_count=1,
         child_session_ids=[],
         comments_fingerprint=fp,
-        pull_request=pr,
-        pull_requests_synced=True,
+        pull_requests=pull_requests,
     )
     model.family = family
     model.labels["omnigent.pinned"] = "1700000000"
@@ -518,8 +526,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pending_count=1,
         child_session_ids=[],
         comments_fingerprint=fp,
-        pull_request=pr,
-        pull_requests_synced=True,
+        pull_requests=pull_requests,
         family=family,
         exclude_none=True,
     )
@@ -539,8 +546,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pending_count=1,
         child_session_ids=[],
         comments_fingerprint=fp,
-        pull_request=pr,
-        pull_requests_synced=True,
+        pull_requests=pull_requests,
         family=family,
         runner_online=True,
         host_online=True,
