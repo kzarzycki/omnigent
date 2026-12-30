@@ -12,6 +12,7 @@
 // freeze (that gate lives in index.css).
 
 import { useSyncExternalStore } from "react";
+import { startVisibleClock } from "@/lib/visibleClock";
 
 // How long each label stays on screen before rotating. Snappy on purpose: the
 // label visibly cycles within a single turn so the indicator reads as active
@@ -19,23 +20,23 @@ import { useSyncExternalStore } from "react";
 // aligned, so every subscriber lands on the same label with zero drift.
 export const ROTATE_MS = 5 * 1000; // 5 seconds
 
-let intervalId: ReturnType<typeof setInterval> | null = null;
+let stopClock: (() => void) | null = null;
 const listeners = new Set<() => void>();
 
 function subscribe(callback: () => void): () => void {
   listeners.add(callback);
   // Lazily start the one shared timer on the first subscriber.
-  if (intervalId === null) {
-    intervalId = setInterval(() => {
+  if (stopClock === null) {
+    stopClock = startVisibleClock(() => {
       for (const listener of listeners) listener();
     }, ROTATE_MS);
   }
   return () => {
     listeners.delete(callback);
     // Tear the timer down once nothing is listening.
-    if (listeners.size === 0 && intervalId !== null) {
-      clearInterval(intervalId);
-      intervalId = null;
+    if (listeners.size === 0) {
+      stopClock?.();
+      stopClock = null;
     }
   };
 }
