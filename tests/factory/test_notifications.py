@@ -2782,8 +2782,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
 
 
-@pytest.mark.usefixtures("no_hot_read_cache")
-@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.usefixtures("no_hot_read_cache", "enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(board: _Board) -> None:
     """A held Reviewer comment retries only its worker route until a replacement accepts."""
