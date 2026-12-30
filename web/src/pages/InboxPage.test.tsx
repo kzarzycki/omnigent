@@ -1515,11 +1515,13 @@ describe("InboxPage recency groups", () => {
     renderPage();
 
     await screen.findByTestId("inbox-item");
-    const regions = screen.getAllByRole("region");
-    expect(regions.map((r) => r.getAttribute("aria-label"))).toEqual(["Just now", "This week"]);
-    expect(within(regions[0]).getByTestId("inbox-comment")).toBeInTheDocument();
-    expect(within(regions[1]).getByTestId("inbox-item")).toHaveAttribute("data-expanded", "true");
-    // The header pill totals every kind; its label spells out the breakdown.
+    // Headings and cards share one flat list, each heading above its own cards.
+    const headings = screen.getAllByRole("heading", { level: 2 });
+    expect(headings.map((h) => h.textContent)).toEqual(["Just now", "This week"]);
+    expect(headings[0].nextElementSibling).toBe(screen.getByTestId("inbox-comment"));
+    expect(headings[1].nextElementSibling).toBe(screen.getByTestId("inbox-item"));
+    expect(screen.getByTestId("inbox-item")).toHaveAttribute("data-expanded", "true");
+    // The header pill counts approvals; its label spells out the breakdown.
     expect(screen.getByText("1 approval · 1 comment")).toBeInTheDocument();
   });
 });
@@ -1781,7 +1783,8 @@ describe("interrupted runs", () => {
     const item = await screen.findByTestId("inbox-interrupted");
     expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
     expect(within(item).getByText("Run interrupted")).toBeInTheDocument();
-    expect(screen.getByText("1 interrupted run")).toBeInTheDocument();
+    // The header pill counts only approvals.
+    expect(screen.queryByText("1 interrupted run")).not.toBeInTheDocument();
     // The newest interruption opens expanded, with Resume one click away.
     expect(item).toHaveAttribute("data-expanded", "true");
     expect(within(item).getByText(/host disconnected while the agent was working/)).toBeVisible();
@@ -2418,7 +2421,9 @@ describe("model upgrade offers", () => {
     );
     renderPage();
 
-    fireEvent.click(screen.getByRole("button", { name: "Model upgrade: Opus 5.1 is available" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Model upgrade: ?Opus 5\.1 is available/ }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Keep current version" }));
 
     await waitFor(() => expect(answerModelUpgrade).toHaveBeenCalledWith("sug_model", "keep"));
@@ -2478,7 +2483,7 @@ describe("circuit breaker alerts", () => {
     const update = showBreaker();
 
     const row = screen.getByRole("button", {
-      name: "Circuit breaker: Burn-rate breaker fenced Refactor billing",
+      name: /^Circuit breaker: ?Burn-rate breaker fenced Refactor billing/,
     });
     expect(screen.getByTestId("inbox-suggestion")).toHaveAttribute("data-kind", "circuit-breaker");
     expect(screen.queryByText("For your information")).toBeNull();
@@ -2505,7 +2510,7 @@ describe("circuit breaker alerts", () => {
     );
 
     expect(
-      screen.getByRole("button", { name: /^Circuit breaker: Burn-rate breaker fenced/ }),
+      screen.getByRole("button", { name: /^Circuit breaker: ?Burn-rate breaker fenced/ }),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^Circuit breaker:/ }));
     expect(screen.queryByTestId("circuit-breaker-card")).toBeNull();
