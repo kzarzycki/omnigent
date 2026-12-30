@@ -60,7 +60,7 @@ export function paletteSessionItem(
     value: {
       kind: "session",
       id: session.id,
-      findQuery: session.snippet ? snippetQuery : undefined,
+      findQuery: session.snippet && !session.snippetIsPullRequest ? snippetQuery : undefined,
     },
   };
 }
