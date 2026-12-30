@@ -19904,6 +19904,10 @@ async def _create_session_from_existing_agent(
     except Exception as exc:
         if on_persisted is not None:
             # The caller's undo removes the session, if stored, and its worktree.
+            if isinstance(exc, SubscriptionLimitError):
+                raise session_subscriptions.subscription_limit_error(
+                    cast(str, subscriber_session_id)
+                ) from None
             raise
         # A step after the insert failed, so leave no session behind for a retry to
         # duplicate.
