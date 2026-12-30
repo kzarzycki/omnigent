@@ -20,6 +20,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.concurrent.Executor
 
 /** Push notices: the token given to the page, its end, and a tapped notice. */
 @RunWith(RobolectricTestRunner::class)
@@ -51,6 +52,7 @@ class PushMessagesTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         MainActivity.manifestReader = { ServerManifest.BASELINE }
+        MainActivity.oidcWorker = Executor { it.run() }
         MainActivity.pushTokens = { google }
         ServerStore(context).connect(SECOND)
         ServerStore(context).connect(FIRST)
@@ -59,6 +61,7 @@ class PushMessagesTest {
     @After
     fun tearDown() {
         MainActivity.manifestReader = { ServerManifest.fetch(it) }
+        MainActivity.oidcWorker = null
         MainActivity.pushTokens = PhonePush::googleTokens
         PushMessagingService.onTokenChanged = null
     }
