@@ -48,9 +48,14 @@ from typing import Any, Literal
 
 from cachetools import LRUCache
 
-from omnigent.db.utils import now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.hot_read_cache import bump_live_state_generation
+
+
+def now_epoch() -> int:
+    """Unix seconds. ``omnigent.db.utils`` has the same, but loads SQLAlchemy into runners."""
+    return int(time.time())
+
 
 # Per-conversation mapping of outstanding elicitation_id → original
 # event payload. Storing the full event (not just the id) lets

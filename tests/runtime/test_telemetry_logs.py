@@ -237,7 +237,7 @@ def test_init_otel_logs_idempotent_via_init(
     monkeypatch.delenv("OTEL_LOGS_EXPORTER", raising=False)
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
     # Trace export is independent of the log bridge under test.
-    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda _endpoint: None)
+    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda *_args: None)
     monkeypatch.setattr(telemetry, "_initialized", False)
     monkeypatch.setattr(telemetry, "_metrics_initialized", False)
 

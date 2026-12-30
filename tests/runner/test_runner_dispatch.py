@@ -1802,9 +1802,10 @@ async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
         "role": "assistant",
         "content": [{"type": "output_text", "text": "second"}],
     }
+    # The runner reads the newest items first.
     history_pages = {
-        None: {"data": [first_item], "has_more": True},
-        "item_1": {"data": [second_item], "has_more": False},
+        None: {"data": [second_item], "has_more": True},
+        "item_2": {"data": [first_item], "has_more": False},
     }
 
     def _host_credential_service() -> str:
@@ -1860,7 +1861,7 @@ async def test_runner_post_refuses_message_when_history_load_lacks_credentials(
             f"{pinned_runner_log}"
         ),
     }
-    assert history_cursors == [None, None, "item_1"]
+    assert history_cursors == [None, None, "item_2"]
     assert retried.json()["error"] == "spec_resolver_failed"
     assert [item["id"] for item in cached] == ["item_1", "item_2", None]
 
@@ -8693,8 +8694,10 @@ async def test_session_peek_rest_keeps_error_code_and_truncated_message() -> Non
         )
 
     assert out["items"] == [
-        {"type": "error", "code": None, "message": None},
+        {"id": "i1", "created_at": None, "type": "error", "code": None, "message": None},
         {
+            "id": "i2",
+            "created_at": None,
             "type": "error",
             "code": "native_prompt_not_recorded",
             "message": "34567 [truncated]",

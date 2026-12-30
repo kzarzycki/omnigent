@@ -264,7 +264,9 @@ export function CommandPalette({
     <CommandItem
       key={s.id}
       value={s.id}
-      onSelect={() => goToSession(s.id, s.snippet ? debouncedQuery : undefined)}
+      onSelect={() =>
+        goToSession(s.id, s.snippet && !s.snippetIsPullRequest ? debouncedQuery : undefined)
+      }
       className="items-start pl-6"
     >
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">

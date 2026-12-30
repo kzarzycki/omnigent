@@ -565,7 +565,6 @@ def test_cache_operations_reject_unsafe_agent_ids(
         agent_cache.evict(agent_id)
 
     assert not cache_dir.exists()
-    assert agent_cache._resolved_cache_root is None
 
 
 def _count_realpath_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -592,44 +591,32 @@ def test_absolute_cache_root_resolved_once(
     other = agent_cache._cache_path("ag_other")
     staging = agent_cache._staging_root()
 
-    root = agent_cache._resolved_cache_root
-    assert root is not None
+    root = agent_cache._cache_root
     assert first == second == root / "ag_alpha"
     assert other == root / "ag_other"
     assert staging == root / ".staging"
-    # 1 root resolve + 3 per-call child resolves + 1 staging-root check.
+    # 3 per-call child resolves and the staging-root check with its missing directory; the root
+    # was resolved at construction.
     assert len(calls) == 5
 
 
-def test_relative_cache_dir_resolves_per_call(
+def test_relative_cache_dir_keeps_the_root_it_was_created_with(
     artifact_store: LocalArtifactStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Relative cache roots are not memoized so cwd changes take effect immediately."""
+    """A relative root is resolved once, so a later cwd change moves no cached agent."""
     dir_a = tmp_path / "cwd-a"
     dir_b = tmp_path / "cwd-b"
     dir_a.mkdir()
     dir_b.mkdir()
-    resolved_a = dir_a.resolve()
-    resolved_b = dir_b.resolve()
-    cache = AgentCache(artifact_store, Path("rel-cache"))
-    calls = _count_realpath_calls(monkeypatch)
-
     monkeypatch.chdir(dir_a)
-    first = cache._cache_path("ag_alpha")
-    second = cache._cache_path("ag_alpha")
+    cache = AgentCache(artifact_store, Path("rel-cache"))
+    expected = dir_a.resolve() / "rel-cache" / "ag_alpha"
 
-    assert first == second == resolved_a / "rel-cache" / "ag_alpha"
-    assert len(calls) == 4
-    assert cache._resolved_cache_root is None
-
+    assert cache._cache_path("ag_alpha") == expected
     monkeypatch.chdir(dir_b)
-    third = cache._cache_path("ag_alpha")
-
-    assert third == resolved_b / "rel-cache" / "ag_alpha"
-    assert len(calls) == 6
-    assert cache._resolved_cache_root is None
+    assert cache._cache_path("ag_alpha") == expected
 
 
 def test_retargeted_symlink_root_stays_consistent_with_staging(

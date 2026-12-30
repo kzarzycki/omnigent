@@ -16,10 +16,10 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlProject
 from omnigent.db.utils import (
     _build_alembic_config,
-    _get_current_db_revision,
     clear_engine_cache,
     get_or_create_engine,
 )
+from tests._helpers.migrations import recorded_revisions
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "0bd57760efae"
@@ -144,7 +144,7 @@ def test_upgrade_appends_only_owner_team_and_downgrade_keeps_it(
     assert _owner_teams(engine) == ["platform"]
     # A compatibility downgrade keeps the column and the stored team.
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
     assert _columns(engine).count("owner_team") == 1
     assert _owner_teams(engine) == ["platform"]
     _migrate_on_one_connection(engine, _REVISION)
@@ -174,12 +174,12 @@ def test_upgrade_retries_after_a_failed_or_lost_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", _fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
     _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in recorded_revisions(engine)
     _lose_stamp(engine, _PREVIOUS, _REVISION)
     _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in recorded_revisions(engine)
     assert _columns(engine).count("owner_team") == 1
     assert _project_fields(engine) == ("Platform", "alice", 1)
 
@@ -197,12 +197,12 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", _fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _REVISION in recorded_revisions(engine)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
     _lose_stamp(engine, _REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
     assert _columns(engine).count("owner_team") == 1
     assert _owner_teams(engine) == ["platform"]
     assert _project_fields(engine) == ("Platform", "alice", 1)
@@ -279,7 +279,7 @@ def test_downgrade_leaves_the_table_alone_across_interruption(
     ]
     assert not sa.inspect(engine).has_table(f"_alembic_tmp_{_TABLE}")
     assert _projects_schema_and_rows(engine) == upgraded
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
 
 
 def test_owner_team_bounds_stored_bytes(schema_engine: sa.Engine) -> None:

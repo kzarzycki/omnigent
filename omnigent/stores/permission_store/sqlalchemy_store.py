@@ -1079,8 +1079,11 @@ class SqlAlchemyPermissionStore(PermissionStore):
         ws_id = current_workspace_id()
         norm_by_caller = {cid: normalize_uuid(cid) or cid for cid in conversation_ids}
         unique_norms = list(dict.fromkeys(norm_by_caller.values()))
-        hits, miss_keys = self._list_for_sessions_cache.get_many(
-            [(ws_id, norm, user_id) for norm in unique_norms]
+        keys = [(ws_id, norm, user_id) for norm in unique_norms]
+        # A bounded read returns part of a session's grants, so it neither takes the
+        # cached whole nor leaves its part there for the next reader.
+        hits, miss_keys = (
+            ({}, keys) if after_user_ids else self._list_for_sessions_cache.get_many(keys)
         )
         by_norm: dict[str, list[SessionPermission]] = {
             key[1]: list(perms) for key, perms in hits.items()
@@ -1122,10 +1125,11 @@ class SqlAlchemyPermissionStore(PermissionStore):
                         level=row_level,
                     )
                 )
-            self._list_for_sessions_cache.put_many(
-                {(ws_id, norm, user_id): tuple(perms) for norm, perms in fetched.items()},
-                generation=gen,
-            )
+            if not after_user_ids:
+                self._list_for_sessions_cache.put_many(
+                    {(ws_id, norm, user_id): tuple(perms) for norm, perms in fetched.items()},
+                    generation=gen,
+                )
             by_norm.update(fetched)
         return {cid: list(by_norm.get(norm, ())) for cid, norm in norm_by_caller.items()}
 
@@ -1449,11 +1453,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
         if self._resolve_cache_ttl_s > 0:
             cached = self._resolve_cache_lookup(conversation_id, user_id)
             if cached is not None:
-                user_level = cached.user_grant_level
-                if user_level is not None and user_level >= required_level:
-                    return True
-                public_level = effective_public_level(cached.public_grant_level)
-                return public_level is not None and public_level >= required_level
+                return level_satisfies(cached.user_grant_level, required_level) or level_satisfies(
+                    effective_public_level(cached.public_grant_level), required_level
+                )
 
         grant = self.get(user_id, conversation_id)
         if grant is not None and level_satisfies(grant.level, required_level):

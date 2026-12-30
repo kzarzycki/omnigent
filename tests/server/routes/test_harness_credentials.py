@@ -171,7 +171,11 @@ def test_store_large_codex_lease_cas_and_api_keys(db_uri: str, cipher_kind: str)
     cipher: Any = (
         LocalKeySecretCipher.from_raw_key(os.urandom(32))
         if cipher_kind == "local_key"
-        else KmsSecretCipher("alias/omnigent-test", client=_FakeKmsClient())
+        else KmsSecretCipher(
+            "alias/omnigent-test",
+            client=_FakeKmsClient(),
+            envelope_writes_enabled=lambda: True,
+        )
     )
     store = HarnessCredentialStore(db_uri, cipher)
 
@@ -190,7 +194,7 @@ def test_store_large_codex_lease_cas_and_api_keys(db_uri: str, cipher_kind: str)
         ).scalar_one()
     assert "rt_example_codex_refresh_token" not in raw_enc
     if cipher_kind == "kms_envelope":
-        assert raw_enc.startswith("oskmsv2:")
+        assert raw_enc.startswith("kms-envelope-v1:")
     else:
         assert raw_enc.startswith("oslocalv1:")
 
@@ -260,6 +264,7 @@ def test_store_large_codex_lease_cas_and_api_keys(db_uri: str, cipher_kind: str)
     assert key_entry.key_hint == "sk-a...5678"
     assert key_entry.base_url == "https://api.example.com"
     loaded_key = store.get_api_key("alice@example.com", "anthropic", with_secret=True)
+    # pragma: allowlist nextline secret
     assert loaded_key is not None and loaded_key.api_key == "sk-ant-api03-example-12345678"
 
     # Invalid payload is rejected before DB write.
@@ -390,6 +395,7 @@ def test_broker_per_user_isolation_leases_cas_and_revocation(
     key_resp = client.put(
         "/v1/credentials/api-keys/openai",
         headers={"X-Test-User": "alice@example.com"},
+        # pragma: allowlist nextline secret
         json={"api_key": "sk-proj-example-99887766", "base_url": "https://api.example.com/v1"},
     )
     assert key_resp.status_code == 200
@@ -428,6 +434,7 @@ def test_broker_per_user_isolation_leases_cas_and_revocation(
         headers={MANAGED_HOST_TOKEN_HEADER: "tok-alice-1"},
     )
     assert alice_key.status_code == 200
+    # pragma: allowlist nextline secret
     assert alice_key.json()["api_key"] == "sk-proj-example-99887766"
     assert alice_key.json()["base_url"] == "https://api.example.com/v1"
 
@@ -844,6 +851,7 @@ def test_acquire_refresh_lease_single_decrypt_and_verifies_post_read_ownership(
     with get_or_create_engine(db_uri).begin() as conn:
         conn.execute(
             sa.text(
+                # pragma: allowlist nextline secret
                 "UPDATE connections SET secret_enc = 'corrupt-envelope' "
                 "WHERE provider = 'harness:antigravity'"
             )
@@ -950,6 +958,7 @@ def _validation_app(tmp_db: str) -> FastAPI:
 @pytest.mark.parametrize(
     ("method_path", "body"),
     [
+        # pragma: allowlist nextline secret
         ("/v1/credentials/api-keys/openai", {"api_key": "sk-test-secret", "base_url": 5}),
         ("/v1/credentials/api-keys/openai", {"api_key": 12345, "extra": "sk-test-secret"}),
         ("/v1/credentials/harnesses/claude", {"payload": "sk-test-secret"}),
@@ -981,6 +990,7 @@ def test_unified_put_enforces_length_bounds_without_echo(db_uri: str) -> None:
     assert resp.status_code == 400 and long_key not in resp.text
     resp = client.put(
         "/v1/credentials/harnesses/openai",
+        # pragma: allowlist nextline secret
         json={"payload": {"api_key": "sk-ok", "base_url": "h" * 3000}},
         headers=headers,
     )

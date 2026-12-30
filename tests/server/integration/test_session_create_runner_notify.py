@@ -130,15 +130,13 @@ async def test_child_create_does_not_record_an_id_only_notify(
 ) -> None:
     # The envelope build fails, so the create sends the id-only body. That isn't a full
     # setup, so it must not be recorded as one: a later initialize() would reuse it.
+    from omnigent.server import runner_session_init
     from omnigent.server.routes import sessions as sessions_mod
-    from omnigent.server.routes._sessions import helpers
-    from omnigent.server.routes.sessions import routes_core
 
     def no_envelope(*_args: object, **_kwargs: object) -> dict[str, object]:
         raise ValueError("envelope unavailable")
 
-    monkeypatch.setattr(routes_core, "build_runner_session_init_payload", no_envelope)
-    monkeypatch.setattr(helpers, "build_runner_session_init_payload", no_envelope)
+    monkeypatch.setattr(runner_session_init, "build_runner_session_init_payload", no_envelope)
     posts: list[dict[str, Any]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:

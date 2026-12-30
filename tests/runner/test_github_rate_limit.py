@@ -72,6 +72,11 @@ def answers(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[int | None, 
     monkeypatch.setattr(
         github_resource, "_run", lambda _argv, **_: queued.pop(0) if queued else (0, "{}", "")
     )
+    # The active account's token comes from a local lookup, which takes none of the answers.
+    monkeypatch.setattr(github_resource, "_active_gh_token", lambda _root, _host: "active-token")
+    # Nor does asking when the quota resets, and each read reaches gh instead of the last failure.
+    monkeypatch.setattr(github_resource, "_rate_limit_reset", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(github_resource, "_FAILED_READ_TTL_SECONDS", 0.0)
     yield queued
 
 
@@ -513,3 +518,18 @@ def test_the_workspace_branchs_changed_files_and_diff_say_the_limit(
     )
     with pytest.raises(RateLimitedError):
         github_resource._pr_patch(root, None)
+
+
+def test_asking_when_the_quota_resets_does_not_hide_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quota = {"resources": {"core": {"remaining": 0, "reset": 0}}}
+    monkeypatch.setattr(
+        github_resource,
+        "_run",
+        lambda argv, **_: (0, json.dumps(quota), "") if "rate_limit" in argv else _REST_LIMIT,
+    )
+    with github_resource.watch_rate_limit() as watch:
+        _, _, error = _gh(_VIEW)
+        assert github_resource._note_rate_limit(error, cwd="/root", token=None)
+    assert watch.limit is not None

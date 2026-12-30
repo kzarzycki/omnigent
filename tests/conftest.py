@@ -550,8 +550,10 @@ def _forget_cached_gh_accounts() -> Generator[None, None, None]:
 def _forget_gh_accounts_if_loaded() -> None:
     # Only once a test has loaded it: importing the PR panel here would slow every test.
     github_resource = sys.modules.get("omnigent.runner.github_resource")
-    if github_resource is not None:
-        github_resource._forget_gh_accounts()
+    # A background thread can still be importing it, in which case it has cached nothing.
+    forget_accounts = getattr(github_resource, "_forget_gh_accounts", None)
+    if forget_accounts is not None:
+        forget_accounts()
     pr_resource = sys.modules.get("omnigent.runner.pr_resource")
     if pr_resource is not None:
         pr_resource.forget_read_budget()
@@ -1241,6 +1243,15 @@ def db_uri(
                 q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
                 conn.execute(_sa.text(f"TRUNCATE TABLE {q}"))
     yield _worker_db_uri
+
+
+@pytest.fixture()
+def no_hot_read_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the stores' short-lived read cache off, for tests that count statements.
+
+    With the cache on, the count depends on how recently a row was last read.
+    """
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
 
 
 @pytest.fixture()

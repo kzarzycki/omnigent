@@ -1034,7 +1034,7 @@ def _resolve_cascade_id(
     state = read_bridge_state(bridge_dir)
     if state is None or is_placeholder_conversation_id(state.conversation_id):
         return None
-    port = _resolve_rpc_port(state.conversation_id)
+    port = _resolve_rpc_port(state.conversation_id, bridge_dir=bridge_dir)
     if port is None:
         return state.conversation_id
     try:

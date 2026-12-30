@@ -167,6 +167,8 @@ vi.mock("@/hooks/useHosts", () => ({
   // options through this hook; no test here opens it, so an empty catalog is
   // enough to keep the module contract satisfied.
   useHostModelOptions: () => ({ data: [] }),
+  // The chat shows the host-update banner beside the Sidebar.
+  useUpdateHost: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 // Mutation hooks are only invoked on row actions; stub them. useConversations
@@ -1835,11 +1837,13 @@ describe("Sidebar session list", () => {
       }
     });
 
-    it("counts the same data in all mode, which is the default", () => {
-      seedReadState([{ id: "conv_unread", viewer_last_seen: 199 }]);
+    it("adds an interrupted run in all mode, which is the default", () => {
       mockConversations([
         conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 2 }),
-        conv("conv_unread", "Codex", { status: "idle", updated_at: 200 }),
+        conv("conv_interrupted", "Codex", {
+          status: "idle",
+          labels: { "omnigent.run_interrupted_at": "1700000200" },
+        }),
       ]);
       renderSidebar(true, "/", undefined, FALLBACK_SERVER_INFO);
 
@@ -2361,7 +2365,7 @@ describe("Sidebar session list", () => {
       renderWithFlag();
 
       expect(screen.getByTestId("session-status-line")).toHaveTextContent("waits on CI · PR #252");
-      fireEvent.pointerMove(screen.getByRole("link", { name: /Android lead/ }), {
+      fireEvent.pointerEnter(screen.getByRole("link", { name: /Android lead/ }), {
         pointerType: "mouse",
       });
       await waitFor(() => {

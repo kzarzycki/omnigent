@@ -351,6 +351,7 @@ async def test_numbered_items_survive_tunnel_disconnect_stages(
     assert sorted(numbers) == list(range(1, 1001))
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("split_run", [False, True])
 async def test_http_delta_runs_have_a_fixed_read_budget(
     auth_client: httpx.AsyncClient, db_uri: str, split_run: bool

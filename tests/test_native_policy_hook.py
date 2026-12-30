@@ -1760,13 +1760,12 @@ async def test_hook_outage_grid(
         thread.join(timeout=5)
 
     if scenario == "slow":
-        assert response is not None
-        assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
+        # No decision: Claude's own permission rules decide.
+        assert response is not None and response.text == ""
         assert 140.0 <= now <= 200.0, "slow 502s must consume the continuous-outage budget"
         assert len(sleeps) >= 3 and sleeps[2] > sleeps[0], "failed connects must back off"
     elif scenario == "exhausted" and hook_kind == "relay":
-        assert response is not None
-        assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
+        assert response is not None and response.text == ""
         assert 170.0 <= now <= 180.0
     elif scenario == "exhausted":
         assert response is None
@@ -1950,7 +1949,7 @@ async def test_policy_hook_absolute_deadline(
                         },
                         timeout=4.0,
                     )
-                    output = response.json()
+                    output = response.text
                 finally:
                     relay.close()
         else:
@@ -1992,10 +1991,14 @@ async def test_policy_hook_absolute_deadline(
                 assert time.monotonic() - started < 0.8, (
                     "credential refresh missed the hook deadline"
                 )
-            output = json.loads(capsys.readouterr().out)
-        decision = output["hookSpecificOutput"]
-        assert decision["permissionDecision"] == ("deny" if kind == "kimi" else "ask")
-        assert "server decision" not in decision["permissionDecisionReason"]
+            output = capsys.readouterr().out
+        if kind == "kimi":
+            decision = json.loads(output)["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny"
+            assert "server decision" not in decision["permissionDecisionReason"]
+        else:
+            # No decision: Claude's own permission rules decide.
+            assert output == ""
         if fault == "held_504":
             assert now <= 540.0
         elif fault != "refresh_lock":

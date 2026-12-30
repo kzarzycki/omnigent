@@ -289,7 +289,9 @@ async def test_session_init_registers_a_child_under_its_parents_limits(
     from tests.runner.conftest import _build_app_for_spec, _runner_client
 
     session_limits.apply_session_limits("conv_parent", SandboxResourcesSpec(memory_max="4G"))
-    app, _ = await _build_app_for_spec(_limited_spec("child", "1G"))
+    # A named sub-agent must be declared by its parent's spec.
+    spec = _limited_spec("child", "1G", sub_agents=[_limited_spec("helper", "1G")])
+    app, _ = await _build_app_for_spec(spec)
     session_id, agent_id = "conv_child", "ag_child"
     payload = {
         "session_id": session_id,

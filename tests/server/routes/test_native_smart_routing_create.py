@@ -229,10 +229,10 @@ def _routing_decision_items(db_uri: str, session_id: str) -> list[dict[str, Any]
 
 
 @pytest.mark.parametrize(
-    ("harness", "picked_model"),
+    ("harness", "picked_model", "default_args"),
     [
-        ("claude-native", CLAUDE_MODEL),
-        ("codex-native", GPT_MODEL),
+        ("claude-native", CLAUDE_MODEL, None),
+        ("codex-native", GPT_MODEL, ["--dangerously-bypass-approvals-and-sandbox"]),
     ],
 )
 async def test_fixed_native_harness_create_routes_the_model(
@@ -240,6 +240,7 @@ async def test_fixed_native_harness_create_routes_the_model(
     db_uri: str,
     harness: str,
     picked_model: str,
+    default_args: list[str] | None,
 ) -> None:
     wrappers = await _native_wrappers(client, db_uri)
     routing_client = FakeRoutingClient(RoutingResult(model=picked_model, rationale="sized task"))
@@ -263,7 +264,7 @@ async def test_fixed_native_harness_create_routes_the_model(
     # A fixed harness is not auto: subagents stay in this session's family.
     assert AUTO_HARNESS_LABEL_KEY not in conv.labels
     # The caller chose the harness, so it keeps its own default mode.
-    assert conv.terminal_launch_args is None
+    assert conv.terminal_launch_args == default_args
 
     decisions = _routing_decision_items(db_uri, session_id)
     assert len(decisions) == 1

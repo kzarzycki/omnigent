@@ -157,6 +157,7 @@ def _assert_bounded_label_reads(statements: list[str]) -> None:
         assert "conversation_labels.key in (" in sql or "conversation_labels.key =" in sql, sql
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     "state",
     [
@@ -217,6 +218,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "remote-read-only": "needs edit permission",
     }.get(state)
     target_client = client_for("factory") if remote else client
+    # Only a host-sharded deployment sends a caller to another replica.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
     target_app = target_client._transport.app
     if remote:
         _with_tools(target_client, db_uri)
@@ -328,7 +331,11 @@ async def test_lead_interrupt_matches_a_persons_stop(
             assert target in _interrupt_fenced_sessions
             runner_hanging.set()
             await asyncio.Event().wait()
-        return await httpx.ASGITransport(app=receiver).handle_async_request(request)
+        # The runner is its own process: what it posts back isn't the receiver's work.
+        return await asyncio.create_task(
+            httpx.ASGITransport(app=receiver).handle_async_request(request),
+            context=contextvars.Context(),
+        )
 
     try:
         async with httpx.AsyncClient(
@@ -641,6 +648,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         assert response.status_code == 202, response.text
                         result = response.json()
                     assert turn.cancelled()
+                    if as_tool and not remote:
+                        # An agent's stop also says whether the runner took it.
+                        assert result.pop("delivered") is True
                     if state in ("lead", "remote"):
                         # Tool stops have no HTTP response, including across replicas.
                         # Ignore logs from replicas that refused routing, and the
