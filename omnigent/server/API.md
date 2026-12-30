@@ -1396,43 +1396,61 @@ push holds a count and a web UI link, never anything from the card. A failed
 push is logged without URLs, counted in the OpenTelemetry counter
 `owner_notify_failures_total`, and tried again; it never blocks the card.
 
-### Phone Push
+### Phone Notices
 
 ```
-PUT /v1/push/devices/{installation_id}
-{"platform": "android", "token": "<Google token>",
- "filter": "all", "hold_for_background_work": false}
+GET /v1/settings/phone-notices
+
+200 OK
+{"on": true, "topic_link": "ntfy://ntfy.example/omnigent",
+ "last_sent_at": 1767052800, "failed_at": null, "failure": null}
+404 Not Found — off on this server, or for another user
+
+PUT /v1/settings/phone-notices
+{"filter": "all", "hold_for_background_work": false,
+ "app_origin": "https://omnigent.example"}
 
 204 No Content
-404 Not Found — push is off on this server
-409 Conflict — the installation id is another user's
 
-DELETE /v1/push/devices/{installation_id}
+DELETE /v1/settings/phone-notices
 
 204 No Content
+
+POST /v1/settings/phone-notices/test
+{"session_id": "<32 hex>", "app_origin": "https://omnigent.example"}
+
+200 OK
+{"accepted": true, "failure": null}
 ```
 
-Registers the signed-in user's phone for notices about sessions they own.
-`installation_id` is a UUID the app makes up. `filter` is `all`, `questions` or
-`off`. A user has at most 20 phones; the one registered longest ago is dropped.
-A phone sends the same request again when its token or settings change.
+The server can tell one user on their phone, through a topic on an
+[ntfy](https://docs.ntfy.sh) server, when an agent finished or stopped with an error
+(once, after 10 idle seconds, and again only after they open the session or write to
+it) and at once when an agent asks something. Child, archived and muted sessions, and
+those in a muted project, are never told about. `filter` is `all`, `questions` or
+`off`.
 
-The phone hears when an agent finished or stopped with an error (once, after 10
-idle seconds, and again only after the owner opens the session or writes to it)
-and at once when an agent asks something. Child, archived and muted sessions, and
-those in a muted project, are never told about. A notice holds a generic title and
-the session id, and goes through Google, which passes an iPhone's on to Apple.
+A notice holds a generic title, the session's title and an
+`omnigent://<host>/c/<id>` link that opens the session in the phone's app.
+`app_origin` is the address that app uses; it must be `https`, except on the phone
+itself. A new notice replaces the session's last one, and opening the session clears
+it. The session on the phone's screen gets none while the app keeps naming it on
+`/v1/sessions/updates`.
 
-Push is off unless the `phone_push` feature is on and the server config names a
-Google service-account key. `phone_push_available` in `GET /v1/info` says so:
+Notices are off until the user turns them on. They also need the `phone_push` feature
+and this in the server config:
 
 ```yaml
 phone_push:
-  google_service_account: /path/to/service-account.json   # mode 0600
+  ntfy_topic_url: https://ntfy.example/omnigent  # the address the phone uses too
+  ntfy_token_file: /path/to/ntfy-token           # mode 0600; may write to the topic
+  user: alice@example.com                        # only on a server with accounts
 ```
 
-Waiting notices live in server memory, so run one server process. A restart can
-lose a notice in its 10 seconds.
+Use an ntfy server of your own: anyone who can read the topic sees the sessions'
+titles. If `owner_notify` pushes question cards to the same phone, turn one of the two
+off, or each card is told twice. Waiting notices live in server memory, so run one
+server process. A restart can lose a notice in its 10 seconds.
 
 ### Read a Question's Answer (sys_read_answer)
 

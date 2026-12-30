@@ -1,4 +1,4 @@
-"""A running server tells a registered phone about its sessions, through a fake Google."""
+"""A running server tells its user about their sessions, through a fake ntfy."""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import phone_push, phone_push_decisions
@@ -23,41 +21,28 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from tests._helpers.polling import poll_until_async
 
-_PHONE = "1" * 32
-
-
-def _key_file(directory: Path) -> Path:
-    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-    path = directory / "service-account.json"
-    path.write_text(
-        json.dumps(
-            {"project_id": "demo", "client_email": "push@demo", "private_key": pem.decode()}
-        )
-    )
-    path.chmod(0o600)
-    return path
+_ORIGIN = "https://omnigent.example"
 
 
 @pytest.mark.asyncio
-async def test_a_registered_phone_hears_again_only_after_its_owner_opens_or_writes(
+async def test_the_user_hears_again_only_after_opening_or_writing(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sent: list[dict[str, object]] = []
 
-    def google(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "oauth2.googleapis.com":
-            return httpx.Response(200, json={"access_token": "access", "expires_in": 3599})
-        sent.append(json.loads(request.content)["message"])
+    def ntfy(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            sent.append(json.loads(request.content))
         return httpx.Response(200, json={})
+
+    token = tmp_path / "ntfy-token"
+    token.write_text("write-only")
+    token.chmod(0o600)
 
     monkeypatch.setattr(
         phone_push,
         "PhonePushSender",
-        functools.partial(phone_push.PhonePushSender, transport=httpx.MockTransport(google)),
+        functools.partial(phone_push.PhonePushSender, transport=httpx.MockTransport(ntfy)),
     )
     monkeypatch.setattr(phone_push_decisions, "SETTLE_S", 0.0)
     store = SqlAlchemyConversationStore(db_uri)
@@ -69,7 +54,12 @@ async def test_a_registered_phone_hears_again_only_after_its_owner_opens_or_writ
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         feature_flags=FeatureFlags(frozenset({Feature.PHONE_PUSH})),
-        server_config={"phone_push": {"google_service_account": str(_key_file(tmp_path))}},
+        server_config={
+            "phone_push": {
+                "ntfy_topic_url": "https://ntfy.example/omnigent",
+                "ntfy_token_file": str(token),
+            }
+        },
     )
     session = store.create_conversation(title="a").id
     _session_status_cache.clear()
@@ -86,16 +76,16 @@ async def test_a_registered_phone_hears_again_only_after_its_owner_opens_or_writ
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            assert (await client.get("/v1/info")).json()["phone_push_available"] is True
-            registered = await client.put(
-                f"/v1/push/devices/{_PHONE}", json={"platform": "android", "token": "token-a"}
-            )
-            assert registered.status_code == 204
+            settings = "/v1/settings/phone-notices"
+            assert (await client.get(settings)).json()["on"] is False
+            await finish_a_turn()
+            assert sent == []
+            turned_on = await client.put(settings, json={"app_origin": _ORIGIN})
+            assert turned_on.status_code == 204
 
             await finish_a_turn()
             await poll_until_async(lambda: len(sent) == 1, timeout_s=10.0)
-            assert sent[0]["token"] == "token-a"
-            assert sent[0]["data"] == {"session_id": session}
+            assert sent[0]["click"] == f"omnigent://omnigent.example/c/{session}"
             await finish_a_turn()
             assert len(sent) == 1
 

@@ -8464,6 +8464,152 @@
         "title": "PermissionObject",
         "type": "object"
       },
+      "PhoneNoticeTestRequest": {
+        "additionalProperties": false,
+        "description": "Which of the caller's sessions the test notice opens.",
+        "properties": {
+          "app_origin": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "App Origin",
+            "type": "string"
+          },
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "app_origin"
+        ],
+        "title": "PhoneNoticeTestRequest",
+        "type": "object"
+      },
+      "PhoneNoticeTestResponse": {
+        "description": "Whether ntfy accepted the notice. Only the phone's user knows if it arrived.",
+        "properties": {
+          "accepted": {
+            "title": "Accepted",
+            "type": "boolean"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          }
+        },
+        "required": [
+          "accepted",
+          "failure"
+        ],
+        "title": "PhoneNoticeTestResponse",
+        "type": "object"
+      },
+      "PhoneNoticesRequest": {
+        "additionalProperties": false,
+        "description": "What to hear about, and the address the phone's app reaches this server at.",
+        "properties": {
+          "app_origin": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "App Origin",
+            "type": "string"
+          },
+          "filter": {
+            "default": "all",
+            "enum": [
+              "all",
+              "questions",
+              "off"
+            ],
+            "title": "Filter",
+            "type": "string"
+          },
+          "hold_for_background_work": {
+            "default": false,
+            "title": "Hold For Background Work",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "app_origin"
+        ],
+        "title": "PhoneNoticesRequest",
+        "type": "object"
+      },
+      "PhoneNoticesResponse": {
+        "description": "The caller's phone notices, and whether the last ones got through.",
+        "properties": {
+          "failed_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed At"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          },
+          "last_sent_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Sent At"
+          },
+          "on": {
+            "title": "On",
+            "type": "boolean"
+          },
+          "topic_link": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topic Link"
+          }
+        },
+        "required": [
+          "on",
+          "topic_link",
+          "last_sent_at",
+          "failed_at",
+          "failure"
+        ],
+        "title": "PhoneNoticesResponse",
+        "type": "object"
+      },
       "PickerInfo": {
         "description": "How a deployment curates what the New Chat picker shows.\n\nDisplay only: it narrows the picker, never what exists. Every agent stays\nseeded, forkable and reachable through the API.",
         "properties": {
@@ -9736,48 +9882,6 @@
           "base_sha"
         ],
         "title": "PullRequestCommentAnchor",
-        "type": "object"
-      },
-      "PushDeviceRequest": {
-        "additionalProperties": false,
-        "description": "One phone's push token and what it wants to be told.",
-        "properties": {
-          "filter": {
-            "default": "all",
-            "enum": [
-              "all",
-              "questions",
-              "off"
-            ],
-            "title": "Filter",
-            "type": "string"
-          },
-          "hold_for_background_work": {
-            "default": false,
-            "title": "Hold For Background Work",
-            "type": "boolean"
-          },
-          "platform": {
-            "enum": [
-              "android",
-              "ios"
-            ],
-            "title": "Platform",
-            "type": "string"
-          },
-          "token": {
-            "maxLength": 4096,
-            "minLength": 1,
-            "pattern": "^[!-~]+$",
-            "title": "Token",
-            "type": "string"
-          }
-        },
-        "required": [
-          "platform",
-          "token"
-        ],
-        "title": "PushDeviceRequest",
         "type": "object"
       },
       "QueuedEvent": {
@@ -11476,11 +11580,6 @@
           },
           "needs_setup": {
             "title": "Needs Setup",
-            "type": "boolean"
-          },
-          "phone_push_available": {
-            "default": false,
-            "title": "Phone Push Available",
             "type": "boolean"
           },
           "picker": {
@@ -29942,88 +30041,6 @@
         ]
       }
     },
-    "/v1/push/devices/{installation_id}": {
-      "delete": {
-        "description": "Forget the caller's phone. Works while push is off, so sign-out always can.",
-        "operationId": "unregister_device_v1_push_devices__installation_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "installation_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Installation Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Unregister Device",
-        "tags": [
-          "settings"
-        ]
-      },
-      "put": {
-        "description": "Add the caller's phone, or replace its token and settings.",
-        "operationId": "register_device_v1_push_devices__installation_id__put",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "installation_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Installation Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PushDeviceRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Register Device",
-        "tags": [
-          "settings"
-        ]
-      }
-    },
     "/v1/runners": {
       "get": {
         "description": "Return currently online runners owned by the requesting user.\n\nWhen auth is active, only runners whose tunnel was\nestablished by the same user are returned. Without auth,\nall online runners are listed (single-user / dev mode).\n\n**Returns:** A `{\"data\": [...]}` list with runner ids and advertised harnesses.",
@@ -39931,6 +39948,116 @@
           }
         },
         "summary": "Save Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/v1/settings/phone-notices": {
+      "delete": {
+        "description": "Turn notices off.",
+        "operationId": "turn_off_phone_notices_v1_settings_phone_notices_delete",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Turn Off Phone Notices",
+        "tags": [
+          "settings"
+        ]
+      },
+      "get": {
+        "description": "Read whether notices are on, and whether they get through to ntfy.",
+        "operationId": "get_phone_notices_v1_settings_phone_notices_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhoneNoticesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Phone Notices",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Turn notices on, or change what they are about.",
+        "operationId": "turn_on_phone_notices_v1_settings_phone_notices_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PhoneNoticesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Turn On Phone Notices",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/v1/settings/phone-notices/test": {
+      "post": {
+        "description": "Send a notice now that opens one of the caller's sessions.",
+        "operationId": "test_phone_notices_v1_settings_phone_notices_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PhoneNoticeTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhoneNoticeTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Phone Notices",
         "tags": [
           "settings"
         ]

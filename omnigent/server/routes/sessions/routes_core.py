@@ -6042,6 +6042,9 @@ def register_core_routes(
           server answers ``{"type": "quiet", "heartbeat_s": n}``, then sends
           only changes that can notify or change the badge, and a heartbeat
           every n seconds, until a ``watch`` without it.
+        - ``{"type": "on_screen", "session_id": "..."}`` — sent every 10 seconds by a
+          phone whose notices come from the server, naming the session it shows
+          (``null`` for none), so that session's notices can wait to be seen there.
         - **server → client**:
           ``{"type": "snapshot", "items": [SessionListItem, ...]}`` once
           per ``watch`` (full state for the new set), then
@@ -6092,6 +6095,8 @@ def register_core_routes(
         quiet_heartbeat: float | None = None
         # What notifications saw of each watched row, last sent on a quiet stream.
         last_sent_key: dict[str, Hashable] = {}
+        # The session this phone last said it shows.
+        on_screen: str | None = None
         # Announcements a quiet stream held back, sent when it turns full again.
         held_frames: set[str] = set()
         # Serializes the read-diff-send-update critical section between the
@@ -6313,12 +6318,18 @@ def register_core_routes(
 
         async def _reader() -> None:
             """Apply incoming watch-set updates and snapshot each one."""
-            nonlocal watched, extension
+            nonlocal watched, extension, on_screen
             while True:
                 raw = await websocket.receive_text()
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "on_screen":
+                    shown = msg.get("session_id")
+                    shown = shown if isinstance(shown, str) and shown else None
+                    phone_push.on_screen(shown, on_screen, user_id)
+                    on_screen = shown
                     continue
                 if not isinstance(msg, dict) or msg.get("type") != "watch":
                     # Forward-compatible: ignore frames we don't understand.
@@ -6524,6 +6535,7 @@ def register_core_routes(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            phone_push.on_screen(None, on_screen, user_id)
             if extension is not None:
                 extension.close()
             _logger.info(

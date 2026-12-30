@@ -1,4 +1,4 @@
-"""Phone push costs nothing until it is turned on and has a key."""
+"""Phone push costs nothing until it is turned on and has a topic."""
 
 from __future__ import annotations
 
@@ -12,12 +12,8 @@ from fastapi import FastAPI
 from omnigent.runtime import pending_elicitations
 from omnigent.server import phone_push
 from omnigent.server.feature_flags import Feature, FeatureFlags
-from omnigent.server.phone_push_sender import SendResult
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes._sessions.common import _session_status_cache
-from omnigent.stores.push_device_store import PushDeviceStore
-
-_PHONE = "1" * 32
 
 
 class _Untouched:
@@ -28,7 +24,7 @@ class _Untouched:
 
 
 class _Sender:
-    async def send(self, *_args: object, **_kwargs: object) -> SendResult:
+    async def send(self, *_args: object, **_kwargs: object) -> str | None:
         raise AssertionError("push is off, yet a notice was sent")
 
 
@@ -49,16 +45,18 @@ def _run_a_session(session_id: str) -> None:
     phone_push.child_ended(session_id, live=True, failure_origin=None)
     phone_push.background_work_ended(session_id)
     phone_push.session_opened(session_id, None)
+    phone_push.on_screen(session_id, None, None)
+    phone_push.on_screen(None, session_id, None)
 
 
 @pytest.mark.asyncio
 async def test_with_the_feature_off_nothing_is_scheduled_read_or_sent() -> None:
     push = phone_push.PhonePush(
         _Sender(),  # type: ignore[arg-type]
-        devices=_Untouched(),  # type: ignore[arg-type]
+        owner=None,
+        settings=_Untouched(),  # type: ignore[arg-type]
         conversations=_Untouched(),  # type: ignore[arg-type]
         projects=None,
-        single_user=True,
         enabled=lambda: False,
     )
     phone_push.configure(push)
@@ -75,10 +73,10 @@ async def test_turning_the_feature_off_drops_a_turn_end_that_waits(db_uri: str) 
     now = [0.0]
     push = phone_push.PhonePush(
         _Sender(),  # type: ignore[arg-type]
-        devices=_Untouched(),  # type: ignore[arg-type]
+        owner=None,
+        settings=_Untouched(),  # type: ignore[arg-type]
         conversations=_Untouched(),  # type: ignore[arg-type]
         projects=None,
-        single_user=True,
         enabled=lambda: on[0],
         clock=lambda: now[0],
     )
@@ -95,17 +93,19 @@ async def test_turning_the_feature_off_drops_a_turn_end_that_waits(db_uri: str) 
 
 
 @pytest.mark.asyncio
-async def test_without_a_key_the_server_offers_no_push(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+async def test_without_a_topic_the_server_offers_nothing(
+    app: FastAPI, client: httpx.AsyncClient
 ) -> None:
     app.state.feature_flags = FeatureFlags(frozenset({Feature.PHONE_PUSH}))
-    assert (await client.get("/v1/info")).json()["phone_push_available"] is False
-    response = await client.put(
-        f"/v1/push/devices/{_PHONE}", json={"platform": "android", "token": "token-a"}
-    )
-    assert response.status_code == 404
-    assert PushDeviceStore(db_uri).list_for_user(None) == []
-    assert phone_push._push is None
+    body = {"app_origin": "https://omnigent.example"}
+    for response in (
+        await client.get("/v1/settings/phone-notices"),
+        await client.put("/v1/settings/phone-notices", json=body),
+        await client.delete("/v1/settings/phone-notices"),
+        await client.post("/v1/settings/phone-notices/test", json={**body, "session_id": "a"}),
+    ):
+        assert response.status_code == 404
+    assert phone_push.current() is None
 
 
 def test_the_feature_is_off_by_default() -> None:

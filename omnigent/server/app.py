@@ -241,6 +241,7 @@ from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.model_upgrades import create_model_upgrades_router
 from omnigent.server.routes.passkeys import create_passkeys_router
+from omnigent.server.routes.phone_notices import create_phone_notices_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -248,7 +249,6 @@ from omnigent.server.routes.proactive_agent_settings import (
     create_proactive_agent_settings_router,
 )
 from omnigent.server.routes.projects import create_projects_router
-from omnigent.server.routes.push_devices import create_push_devices_router
 from omnigent.server.routes.reauth import create_reauth_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
@@ -335,7 +335,6 @@ from omnigent.stores.project_store.access import (
     DefaultProjectAccessProvider,
     ProjectAccessProvider,
 )
-from omnigent.stores.push_device_store import PushDeviceStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
 from omnigent.stores.space_store import SpaceStore
@@ -683,8 +682,6 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/inbox-badge; absent on older servers, which clients treat as
     # unsupported.
     inbox_badge_setting: bool = False
-    # Whether a phone app may register for push notices (``/v1/push/devices``).
-    phone_push_available: bool = False
     # Setup default for the sidebar Inbox badge when a user has not chosen: "all"
     # (upstream behavior) or "approvals_only". Absent on older servers (treated as "all").
     inbox_badge_default: Literal["all", "approvals_only"] = "all"
@@ -3691,21 +3688,9 @@ def create_app(
         lambda runner_id: tunnel_registry.get(runner_id) is not None, _attach_joined_session
     )
     user_settings_store = open_user_settings_store(conversation_store)
-    push_sender = phone_push.sender_from_config(resolved_server_config)
-    push_location = getattr(conversation_store, "storage_location", None)
-    push_devices = (
-        PushDeviceStore(push_location)
-        if isinstance(push_location, str) and push_location
-        else None
+    push_config = phone_push.sender_from_config(
+        resolved_server_config, single_user=auth_provider is None
     )
-
-    def phone_push_available() -> bool:
-        """Whether this server sends push notices to phones right now."""
-        return (
-            push_sender is not None
-            and push_devices is not None
-            and app.state.feature_flags.enabled(Feature.PHONE_PUSH)
-        )
 
     if user_settings_store is not None:
         host_registry.thinking_summaries_resolver = session_owner_thinking_summaries(
@@ -4033,16 +4018,22 @@ def create_app(
         )
         push = (
             phone_push.PhonePush(
-                push_sender,
-                devices=push_devices,
+                push_config[0],
+                owner=push_config[1],
+                settings=user_settings_store,
                 conversations=conversation_store,
                 projects=project_store,
-                single_user=auth_provider is None,
-                enabled=phone_push_available,
+                enabled=lambda: app.state.feature_flags.enabled(Feature.PHONE_PUSH),
             )
-            if push_sender is not None and push_devices is not None
+            if push_config is not None and user_settings_store is not None
             else None
         )
+        if push is not None and push_config is not None and user_settings_store is not None:
+            push.settings_changed(
+                await asyncio.to_thread(
+                    user_settings_store.get_phone_notices, user_id=push_config[1]
+                )
+            )
         phone_push.configure(push)
         turn_wedged_watchdog_task = asyncio.create_task(
             turn_wedged.run_watchdog_loop(conversation_store),
@@ -6603,7 +6594,6 @@ def create_app(
                 and user_settings_store is not None,
                 "thinking_summaries": user_settings_store is not None,
                 "inbox_badge_setting": user_settings_store is not None,
-                "phone_push_available": phone_push_available(),
                 "inbox_badge_default": inbox_badge_default,
                 # Under ``grant`` the switch does nothing for sessions, so the UI hides it.
                 "admin_view": admin_view_supported and admin_session_access() != "grant",
@@ -7404,11 +7394,9 @@ def create_app(
         tags=["circuit_breaker"],
     )
 
-    if push_devices is not None:
+    if user_settings_store is not None:
         app.include_router(
-            create_push_devices_router(
-                push_devices, auth_provider, available=phone_push_available
-            ),
+            create_phone_notices_router(user_settings_store, conversation_store, auth_provider),
             prefix="/v1",
             tags=["settings"],
         )

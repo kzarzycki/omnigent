@@ -64,7 +64,6 @@ _UNLISTED_TABLES = frozenset(
         "pr_watch_deliveries",
         "pr_watches",
         "preferences",
-        "push_devices",
         "scheduled_task_runs",
         "scheduled_task_shares",
         "scheduled_tasks",

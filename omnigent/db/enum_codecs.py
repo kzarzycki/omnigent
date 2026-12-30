@@ -6,8 +6,7 @@ Several low-cardinality closed-set columns (``conversations.kind``,
 ``hosts.status``, ``agents.kind``, ``scheduled_tasks.state``,
 ``scheduled_tasks.execution_target``,
 ``scheduled_task_runs.status``, ``session_journal_entries.kind``,
-``inbox_items.status``, ``memories.actor_type``, ``push_devices.platform``,
-``push_devices.notify_filter``) are stored as integer codes
+``inbox_items.status``, ``memories.actor_type``) are stored as integer codes
 rather than their string names — smaller rows and a tighter ``CHECK`` than a free ``VARCHAR``.
 The string names remain the
 contract for entities, the HTTP API, the web client, and the SDKs; the
@@ -188,18 +187,6 @@ INBOX_ITEM_STATUS: dict[str, int] = {
 # new type also needs a migration.
 MEMORY_ACTOR_TYPE: dict[str, int] = {
     "user": 1,
-}
-
-# Which push service a ``push_devices`` row's token belongs to, and which notices
-# that phone wants. The columns' CHECKs list these codes.
-PUSH_DEVICE_PLATFORM: dict[str, int] = {
-    "android": 1,
-    "ios": 2,
-}
-PUSH_NOTIFY_FILTER: dict[str, int] = {
-    "all": 1,
-    "questions": 2,
-    "off": 3,
 }
 
 

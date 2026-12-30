@@ -13,21 +13,26 @@ import pytest_asyncio
 from omnigent.runtime import pending_elicitations
 from omnigent.server import phone_push, session_live_state
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
-from omnigent.server.phone_push_decisions import SETTLE_S, NoticeKind, PushDecisions
-from omnigent.server.phone_push_sender import SendResult
+from omnigent.server.phone_push_decisions import (
+    ON_SCREEN_S,
+    SEEN_AFTER_S,
+    SETTLE_S,
+    NoticeKind,
+    PushDecisions,
+)
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, muted_label_key
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from omnigent.stores.push_device_store import PushDevice, PushDeviceStore
+from omnigent.stores.user_settings_store import PhoneNotices, UserSettingsStore
 from tests._helpers.polling import poll_until_async
 
 _FINISHED = "An agent finished"
 _FAILED = "An agent stopped with an error"
 _QUESTION = "An agent needs your input"
-_PHONE = "1" * 32
+_ORIGIN = "https://omnigent.example"
 
 
 class _World:
@@ -65,7 +70,7 @@ class _World:
         return [
             (end.session, end.kind)
             for end in self.decisions.take_due()
-            if self.decisions.claim(end.session, "phone")
+            if end.kind is NoticeKind.QUESTION or self.decisions.claim(end.session)
         ]
 
 
@@ -170,6 +175,83 @@ def test_opening_the_session_ends_the_wait_after_background_work() -> None:
     assert world.after(SETTLE_S) == []
 
 
+@pytest.mark.parametrize("ends", ["leaves", "goes silent"])
+def test_a_turn_end_not_seen_on_the_phones_screen_is_told(ends: str) -> None:
+    """A frozen app never says it left, and its connection can stay open."""
+    world = _World()
+    world.start("s")
+    world.end("s")
+    world.after(SETTLE_S - 1)
+    world.decisions.on_screen("s")
+    assert world.after(1) == []
+    if ends == "leaves":
+        world.decisions.left_screen("s")
+        assert world.after(0) == [("s", NoticeKind.FINISHED)]
+    else:
+        assert world.after(ON_SCREEN_S - 2) == []
+        assert world.decisions.next_due() == world.now + 1
+        assert world.after(1) == [("s", NoticeKind.FINISHED)]
+
+
+def test_a_turn_end_seen_on_the_phones_screen_is_not_told() -> None:
+    world = _World()
+    world.start("s")
+    world.decisions.on_screen("s")
+    world.end("s")
+    world.decisions.on_screen("s")
+    assert world.after(SETTLE_S) == []
+    assert world.decisions.on_screen("s")
+    assert world.after(ON_SCREEN_S) == []
+
+    # It wasn't told, so the next one is.
+    world.start("s")
+    world.end("s")
+    assert world.after(SETTLE_S) == [("s", NoticeKind.FINISHED)]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_question_waits_until_the_open_page_must_have_shown_it(answered: bool) -> None:
+    world = _World()
+    world.start("s")
+    world.decisions.on_screen("s")
+    world.open_questions.add("s")
+    assert not world.decisions.question_asked("s", "q1")
+    # Too soon to have been seen: naming the session again only makes it wait longer.
+    world.after(SEEN_AFTER_S - 1)
+    world.decisions.on_screen("s")
+    if answered:
+        world.open_questions.clear()
+    told = [] if answered else [("s", NoticeKind.QUESTION)]
+    assert world.after(ON_SCREEN_S) == told
+
+    world.decisions.on_screen("s")
+    world.open_questions.add("s")
+    assert not world.decisions.question_asked("s", "q2")
+    world.after(SEEN_AFTER_S)
+    world.decisions.on_screen("s")
+    assert world.after(ON_SCREEN_S) == []
+
+
+def test_another_session_on_the_screen_changes_nothing() -> None:
+    world = _World()
+    world.decisions.on_screen("other")
+    world.start("s")
+    world.end("s")
+    assert world.after(SETTLE_S) == [("s", NoticeKind.FINISHED)]
+    assert world.decisions.question_asked("s", "q")
+
+
+def test_a_dropped_notice_leaves_the_session_untold() -> None:
+    world = _World()
+    world.start("s")
+    world.end("s")
+    assert world.after(SETTLE_S) == [("s", NoticeKind.FINISHED)]
+    world.decisions.not_sent("s")
+    world.start("s")
+    world.end("s")
+    assert world.after(SETTLE_S) == [("s", NoticeKind.FINISHED)]
+
+
 @pytest.mark.parametrize("seed", range(60))
 def test_any_order_of_events_keeps_the_promises(seed: int) -> None:
     """Told at most once until opened; never while busy; every new question told."""
@@ -178,10 +260,24 @@ def test_any_order_of_events_keeps_the_promises(seed: int) -> None:
     sessions = ["a", "b"]
     told_since_opened: set[str] = set()
     last_busy = dict.fromkeys(sessions, 0.0)
+    screen_until = dict.fromkeys(sessions, 0.0)
     asked = 0
     for _ in range(300):
         session = rng.choice(sessions)
-        event = rng.choice(["start", "end", "child", "child_end", "ask", "open", "tick", "tick"])
+        event = rng.choice(
+            [
+                "start",
+                "end",
+                "child",
+                "child_end",
+                "ask",
+                "open",
+                "screen",
+                "leave",
+                "tick",
+                "tick",
+            ]
+        )
         if event == "start":
             world.start(session)
         elif event == "end" and session in world.running:
@@ -194,19 +290,28 @@ def test_any_order_of_events_keeps_the_promises(seed: int) -> None:
             last_busy[session] = world.now
         elif event == "ask":
             asked += 1
-            assert world.decisions.question_asked(session, f"q{asked}")
+            tell = world.decisions.question_asked(session, f"q{asked}")
+            assert tell == (world.now >= screen_until[session])
         elif event == "open":
             world.decisions.session_opened(session)
             told_since_opened.discard(session)
+        elif event == "screen":
+            world.decisions.on_screen(session)
+            screen_until[session] = world.now + ON_SCREEN_S
+        elif event == "leave":
+            world.decisions.left_screen(session)
+            screen_until[session] = 0.0
         elif event == "tick":
             for name, _kind in world.after(rng.uniform(0.0, SETTLE_S)):
                 assert name not in told_since_opened
                 told_since_opened.add(name)
                 assert name not in world.running
                 assert not world.running_children.get(name)
+                assert world.now >= screen_until[name]
                 assert world.now - last_busy[name] >= SETTLE_S
     # A quiet end always gets told, whatever came before it.
     for name in sessions:
+        world.decisions.left_screen(name)
         world.running_children[name] = 0
         world.decisions.session_opened(name)
         world.start(name)
@@ -215,41 +320,53 @@ def test_any_order_of_events_keeps_the_promises(seed: int) -> None:
 
 
 class _Phone:
-    """Stands in for Google: records what each token was sent."""
+    """Stands in for ntfy: records what it was sent, and what was cleared."""
 
     def __init__(self) -> None:
-        self.sent: list[tuple[str, str, str]] = []
-        self.result = SendResult.SENT
+        self.sent: list[tuple[str, str, str, str]] = []
+        self.cleared: list[str] = []
+        self.failure: str | None = None
 
-    async def send(self, platform: str, token: str, *, title: str, session_id: str) -> SendResult:
-        self.sent.append((token, title, session_id))
-        return self.result
+    async def send(self, *, title: str, text: str, link: str, session_id: str) -> str | None:
+        self.sent.append((title, text, link, session_id))
+        return self.failure
+
+    async def clear(self, session_id: str) -> str | None:
+        self.cleared.append(session_id)
+        return self.failure
 
 
 class _Server:
     """Real stores and the real status publish, with a hand-moved clock."""
 
-    def __init__(self, db_uri: str, *, single_user: bool = True) -> None:
+    def __init__(self, db_uri: str, *, owner: str | None = None) -> None:
         self.now = 0.0
         self.on = True
+        self.owner = owner
         self.store = SqlAlchemyConversationStore(db_uri)
         self.projects = SqlAlchemyProjectStore(db_uri)
-        self.devices = PushDeviceStore(db_uri)
+        self.settings = UserSettingsStore(db_uri)
         self.phone = _Phone()
         self.push = phone_push.PhonePush(
             self.phone,  # type: ignore[arg-type]
-            devices=self.devices,
+            owner=owner,
+            settings=self.settings,
             conversations=self.store,
             projects=self.projects,
-            single_user=single_user,
             enabled=lambda: self.on,
             clock=lambda: self.now,
         )
 
-    def register(self, **settings: object) -> None:
-        wanted = {"notify_filter": "all", "hold_for_background_work": False, **settings}
-        device = PushDevice(platform="android", token="phone", **wanted)  # type: ignore[arg-type]
-        self.devices.register(None, _PHONE, device)
+    def choose(self, **settings: object) -> None:
+        wanted = {
+            "filter": "all",
+            "hold_for_background_work": False,
+            "app_origin": _ORIGIN,
+            **settings,
+        }
+        notices = PhoneNotices(**wanted)  # type: ignore[arg-type]
+        self.settings.save_phone_notices(notices, user_id=self.owner)
+        self.push.settings_changed(notices)
 
     async def settle(self) -> None:
         """Let queued events, store writes and sends finish."""
@@ -265,7 +382,7 @@ class _Server:
         self.now += seconds
         self.push._tell_due()
         await self.settle()
-        return [(title, session_id) for _, title, session_id in self.phone.sent[before:]]
+        return [(title, session_id) for title, _, _, session_id in self.phone.sent[before:]]
 
 
 def _publish(session_id: str, *statuses: str, **details: str) -> None:
@@ -276,7 +393,7 @@ def _publish(session_id: str, *statuses: str, **details: str) -> None:
 @pytest_asyncio.fixture()
 async def server(db_uri: str) -> AsyncIterator[_Server]:
     async with _running(_Server(db_uri)) as built:
-        built.register()
+        built.choose()
         yield built
 
 
@@ -307,7 +424,7 @@ async def test_finished_failed_and_asking_sessions_each_tell_once(server: _Serve
     pending_elicitations.record_publish(asking, dict(question))
     pending_elicitations.record_publish(asking, dict(question))
     await server.settle()
-    assert [(title, sid) for _, title, sid in server.phone.sent] == [(_QUESTION, asking)]
+    assert [(title, sid) for title, _, _, sid in server.phone.sent] == [(_QUESTION, asking)]
 
     assert sorted(await server.wait()) == sorted([(_FINISHED, finished), (_FAILED, failed)])
     _publish(finished, "running", "idle")
@@ -387,12 +504,17 @@ def _mute_project(server: _Server, session: str) -> None:
 
 
 def _turn_phone_off(server: _Server, session: str) -> None:
-    server.register(notify_filter="off")
+    server.choose(filter="off")
+
+
+def _turn_notices_off(server: _Server, session: str) -> None:
+    server.settings.save_phone_notices(None, user_id=None)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "silence", [_archive, _make_side_chat, _mute, _mute_project, _turn_phone_off]
+    "silence",
+    [_archive, _make_side_chat, _mute, _mute_project, _turn_phone_off, _turn_notices_off],
 )
 async def test_silenced_sessions_tell_nothing(
     server: _Server, silence: Callable[[_Server, str], None]
@@ -411,7 +533,7 @@ async def test_silenced_sessions_tell_nothing(
 
 @pytest.mark.asyncio
 async def test_the_questions_filter_drops_turn_ends_only(server: _Server) -> None:
-    server.register(notify_filter="questions")
+    server.choose(filter="questions")
     session = server.store.create_conversation(title="a").id
     _publish(session, "running", "idle")
     assert await server.wait() == []
@@ -419,12 +541,12 @@ async def test_the_questions_filter_drops_turn_ends_only(server: _Server) -> Non
         session, {"type": "response.elicitation_request", "elicitation_id": "q1"}
     )
     await server.settle()
-    assert [title for _, title, _ in server.phone.sent] == [_QUESTION]
+    assert [title for title, _, _, _ in server.phone.sent] == [_QUESTION]
 
 
 @pytest.mark.asyncio
-async def test_a_phone_that_holds_for_background_work_hears_when_it_ends(server: _Server) -> None:
-    server.register(hold_for_background_work=True)
+async def test_an_owner_who_waits_for_background_work_hears_when_it_ends(server: _Server) -> None:
+    server.choose(hold_for_background_work=True)
     session = server.store.create_conversation(title="a").id
     server.store.set_background_work_running(session, True)
     _publish(session, "running", "idle")
@@ -453,119 +575,110 @@ async def test_stopping_or_cleaning_up_a_child_tells_nothing(server: _Server) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("other_phone", [False, True])
-async def test_a_phone_that_holds_out_hears_a_later_turn(
-    server: _Server, other_phone: bool
-) -> None:
-    """The turn it held out for never got told, so the next one is, also beside another phone."""
-    server.register(hold_for_background_work=True)
-    if other_phone:
-        server.devices.register(None, "2" * 32, PushDevice("android", "other", "all", False))
-    session = server.store.create_conversation(title="a").id
-    server.store.set_background_work_running(session, True)
-    _publish(session, "running", "idle")
-    await server.wait()
-    assert [token for token, _, _ in server.phone.sent] == ["other"] * other_phone
-
-    _publish(session, "running")
-    session_helpers._set_background_work_running(session, False)
-    _publish(session, "idle")
-    await server.wait()
-    await server.wait()
-    assert sorted(token for token, _, _ in server.phone.sent) == ["other"] * other_phone + [
-        "phone"
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("seed", range(20))
-async def test_each_phone_is_told_once_in_any_order_of_events(server: _Server, seed: int) -> None:
-    """One phone holds out for background work and one doesn't; neither affects the other."""
-    rng = random.Random(seed)
-    server.register(hold_for_background_work=True)
-    server.devices.register(None, "2" * 32, PushDevice("android", "other", "all", False))
-    session = server.store.create_conversation(title="a").id
-    told: list[str] = []
-    background = False
-
-    async def wait() -> None:
-        before = len(server.phone.sent)
-        await server.wait()
-        new = [token for token, _, _ in server.phone.sent[before:]]
-        assert not (background and "phone" in new)
-        told.extend(new)
-        assert len(told) == len(set(told))
-
-    events = ["turn"] * 5 + ["start", "work", "work", "open", "wait"]
-    for _ in range(40):
-        event = rng.choice(events)
-        if event == "turn":
-            _publish(session, "running", "idle")
-            if rng.random() < 0.7:
-                await wait()
-        elif event == "start":
-            _publish(session, "running")
-        elif event == "work":
-            background = not background
-            session_helpers._set_background_work_running(session, background)
-        elif event == "open":
-            await wait()
-            phone_push.session_opened(session, None)
-            told.clear()
-        else:
-            await wait()
-    background = False
-    session_helpers._set_background_work_running(session, False)
-    _publish(session, "running", "idle")
-    await wait()
-    assert sorted(told) == ["other", "phone"]
-
-
-@pytest.mark.asyncio
-async def test_a_phone_told_already_is_not_told_again_for_one_that_holds_out(
-    server: _Server,
-) -> None:
-    server.register(hold_for_background_work=True)
-    server.devices.register(None, "2" * 32, PushDevice("android", "other", "all", False))
+async def test_a_turn_held_for_background_work_is_told_by_a_later_one(server: _Server) -> None:
+    server.choose(hold_for_background_work=True)
     session = server.store.create_conversation(title="a").id
     server.store.set_background_work_running(session, True)
     for _ in range(2):
         _publish(session, "running", "idle")
-        await server.wait()
-        assert [token for token, _, _ in server.phone.sent] == ["other"]
+        assert await server.wait() == []
+
     _publish(session, "running")
     session_helpers._set_background_work_running(session, False)
     _publish(session, "idle")
-    await server.wait()
-    assert [token for token, _, _ in server.phone.sent] == ["other", "phone"]
+    assert await server.wait() == [(_FINISHED, session)]
+    assert await server.wait() == []
 
 
 @pytest.mark.asyncio
-async def test_a_token_google_no_longer_knows_is_forgotten(server: _Server) -> None:
+@pytest.mark.parametrize("holds", [False, True])
+async def test_background_work_that_ends_after_the_turn_was_seen_is_told_only_on_request(
+    server: _Server, holds: bool
+) -> None:
+    server.choose(hold_for_background_work=holds)
     session = server.store.create_conversation(title="a").id
-    server.phone.result = SendResult.UNREGISTERED
+    server.store.set_background_work_running(session, True)
+    phone_push.on_screen(session, None, None)
+    _publish(session, "running", "idle")
+    assert await server.wait() == []
+    phone_push.on_screen(session, session, None)
+    await server.settle()
+    phone_push.on_screen(None, session, None)
+    assert server.phone.sent == []
+
+    session_helpers._set_background_work_running(session, False)
+    assert await server.wait() == ([(_FINISHED, session)] if holds else [])
+
+
+@pytest.mark.asyncio
+async def test_a_notice_names_the_session_and_links_to_it(server: _Server) -> None:
+    session = server.store.create_conversation(title="Fix the build").id
     _publish(session, "running", "idle")
     await server.wait()
-    assert server.devices.list_for_user(None) == []
+    assert server.phone.sent == [
+        (_FINISHED, "Fix the build", f"omnigent://omnigent.example/c/{session}", session)
+    ]
+    assert server.push.record.last_sent_at is not None
 
 
 @pytest.mark.asyncio
-async def test_only_the_owner_is_told_and_only_they_reset_it(db_uri: str) -> None:
+async def test_opening_a_session_clears_its_notice_once(server: _Server) -> None:
+    session = server.store.create_conversation(title="a").id
+    phone_push.session_opened(session, None)
+    _publish(session, "running", "idle")
+    await server.wait()
+    assert server.phone.cleared == []
+    phone_push.session_opened(session, None)
+    phone_push.session_opened(session, None)
+    await server.settle()
+    assert server.phone.cleared == [session]
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_notice_shows_and_the_next_turn_end_is_told(server: _Server) -> None:
+    session = server.store.create_conversation(title="a").id
+    server.phone.failure = "HTTP 403"
+    _publish(session, "running", "idle")
+    await server.wait()
+    assert (server.push.record.last_sent_at, server.push.record.failure) == (None, "HTTP 403")
+
+    server.phone.failure = None
+    _publish(session, "running", "idle")
+    assert await server.wait() == [(_FINISHED, session)]
+    assert server.push.record.failure is None
+
+
+@pytest.mark.asyncio
+async def test_turning_notices_off_costs_nothing_from_then_on(server: _Server) -> None:
+    session = server.store.create_conversation(title="a").id
+    server.settings.save_phone_notices(None, user_id=None)
+    server.push.settings_changed(None)
+    _publish(session, "running", "idle")
+    await server.settle()
+    assert server.push._timer is None
+    server.choose()
+    _publish(session, "running", "idle")
+    assert await server.wait() == [(_FINISHED, session)]
+
+
+@pytest.mark.asyncio
+async def test_only_the_configured_user_is_told_and_only_they_reset_it(db_uri: str) -> None:
     permissions = SqlAlchemyPermissionStore(db_uri)
-    async with _running(_Server(db_uri, single_user=False)) as server:
-        for number, user in enumerate(("alice", "bob"), start=1):
-            permissions.ensure_user(user)
-            device = PushDevice("android", f"phone-of-{user}", "all", False)
-            server.devices.register(user, f"{number:032x}", device)
-        session = server.store.create_conversation(title="a").id
-        unowned = server.store.create_conversation(title="b").id
+    for user in ("alice", "bob"):
+        permissions.ensure_user(user)
+    async with _running(_Server(db_uri, owner="alice")) as server:
+        server.choose()
+        session, bobs, unowned = (server.store.create_conversation(title=t).id for t in "abc")
         permissions.grant("alice", session, LEVEL_OWNER)
         permissions.grant("bob", session, LEVEL_READ)
+        permissions.grant("bob", bobs, LEVEL_OWNER)
+        permissions.grant("alice", bobs, LEVEL_READ)
 
-        _publish(session, "running", "idle")
-        _publish(unowned, "running", "idle")
+        # Bob's screen is not Alice's.
+        phone_push.on_screen(session, None, "bob")
+        for each in (session, bobs, unowned):
+            _publish(each, "running", "idle")
         assert await server.wait() == [(_FINISHED, session)]
-        assert [token for token, _, _ in server.phone.sent] == ["phone-of-alice"]
 
         phone_push.session_opened(session, "bob")
         _publish(session, "running", "idle")
@@ -573,3 +686,28 @@ async def test_only_the_owner_is_told_and_only_they_reset_it(db_uri: str) -> Non
         phone_push.session_opened(session, "alice")
         _publish(session, "running", "idle")
         assert await server.wait() == [(_FINISHED, session)]
+
+
+@pytest.mark.parametrize(
+    ("origin", "host"),
+    [
+        ("https://omnigent.example", "omnigent.example"),
+        ("https://omnigent.example:8443/", "omnigent.example:8443"),
+        ("http://localhost:6767", "localhost:6767"),
+        ("http://[::1]:6767", "[::1]:6767"),
+        ("http://192.168.1.5:6767", None),
+        ("https://localhost", None),
+        ("https://user@omnigent.example", None),
+        ("https://omnigent.example/base", None),
+        ("https://omnigent.example:port", None),
+        ("omnigent.example", None),
+    ],
+)
+def test_a_link_is_made_only_for_an_address_the_app_can_open(
+    origin: str, host: str | None
+) -> None:
+    if host is None:
+        with pytest.raises(ValueError, match="can only open links"):
+            phone_push.app_link(origin, "abc")
+    else:
+        assert phone_push.app_link(origin, "abc") == f"omnigent://{host}/c/abc"

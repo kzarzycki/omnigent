@@ -1,66 +1,40 @@
-"""The exact request sent to Google, and what its answers do."""
+"""The exact request sent to ntfy, and what its answers do."""
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qs
 
 import httpx
-import jwt
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 
 from omnigent.server.phone_push import sender_from_config
-from omnigent.server.phone_push_sender import PhonePushSender, SendResult, load_service_account
+from omnigent.server.phone_push_sender import PhonePushSender, load_topic
 
-_NOW = 1_700_000_000
 _SESSION = "a" * 32
-_TOKEN = "phone-address"
-_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_TOKEN = "write-only"
+_URL = "https://ntfy.example/omnigent"
 
 
 @pytest.fixture()
-def key_file(tmp_path: Path) -> Path:
-    path = tmp_path / "service-account.json"
-    pem = _KEY.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-    path.write_text(
-        json.dumps(
-            {
-                "project_id": "demo-project",
-                "client_email": "push@demo-project.example",
-                "private_key": pem.decode(),
-            }
-        )
-    )
+def token_file(tmp_path: Path) -> Path:
+    path = tmp_path / "ntfy-token"
+    path.write_text(f"{_TOKEN}\n")
     path.chmod(0o600)
     return path
 
 
-class _Google:
-    """A fake Google: grants access tokens and answers sends from a script."""
+class _Ntfy:
+    """A fake ntfy that answers from a script, then accepts everything."""
 
     def __init__(self, *answers: httpx.Response | Exception) -> None:
         self.answers = list(answers)
-        self.grants: list[httpx.Request] = []
-        self.sends: list[httpx.Request] = []
+        self.requests: list[httpx.Request] = []
         self.waits: list[float] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host == "oauth2.googleapis.com":
-            self.grants.append(request)
-            return httpx.Response(
-                200, json={"access_token": f"access-{len(self.grants)}", "expires_in": 3599}
-            )
-        self.sends.append(request)
+        self.requests.append(request)
         answer = self.answers.pop(0) if self.answers else httpx.Response(200, json={})
         if isinstance(answer, Exception):
             raise answer
@@ -69,190 +43,157 @@ class _Google:
     async def sleep(self, seconds: float) -> None:
         self.waits.append(seconds)
 
-    def sender(self, key_file: Path, clock: Callable[[], float] = lambda: _NOW) -> PhonePushSender:
+    def sender(self, token_file: Path) -> PhonePushSender:
         return PhonePushSender(
-            load_service_account(key_file),
+            load_topic(_URL, token_file),
             transport=httpx.MockTransport(self.handle),
             sleep=self.sleep,
-            clock=clock,
         )
 
 
-def _refusal(status: int, code: str, **headers: str) -> httpx.Response:
-    detail = {"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": code}
-    return httpx.Response(
-        status,
-        json={"error": {"code": status, "message": _TOKEN, "details": [detail]}},
-        headers=headers,
+async def _send(sender: PhonePushSender) -> str | None:
+    return await sender.send(
+        title="An agent finished",
+        text="Fix the build",
+        link=f"omnigent://omnigent.example/c/{_SESSION}",
+        session_id=_SESSION,
     )
-
-
-async def _send(sender: PhonePushSender, platform: str = "android") -> SendResult:
-    return await sender.send(platform, _TOKEN, title="An agent finished", session_id=_SESSION)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("platform", "delivery"),
-    [
-        (
-            "android",
-            {
-                "androidV2": {
-                    "ttl": "14400s",
-                    "remoteNotification": {"notification": {"tag": _SESSION, "id": 1}},
-                }
-            },
-        ),
-        (
-            "ios",
-            {
-                "apns": {
-                    "headers": {
-                        "apns-priority": "10",
-                        "apns-expiration": str(_NOW + 14400),
-                        "apns-collapse-id": _SESSION,
-                    },
-                    "payload": {"aps": {"sound": "default"}},
-                }
-            },
-        ),
-    ],
-)
-async def test_a_notice_holds_only_delivery_fields_a_title_and_the_session(
-    key_file: Path, platform: str, delivery: dict[str, Any]
-) -> None:
-    google = _Google()
-    assert await _send(google.sender(key_file), platform) is SendResult.SENT
+async def test_a_notice_holds_only_the_titles_the_link_and_its_place(token_file: Path) -> None:
+    ntfy = _Ntfy()
+    assert await _send(ntfy.sender(token_file)) is None
 
-    (request,) = google.sends
-    assert request.method == "POST"
-    assert str(request.url) == (
-        "https://fcm.googleapis.com/v1/projects/demo-project/messages:send"
-    )
-    assert request.headers["authorization"] == "Bearer access-1"
+    (request,) = ntfy.requests
+    assert (request.method, str(request.url)) == ("POST", "https://ntfy.example/")
+    assert request.headers["authorization"] == f"Bearer {_TOKEN}"
     assert json.loads(request.content) == {
-        "message": {
-            "token": _TOKEN,
-            "notification": {"title": "An agent finished"},
-            "data": {"session_id": _SESSION},
-            **delivery,
-        }
+        "topic": "omnigent",
+        "title": "An agent finished",
+        "message": "Fix the build",
+        "click": f"omnigent://omnigent.example/c/{_SESSION}",
+        "sequence_id": _SESSION,
     }
 
 
 @pytest.mark.asyncio
-async def test_access_is_granted_for_a_signed_request_and_kept_until_it_expires(
-    key_file: Path,
-) -> None:
-    google = _Google()
-    now = [float(_NOW)]
-    sender = google.sender(key_file, clock=lambda: now[0])
-    await _send(sender)
-    await _send(sender)
-    assert len(google.grants) == 1
-
-    form = parse_qs(google.grants[0].content.decode())
-    assert form["grant_type"] == ["urn:ietf:params:oauth:grant-type:jwt-bearer"]
-    claims = jwt.decode(
-        form["assertion"][0],
-        _KEY.public_key(),
-        algorithms=["RS256"],
-        audience="https://oauth2.googleapis.com/token",
-        options={"verify_exp": False, "verify_iat": False},
-    )
-    assert claims == {
-        "iss": "push@demo-project.example",
-        "scope": "https://www.googleapis.com/auth/firebase.messaging",
-        "aud": "https://oauth2.googleapis.com/token",
-        "iat": _NOW,
-        "exp": _NOW + 3600,
-    }
-
-    now[0] += 3600
-    await _send(sender)
-    assert len(google.grants) == 2
+async def test_a_notice_is_cleared_by_its_session(token_file: Path) -> None:
+    ntfy = _Ntfy()
+    assert await ntfy.sender(token_file).clear(_SESSION) is None
+    (request,) = ntfy.requests
+    assert (request.method, str(request.url)) == ("PUT", f"{_URL}/{_SESSION}/clear")
+    assert request.headers["authorization"] == f"Bearer {_TOKEN}"
+    assert request.content == b""
 
 
 @pytest.mark.asyncio
-async def test_a_rate_limit_is_retried_after_the_wait_google_asks_for(key_file: Path) -> None:
-    google = _Google(_refusal(429, "QUOTA_EXCEEDED", **{"retry-after": "7"}))
-    assert await _send(google.sender(key_file)) is SendResult.SENT
-    assert google.waits == [7.0]
-    assert len(google.sends) == 2
+async def test_a_rate_limit_is_retried_after_the_wait_ntfy_asks_for(token_file: Path) -> None:
+    ntfy = _Ntfy(httpx.Response(429, headers={"retry-after": "7"}))
+    assert await _send(ntfy.sender(token_file)) is None
+    assert ntfy.waits == [7.0]
+    assert len(ntfy.requests) == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("answers", "waits"),
+    ("answers", "waits", "reason"),
     [
-        ([_refusal(503, "UNAVAILABLE")] * 3, [1.0, 2.0]),
-        ([httpx.ConnectError("no route")] * 3, [1.0, 2.0]),
-        ([_refusal(429, "QUOTA_EXCEEDED", **{"retry-after": "3600"})], []),
-        ([_refusal(400, "INVALID_ARGUMENT")], []),
-        ([_refusal(403, "SENDER_ID_MISMATCH")], []),
+        ([httpx.Response(503)] * 3, [1.0, 2.0], "HTTP 503"),
+        ([httpx.ConnectError(_URL)] * 3, [1.0, 2.0], "ConnectError"),
+        ([httpx.Response(429, headers={"retry-after": "3600"})], [], "HTTP 429"),
+        ([httpx.Response(403, text=_TOKEN)], [], "HTTP 403"),
     ],
-    ids=["server-error", "network", "long-wait", "bad-request", "wrong-project"],
+    ids=["server-error", "network", "long-wait", "refused"],
 )
-async def test_a_notice_that_cannot_be_sent_is_dropped_and_logged_without_the_token(
-    key_file: Path,
+async def test_a_dropped_notice_says_why_and_logs_no_address_or_token(
+    token_file: Path,
     caplog: pytest.LogCaptureFixture,
     answers: list[httpx.Response | Exception],
     waits: list[float],
+    reason: str,
 ) -> None:
-    google = _Google(*answers)
-    with caplog.at_level(logging.DEBUG):
-        assert await _send(google.sender(key_file)) is SendResult.DROPPED
-    assert google.waits == waits
-    assert not google.answers
-    assert "phone push dropped" in caplog.text
+    ntfy = _Ntfy(*answers)
+    with caplog.at_level(logging.DEBUG, logger="omnigent"):
+        assert await _send(ntfy.sender(token_file)) == reason
+    assert ntfy.waits == waits
+    assert not ntfy.answers
+    assert f"phone push dropped ({reason})" in caplog.text
     assert _TOKEN not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_an_unregistered_token_is_reported_so_its_phone_is_deleted(key_file: Path) -> None:
-    google = _Google(_refusal(404, "UNREGISTERED"))
-    assert await _send(google.sender(key_file)) is SendResult.UNREGISTERED
-    assert google.waits == []
-
-
-@pytest.mark.asyncio
-async def test_a_refused_access_token_is_replaced(key_file: Path) -> None:
-    google = _Google(httpx.Response(401, json={}))
-    assert await _send(google.sender(key_file)) is SendResult.SENT
-    assert [request.headers["authorization"] for request in google.sends] == [
-        "Bearer access-1",
-        "Bearer access-2",
-    ]
-
-
-def test_a_key_file_others_can_read_is_refused(
-    key_file: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    config = {"phone_push": {"google_service_account": str(key_file)}}
-    assert sender_from_config(config) is not None
-
-    key_file.chmod(0o640)
-    assert sender_from_config(config) is None
-    assert "must have mode 0600" in caplog.text
-
-
-@pytest.mark.parametrize("content", ["not json", "[]", '{"project_id": "p"}', "bad key"])
-def test_an_unusable_key_file_leaves_push_off_and_its_content_out_of_the_log(
-    key_file: Path, caplog: pytest.LogCaptureFixture, content: str
-) -> None:
-    if content == "bad key":
-        content = json.dumps(
-            {"project_id": "p", "client_email": "e", "private_key": "hidden-value"}
-        )
-    key_file.write_text(content)
-    assert sender_from_config({"phone_push": {"google_service_account": str(key_file)}}) is None
-    assert "not a usable key" in caplog.text
-    assert "hidden-value" not in caplog.text
+    assert "ntfy.example" not in caplog.text
 
 
 @pytest.mark.parametrize(
-    "section", [None, "text", {}, {"google_service_account": ""}, {"google_service_account": "/x"}]
+    ("url", "link"),
+    [
+        (_URL, "ntfy://ntfy.example/omnigent"),
+        ("https://ntfy.example:8443/omnigent", "ntfy://ntfy.example:8443/omnigent"),
+        # The phone can't reach an address only the server's machine has.
+        ("http://127.0.0.1:2586/omnigent", None),
+    ],
+)
+def test_the_topic_can_be_opened_in_the_ntfy_app(
+    token_file: Path, url: str, link: str | None
+) -> None:
+    topic = load_topic(url, token_file)
+    assert topic.app_link == link
+    assert _TOKEN not in repr(topic)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://ntfy.example/omnigent",
+        "https://ntfy.example",
+        "https://ntfy.example/a/b",
+        f"https://user:{_TOKEN}@ntfy.example/omnigent",
+        f"https://ntfy.example/omnigent?auth={_TOKEN}",
+        "ntfy.example/omnigent",
+    ],
+)
+def test_an_unusable_address_leaves_push_off_and_stays_out_of_the_log(
+    token_file: Path, caplog: pytest.LogCaptureFixture, url: str
+) -> None:
+    section = {"ntfy_topic_url": url, "ntfy_token_file": str(token_file)}
+    assert sender_from_config({"phone_push": section}, single_user=True) is None
+    assert "phone push is off: phone_push.ntfy_topic_url" in caplog.text
+    assert _TOKEN not in caplog.text
+
+
+def test_a_token_others_can_read_is_refused(
+    token_file: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = {"phone_push": {"ntfy_topic_url": _URL, "ntfy_token_file": str(token_file)}}
+    assert sender_from_config(config, single_user=True) is not None
+
+    token_file.chmod(0o640)
+    assert sender_from_config(config, single_user=True) is None
+    assert "must have mode 0600" in caplog.text
+
+
+def test_a_server_with_accounts_must_name_whom_to_notify(token_file: Path) -> None:
+    section = {"ntfy_topic_url": _URL, "ntfy_token_file": str(token_file)}
+    assert sender_from_config({"phone_push": section}, single_user=False) is None
+    built = sender_from_config({"phone_push": {**section, "user": "alice"}}, single_user=False)
+    assert built is not None and built[1] == "alice"
+
+
+@pytest.mark.parametrize("token", ["", "two words", "two\nlines"])
+def test_a_token_file_must_hold_one_token(token_file: Path, token: str) -> None:
+    token_file.write_text(token)
+    section = {"ntfy_topic_url": _URL, "ntfy_token_file": str(token_file)}
+    assert sender_from_config({"phone_push": section}, single_user=True) is None
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        None,
+        "text",
+        {},
+        {"ntfy_topic_url": _URL},
+        {"ntfy_topic_url": _URL, "ntfy_token_file": "/x"},
+    ],
 )
 def test_a_missing_or_broken_section_leaves_push_off(section: object) -> None:
-    assert sender_from_config({"phone_push": section}) is None
+    assert sender_from_config({"phone_push": section}, single_user=True) is None

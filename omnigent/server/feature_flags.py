@@ -1066,12 +1066,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.PHONE_PUSH,
         description=(
-            "Notify a session owner's registered phones through Google when an agent finishes "
-            "or needs input; also needs phone_push.google_service_account in the server config"
+            "Notify one user on their phone through a self-hosted ntfy server when an agent "
+            "finishes or needs input; also needs the phone_push section in the server config"
         ),
         owner="server",
         review_by_release="0.36.0",
-        # Clients read phone_push_available in GET /v1/info.
+        # Clients read GET /v1/settings/phone-notices.
         frontend_visible=False,
     ),
     # The web app reads it too: a visible page re-asks GET /v1/me while it is on.
