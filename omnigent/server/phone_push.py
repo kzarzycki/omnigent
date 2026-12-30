@@ -206,10 +206,9 @@ class PhonePush:
         if target is None or not wanted:
             return False
         self._owners[key] = target.owner
-        await asyncio.gather(
-            *(self._send(device, kind, key[1]) for device in wanted if device not in held)
-        )
-        return True
+        now = [device for device in wanted if device not in held]
+        await asyncio.gather(*(self._send(device, kind, key[1]) for device in now))
+        return bool(now)
 
     async def _send(self, device: PushDevice, kind: NoticeKind, session_id: str) -> None:
         result = await self._sender.send(
@@ -341,11 +340,16 @@ def status_changed(
         _push.post(session_id, PushDecisions.turn_failed_late)
 
 
-def child_ended(parent_id: str, *, failure_origin: str | None) -> None:
-    """Note that a child session stopped running. Never raises."""
+def child_ended(parent_id: str, *, live: bool, failure_origin: str | None) -> None:
+    """
+    Note that a child session stopped running. Never raises.
+
+    :param live: Whether the child itself ended, not a stop or a cleanup.
+    :param failure_origin: What published a failure.
+    """
     if _push is not None:
-        lost = failure_origin in _LOST_ORIGINS
-        _push.post(parent_id, PushDecisions.turn_dropped if lost else PushDecisions.child_ended)
+        dropped = not live or failure_origin in _LOST_ORIGINS
+        _push.post(parent_id, PushDecisions.turn_dropped if dropped else PushDecisions.child_ended)
 
 
 def background_work_ended(session_id: str) -> None:

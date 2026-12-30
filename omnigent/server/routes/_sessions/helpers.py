@@ -6412,7 +6412,12 @@ def _require_permission_mode_forward(
 
 
 def _publish_child_status_to_parent(
-    session_id: str, status: str, *, failure_origin: str | None = None
+    session_id: str,
+    status: str,
+    *,
+    ended_turn: bool = False,
+    live: bool = True,
+    failure_origin: str | None = None,
 ) -> None:
     """
     Mirror a status transition onto the session's parent stream.
@@ -6434,6 +6439,8 @@ def _publish_child_status_to_parent(
         e.g. ``"conv_child123"``.
     :param status: The new status, e.g. ``"running"``. Captured here rather
         than re-read on the worker so each edge fans out its own value.
+    :param ended_turn: Whether the session was running or waiting until now.
+    :param live: Whether the session reported the status, not a stop or a cleanup.
     :param failure_origin: What published a ``"failed"`` status.
     """
     store = session_live_state.conversation_store()
@@ -6455,8 +6462,8 @@ def _publish_child_status_to_parent(
         if conv is None or conv.parent_conversation_id is None:
             return
         parent_id = conv.parent_conversation_id
-        if status in ("idle", "failed"):
-            phone_push.child_ended(parent_id, failure_origin=failure_origin)
+        if ended_turn and status in ("idle", "failed"):
+            phone_push.child_ended(parent_id, live=live, failure_origin=failure_origin)
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
         summary = _child_session_summary_from_conversation(
             conv,
@@ -6778,7 +6785,13 @@ def _publish_status(
         failure_origin=failure_origin,
     )
     if previous_status != status:
-        _publish_child_status_to_parent(session_id, status, failure_origin=failure_origin)
+        _publish_child_status_to_parent(
+            session_id,
+            status,
+            ended_turn=previous_status in ("running", "waiting"),
+            live=persist_live_status,
+            failure_origin=failure_origin,
+        )
     if (
         status in ("idle", "failed")
         and previous_status in ("running", "waiting")

@@ -420,6 +420,48 @@ async def test_a_phone_that_holds_for_background_work_hears_when_it_ends(server:
 
 
 @pytest.mark.asyncio
+async def test_stopping_or_cleaning_up_a_child_tells_nothing(server: _Server) -> None:
+    lead = server.store.create_conversation(title="lead").id
+    stopped, never_ran = (
+        server.store.create_conversation(
+            kind="sub_agent", title=title, parent_conversation_id=lead
+        ).id
+        for title in ("stopped", "never ran")
+    )
+    _publish(stopped, "running")
+    await server.settle()
+    session_helpers._publish_status(stopped, "idle", persist_live_status=False)
+    session_helpers._publish_status(never_ran, "idle", persist_live_status=False)
+    _publish(never_ran, "failed")
+    assert await server.wait() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_phone", [False, True])
+async def test_a_phone_that_holds_out_hears_a_later_turn(
+    server: _Server, other_phone: bool
+) -> None:
+    """The turn it held out for never got told, so the next one is, also beside another phone."""
+    server.register(hold_for_background_work=True)
+    if other_phone:
+        server.devices.register(None, "2" * 32, PushDevice("android", "other", "all", False))
+    session = server.store.create_conversation(title="a").id
+    server.store.set_background_work_running(session, True)
+    _publish(session, "running", "idle")
+    await server.wait()
+    assert [token for token, _, _ in server.phone.sent] == ["other"] * other_phone
+
+    _publish(session, "running")
+    session_helpers._set_background_work_running(session, False)
+    _publish(session, "idle")
+    await server.wait()
+    await server.wait()
+    assert sorted(token for token, _, _ in server.phone.sent) == ["other"] * other_phone + [
+        "phone"
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_token_google_no_longer_knows_is_forgotten(server: _Server) -> None:
     session = server.store.create_conversation(title="a").id
     server.phone.result = SendResult.UNREGISTERED

@@ -46,7 +46,7 @@ def _run_a_session(session_id: str) -> None:
     pending_elicitations.record_publish(
         session_id, {"type": "response.elicitation_request", "elicitation_id": "q1"}
     )
-    phone_push.child_ended(session_id, failure_origin=None)
+    phone_push.child_ended(session_id, live=True, failure_origin=None)
     phone_push.background_work_ended(session_id)
     phone_push.session_opened(session_id, None)
 

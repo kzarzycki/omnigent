@@ -61,17 +61,25 @@ class PushDecisions[Key: Hashable]:
         self._waiting: dict[Key, _TurnEnd] = {}
         self._held_for_work: LRUCache[Key, bool] = LRUCache(_REMEMBERED)
         self._told: LRUCache[Key, bool] = LRUCache(_REMEMBERED)
+        # Told on some phones, while one that held out never heard.
+        self._owed: LRUCache[Key, bool] = LRUCache(_REMEMBERED)
         self._questions: LRUCache[tuple[Key, str], bool] = LRUCache(_REMEMBERED)
 
     def turn_started(self, session: Key) -> None:
         """The session works again, so its last turn end was only a step."""
-        self._waiting.pop(session, None)
-        self._held_for_work.pop(session, None)
+        waiting = self._waiting.pop(session, None)
+        held = self._held_for_work.pop(session, None)
+        if held or (waiting is not None and waiting.after_background_work):
+            self._owed[session] = True
 
     def turn_ended(self, session: Key, *, failed: bool) -> None:
         """A running turn finished or stopped with an error."""
-        if session not in self._told:
-            self._waiting[session] = _TurnEnd(failed, self._clock() + SETTLE_S)
+        owed = self._owed.pop(session, None)
+        told = session in self._told
+        if owed or not told:
+            self._waiting[session] = _TurnEnd(
+                failed, self._clock() + SETTLE_S, after_background_work=told
+            )
 
     def turn_failed_late(self, session: Key) -> None:
         """An error arrived for a turn that had already gone idle."""
@@ -105,6 +113,7 @@ class PushDecisions[Key: Hashable]:
         """The owner opened the session or wrote to it."""
         self._told.pop(session, None)
         self._held_for_work.pop(session, None)
+        self._owed.pop(session, None)
 
     def hold_for_background_work(self, session: Key) -> None:
         """Some phones wait for the session's background work to end."""
