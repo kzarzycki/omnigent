@@ -13,6 +13,7 @@ risk:   # lowest first; a change takes the highest level whose label or `when` h
       label: risk:high
       when:
         verifier: true
+        labels: [risk:high]   # `label` alone rates the merge; this also holds the spec for the owner
         paths:
           # the gate, CI, the merge queue and the loop's settings
           - .github/**
@@ -21,9 +22,22 @@ risk:   # lowest first; a change takes the highest level whose label or `when` h
           - .mergify.yml
           - .agents/loop.*
           # sign-in, accounts, grants and credentials
+          - omnigent/cli_auth.py
+          - omnigent/cli_credentials.py
+          - omnigent/cli_passkeys.py
           - omnigent/db/account_authority.py
-          - omnigent/inner/credential_proxy.py
+          - omnigent/factory/sharing_policy.py
+          - omnigent/git_credential_github.py
+          - omnigent/host/*credential*
+          - omnigent/host/mcp_secrets.py
+          - omnigent/host/workspace_tokens.py
+          - omnigent/inner/*credential*
+          - omnigent/inner/databricks_token.py
           - omnigent/inner/egress/grants.py
+          - omnigent/inner/model_auth.py
+          - omnigent/runtime/credentials/**
+          - omnigent/server/scheduled/run_sharing.py
+          - omnigent/spaces/accounts.py
           - omnigent/server/accounts_*
           - omnigent/server/auth.py
           - omnigent/server/device_grant_store.py
