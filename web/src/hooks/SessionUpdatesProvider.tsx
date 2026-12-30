@@ -34,6 +34,7 @@ import {
 } from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
+import { followPageVisibility } from "@/lib/backgroundFeed";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
@@ -604,6 +605,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     const latched = tryResolveAndStart();
     // After the latch attempt, so a warm cache opens the socket on the final key.
     sessionUpdatesSocket.start();
+    const stopFollowingVisibility = followPageVisibility(sessionUpdatesSocket);
     if (!latched) {
       cacheUnsub = queryClient.getQueryCache().subscribe(() => {
         if (tryResolveAndStart()) cacheUnsub?.();
@@ -918,6 +920,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       reconciler.dispose();
       document.removeEventListener("visibilitychange", refetchStaleOnVisible);
       if (watchTimer !== null) clearTimeout(watchTimer);
+      stopFollowingVisibility();
       sessionUpdatesSocket.stop();
     };
   }, [identityReady, queryClient, pushWatched]);

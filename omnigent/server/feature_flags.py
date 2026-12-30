@@ -136,6 +136,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    SLIDING_BROWSER_SESSIONS = "sliding_browser_sessions"
     PHONE_PUSH = "phone_push"
 
 
@@ -1072,6 +1073,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.36.0",
         # Clients read phone_push_available in GET /v1/info.
         frontend_visible=False,
+    ),
+    # The web app reads it too: a visible page re-asks GET /v1/me while it is on.
+    FeatureDefinition(
+        feature=Feature.SLIDING_BROWSER_SESSIONS,
+        description=(
+            "Renew a signed-in browser's session cookie as it is used, so it ends after one "
+            "session lifetime without use. OMNIGENT_SESSION_MAX_LIFETIME_DAYS caps it"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
     ),
 )
 

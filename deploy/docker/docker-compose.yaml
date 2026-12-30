@@ -161,6 +161,7 @@ services:
       OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS: "${OMNIGENT_ACCOUNTS_SESSION_TTL_HOURS:-8}"
       OMNIGENT_ACCOUNTS_INVITE_TTL_HOURS: "${OMNIGENT_ACCOUNTS_INVITE_TTL_HOURS:-72}"
       OMNIGENT_ACCOUNTS_MAGIC_TTL_MINUTES: "${OMNIGENT_ACCOUNTS_MAGIC_TTL_MINUTES:-10}"
+      OMNIGENT_SESSION_MAX_LIFETIME_DAYS: "${OMNIGENT_SESSION_MAX_LIFETIME_DAYS:-}"
       # Browser auto-open is a no-op inside the container (no
       # display); the value also gates whether the stderr "open
       # this URL" announcement fires. Off for Docker by default

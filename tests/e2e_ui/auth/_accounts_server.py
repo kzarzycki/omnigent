@@ -138,7 +138,11 @@ def _terminate(proc: subprocess.Popen[bytes]) -> None:
 
 
 def spawn_accounts_server(
-    mock_llm_server_url: str, server_tmp, *, browser_host: str = _PUBLIC_LOOPBACK_HOST
+    mock_llm_server_url: str,
+    server_tmp,
+    *,
+    browser_host: str = _PUBLIC_LOOPBACK_HOST,
+    cookie_secret: str | None = None,
 ) -> Iterator[AccountsServer]:
     """Spawn an accounts-mode server with the device grant; yield a handle.
 
@@ -150,6 +154,8 @@ def spawn_accounts_server(
     :param server_tmp: A per-test temp dir (``tmp_path_factory.mktemp(...)``).
     :param browser_host: Host name the browser uses. WebAuthn needs
         ``"localhost"``, the only plain-HTTP name browsers treat as secure.
+    :param cookie_secret: Hex session-signing key, for a test that signs its own
+        session. ``None`` draws one.
     :yields: An :class:`AccountsServer` handle.
     """
     import secrets
@@ -175,7 +181,7 @@ def spawn_accounts_server(
         "OMNIGENT_AUTH_PROVIDER": "accounts",
         "OMNIGENT_AUTH_ENABLED": "1",
         "OMNIGENT_LOCAL_SINGLE_USER": "",
-        "OMNIGENT_ACCOUNTS_COOKIE_SECRET": secrets.token_hex(32),
+        "OMNIGENT_ACCOUNTS_COOKIE_SECRET": cookie_secret or secrets.token_hex(32),
         "OMNIGENT_ACCOUNTS_BASE_URL": public_url,
         "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME": ADMIN_USERNAME,
         "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD": ADMIN_PASSWORD,
