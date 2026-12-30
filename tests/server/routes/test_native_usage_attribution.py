@@ -1039,7 +1039,7 @@ async def test_a_failed_rollup_fails_an_idle_trees_flush_after_persisting(
     def _fail(*args: object, **kwargs: object) -> None:
         raise RuntimeError("tree read failed")
 
-    monkeypatch.setattr(orchestration, "load_session_usage_and_tree_usage", _fail)
+    monkeypatch.setattr(orchestration, "load_session_usage_and_spawn_tree", _fail)
     store = SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
 
@@ -1114,6 +1114,7 @@ async def test_context_only_flush_publishes_context_without_a_tree_read(
         _persist_external_session_usage,
     )
     from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.server_config import resolve_compaction_window
 
     store = SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
@@ -1138,6 +1139,7 @@ async def test_context_only_flush_publishes_context_without_a_tree_read(
             "conversation_id": tree.leaf,
             "context_tokens": 1234,
             "context_window": 200_000,
+            "compaction_window": resolve_compaction_window(200_000),
         }
     ]
 
@@ -1172,6 +1174,7 @@ async def _wait_for_events(events: list[dict], count: int) -> None:
     await poll_until_async(lambda: len(events) >= count, timeout_s=budget(10))
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
 async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
@@ -1232,6 +1235,7 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
         assert store.full_tree_listings == 0
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 async def test_a_deferred_rollup_whose_first_reporter_was_deleted_settles_the_rest(
     db_uri: str,
@@ -1283,7 +1287,7 @@ async def _overlap_same_session_reports(
 
     clock = _frozen_rollups(monkeypatch)
     entered, release = threading.Event(), threading.Event()
-    load_tree = orchestration.load_session_usage_and_tree_usage
+    load_tree = orchestration.load_session_usage_and_spawn_tree
 
     def gated_load(*args: Any, **kwargs: Any) -> Any:
         if not entered.is_set():
@@ -1291,7 +1295,7 @@ async def _overlap_same_session_reports(
             assert release.wait(budget(10))
         return load_tree(*args, **kwargs)
 
-    monkeypatch.setattr(orchestration, "load_session_usage_and_tree_usage", gated_load)
+    monkeypatch.setattr(orchestration, "load_session_usage_and_spawn_tree", gated_load)
     first = asyncio.create_task(_flush(store, session_id, older))
     await poll_until_async(entered.is_set, timeout_s=budget(10))
     await _flush(store, session_id, newer)

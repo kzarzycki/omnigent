@@ -35,7 +35,8 @@ async def test_app_server_env_carries_session_identity_but_no_runner_secret(
     spawn_env: dict[str, str] = {}
 
     async def spawn(*args: object, **kwargs: object) -> None:
-        assert args[1] == "app-server"
+        # Its overrides come before the subcommand.
+        assert "app-server" in args
         spawn_env.update(cast("dict[str, str]", kwargs["env"]))
         raise SpawnObserved
 

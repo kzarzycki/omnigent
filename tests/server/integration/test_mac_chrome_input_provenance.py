@@ -93,6 +93,7 @@ async def _mac_chrome_offered(
         await asyncio.gather(request, return_exceptions=True)
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_a_peer_messages_provenance_check_reuses_the_sources_reads(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,

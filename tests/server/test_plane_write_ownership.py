@@ -375,13 +375,14 @@ class WriteInventory:
             for item in getattr(self.nodes[target], "decorator_list", [])
         )
 
-    def origins(self, expression, scope, visited=frozenset()):
-        """Walk an expression and its local bindings without following alias cycles."""
+    def origins(self, expression, scope, visited=None):
+        """Walk an expression and its local bindings, following each name once."""
+        visited = set() if visited is None else visited
         yield expression
         if isinstance(expression, ast.Name):
             if expression.id in visited:
                 return
-            visited = visited | {expression.id}
+            visited.add(expression.id)
             children = self.bindings[scope].get(expression.id, [])
         else:
             children = ast.iter_child_nodes(expression)

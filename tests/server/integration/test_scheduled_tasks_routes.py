@@ -1000,6 +1000,7 @@ async def test_sdk_schedule_review_requires_the_live_trusted_runner(
     assert "requestState" in response.json()["result"], response.text
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize(
     "caller_mode,operation,one_time",
@@ -1942,6 +1943,7 @@ async def test_project_owner_flag_keeps_the_collaborators_unsafe_mode_refusal(
     assert "skips approval" in response.text
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     "boundary,change",
     [("policy", "retarget"), ("route", "retarget"), ("route", "edit"), ("route", "unfiled_lead")],
@@ -9645,7 +9647,8 @@ async def test_role_deletes_clone_automation_through_mcp_dispatch(
                 assert changed.status_code == 200, changed.text
                 assert "input_required" not in changed.text, changed.text
                 assert tasks.get(task.id).prompt == "Updated automation", changed.text
-                assert task_reads.count("omnigent.scheduled_task_store.select_task_by_id") == 2, (
+                # Eligibility, the review of what the update changes, and the route's own check.
+                assert task_reads.count("omnigent.scheduled_task_store.select_task_by_id") == 3, (
                     task_reads
                 )
                 assert "omnigent.scheduled_task_store.update_task" in task_reads
@@ -9764,6 +9767,7 @@ async def test_role_deletes_clone_automation_through_mcp_dispatch(
                 set_runner_client(previous)
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     "caller,target,factory_on,mode_case",
     [
@@ -10078,6 +10082,7 @@ async def test_role_automation_authority_grid(
             assert sum("FROM project_identities" in sql for sql in reads) == identity_count
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 @pytest.mark.parametrize(
     "one_time,factory_on,project_case,update_kind",

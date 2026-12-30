@@ -12,6 +12,7 @@ from alembic.operations import Operations
 
 from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.utils import get_or_create_engine
+from tests._helpers.migrations import recorded_revisions
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _TABLE = "session_permissions"
@@ -214,11 +215,6 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         _migrate_on_one_connection(engine, "head")
 
 
-def _revision(engine: sa.Engine) -> str:
-    with engine.connect() as connection:
-        return connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-
-
 @pytest.fixture
 def sqlite_engine(db_uri: str) -> Iterator[sa.Engine]:
     """The SQLite database, returned to head after the test."""
@@ -259,11 +255,11 @@ def test_upgrade_retries_after_interruption_before_rename(sqlite_engine: sa.Engi
     _insert(engine, seeded)
 
     _interrupt_before_rename(engine, _REVISION)
-    assert _revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
 
     _migrate_on_one_connection(engine, _REVISION)
 
-    assert _revision(engine) == _REVISION
+    assert _REVISION in recorded_revisions(engine)
     assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
     _insert(engine, [(0, "commenter@example.com", 5)])
     with pytest.raises(_CHECK_VIOLATION):
@@ -280,11 +276,11 @@ def test_downgrade_retries_after_interruption_before_rename(sqlite_engine: sa.En
     _insert(engine, seeded)
 
     _interrupt_before_rename(engine, _PREVIOUS, downgrade=True)
-    assert _revision(engine) == _REVISION
+    assert _REVISION in recorded_revisions(engine)
 
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
 
-    assert _revision(engine) == _PREVIOUS
+    assert _PREVIOUS in recorded_revisions(engine)
     expected = {
         (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
     }

@@ -8,6 +8,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -33,6 +34,7 @@ class _StatusDriver:
     publish: Callable[[str], Awaitable[None]]
     published: Mock
     module: Any
+    app: FastAPI
     response_id: str | None = None
 
     def statuses(self) -> list[str]:
@@ -107,6 +109,7 @@ async def status_driver(
                 publish,
                 published,
                 orchestration if request.param == "relay" else routes_events,
+                app,
             )
             yield driver
         finally:
@@ -193,7 +196,9 @@ async def test_duplicate_status_does_not_supersede_pending_transition(
             status,
         ]
         if status == "idle":
-            completed.assert_called_once_with(session_id, "succeeded", turn_completed=True)
+            completed.assert_called_once_with(
+                session_id, "succeeded", turn_completed=True, from_runner=False
+            )
             notified.assert_called_once_with(session_id)
     finally:
         orchestration._relinquish_session_live_state(session_id)
@@ -261,12 +266,20 @@ async def _status_waiting(
             patch.setattr(
                 orchestration.session_live_state, "records_recovery_turns", lambda _store: True
             )
-        else:
-            name = (
-                "_enrich_terminal_status_with_subagent_output"
-                if status == "idle"
-                else "_persist_session_status_error_labels"
+        elif status == "idle":
+            # A posted idle on a top-level session awaits only this same bookkeeping.
+            def paused_turn(*args: Any, **kwargs: Any) -> None:
+                reached.set()
+                assert release.wait(budget(5))
+
+            patch.setattr(
+                driver.app.state,
+                "host_session_recoverer",
+                SimpleNamespace(record_turn=paused_turn),
+                raising=False,
             )
+        else:
+            name = "_persist_session_status_error_labels"
             original = getattr(driver.module, name)
 
             async def paused(*args: Any, **kwargs: Any) -> Any:
@@ -466,15 +479,14 @@ async def test_newer_relay_status_survives_older_external_publication(
     status_driver: _StatusDriver, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     driver = status_driver
-    idle_reached, running_reached = asyncio.Event(), asyncio.Event()
-    release_idle, release_running = asyncio.Event(), asyncio.Event()
-    original_enrich = routes_events._enrich_terminal_status_with_subagent_output
+    idle_reached, running_reached = threading.Event(), asyncio.Event()
+    release_idle, release_running = threading.Event(), asyncio.Event()
     original_persist = orchestration._persist_session_status_error_labels
 
-    async def paused_enrich(*args: Any, **kwargs: Any) -> Any:
+    # The posted idle awaits only the recovery bookkeeping before it publishes.
+    def paused_turn(*args: Any, **kwargs: Any) -> None:
         idle_reached.set()
-        await release_idle.wait()
-        return await original_enrich(*args, **kwargs)
+        assert release_idle.wait(budget(5))
 
     async def paused_persist(*args: Any, **kwargs: Any) -> None:
         running_reached.set()
@@ -482,7 +494,10 @@ async def test_newer_relay_status_survives_older_external_publication(
         await original_persist(*args, **kwargs)
 
     monkeypatch.setattr(
-        routes_events, "_enrich_terminal_status_with_subagent_output", paused_enrich
+        driver.app.state,
+        "host_session_recoverer",
+        SimpleNamespace(record_turn=paused_turn),
+        raising=False,
     )
     monkeypatch.setattr(orchestration, "_persist_session_status_error_labels", paused_persist)
     helpers._publish_status(driver.session_id, "running")
@@ -498,7 +513,7 @@ async def test_newer_relay_status_survives_older_external_publication(
         base_url="http://runner",
     ) as runner:
         try:
-            await asyncio.wait_for(idle_reached.wait(), budget(5))
+            assert await asyncio.to_thread(idle_reached.wait, budget(5))
             tasks.append(
                 asyncio.create_task(
                     orchestration._relay_runner_stream_once(

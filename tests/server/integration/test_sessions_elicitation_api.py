@@ -359,7 +359,7 @@ async def test_question_wake_checks_live_server_admission(
                 router._clients.pop(parent.runner_id, None)
 
 
-@pytest.mark.usefixtures("client")
+@pytest.mark.usefixtures("no_hot_read_cache", "client")
 @pytest.mark.parametrize(
     "runner_supports_registry,live_waiter,retry_status,replace_question,through_route",
     [

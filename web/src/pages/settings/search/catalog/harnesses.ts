@@ -58,10 +58,10 @@ export const HARNESSES_GRID_ENTRY = settingsEntry({
     machine: { before: "Machine: " },
     defaultAgent: { before: "Default agent: " },
   },
-  // The picker shows only once a machine is connected.
+  // The machine picker shows once a machine is known, its default agent once one is selected.
   presence: {
     machine: { states: ["has hosts"] },
-    defaultAgent: { states: ["has hosts"] },
+    defaultAgent: { states: ["host selected"] },
   },
   overlays: {
     machine: { runtimeChoices: {} },

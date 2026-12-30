@@ -60,8 +60,9 @@ _CANCELLED_ON_POLL_SECONDS = 5.0
 _READS_PER_DRAIN_PASS = 4
 # Read metadata, conversations, and labels for the binding list and batch refresh.
 _STARTUP_READS_PER_RUNNER = 6
-# Read the root's metadata, conversation, labels, agent, and child bindings.
-_STARTUP_READS_PER_BOUND_SESSION = 5
+# Read the root's metadata, conversation, labels, agent, and child bindings, its open
+# wait (22fde624d), and the children a lost turn is reported to.
+_STARTUP_READS_PER_BOUND_SESSION = 7
 # Schema and fixture setup finish before recording, so there are no fixed reads.
 _STARTUP_FIXED_READS = 0
 # Stamp runner liveness with two bulk metadata UPDATEs per connect.

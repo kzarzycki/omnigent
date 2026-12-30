@@ -2931,7 +2931,8 @@ def test_session_usage_pages_the_stores_usage_read(
         with _count_sql(native) as usage_sql:
             assert load_session_usage(conv.id, native, root_conversation_id=root.id) == expected
         assert len([sql for sql in full_row_sql if not sql.startswith("PRAGMA")]) == 7
-        assert len([sql for sql in usage_sql if not sql.startswith("PRAGMA")]) == 2
+        # Two pages, and the check that the second page's cursor still exists.
+        assert len([sql for sql in usage_sql if not sql.startswith("PRAGMA")]) == 3
         # Four members at three a page.
         assert len(store.cursors) == 2
         assert store.cursors[0] is None

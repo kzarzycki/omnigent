@@ -131,14 +131,23 @@ _SESSION_INIT_MODULES = (
     "omnigent.native.native_cost_popup",
     "omnigent.native.native_terminal",
     "omnigent.policies.registry",
+    "omnigent.runner.agent_navigation_policy",
+    "omnigent.runner.chrome_browser_agent_routing",
+    "omnigent.runner.chrome_browser_agent_watch",
     "omnigent.runner.direct_attach",
     "omnigent.runner.hosts",
     "omnigent.runner.logging_context",
+    "omnigent.runner.native_input_completion",
     "omnigent.runner.policy",
+    "omnigent.runner.session_instructions_refresh",
     "omnigent.runtime.filesystem_registry",
+    "omnigent.runtime.pending_elicitations",
     "omnigent.runtime.workflow",
+    "omnigent.server.hot_read_cache",
     "omnigent.server.smart_routing",
     "omnigent.telemetry.installation_id",
+    "omnigent.terminals.file_names",
+    "omnigent.terminals.file_staging",
     "omnigent.terminals.pane_reaper",
     "omnigent.terminals.program_status",
     "omnigent.tools.builtins.hosts",
@@ -268,6 +277,9 @@ def _import_runner_graph() -> None:
 
     for module_name in (*_SESSION_INIT_MODULES, *BUILTIN_POLICY_MODULES):
         importlib.import_module(module_name)
+    # FastAPI 0.162 loads this when the app starts; older versions don't have it.
+    with contextlib.suppress(ModuleNotFoundError):
+        importlib.import_module("fastapi.telemetry._runtime")
     # An import above may have cached the temp dir; a child resolves its own TMPDIR.
     tempfile.tempdir = None
 

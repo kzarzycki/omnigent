@@ -450,6 +450,10 @@ async def test_runner_approval_content_and_decline_interrupt_ownership(
         pending_approvals.cleanup(elicitation_id)
 
 
+def _without_created_at(event: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in event.items() if key != "created_at"}
+
+
 @pytest.mark.parametrize("sdk_permission", [False, True])
 async def test_reconnecting_session_stream_replays_only_unanswered_forms(
     sdk_permission: bool,
@@ -520,12 +524,14 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms(
                 delivered = []
                 while not queue.empty():
                     delivered.append(queue.get_nowait())
-                assert prompt in delivered
+                # Every pending prompt is stamped with when it was first posted.
+                assert prompt in [_without_created_at(event) for event in delivered]
                 # The original server consumed the prompt, then lost its in-memory index.
                 reconnected = (await endpoint(SESSION)).body_iterator
                 await anext(reconnected)
                 frame = await anext(reconnected)
-                assert json.loads(frame.decode().removeprefix("data: ")) == prompt
+                replayed = json.loads(frame.decode().removeprefix("data: "))
+                assert _without_created_at(replayed) == prompt
                 await reconnected.aclose()
                 resolve.set()
                 await resolved.wait()
@@ -607,7 +613,10 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
         expected = (
             [independent, runner_owned, next_turn] if successor else [independent, runner_owned]
         )
-        assert pending_elicitations.snapshot_for(SESSION) == expected
+        snapshot = pending_elicitations.snapshot_for(SESSION)
+        assert [_without_created_at(event) for event in snapshot] == [
+            _without_created_at(event) for event in expected
+        ]
         queue = app.state.session_event_queues[SESSION]
         events = []
         while not queue.empty():
@@ -626,7 +635,7 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
         )
         stream = (await endpoint(SESSION)).body_iterator
         await anext(stream)
-        for pending in expected:
+        for pending in snapshot:
             frame = await anext(stream)
             assert json.loads(frame.decode().removeprefix("data: ")) == pending
         assert await anext(stream) == b"data: [DONE]\n\n"

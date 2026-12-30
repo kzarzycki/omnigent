@@ -246,16 +246,16 @@ async def test_the_hold_ends_with_the_refusal_when_nobody_answers(
 
 
 @pytest.mark.asyncio
-async def test_a_terminal_that_never_becomes_ready_fails_with_its_code(
+async def test_a_terminal_that_never_becomes_ready_fails_for_a_later_resend(
     pane: _Pane, tmp_path: Path
 ) -> None:
-    """A prompt timeout before typing fails the turn at once, carrying its own code."""
+    """A prompt timeout before typing fails the turn at once; its code has the runner resend."""
     pane.refusals = [ClaudePromptTimeout("Claude Code's input box did not render in time.")]
 
     events = await _run(tmp_path)
 
     assert len(events) == 1 and isinstance(events[0], ExecutorError)
-    assert events[0].code == "claude_terminal_not_ready"
+    assert events[0].code == "claude_prompt_busy"
     assert events[0].undelivered is True
     assert pane.deliveries == 1
     assert pane.delivered == []

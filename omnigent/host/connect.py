@@ -7343,6 +7343,7 @@ class HostProcess:
                         wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
                     if (
                         self._ever_connected
+                        and not self._dead_login
                         and isinstance(exc, InvalidStatus)
                         and exc.response.status_code in (401, 403)
                     ):

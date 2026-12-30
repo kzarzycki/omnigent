@@ -54,6 +54,7 @@ def _json[Model: BaseModel](value: Model) -> Model:
     return model.model_validate_json(json.dumps(value.model_dump(mode="json")))
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("turn_user", "claimed_user", "numbers_ready"),
