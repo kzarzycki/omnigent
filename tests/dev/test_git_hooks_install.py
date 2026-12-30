@@ -36,6 +36,8 @@ def test_hooks_run_at_both_stages() -> None:
         for hook in repo["hooks"]
         if "stages" in hook
         and "pre-push" not in hook["stages"]
+        # A commit-message check has nothing to read on push.
+        and hook["stages"] != ["commit-msg"]
         and not hook["id"].startswith(("lint:", "check:"))
     ]
     assert narrowed == [], f"hooks that skip the push stage: {narrowed}"

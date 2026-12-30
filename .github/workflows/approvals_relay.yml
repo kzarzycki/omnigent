@@ -21,5 +21,6 @@ jobs:
     if: ${{ github.repository == 'kzarzycki/omnigent' && github.event.pull_request.base.ref == 'mine' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions: {} # no token: it runs no checkout and only signals approvals.yml
     steps:
       - run: echo "relayed to the Approvals workflow"

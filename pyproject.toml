@@ -633,6 +633,10 @@ force-exclude = true
 extend-exclude = [
     # Template-owned (project-templates); updated by copier, not restyled here.
     "scripts/affected_tests.py",
+    "scripts/agent_intake.py",
+    "scripts/diff_coverage.py",
+    "scripts/pack_lock.py",
+    "scripts/testmon_data.py",
     "omnigent/inner/databricks_mcps/google",
     "assistant-ui",
     # Protobuf-generated code (DO NOT EDIT); not ours to restyle.
