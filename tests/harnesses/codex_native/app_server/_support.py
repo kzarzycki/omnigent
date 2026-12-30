@@ -21,6 +21,7 @@ _PLAIN_TOOL_APPROVALS = {
     name: {"approval_mode": "approve"}
     for name in (
         "sys_session_compact",
+        "sys_compact",
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",
         "sys_scheduled_task_propose_batch",

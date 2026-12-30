@@ -41,6 +41,8 @@ export interface PaletteSession {
   agent: string;
   archived: boolean;
   snippet: string | null;
+  /** The snippet names a linked pull request, so the query needn't be in a message. */
+  snippetIsPullRequest?: boolean;
   parent: string | null;
   project: string | null;
   /** The session's list row, which its actions read their facts from. */
@@ -319,6 +321,7 @@ export function usePaletteSessionSearch({
           labelRanges: match?.labelRanges,
           snippet:
             match?.pullRequestLabel ?? session.snippet ?? messageSnippets.get(session.id) ?? null,
+          snippetIsPullRequest: match?.pullRequestLabel != null,
         };
       });
       const listed = new Set(local.map((session) => session.id));

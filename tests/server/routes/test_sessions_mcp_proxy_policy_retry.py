@@ -1184,7 +1184,8 @@ async def test_mcp_tools_call_broker_branch_passes_capped_ask_timeout(
                 approval_broker_available=lambda: True,
                 approval_broker=_StubBroker(),
             )
-        )
+        ),
+        state=SimpleNamespace(),
     )
 
     response = await _handle_mcp_tools_call(

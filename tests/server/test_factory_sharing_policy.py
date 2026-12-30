@@ -354,7 +354,7 @@ async def test_project_members_reach_the_lead_with_sharing_on(
     store = SqlAlchemyConversationStore(db_uri)
     # The runner is the outside boundary; the route's own authorization runs for real.
     dispatch = AsyncMock(
-        return_value=SimpleNamespace(item_id=None, pending_id=None, rejected=None)
+        return_value=SimpleNamespace(item_id=None, pending_id=None, rejected=None, buffered=False)
     )
     monkeypatch.setattr(routes_events, "session_inputs", lambda app: None)
     monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=object()))

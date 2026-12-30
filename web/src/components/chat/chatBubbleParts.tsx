@@ -89,7 +89,7 @@ import {
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
-import type { ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
+import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
   answeredElicitationItemId,
   attachmentLabel,
@@ -860,6 +860,18 @@ export function useAgentTurnActive(): boolean {
   const sessionStatus = useChatStore((s) => s.sessionStatus);
   const localSending = useChatStore((s) => s.status === "streaming");
   return computeIsTurnActive(sessionStatus, localSending);
+}
+
+const pendingElicitationByBlocks = new WeakMap<readonly AnyBlock[], boolean>();
+
+/** Whether any elicitation card still parks the turn on the user's answer. */
+function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
+  const cached = pendingElicitationByBlocks.get(blocks);
+  if (cached !== undefined) return cached;
+  // Every bubble subscribes to this value; immutable snapshots share one scan.
+  const pending = blocks.some(isParkingElicitation);
+  pendingElicitationByBlocks.set(blocks, pending);
+  return pending;
 }
 
 /**
@@ -1828,12 +1840,12 @@ function AssistantBubble({
   const activeConversationId = useChatStore((s) => s.conversationId);
   const conversationId = scopedConversationId ?? activeConversationId;
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
-  const rootHasPendingElicitation = useChatStore((s) => s.blocks.some(isParkingElicitation));
+  const rootHasPendingElicitation = useChatStore((s) => hasPendingElicitationBlock(s.blocks));
   const sessionStatus = scopedConversationId ? scopedState.sessionStatus : rootSessionStatus;
   // A pending blocking elicitation means the turn is parked awaiting the user — still in
   // flight even when its lifecycle or the session status reads settled.
   const hasPendingElicitation = scopedConversationId
-    ? scopedState.blocks.some(isParkingElicitation)
+    ? hasPendingElicitationBlock(scopedState.blocks)
     : rootHasPendingElicitation;
   // Getter computes the markdown lazily at click time.
   const { isCopied, handleCopy } = useCopyMessage(

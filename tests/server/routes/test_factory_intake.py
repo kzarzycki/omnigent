@@ -150,6 +150,7 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
         sa.event.remove(Session, "after_commit", committed)
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     "transport,actor,gate",
     [
@@ -342,6 +343,7 @@ async def test_intake_driver_failure_contract(board: Board, db_uri: str, transpo
     assert audit.status_code == 200 and len(audit.json()["data"]) == 1
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     "home,route,linked,allowed",
     [

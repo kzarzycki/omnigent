@@ -108,6 +108,9 @@ PERMISSION_MODE_STRICTNESS: dict[str, tuple[str, ...]] = {
     "cursor-native": ("ask", "plan", "default", "auto-review", "yolo"),
     "antigravity-native": ("default", "skip"),
     "devin-native": ("normal", "accept-edits", "smart", "dangerous"),
+    "genie": ("ask-for-approval", "approve-for-me", "full-access"),
+    # Pi without this mode never asks, so its only named mode is its strictest.
+    "pi-native": ("ask",),
     "acp": ("auto", "bypassPermissions"),
 }
 

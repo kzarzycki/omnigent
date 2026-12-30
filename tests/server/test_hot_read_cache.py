@@ -446,9 +446,10 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         _build_session_list_item,
         _build_session_list_item_dict,
     )
-    from omnigent.server.schemas import SessionFamily, SessionPullRequestSummary
+    from omnigent.server.schemas import SessionFamily
     from omnigent.stores.comment_store import CommentsFingerprint
     from omnigent.stores.permission_store import SessionPermission
+    from omnigent.stores.session_pull_request_store import SessionSummary, StoredPullRequest
 
     conv = Conversation(
         id="conv_1",
@@ -476,14 +477,22 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pinned=True,
         pinned_at="1700000000",
     )
-    pr = SessionPullRequestSummary(
-        url="https://github.com/example/repo/pull/1",
-        provider="github",
-        repository="example/repo",
-        number=1,
-        title="Fix",
-        state="OPEN",
-        is_draft=False,
+    pull_requests = SessionSummary(
+        primary=StoredPullRequest(
+            url="https://github.com/example/repo/pull/1",
+            provider="github",
+            repository="example/repo",
+            number=1,
+            title="Fix",
+            state="OPEN",
+            is_draft=False,
+            host="github.com",
+            relationship="created",
+            first_seen_at=1.0,
+            last_seen_at=1.0,
+        ),
+        synced=True,
+        additional_numbers=(7,),
     )
     fp = CommentsFingerprint(count=2, last_updated_at=999999)
 
@@ -498,8 +507,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pending_count=1,
         child_session_ids=[],
         comments_fingerprint=fp,
-        pull_request=pr,
-        pull_requests_synced=True,
+        pull_requests=pull_requests,
     )
     model.family = family
     model.labels["omnigent.pinned"] = "1700000000"
@@ -518,8 +526,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pending_count=1,
         child_session_ids=[],
         comments_fingerprint=fp,
-        pull_request=pr,
-        pull_requests_synced=True,
+        pull_requests=pull_requests,
         family=family,
         exclude_none=True,
     )
@@ -539,8 +546,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         pending_count=1,
         child_session_ids=[],
         comments_fingerprint=fp,
-        pull_request=pr,
-        pull_requests_synced=True,
+        pull_requests=pull_requests,
         family=family,
         runner_online=True,
         host_online=True,
@@ -548,6 +554,56 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
         include_search_snippet=False,
     )
     assert actual_ws == expected_ws
+
+
+def test_session_list_item_dict_ranks_a_comment_grant_below_the_projects_level() -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import LEVEL_COMMENT, LEVEL_MANAGE
+    from omnigent.server.routes._sessions.orchestration import _build_session_list_item_dict
+    from omnigent.stores.permission_store import SessionPermission
+
+    row = _build_session_list_item_dict(
+        Conversation(
+            id="conv_1",
+            root_conversation_id="conv_1",
+            created_at=100,
+            updated_at=200,
+            agent_id="ag_1",
+        ),
+        agent_names_by_id={"ag_1": "demo-agent"},
+        grants=[
+            SessionPermission(
+                conversation_id="conv_1", user_id="peer@example.test", level=LEVEL_COMMENT
+            )
+        ],
+        user_id="peer@example.test",
+        user_is_admin=False,
+        permissions_enabled=True,
+        pending_count=0,
+        child_session_ids=[],
+        comments_fingerprint=None,
+        project_level=LEVEL_MANAGE,
+    )
+    assert row["permission_level"] == LEVEL_MANAGE
+
+
+def test_archive_if_runner_and_arm_loop_are_seen_by_the_next_read(tmp_path: Path) -> None:
+    from omnigent.stores.conversation_store import LOOP_TIMER_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    db_uri = f"sqlite:///{tmp_path / 'next_read.db'}"
+    store, reader = SqlAlchemyConversationStore(db_uri), SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    row = reader.get_conversation(session_id)
+    assert row is not None and not row.archived
+
+    store.arm_loop(session_id, "timer_1")
+    row = reader.get_conversation(session_id)
+    assert row is not None and row.labels[LOOP_TIMER_LABEL_KEY] == "timer_1"
+
+    assert store.archive_conversation_if_runner(session_id, expected_runner=row) is not None
+    row = reader.get_conversation(session_id)
+    assert row is not None and row.archived
 
 
 def test_host_store_mutations_invalidate_conversation_cache(

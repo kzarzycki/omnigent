@@ -504,8 +504,8 @@ def test_a_prompt_is_not_pending_once_its_hook_process_is_killed(
     hook.wait(timeout=10)
     assert marker.exists()
 
+    # The marker stays until it is stale: a new owner could be reusing its name.
     assert not bridge.has_pending_user_prompt(native_bridge)
-    assert not marker.exists()
 
 
 def test_a_hook_that_exits_its_wait_clears_its_marker(

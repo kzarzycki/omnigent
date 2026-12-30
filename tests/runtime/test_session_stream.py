@@ -43,9 +43,13 @@ def _clean_session_stream_registry() -> None:
     test that leaks a subscriber would silently change the behavior
     of every later test by retaining the leak's slot.
     """
+    from omnigent.runtime import pending_elicitations
+
     session_stream._subscribers.clear()
     yield
     session_stream._subscribers.clear()
+    # Publishing an elicitation request also records it in this process-wide index.
+    pending_elicitations.reset_for_tests()
 
 
 async def _collect(conv_id: str, expected: int) -> list[dict[str, Any]]:

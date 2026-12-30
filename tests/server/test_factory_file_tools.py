@@ -363,7 +363,8 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
             assert health.status_code == 200
             if not finished.is_set():
                 completed += 1
-            await asyncio.sleep(0)
+            # A loop that never idles holds the GIL, so the request's worker threads crawl.
+            await asyncio.sleep(0.001)
         return completed
 
     # Hold every permit of the session-upload gate, without replacing either helper.

@@ -607,7 +607,7 @@ def test_claude_sdk_serves_the_withheld_headers_from_a_file(
         raise RuntimeError("stop after options built")
 
     async def turn() -> None:
-        with patch.object(executor, "_get_or_create_client", side_effect=capture):
+        with patch.object(executor, "_get_or_create_client_state", side_effect=capture):
             with pytest.raises(RuntimeError, match="stop after options built"):
                 async for _ in executor.run_turn(
                     [{"role": "user", "content": "hi"}], [], "", None

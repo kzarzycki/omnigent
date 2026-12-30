@@ -71,6 +71,8 @@ from omnigent.server.passwords import hash_password
 from omnigent.server.scheduled.fire import _owner_is_deleted
 from omnigent.stores import conversation_store, sandbox_profile_store
 from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     TURN_ACTOR_LABEL_KEY,
     family_pinned_label_key,
     muted_label_key,
@@ -599,6 +601,8 @@ _NOT_USER_IDS = {
     ("device_grants", "user_code"),  # the code the user types, not an identity
     ("memories", "actor_type"),  # an enum; actor_id is the remapped column
     ("policies", "factory_params"),  # opaque factory arguments
+    ("projects", "owner_team"),  # a team, not a user
+    ("scheduled_tasks", "owner_team"),  # a team, not a user
 }
 
 
@@ -1338,7 +1342,7 @@ def _user_engine(db_uri: str, user_id: str = "alice"):  # type: ignore[no-untype
 
 
 def test_remap_moves_user_scoped_labels(db_uri: str) -> None:
-    """Pins, mutes, family pins, the turn actor and the profile owner follow the user."""
+    """Pins, mutes, family pins, the actors and the profile owner follow the user."""
     engine = _user_engine(db_uri)
     conversation_id = _conversation(db_uri)
     _add_labels(
@@ -1350,6 +1354,8 @@ def test_remap_moves_user_scoped_labels(db_uri: str) -> None:
             family_pinned_label_key("alice"): "1700000000001",
             pinned_label_key("bob"): "1700000000002",
             TURN_ACTOR_LABEL_KEY: "alice",
+            FACTORY_STARTED_BY_LABEL_KEY: "alice",
+            FACTORY_STOPPED_BY_LABEL_KEY: "alice",
             PROFILE_USER_ID_LABEL_KEY: "alice",
             "omnigent.archived_at": "5",
         },
@@ -1363,13 +1369,15 @@ def test_remap_moves_user_scoped_labels(db_uri: str) -> None:
 
     report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
 
-    assert report.per_table["conversation_labels"] == 5
+    assert report.per_table["conversation_labels"] == 7
     assert _labels(engine, conversation_id) == {
         pinned_label_key("alice@example.com"): "1700000000000",
         muted_label_key("alice@example.com"): "1",
         family_pinned_label_key("alice@example.com"): "1700000000001",
         pinned_label_key("bob"): "1700000000002",
         TURN_ACTOR_LABEL_KEY: "alice@example.com",
+        FACTORY_STARTED_BY_LABEL_KEY: "alice@example.com",
+        FACTORY_STOPPED_BY_LABEL_KEY: "alice@example.com",
         PROFILE_USER_ID_LABEL_KEY: "alice@example.com",
         "omnigent.archived_at": "5",
     }
@@ -1462,6 +1470,17 @@ _LABELS_WITHOUT_A_USER_ID = {
     "INTENTIONALLY_STOPPED_LABEL_KEY": "a flag",
     "LATEST_ACTIVITY_ERROR_LABEL_KEY": "an error message",
     "LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY": "a response id",
+    "AUTO_COMPACT_WINDOW_LABEL_KEY": "a token count",
+    "BUFFERED_ITEM_LABEL_PREFIX": "an item id",
+    "CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY": "a device id",
+    "RETIRED_PROJECT_LABEL_KEY": "an empty string",
+    "ROLE_LAUNCH_WITHDRAWN_LABEL_KEY": "a flag",
+    "RUN_INTERRUPTED_AT_LABEL_KEY": "a timestamp",
+    "SCHEDULED_TASK_POLICIES_LABEL_KEY": "a task id",
+    "SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY": "a response id",
+    "STARTUP_FAILURE_LABEL_PREFIX": "an error message",
+    "STUCK_LABEL_KEY": "a stuck tool call",
+    "STUCK_NOTIFIED_LABEL_KEY": "a notice receipt",
 }
 # Per-user key prefixes; remap_identities moves them through _USER_SCOPED_LABEL_KEYS.
 _LABELS_WITH_A_USER_ID_IN_THE_KEY = {
