@@ -550,8 +550,10 @@ def _forget_cached_gh_accounts() -> Generator[None, None, None]:
 def _forget_gh_accounts_if_loaded() -> None:
     # Only once a test has loaded it: importing the PR panel here would slow every test.
     github_resource = sys.modules.get("omnigent.runner.github_resource")
-    if github_resource is not None:
-        github_resource._forget_gh_accounts()
+    # A background thread can still be importing it, in which case it has cached nothing.
+    forget_accounts = getattr(github_resource, "_forget_gh_accounts", None)
+    if forget_accounts is not None:
+        forget_accounts()
     pr_resource = sys.modules.get("omnigent.runner.pr_resource")
     if pr_resource is not None:
         pr_resource.forget_read_budget()

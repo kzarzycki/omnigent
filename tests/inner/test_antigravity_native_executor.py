@@ -1718,8 +1718,8 @@ def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
         record_completed_agy_turn(tmp_path, cascade_id=cascade_id, last_user_input_time=input_at)
 
     async def _reader_closes_the_turn() -> None:
-        async def _post(*_args: object) -> None:
-            return None
+        async def _post(*_args: object) -> bool:
+            return True
 
         monkeypatch.setattr(reader_mod, "_post_event", _post)
         state = reader_mod._ReaderState(

@@ -708,6 +708,7 @@ _HARNESSES_WITH_CHANNEL_TESTS = frozenset(
         "opencode-native",
         "claude-sdk",
         "codex",
+        "genie",  # runs on the Codex executor
         "pi",
         "openai-agents",
         "cursor",
