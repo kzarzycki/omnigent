@@ -41,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
+from omnigent.util import http_retry
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.integration.conversation_helpers import set_created_at
@@ -6615,6 +6616,15 @@ async def test_session_message_offline_host_returns_host_offline_error_code(
         return None
 
     monkeypatch.setattr(routes_events, "_get_runner_client", no_runner)
+
+    # The send retries until its budget is spent; the clock moves instead of waiting.
+    clock = [0.0]
+
+    async def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock[0])
+    monkeypatch.setattr(http_retry, "_sleep", advance)
 
     result = await _send(auth_client, source, target, "Host offline check")
     assert result["error_code"] == "host_offline", result

@@ -54,6 +54,8 @@ def _opt_in_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv(telemetry.DISPATCH_TRACEPARENT_ENV_VAR, raising=False)
     monkeypatch.delenv(telemetry.DISPATCH_TRACESTATE_ENV_VAR, raising=False)
     token = telemetry._session_id_var.set(None)
+    provider = otel_trace._TRACER_PROVIDER  # type: ignore[attr-defined]
+    provider_set = otel_trace._TRACER_PROVIDER_SET_ONCE._done  # type: ignore[attr-defined]
     try:
         yield
     finally:
@@ -65,6 +67,9 @@ def _opt_in_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
         disable_tracing()
         telemetry._initialized = False
+        # Nor may a provider installed here stay: later sockets would carry its trace ids.
+        otel_trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = provider_set  # type: ignore[attr-defined]
 
 
 @pytest.fixture

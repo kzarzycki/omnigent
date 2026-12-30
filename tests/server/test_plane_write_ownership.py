@@ -329,7 +329,7 @@ class WriteInventory:
             }
             for argument in [*node.args, *(item.value for item in node.keywords)]:
                 targets |= self.resolve(argument, scope) - self.classes
-            edges |= targets & self.nodes.keys() - self.classes
+            edges |= (targets & self.nodes.keys()) - self.classes
             for reference in [node.func, *node.args, *(item.value for item in node.keywords)]:
                 if not isinstance(reference, (ast.Name, ast.Attribute)):
                     continue
@@ -355,9 +355,8 @@ class WriteInventory:
                         for reference in ast.walk(value):
                             if isinstance(reference, (ast.Name, ast.Attribute)):
                                 edges |= (
-                                    self.resolve(reference, module)
-                                    & self.nodes.keys() - self.classes
-                                )
+                                    self.resolve(reference, module) & self.nodes.keys()
+                                ) - self.classes
         return edges, unresolved
 
     def store_declaration(self, target, receiver):
