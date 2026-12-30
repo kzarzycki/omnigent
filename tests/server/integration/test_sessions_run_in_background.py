@@ -128,6 +128,8 @@ async def test_run_in_background_re_addresses_a_runner_on_another_replica(
         session_id = store.create_conversation(
             agent_id=agent["id"], kind="sub_agent", parent_conversation_id=parent_id
         ).id
+    # Only a deployment sharded by host names the replica to retry on.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
     monkeypatch.setattr(app.state, "host_store", host_store)
     monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
     monkeypatch.setattr(omnigent.runtime, "get_runner_client", lambda: None)

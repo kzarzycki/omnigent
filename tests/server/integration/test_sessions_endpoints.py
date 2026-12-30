@@ -500,6 +500,7 @@ async def test_a_user_message_keeps_the_origin_its_client_set(
     assert not message.get("is_meta")
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_a_posted_message_reads_its_agent_row_once(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3361,7 +3362,11 @@ async def test_shared_subagent_lookup_includes_archived(
     assert devin_found.id == devin_child_id
 
     title_found = await asyncio.to_thread(
-        _find_subagent_child_by_title, store, parent_id, "Explore:title-fallback-abc"
+        _find_subagent_child_by_title,
+        store,
+        parent_id,
+        "Explore:title-fallback-abc",
+        include_archived=True,
     )
     assert title_found is not None, "Title fallback lookup should find archived child"
     assert title_found.id == title_child_id
