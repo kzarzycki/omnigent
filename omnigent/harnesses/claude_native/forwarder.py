@@ -65,6 +65,7 @@ from omnigent.harnesses.claude_native.bridge import (
     write_resume_cost_baseline,
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import (
+    compaction_kept_history,
     compaction_snapshot_message,
     compaction_summary_boundary,
     preserved_compaction_snapshot,
@@ -9469,6 +9470,18 @@ async def _persist_native_compaction_item(
         The caller must not advance its cursor or mark the boundary
         persisted when this raises.
     """
+    # A compaction that rewrote the conversation (``/compact shake``) writes no
+    # summary, and the stored history already holds everything it kept.
+    transcript = read_transcript_path(bridge_dir) if summary_source_id is None else None
+    if transcript is not None:
+        try:
+            kept = await asyncio.to_thread(
+                compaction_kept_history, transcript, not_before=summary_not_before
+            )
+        except (OSError, ValueError):
+            kept = False  # Unreadable: the snapshot read below reports and retries it.
+        if kept:
+            return
     # Find the last persisted item to use as the compaction boundary.
     try:
         resp = await client.get(
