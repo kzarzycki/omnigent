@@ -5328,7 +5328,9 @@ async def _resolve_elicitation(
     # A card mirrored into an ancestor names the child that parked it; a verdict sent
     # to the ancestor would reach no waiter and leave the child's prompt pending.
     if isinstance(elicitation_id, str) and elicitation_id:
-        mirror = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        mirror = await asyncio.to_thread(
+            pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+        )
         mirror_params = mirror[1].get("params") if mirror is not None else None
         target = (
             mirror_params.get("target_session_id") if isinstance(mirror_params, dict) else None
