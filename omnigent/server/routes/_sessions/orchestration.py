@@ -2201,7 +2201,8 @@ def _build_session_list_item_dict(
         "status": status,
         "created_at": conv.created_at,
         "updated_at": conv.updated_at,
-        "labels": labels,
+        # The page rendered from models leaves these out too.
+        "labels": {key: value for key, value in labels.items() if not key.startswith("_sa")},
         "pending_elicitations_count": pending_elicitations_count,
         "pending_elicitations_revision": pending_revision,
         "background_work_running": background_work_running,
