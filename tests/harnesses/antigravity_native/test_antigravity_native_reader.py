@@ -3472,10 +3472,11 @@ async def test_idle_backstop_preserves_a_newer_turn_during_idle_post(
     backstop_done = asyncio.Event()
     tracked: dict[str, object] = {}
 
-    async def _post(_client: object, _session_id: str, event: object) -> None:
-        if event == reader._status_event(reader._STATUS_IDLE):
+    async def _post(_client: object, _session_id: str, event: Any) -> bool:
+        if event.data.get("status") == reader._STATUS_IDLE:
             idle_posting.set()
             await newer_processed.wait()
+        return True
 
     async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
         return None
@@ -3717,12 +3718,9 @@ async def test_confirmed_approval_cancel_closes_without_reopening(
     async def stream(
         _port: int, _cascade: str, **_options: object
     ) -> AsyncIterator[dict[str, object]]:
-        if late_input:
-            yield _frame([waiting])
-            assert sink.statuses() == []
-        else:
-            yield _frame([user, waiting])
-            assert sink.statuses() == ["running"]
+        # Work seen before its input opens the turn too.
+        yield _frame([waiting] if late_input else [user, waiting])
+        assert sink.statuses() == ["running"]
         assert bridge.record_confirmed_agy_interrupt(
             bridge_dir,
             cascade_id=_CASCADE_ID,
@@ -3732,7 +3730,7 @@ async def test_confirmed_approval_cancel_closes_without_reopening(
         sink.posts.append(("session.interrupted", {}))
         yield _frame([user, cancelled])
         # The close must precede a detector tick, not rely on its backstop.
-        assert sink.statuses() == (["idle"] if late_input else ["running", "idle"])
+        assert sink.statuses() == ["running", "idle"]
         assert not any(
             kind == "external_session_status" and data.get("status") == "running"
             for kind, data in sink.posts[sink.posts.index(("session.interrupted", {})) + 1 :]
@@ -3747,9 +3745,7 @@ async def test_confirmed_approval_cancel_closes_without_reopening(
         monkeypatch=monkeypatch,
         iterations=1,
     )
-    assert sink.statuses() == (
-        ["idle", "running", "idle"] if late_input else ["running", "idle", "running", "idle"]
-    )
+    assert sink.statuses() == ["running", "idle", "running", "idle"]
     first_idle = next(
         data
         for kind, data in sink.posts
@@ -6943,7 +6939,8 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
     assert "function_call" in sink.item_types()
     assert sink.statuses() == ["running", "idle"]
     assert sink.message_roles() == ["user", "assistant", "assistant"]
-    assert sink.posts[-1] == ("external_session_status", {"status": "idle"})
+    assert sink.posts[-1][0] == "external_session_status"
+    assert sink.posts[-1][1]["status"] == "idle"
 
 
 async def test_a_child_that_goes_quiet_without_closing_is_closed_from_agy_status(
@@ -8368,7 +8365,7 @@ async def test_supervise_reader_reupgrades_to_stream_on_new_port_without_duplica
         assert bridge_dir is not None
         return active_port_holder["port"]
 
-    async def _fake_stream(port: int, _cascade: str) -> Any:
+    async def _fake_stream(port: int, _cascade: str, **_options: object) -> Any:
         stream_ports_seen.append(port)
         if port == stale_port:
             yield {"mainTrajectoryUpdate": {"stepsUpdate": {"steps": [step_before]}}}

@@ -109,7 +109,7 @@ async def test_devin_rule_file_carries_guidance_only_when_offered(
     preamble = devin_bridge.read_agent_instructions_preamble(
         devin_bridge.prepare_bridge_dir(
             "5f0c2d7e9a8b4c6d8e1f2a3b4c5d6e7f"  # pragma: allowlist secret
-        )  # pragma: allowlist secret
+        )
     )
     assert preamble is not None
     _assert_guidance(preamble, offered)
