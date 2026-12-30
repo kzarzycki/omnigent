@@ -10320,21 +10320,23 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids, parents, and usage without ORM/label hydration."""
         ws = current_workspace_id()
+        root_id = self._conversation_storage_id(root_conversation_id)
+        after_id = self._conversation_storage_id(after) if after is not None else None
         if self._conv_engine is self._engine:
-            query = self._spawn_tree_usage_query(root_conversation_id)
-            if after is not None:
-                query = query.where(SqlConversation.id > after)
+            query = self._spawn_tree_usage_query(root_id)
+            if after_id is not None:
+                query = query.where(SqlConversation.id > after_id)
             with self._conv_session("list_spawn_tree_usage") as session:
-                if after is not None:
+                if after_id is not None:
                     cursor_exists = session.execute(
                         select(SqlConversation.id).where(
                             SqlConversation.workspace_id == ws,
-                            SqlConversation.root_conversation_id == root_conversation_id,
-                            SqlConversation.id == after,
+                            SqlConversation.root_conversation_id == root_id,
+                            SqlConversation.id == after_id,
                         )
                     ).scalar_one_or_none()
                     if cursor_exists is None:
-                        raise StaleCursorError(after)
+                        raise StaleCursorError(after or after_id)
                 joined = fetch_rows(session, query.limit(limit + 1))
             has_more = len(joined) > limit
             joined = joined[:limit]
@@ -10342,21 +10344,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             conv_query = select(SqlConversation.id, SqlConversation.parent_conversation_id).where(
                 SqlConversation.workspace_id == ws,
-                SqlConversation.root_conversation_id == root_conversation_id,
+                SqlConversation.root_conversation_id == root_id,
             )
-            if after is not None:
-                conv_query = conv_query.where(SqlConversation.id > after)
+            if after_id is not None:
+                conv_query = conv_query.where(SqlConversation.id > after_id)
             with self._conv_session("list_spawn_tree_usage") as session:
-                if after is not None:
+                if after_id is not None:
                     cursor_exists = session.execute(
                         select(SqlConversation.id).where(
                             SqlConversation.workspace_id == ws,
-                            SqlConversation.root_conversation_id == root_conversation_id,
-                            SqlConversation.id == after,
+                            SqlConversation.root_conversation_id == root_id,
+                            SqlConversation.id == after_id,
                         )
                     ).scalar_one_or_none()
                     if cursor_exists is None:
-                        raise StaleCursorError(after)
+                        raise StaleCursorError(after or after_id)
                 members = session.execute(
                     conv_query.order_by(SqlConversation.id).limit(limit + 1)
                 ).all()
@@ -10389,6 +10391,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 for row in members
             ]
+        rows = [
+            SpawnTreeUsage(
+                id=self._public_conversation_id(row.id),
+                parent_conversation_id=(
+                    self._public_conversation_id(row.parent_conversation_id)
+                    if row.parent_conversation_id is not None
+                    else None
+                ),
+                session_usage=row.session_usage,
+            )
+            for row in rows
+        ]
         return PagedList(
             data=rows,
             first_id=rows[0].id if rows else None,
