@@ -8378,6 +8378,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not unique_ids or per_conversation_limit <= 0:
             return result
 
+        # Re-key to the caller's spelling, the stored one when the caller names both; see the
+        # Uuid16 note in ``list_child_conversation_ids_by_parent``.
+        caller_spelling = {normalize_uuid(cid) or cid: cid for cid in unique_ids}
+        caller_spelling |= {stored: stored for stored in caller_spelling if stored in result}
+
         if bounded_store_reads_enabled():
             workspace_id = current_workspace_id()
             message_type = encode_item_type("message")
@@ -8433,7 +8438,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             pending[idx] = (cid, remaining, chunk[-1].position)
             decoded = self._decode_item_data_batch([row.data for row in bounded_rows])
             for row, data_json in zip(bounded_rows, decoded, strict=True):
-                result[row.conversation_id].append(_to_item(row, data_json))
+                result[caller_spelling[row.conversation_id]].append(_to_item(row, data_json))
             return result
 
         with self._conv_session("list_latest_message_items_for_conversations") as session:
@@ -8442,9 +8447,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).all()
         rows = sorted(rows, key=lambda row: row.position, reverse=True)
         decoded = self._decode_item_data_batch([row.data for row in rows])
-        # Re-key to the caller's spelling; see the Uuid16 note in
-        # ``list_child_conversation_ids_by_parent``.
-        caller_spelling = {normalize_uuid(cid): cid for cid in unique_ids}
         for row, data_json in zip(rows, decoded, strict=True):
             result[caller_spelling[row.conversation_id]].append(_to_item(row, data_json))  # type: ignore[arg-type]
         return result
