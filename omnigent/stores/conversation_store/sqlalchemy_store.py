@@ -5104,7 +5104,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _write_session_recovery(
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
-            _upsert_prepared_labels(session, conversation_id, prepared_updates, stamp)
+            _upsert_labels(session, conversation_id, prepared_updates, stamp)
             with self._label_seq_lock:
                 self._label_commit_counter += 1
                 commit_seq = self._label_commit_counter
@@ -5150,7 +5150,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if commit_seq:
             _invalidate_activity_context(conversation_id)
-            if closes_session or touches_connectivity:
+            # A new launch also removes its predecessor's failure labels.
+            restarts = prepared_updates.get(STARTUP_LABEL) == "pending"
+            if closes_session or touches_connectivity or restarts:
                 self._invalidate_conv(conversation_id, connectivity=touches_connectivity)
             else:
                 self._apply_labels_to_conv_cache(
