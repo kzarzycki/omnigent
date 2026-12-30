@@ -16,6 +16,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.tools.builtins.session_message import PEER_WAKE_RETRY_HEADER
+from omnigent.util import http_retry
 
 
 async def test_persisted_peer_send_is_accepted_once(auth_app, db_uri):
@@ -221,19 +222,74 @@ async def test_pre_save_route_refusals_store_no_input(
                 assert wait_windows == [0.05 if upgraded else None]
                 assert conversations.list_items(target.id).data == []
                 return
-            # Both are final: the agent learns why at once, and nothing is saved or retried.
-            result = json.loads(
-                await execute_message_tool(
-                    {"session_id": target.id, "message": message}, client, source.id
-                )
-            )
-            assert result["delivery"] == "refused"
             if code == "runner_capability_mismatch":
+                result = json.loads(
+                    await execute_message_tool(
+                        {"session_id": target.id, "message": message}, client, source.id
+                    )
+                )
+                assert result["delivery"] == "refused"
                 assert "TCP egress support" in result["detail"]
+                [response] = responses
+                assert conversations.list_items(target.id).data == []
             else:
-                assert result["error_code"] == code
-            [response] = responses
-            assert conversations.list_items(target.id).data == []
+                # Exercise the wire contract, recovery backoff, and native transcript boundary.
+                delivered = []
+                pauses = []
+                clock = [0.0]
+
+                async def native_runner(request):
+                    if request.url.path.endswith("/events"):
+                        event = json.loads(request.content)
+                        delivered.append(event)
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=app),
+                            base_url="http://server",
+                            headers={"X-Forwarded-Email": owner},
+                        ) as transcript:
+                            mirrored = await transcript.post(
+                                f"/v1/sessions/{target.id}/events",
+                                json={
+                                    "type": "external_conversation_item",
+                                    "data": {
+                                        "item_type": "message",
+                                        "item_data": {
+                                            "role": "user",
+                                            "content": event["content"],
+                                        },
+                                        "response_id": "resp_recovered_peer",
+                                    },
+                                },
+                            )
+                        assert mirrored.status_code == 202, mirrored.text
+                    return httpx.Response(202, json={})
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(native_runner), base_url="http://runner"
+                ) as runner:
+
+                    async def recover(seconds):
+                        assert responses[-1].json()["error"]["code"] == "host_offline"
+                        assert conversations.list_items(target.id).data == []
+                        pauses.append(seconds)
+                        clock[0] += seconds
+                        hosts.upsert_on_connect(host_id, "offline-peer-host", owner)
+                        set_runner_client(runner)
+
+                    monkeypatch.setattr(http_retry, "_clock", lambda: clock[0])
+                    monkeypatch.setattr(http_retry, "_sleep", recover)
+                    result = json.loads(
+                        await execute_message_tool(
+                            {"session_id": target.id, "message": message}, client, source.id
+                        )
+                    )
+                assert result.get("queued") is True, result
+                assert [entry.status_code for entry in responses] == [503, 202]
+                assert len(pauses) == len(delivered) == 1
+                [item] = conversations.list_items(target.id).data
+                assert item.type == "message" and item.data.role == "user"
+                assert message in item.data.content[0]["text"]
+                response = responses[0]
             assert response.status_code == 503, response.text
             assert response.json()["error"]["code"] == code, response.text
     finally:

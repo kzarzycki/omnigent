@@ -11,6 +11,7 @@ import pytest
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas, execute_tool
 from omnigent.spec.types import AgentSpec
+from omnigent.util import http_retry
 
 
 def test_session_message_schema_exposes_unarchive_option() -> None:
@@ -111,8 +112,17 @@ async def test_session_message_rejects_non_boolean_unarchive_before_http() -> No
     ],
 )
 async def test_session_message_surfaces_structured_refusal_codes(
-    status_code: int, code: str, message: str
+    monkeypatch: pytest.MonkeyPatch, status_code: int, code: str, message: str
 ) -> None:
+    """A refusal that outlasts the retries keeps its code and message."""
+    clock = [0.0]
+
+    async def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock[0])
+    monkeypatch.setattr(http_retry, "_sleep", advance)
+
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status_code, json={"error": {"code": code, "message": message}})
 
