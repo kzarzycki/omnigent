@@ -1173,8 +1173,13 @@ def _schedule_deferred_elicitation_clear(
             )
 
     clear_coroutine = _clear_after_grace()
+    spawn = (
+        conversation_store.create_background_task
+        if conversation_store is not None
+        else asyncio.create_task
+    )
     try:
-        task = asyncio.create_task(clear_coroutine)
+        task = spawn(clear_coroutine)
     except BaseException:
         clear_coroutine.close()
         raise
@@ -1761,7 +1766,7 @@ def _spawn_archive_stop(
             skip_session_ended=skip_session_ended,
         )
 
-    task = asyncio.create_task(_stop_after_grace())
+    task = conversation_store.create_background_task(_stop_after_grace())
     _pending_archive_stops[session_id] = task
     _detached_stop_tasks.add(task)
 
@@ -6171,7 +6176,7 @@ async def _persist_external_conversation_item(
 
     :returns: Store-assigned conversation item id.
     """
-    task = asyncio.ensure_future(
+    task = conversation_store.create_background_task(
         _persist_external_conversation_item_serialized(
             session_id,
             conv,
@@ -10470,7 +10475,7 @@ def _kick_managed_relaunch(
             session_id,
             extra={"session_id": session_id},
         )
-    relaunch_task = asyncio.create_task(
+    relaunch_task = conversation_store.create_background_task(
         _run_managed_launch(
             session_id=session_id,
             owner=host.user_id,
@@ -10582,7 +10587,7 @@ def _kick_managed_wake_impl(
             session_id,
             extra={"session_id": session_id},
         )
-    wake_task = asyncio.create_task(
+    wake_task = conversation_store.create_background_task(
         _run_managed_wake(
             session_id=session_id,
             conv=conv,
@@ -21873,7 +21878,12 @@ async def _fetch_model_options(
                 if host_id is not None:
                     await _load_model_options_from_host(session_id, host_id, "pi-native")
 
-            task = asyncio.create_task(_load_pi_host_options())
+            spawn = (
+                conversation_store.create_background_task
+                if conversation_store is not None
+                else asyncio.create_task
+            )
+            task = spawn(_load_pi_host_options())
             _model_options_inflight[session_id] = task
 
             def _clear_pi_host_options_inflight(done: asyncio.Task[None]) -> None:
