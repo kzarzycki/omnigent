@@ -94,4 +94,5 @@ async def test_a_request_id_is_made_without_os_randomness(
     assert [response.status_code for response in responses] == [200, 200]
     first, second = (response.headers["X-Request-Id"] for response in responses)
     assert first != second
-    assert uuid.UUID(first).version == 4 and uuid.UUID(first).hex == first
+    # A process prefix and a counter, in the 32 hex digits of a UUID.
+    assert uuid.UUID(first).hex == first

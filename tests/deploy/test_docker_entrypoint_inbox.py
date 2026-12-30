@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from deploy.docker import entrypoint
+from omnigent.planes.routes import iter_effective_routes
 
 
 def test_build_app_mounts_inbox_items_router(
@@ -24,8 +25,8 @@ def test_build_app_mounts_inbox_items_router(
     entrypoint.run_migrations(resolved_config.database_url)
     built = entrypoint.build_app(resolved_config)
 
-    paths = {getattr(route, "path", None) for route in built.app.routes}
-    assert any(p and p.startswith("/v1/inbox/items") for p in paths)
+    paths = {route.path for route in iter_effective_routes(built.app.routes)}
+    assert any(path.startswith("/v1/inbox/items") for path in paths)
 
     with TestClient(built.app) as client:
         assert client.get("/v1/info").json().get("inbox_items_available") is True

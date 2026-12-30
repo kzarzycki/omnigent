@@ -11577,7 +11577,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // or saved by the server (sent with a pending id, or replayed from a
           // reload) stays until its consumed event or a failed-input receipt
           // settles it, past a turn end.
+          // While this edge settles a streaming response, a bubble belongs to a later turn.
           const keepsBubble = (p: PendingUserMessage) =>
+            settledResponseId !== null ||
             p.initialDraft ||
             p.awaitingTurnStart === true ||
             (isSavedSend(p) &&

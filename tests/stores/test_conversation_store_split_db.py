@@ -1227,6 +1227,7 @@ def test_session_interruption_time_uses_error_label_timestamp_and_workspace_scop
     assert store.get_session_interruption_time("0" * 32) is None
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 async def test_recovery_labels_are_private_and_cannot_be_overwritten_or_forked(
     store: SqlAlchemyConversationStore, conv_db: Path

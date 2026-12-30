@@ -1327,6 +1327,7 @@ function InboxCard({
           )}
         >
           {kindLabel}
+          <span className="sr-only">: </span>
         </span>
         {expanded ? (
           // The expanded row drops its inline title; the name still needs it to identify the row.

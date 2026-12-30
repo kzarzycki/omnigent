@@ -643,7 +643,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: ["laptop"],
     hides: HARNESS_PAGE_HIDES,
     states: {
-      [HARNESSES_GRID_ENTRY.id]: ["has hosts"],
+      [HARNESSES_GRID_ENTRY.id]: ["has hosts", "host selected"],
       ...cardStates(["claude-native", "codex-native"], READY_CARD),
     },
   },
@@ -653,7 +653,10 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     routes: [hostsRoute([harnessHost({ configured_harnesses: configured(ALL_HARNESSES, true) })])],
     ready: [{ label: "Machine: laptop" }],
     hides: HARNESS_PAGE_HIDES,
-    states: { [HARNESSES_GRID_ENTRY.id]: ["has hosts"], ...cardStates(ALL_HARNESSES, READY_CARD) },
+    states: {
+      [HARNESSES_GRID_ENTRY.id]: ["has hosts", "host selected"],
+      ...cardStates(ALL_HARNESSES, READY_CARD),
+    },
   },
   {
     section: "harnesses",
@@ -667,7 +670,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [{ label: "Machine: laptop" }],
     hides: HARNESS_PAGE_HIDES,
     states: {
-      [HARNESSES_GRID_ENTRY.id]: ["has hosts"],
+      [HARNESSES_GRID_ENTRY.id]: ["has hosts", "host selected"],
       ...cardStates(["claude-native", "codex-native"], READY_CARD),
     },
     actions: [

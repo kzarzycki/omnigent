@@ -1474,6 +1474,7 @@ _SENSITIVE_FILE_EDIT_REQUEST = {
         "toolCallId": "toolu_1",
         "title": "Edit",
         "rawInput": {"file_path": "/repo/.pre-commit-config.yaml", "new_string": "# probe"},
+        "_meta": {"omnigent/toolName": "Edit"},
     },
     "options": [
         {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
@@ -4882,6 +4883,29 @@ def test_goose_meta_machine_name_names_the_call() -> None:
     }
     assert _identity_decide(ex, params) == (False, None)
     assert bridge.seen[0][0] == "sys_os_shell"
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "identity"),
+    [
+        ("Bash", {"command": "ls"}, "sys_os_shell"),
+        ("Edit", {"file_path": "notes.txt"}, "sys_os_edit"),
+        ("WebFetch", {"url": "https://example.com"}, "WebFetch"),
+    ],
+)
+def test_an_omnigent_bridge_names_the_tool_of_its_permission_request(
+    tool: str, arguments: dict[str, Any], identity: str
+) -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, ask_on_os_tools)
+    asked = _identity_elicit(ex)
+    call = {"toolCallId": "call_1", "title": tool, "rawInput": arguments}
+    # The bridges announce their calls without a tool name.
+    _announce(ex, **call, kind="other")
+    params = {"toolCall": {**call, "_meta": {"omnigent/toolName": tool}}}
+    assert _identity_decide(ex, params)[0] is True
+    assert bridge.seen[0][0] == identity
+    assert asked == [tool]
 
 
 @pytest.mark.parametrize("machine", ["Write", "Edit", "MultiEdit", "NotebookEdit", "write_file"])

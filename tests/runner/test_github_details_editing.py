@@ -159,6 +159,7 @@ def test_upload_attachment_posts_the_bytes_to_user_attachments(
 
 def test_enterprise_uploads_go_to_the_hosts_upload_api(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(github, "_pr_token", lambda _root, _reference: None)
+    monkeypatch.setattr(github, "_active_gh_token", lambda _root, _host: "active-token")
     monkeypatch.setenv("GH_HOST", "ghe.example.com")
     enterprise_asset = ASSET_URL.replace("github.com", "ghe.example.com")
     calls: list[GhCall] = []

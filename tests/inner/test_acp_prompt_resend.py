@@ -46,7 +46,8 @@ for line in sys.stdin:
         out(method="session/update", params={"sessionId": "s1", "update": chunk})
         if "ask" in sys.argv:
             option = {"optionId": "y", "name": "Yes", "kind": "allow_once"}
-            call = {"toolCallId": "t", "title": "Bash", "rawInput": {}}
+            call = {"toolCallId": "t", "title": "Bash", "kind": "execute"}
+            call["rawInput"] = {"command": "ls"}
             params = {"sessionId": "s1", "toolCall": call, "options": [option]}
             out(id="ask-1", method="session/request_permission", params=params)
         elif "wait" not in sys.argv:

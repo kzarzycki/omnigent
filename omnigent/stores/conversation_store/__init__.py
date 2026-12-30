@@ -1515,9 +1515,15 @@ class ConversationStore(ABC):
         after: str | None = None,
         limit: int = 256,
         active_only: bool = False,
+        include_queued: bool = False,
     ) -> list[str]:
-        """Page sessions on *host_id* that hold durable recovery state."""
-        del active_only
+        """Page sessions on *host_id* that hold durable recovery state.
+
+        :param active_only: Leave out recoveries that stopped or failed.
+        :param include_queued: Also page sessions with a saved input, which wait for the
+            host without ever having been interrupted.
+        """
+        del active_only, include_queued
         return self.list_host_conversation_ids(host_id, after=after, limit=limit)
 
     def list_unarchived_host_running_sessions(

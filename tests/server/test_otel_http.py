@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
@@ -88,9 +88,13 @@ def _app(tmp_path: Path) -> FastAPI:
     return app
 
 
+def _spans(exporter: InMemorySpanExporter) -> list[ReadableSpan]:
+    """The middleware's own spans; FastAPI can add spans of its own."""
+    return [span for span in exporter.get_finished_spans() if span.name == "omnigent.server.http"]
+
+
 def _attributes(exporter: InMemorySpanExporter) -> dict[str, object]:
-    (span,) = exporter.get_finished_spans()
-    assert span.name == "omnigent.server.http"
+    (span,) = _spans(exporter)
     return dict(span.attributes or {})
 
 
@@ -132,7 +136,7 @@ def test_failed_requests_are_recorded(
 
     attributes = _attributes(exporter)
     assert (attributes["http.route"], attributes["http.status_code"]) == (route, status)
-    (span,) = exporter.get_finished_spans()
+    (span,) = _spans(exporter)
     assert (span.status.status_code is StatusCode.ERROR) == (status >= 500)
 
 
@@ -140,7 +144,7 @@ def test_an_unhandled_exception_propagates(exporter: InMemorySpanExporter, tmp_p
     with pytest.raises(RuntimeError, match="boom"):
         TestClient(_app(tmp_path)).get("/v1/boom")
 
-    (span,) = exporter.get_finished_spans()
+    (span,) = _spans(exporter)
     assert [event.name for event in span.events] == ["exception"]
 
 
@@ -151,7 +155,7 @@ def test_probes_and_static_files_are_skipped(
 ) -> None:
     TestClient(_app(tmp_path)).get(prefix + path)
 
-    assert exporter.get_finished_spans() == ()
+    assert _spans(exporter) == []
 
 
 def test_a_session_excluded_from_export_can_be_recognised(
@@ -172,14 +176,14 @@ def test_disabled_telemetry_emits_no_span(
     response = TestClient(_app(tmp_path)).get(f"/v1/sessions/{_SESSION}")
 
     assert response.status_code == 200
-    assert exporter.get_finished_spans() == ()
+    assert _spans(exporter) == []
 
 
 def test_websockets_pass_through(exporter: InMemorySpanExporter, tmp_path: Path) -> None:
     with TestClient(_app(tmp_path)).websocket_connect("/v1/ws") as websocket:
         assert websocket.receive_text() == "hi"
 
-    assert exporter.get_finished_spans() == ()
+    assert _spans(exporter) == []
 
 
 async def test_create_app_wires_the_middleware(
@@ -188,7 +192,7 @@ async def test_create_app_wires_the_middleware(
     await client.get("/health")
     await client.get(f"/v1/sessions/{_SESSION}")
 
-    (span,) = [s for s in exporter.get_finished_spans() if s.name == "omnigent.server.http"]
+    (span,) = _spans(exporter)
     assert (span.attributes or {})["http.route"] == "/v1/sessions/{session_id}"
 
 

@@ -263,6 +263,8 @@ async def test_snapshot_does_not_trace_a_missing_runner_to_its_host(
         host_store=hosts,
     )
     monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: router)
+    # Only a deployment sharded by host answers with the replica to retry on.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
     path = f"/v1/sessions/{child.id}"
     with _capture_sql(db_uri) as statements:
         snapshot = await client.get(
@@ -364,17 +366,15 @@ async def test_usage_flush_reads_conversation_twice(
         if " WHERE " in " ".join(s.split())
     ), statements
     point_reads = _conversation_point_reads(statements)
-    assert len(point_reads) == 0, (
-        f"warm usage flush issued {len(point_reads)} full conversation point reads "
-        f"(expected 0: access check hits hot-read cache, subtree roll-up and "
+    assert len(point_reads) == 1, (
+        f"usage flush issued {len(point_reads)} full conversation point reads "
+        f"(expected 1: the session's first access check; subtree roll-up and "
         f"ancestor publish reuse root_conversation_id). statements={point_reads}"
     )
     usage_baseline_reads = [
         " ".join(raw.split())
         for raw in statements
-        if "SELECT" in raw.upper()
-        and "omnigent_conversation_metadata.session_usage" in raw
-        and "FROM omnigent_conversation_metadata" in raw
+        if " ".join(raw.split()).startswith("SELECT omnigent_conversation_metadata.session_usage ")
     ]
     assert len(usage_baseline_reads) == 1, (
         f"usage flush issued {len(usage_baseline_reads)} fresh usage baseline reads "

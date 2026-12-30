@@ -12,9 +12,9 @@ describe("inboxFilterPreferences", () => {
     expect(readInboxFilter()).toBe("awaiting");
   });
 
-  it.each(["all", "unread"] as const)("keeps an explicitly stored %s tab", (filter) => {
-    localStorage.setItem("omnigent:inbox-filter", filter);
-    expect(readInboxFilter()).toBe(filter);
+  it("keeps an explicitly stored All tab", () => {
+    localStorage.setItem("omnigent:inbox-filter", "all");
+    expect(readInboxFilter()).toBe("all");
   });
 
   it("round-trips every filter value", () => {
@@ -30,7 +30,7 @@ describe("inboxFilterPreferences", () => {
     expect(readInboxFilter()).toBe("awaiting");
   });
 
-  it("falls back to the default for the removed Unread tab", () => {
+  it("opens the removed Unread tab as All", () => {
     localStorage.setItem("omnigent:inbox-filter", "unread");
     expect(readInboxFilter()).toBe("all");
   });

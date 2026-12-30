@@ -329,7 +329,7 @@ class WriteInventory:
             }
             for argument in [*node.args, *(item.value for item in node.keywords)]:
                 targets |= self.resolve(argument, scope) - self.classes
-            edges |= targets & self.nodes.keys() - self.classes
+            edges |= (targets & self.nodes.keys()) - self.classes
             for reference in [node.func, *node.args, *(item.value for item in node.keywords)]:
                 if not isinstance(reference, (ast.Name, ast.Attribute)):
                     continue
@@ -355,9 +355,8 @@ class WriteInventory:
                         for reference in ast.walk(value):
                             if isinstance(reference, (ast.Name, ast.Attribute)):
                                 edges |= (
-                                    self.resolve(reference, module)
-                                    & self.nodes.keys() - self.classes
-                                )
+                                    self.resolve(reference, module) & self.nodes.keys()
+                                ) - self.classes
         return edges, unresolved
 
     def store_declaration(self, target, receiver):
@@ -375,13 +374,14 @@ class WriteInventory:
             for item in getattr(self.nodes[target], "decorator_list", [])
         )
 
-    def origins(self, expression, scope, visited=frozenset()):
-        """Walk an expression and its local bindings without following alias cycles."""
+    def origins(self, expression, scope, visited=None):
+        """Walk an expression and its local bindings, following each name once."""
+        visited = set() if visited is None else visited
         yield expression
         if isinstance(expression, ast.Name):
             if expression.id in visited:
                 return
-            visited = visited | {expression.id}
+            visited.add(expression.id)
             children = self.bindings[scope].get(expression.id, [])
         else:
             children = ast.iter_child_nodes(expression)

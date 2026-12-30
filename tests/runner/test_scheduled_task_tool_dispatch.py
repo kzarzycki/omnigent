@@ -1423,6 +1423,9 @@ async def test_every_advertised_field_reaches_the_request(
             "scheduled_task_mcp_services": True,
             "scheduled_task_workflow_id": True,
             "scheduled_task_finding_mode": True,
+            "scheduled_task_retries": True,
+            "scheduled_task_session_triggers": True,
+            "scheduled_task_overlap_modes": ["x"],
         }
     )
     client = _RecordingClient(info=info)

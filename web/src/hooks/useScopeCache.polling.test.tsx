@@ -164,7 +164,7 @@ it("defers periodic full-list reads in a hidden tab but keeps applying session u
   await advance(5_000);
   expect(requests).toHaveLength(2);
 
-  // A live policy change also releases a deferred read, without reopening the socket.
+  // A live policy change keeps a hidden tab's read deferred until the viewer returns.
   visibility.mockReturnValue("hidden");
   document.dispatchEvent(new Event("visibilitychange"));
   await advance(60_000);
@@ -176,6 +176,10 @@ it("defers periodic full-list reads in a hidden tab but keeps applying session u
   await act(async () => {
     await resolveServerInfo(true);
   });
+  await advance(1_000);
+  expect(requests).toHaveLength(2);
+  visibility.mockReturnValue("visible");
+  document.dispatchEvent(new Event("visibilitychange"));
   await advance(1_000);
   expect(requests).toHaveLength(3);
 });

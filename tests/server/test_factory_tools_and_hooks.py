@@ -168,6 +168,7 @@ async def test_sessions_get_factory_tools_only_when_both_gates_are_open(
     assert await _selection(client, session_id) == expected
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "added"), [("", 0), ("factory", 1)], ids=["flag-off", "not-opted-in"]
@@ -777,7 +778,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             user_id=None,
         )
         assert await default_delivery.deliver(session.id, request) is False
-        with recorded_statements(db_uri) as wrong_workspace:
+        with recorded_statements(db_uri, own_work_only=True) as wrong_workspace:
             assert (
                 await default_delivery.deliver(
                     session.id,
@@ -804,7 +805,8 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         assert factory_enabled(app.state.feature_flags) is False
         assert factory.project_active(factory.project(project_id))
         app.state.factory_background_gate = False
-        with recorded_statements(db_uri) as statements:
+        # The app's own delivery worker polls the same database meanwhile.
+        with recorded_statements(db_uri, own_work_only=True) as statements:
             await worker.run_pass()
         assert statements == [] and delivered == []
         app.state.factory_background_gate = True
