@@ -88,6 +88,7 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
+import { followPhonePush } from "@/lib/phonePush";
 import {
   canReadLevel,
   derivePermissionLevel,
@@ -4374,6 +4375,9 @@ function AppShellImpl() {
  * re-renders it instead of the whole shell.
  */
 function AppShellListObservers({ conversationId }: { conversationId: string | undefined }) {
+  const serverInfo = useServerInfo();
+  const phonePushAvailable = serverInfo !== "loading" && serverInfo.phone_push_available === true;
+  useEffect(() => followPhonePush(phonePushAvailable), [phonePushAvailable]);
   const { data: conversationsData } = useLoadedConversations();
   // Mirror muted projects into the store that notifications and rows read.
   useSyncMutedProjects();

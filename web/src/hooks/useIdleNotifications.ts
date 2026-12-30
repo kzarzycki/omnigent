@@ -64,6 +64,8 @@ import {
   detectIdleTransitions,
   detectNewElicitations,
 } from "@/lib/idleTransitions";
+import { isPhonePushActive } from "@/lib/phonePush";
+import { isPageHidden } from "@/lib/reconnectBackoff";
 import { hasSeenSince, isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
 import { type NotificationMode, useNotificationMode } from "@/lib/notificationPreferences";
 import { prepareLaunchRoute } from "@/shell/floatingComposer/floatingLaunch";
@@ -87,6 +89,10 @@ const ELICITATION_BODY = "Agent is asking for your input.";
 // agent resuming to `running`) cancels the cue, so step-by-step agents don't
 // fire a notification per step.
 const IDLE_SETTLE_MS = 10_000;
+
+// With push active the page hears nothing while hidden. For this long after it is shown
+// again, news from before then is taken as already told by a push.
+const CATCH_UP_MS = 10_000;
 
 /**
  * Attach a one-shot listener that requests notification permission on the
@@ -184,6 +190,28 @@ export function useIdleNotifications(activeConversationId?: string): void {
     });
   };
 
+  // When the page was last shown again with push active.
+  const shownAgainAt = useRef<number | null>(null);
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (!isPageHidden() && isPhonePushActive()) shownAgainAt.current = Date.now();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+  // The app ignores a push that arrives while it is on screen, so `toldAfterMs` says how
+  // long after the session's last update the server sent it.
+  const toldByPush = (row: Conversation, toldAfterMs: number): boolean => {
+    if (!isPhonePushActive()) return false;
+    if (isPageHidden()) return true;
+    const shownAt = shownAgainAt.current;
+    return (
+      shownAt !== null &&
+      Date.now() - shownAt < CATCH_UP_MS &&
+      row.updated_at * 1000 + toldAfterMs <= shownAt
+    );
+  };
+
   const notificationMode = useNotificationMode();
   const notificationFilterRef = useRef<NotificationMode>(notificationMode);
   notificationFilterRef.current = notificationMode;
@@ -273,6 +301,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
     const activation = badgeActivationFor(ids, conversations);
     const key = `${count}|${activation?.navigatePath ?? ""}|${activation?.title ?? ""}|${activation?.body ?? ""}`;
     if (key === lastSentBadge.current) return;
+    // The badge is a notification on Android, and a push already posted one.
+    if (count > 0 && isPhonePushActive() && isPageHidden()) return;
     lastSentBadge.current = key;
     // Omit the second arg when there's nothing unread, so shells expecting the
     // bare-count call (and its tests) keep matching.
@@ -316,6 +346,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
           return true;
         };
         if (heldNow()) return;
+        // Hidden now: the server's push tells it, once, as this page would.
+        if (toldByPush(latestRow(), IDLE_SETTLE_MS)) {
+          notifiedSessions.current.add(id);
+          return;
+        }
         // Mark it beeped so a later finish stays silent until the user has
         // viewed this session.
         notifiedSessions.current.add(id);
@@ -536,6 +571,10 @@ export function useIdleNotifications(activeConversationId?: string): void {
           // don't beep again for another finish (no new banner increments). This
           // is what collapses an async task's multiple turn-ends into one beep.
           if (notifiedSessions.current.has(id)) continue;
+          if (!isPageHidden() && toldByPush(conversation, IDLE_SETTLE_MS)) {
+            notifiedSessions.current.add(id);
+            continue;
+          }
           if (isHeldForBackgroundWork(conversation)) {
             holdTurnEnd(conversation);
             continue;
@@ -561,6 +600,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
           timers.delete(conversation.id);
         }
         heldTurnEnds.current.delete(conversation.id);
+        if (toldByPush(conversation, 0)) continue;
         notify(conversation, ELICITATION_BODY, navigate);
       }
     }

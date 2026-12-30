@@ -74,6 +74,7 @@ import {
   markConversationSeen,
   seedReadState,
 } from "@/hooks/useUnseenConversations";
+import * as phonePush from "@/lib/phonePush";
 import { useIdleNotifications } from "./useIdleNotifications";
 
 const useConvMock = vi.mocked(useConversations);
@@ -226,6 +227,76 @@ afterEach(() => {
   clearSessionMuteState();
   localStorage.removeItem(NOTIFICATION_MODE_STORAGE_KEY);
   localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
+});
+
+describe("with push active", () => {
+  function setPageHidden(hidden: boolean): void {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  /** A session finishes and another asks something. */
+  function finishAndAsk(updatedAt: number, rerender: () => void): void {
+    setConversations([
+      { ...conv("done", "idle"), updated_at: updatedAt },
+      { ...conv("asks", "running", 1), updated_at: updatedAt },
+    ]);
+    rerender();
+  }
+
+  function renderRunning(): () => void {
+    setConversations([conv("done", "running"), conv("asks", "running")]);
+    return renderHook(() => useIdleNotifications()).rerender;
+  }
+
+  const shown = () => showMock.mock.calls.map(([params]) => params.title);
+  const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+  beforeEach(() => vi.spyOn(phonePush, "isPhonePushActive").mockReturnValue(true));
+  afterEach(() => Reflect.deleteProperty(document, "hidden"));
+
+  it("posts nothing from a hidden page, and still does from a visible one", async () => {
+    const rerender = renderRunning();
+    setPageHidden(true);
+    finishAndAsk(nowSeconds(), rerender);
+    await settle();
+    expect(shown()).toEqual([]);
+    expect(setBadgeMock.mock.calls.filter(([count]) => count > 0)).toEqual([]);
+
+    cleanup();
+    setPageHidden(false);
+    const rerenderVisible = renderRunning();
+    finishAndAsk(nowSeconds(), rerenderVisible);
+    await settle();
+    expect(shown()).toEqual(["asks", "done"]);
+  });
+
+  it("still posts from a hidden page when push is not active", async () => {
+    vi.spyOn(phonePush, "isPhonePushActive").mockReturnValue(false);
+    const rerender = renderRunning();
+    setPageHidden(true);
+    finishAndAsk(nowSeconds(), rerender);
+    await settle();
+    expect(shown()).toEqual(["asks", "done"]);
+  });
+
+  it("doesn't repeat on return what a push told while the page was hidden", async () => {
+    const rerender = renderRunning();
+    setPageHidden(true);
+    setPageHidden(false);
+    finishAndAsk(nowSeconds() - 60, rerender);
+    await settle();
+    expect(shown()).toEqual([]);
+  });
+
+  it("tells what finished just before the return, since that push is ignored", async () => {
+    const rerender = renderRunning();
+    setPageHidden(true);
+    setPageHidden(false);
+    finishAndAsk(nowSeconds() - 2, rerender);
+    await settle();
+    expect(shown()).toEqual(["done"]);
+  });
 });
 
 describe("useIdleNotifications turn-end transitions", () => {

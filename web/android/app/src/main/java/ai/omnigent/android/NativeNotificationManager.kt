@@ -121,6 +121,13 @@ class NativeNotificationManager(
         post(BADGE_NOTIFICATION_ID, builder.build())
     }
 
+    /** Remove the notices Google posted for this app. Only those have a tag. */
+    fun clearPushed() {
+        manager.activeNotifications.forEach { posted ->
+            posted.tag?.let { manager.cancel(it, posted.id) }
+        }
+    }
+
     /**
      * Re-post the last badge the web layer sent. Called when the user grants
      * the notification permission: a badge posted before the grant was
@@ -171,6 +178,8 @@ class NativeNotificationManager(
 
     companion object {
         const val EXTRA_NAVIGATE_PATH = "ai.omnigent.android.NAVIGATE_PATH"
+
+        // The manifest names it too, for the notices Google posts.
         private const val CHANNEL_ID = "omnigent.sessions"
         private const val BADGE_NOTIFICATION_ID = 1
     }

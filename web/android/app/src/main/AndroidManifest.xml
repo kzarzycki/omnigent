@@ -95,6 +95,27 @@
             </intent-filter>
         </activity>
 
+        <!--
+          Push notices. A token is made only when a signed-in page asks for one, and a build
+          without the Google settings (app/build.gradle.kts) never starts any of this.
+        -->
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_notification" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="omnigent.sessions" />
+        <service
+            android:name=".PushMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
         <activity
             android:name=".ConnectActivity"
             android:exported="false"

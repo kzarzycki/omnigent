@@ -3,6 +3,7 @@ package ai.omnigent.android
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -79,6 +80,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var notifications: NativeNotificationManager
     private lateinit var blobSaver: BlobSaver
+    private lateinit var phonePush: PhonePush
+    private val pushTokenChanged: () -> Unit = { runOnUiThread(::emitPushTokenChanged) }
 
     // Legacy ticket sign-in for OIDC servers whose manifest lacks this app's native redirect.
     // Deprecated: removal targeted for Android 0.3.0.
@@ -221,6 +224,13 @@ class MainActivity : AppCompatActivity() {
         // reference chain can't pin this Activity.
         notifications = NativeNotificationManager(applicationContext)
         blobSaver = BlobSaver(applicationContext)
+        phonePush =
+            PhonePush(
+                PhonePush.preferences(applicationContext),
+                pushTokens(applicationContext),
+            )
+        phonePush.useServer(serverIdentity(serverUrl))
+        PushMessagingService.onTokenChanged = pushTokenChanged
 
         // Capture (don't replay yet) a notification tap that cold-started us.
         pendingNavigatePath = navigatePathOf(intent)
@@ -738,6 +748,7 @@ class MainActivity : AppCompatActivity() {
         val context = workspaceContext ?: return
         val profile = workspaceProfile ?: return
         val signOuts = workspaceSignOuts ?: return
+        phonePush.forget()
         workspaceGeneration++
         workspaceFuture?.cancel(true)
         databricksLoginManager?.cancel()
@@ -896,7 +907,35 @@ class MainActivity : AppCompatActivity() {
             null,
         )
         if (!handled) return
-        if (workspaceSession != null) requestWorkspaceSignOut() else oidcSession?.signOut()
+        if (workspaceSession != null) requestWorkspaceSignOut() else signOutOfOidc()
+    }
+
+    private fun signOutOfOidc() {
+        phonePush.forget()
+        oidcSession?.signOut()
+    }
+
+    /** The page registers this phone with its server, so it asks for the push token. */
+    private fun onPushTokenRequested(request: String) {
+        val page = webView
+        phonePush.request { token ->
+            // A page rebuilt since then isn't the one that asked.
+            if (isDestroyed || page !== webView) return@request
+            page.evaluateJavascript(
+                "window.__omnigentNativeEmitPushToken && window.__omnigentNativeEmitPushToken(" +
+                    "${jsString(request)}, ${token?.let(::jsString)});",
+                null,
+            )
+        }
+    }
+
+    private fun emitPushTokenChanged() {
+        if (isDestroyed) return
+        webView.evaluateJavascript(
+            "window.__omnigentNativeEmitPushTokenChanged && " +
+                "window.__omnigentNativeEmitPushTokenChanged();",
+            null,
+        )
     }
 
     /**
@@ -1159,6 +1198,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // The user is looking at the app now; its page shows what the notices were about.
+        if (::notifications.isInitialized) notifications.clearPushed()
         oidcSession?.onForeground()
         val session = workspaceSession ?: return
         val profile = workspaceProfile ?: return
@@ -1261,6 +1302,8 @@ class MainActivity : AppCompatActivity() {
             onSignOut = if (workspaceSession != null) ::requestWorkspaceSignOut else null,
             onSignOutOfServer = ::onSignOutOfServerRequested,
             onOpenBrowserTab = ::onOpenBrowserTabRequested,
+            onPushTokenRequested = ::onPushTokenRequested,
+            onDeletePushToken = { phonePush.forget() },
         )
 
     private fun applySystemBarContrast(configuration: Configuration = resources.configuration) {
@@ -1426,6 +1469,9 @@ class MainActivity : AppCompatActivity() {
         pendingMicRequest?.deny()
         pendingMicRequest = null
         BrowserTabReturns.forget()
+        if (PushMessagingService.onTokenChanged === pushTokenChanged) {
+            PushMessagingService.onTokenChanged = null
+        }
         oidcLoginManager.shutdown()
         oidcSession?.stop()
         oidcExecutor.shutdownNow()
@@ -1512,6 +1558,7 @@ class MainActivity : AppCompatActivity() {
         pendingMicRequest?.deny()
         pendingMicRequest = null
         removeBridge()
+        phonePush.useServer(serverIdentity(serverUrl))
         pinnedOrigin = newOrigin
         pageLoaded = false
         historyCleared = false
@@ -1594,7 +1641,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 6 -> {
-                    oidcSession?.signOut()
+                    signOutOfOidc()
                     true
                 }
 
@@ -1697,6 +1744,7 @@ class MainActivity : AppCompatActivity() {
         intent
             ?.getStringExtra(NativeNotificationManager.EXTRA_NAVIGATE_PATH)
             ?.takeIf { it.startsWith("/") }
+            ?: PhonePush.tappedPath(intent)
 
     private fun emitNotificationActivation(path: String?) {
         if (path == null) return
@@ -1863,6 +1911,10 @@ class MainActivity : AppCompatActivity() {
         /** Runs native sign-in network work; null uses the activity's own pool. Tests only. */
         @VisibleForTesting
         internal var oidcWorker: Executor? = null
+
+        /** Where push tokens come from; replaced in tests. */
+        @VisibleForTesting
+        internal var pushTokens: (Context) -> PushTokens? = PhonePush::googleTokens
 
         /** Replaces a page the shell covers while it signs in, so it stops running. */
         private const val BLANK_PAGE = "about:blank"

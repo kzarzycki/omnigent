@@ -4,6 +4,7 @@
 
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { readNotificationMode } from "@/lib/notificationPreferences";
+import { isPhonePushActive } from "@/lib/phonePush";
 import { isPageHidden } from "@/lib/reconnectBackoff";
 import type { BackgroundFeed } from "@/lib/sessionUpdatesSocket";
 
@@ -22,7 +23,8 @@ export function backgroundFeed(): BackgroundFeed {
   if (!isPhoneClient()) return "full";
   // Mobile browsers refuse notifications from a page, so only a shell can show one.
   const canNotify = (isAndroidShell() || isIOSShell()) && readNotificationMode() !== "off";
-  return canNotify ? "quiet" : "closed";
+  // With push the server notifies, and the page needs no connection to do it.
+  return canNotify && !isPhonePushActive() ? "quiet" : "closed";
 }
 
 /**

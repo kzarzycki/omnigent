@@ -514,6 +514,11 @@ export interface ServerInfo {
    */
   inbox_badge_setting?: boolean;
   /**
+   * True when the server sends push notices to registered phones
+   * (``/v1/push/devices``); absent on older servers (off).
+   */
+  phone_push_available?: boolean;
+  /**
    * Server default for the sidebar Inbox badge when a user has not chosen: ``all``
    * (upstream's count of everything unread) or ``approvals_only``. Absent or unknown
    * values are ``all``.
@@ -1201,6 +1206,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_title_instructions: data.session_title_instructions === true,
         thinking_summaries: data.thinking_summaries === true,
         inbox_badge_setting: data.inbox_badge_setting === true,
+        phone_push_available: data.phone_push_available === true,
         inbox_badge_default:
           data.inbox_badge_default === "approvals_only" ? "approvals_only" : "all",
         smart_routing_automatic_approval: data.smart_routing_automatic_approval === true,

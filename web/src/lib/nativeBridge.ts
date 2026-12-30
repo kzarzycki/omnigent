@@ -185,6 +185,15 @@ interface NativeShellApi {
    * on shells whose WebView needs no detour, and on ones that predate it.
    */
   openBrowserTab?: (url: string, state: string) => Promise<string | null>;
+  /**
+   * This installation's push token, or null when the shell was built without push or can't
+   * get one now. Absent on shells that predate push.
+   */
+  getPushToken?: () => Promise<string | null>;
+  /** Subscribe to the token changing; ask for the new one. Returns an unsubscribe. */
+  onPushTokenChanged?: (callback: () => void) => () => void;
+  /** Stop push for this server: its token stops working, and the next ask gets a new one. */
+  deletePushToken?: () => void;
   /** Return to the shell's "connect to server" setup page. */
   openServerSetup?: () => void;
   /**
@@ -1743,6 +1752,31 @@ export async function signOutOfServer(): Promise<boolean> {
     console.warn("[nativeBridge] native signOutOfServer failed:", err);
     return false;
   }
+}
+
+/** Whether this shell can receive push notices; a build without push still answers null. */
+export function supportsPhonePush(): boolean {
+  return typeof nativeApi()?.getPushToken === "function";
+}
+
+/** The shell's push token, or null where there is none. */
+export async function getPushToken(): Promise<string | null> {
+  try {
+    return (await nativeApi()?.getPushToken?.()) || null;
+  } catch (err) {
+    console.warn("[nativeBridge] native getPushToken failed:", err);
+    return null;
+  }
+}
+
+/** Call `callback` when the shell's push token changes; returns the unsubscribe. */
+export function onPushTokenChanged(callback: () => void): () => void {
+  return nativeApi()?.onPushTokenChanged?.(callback) ?? (() => {});
+}
+
+/** Make the shell's push token stop working. */
+export function deletePushToken(): void {
+  nativeApi()?.deletePushToken?.();
 }
 
 /** Whether passkeys run in a system browser tab here, since the shell's WebView may refuse them. */

@@ -274,6 +274,36 @@ adb shell am start -a android.intent.action.VIEW \
 Tests: `DeepLinkTest.kt`, `DeepLinkActivityTest.kt` and the two link cases in
 `MainActivityTest.kt`, under `app/src/test/java/ai/omnigent/android/`.
 
+## Push notices
+
+With push, the phone hears that an agent finished or needs input while the app is
+closed, and the app keeps no connection of its own in the background. Google
+delivers the notices, so the server needs `phone_push` set up too (see
+`omnigent/server/API.md`, Phone Push).
+
+It takes a Firebase project, which is free:
+
+1. In the Firebase console, create a project and add an Android app with the
+   package name `ai.omnigent.android`.
+2. Build the app with the four public settings from the `google-services.json`
+   it offers. Set all four or none; a build without them has push off and never
+   contacts Google.
+
+   ```sh
+   ./gradlew bundleRelease \
+     -PfirebaseAppId=<mobilesdk_app_id> \
+     -PfirebaseApiKey=<current_key> \
+     -PfirebaseProjectId=<project_id> \
+     -PfirebaseSenderId=<project_number>
+   ```
+
+3. In the project's settings, under Service accounts, create a key for the
+   server. That file is a secret; it never goes into the app.
+
+The page asks the shell for its token (`getPushToken`) and registers it with the
+server it is signed in to. Switching server or signing out deletes the token
+(`PhonePush.kt`), so the server left behind can't notify this phone any more.
+
 ## Managed configuration (org-preset servers)
 
 Organizations can preconfigure server URLs so users don't type one. The app
