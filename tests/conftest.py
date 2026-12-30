@@ -671,6 +671,50 @@ def frozen_recurrence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _restore_runtime_stores() -> Generator[None, None, None]:
+    """
+    Restore the runtime's store globals after every test.
+
+    ``runtime.init`` sets them for the whole process. Left behind, a later test
+    that never calls it reads a database pytest has already deleted.
+    """
+    names = (
+        "_conversation_store",
+        "_agent_store",
+        "_agent_cache",
+        "_file_store",
+        "_artifact_store",
+        "_comment_store",
+        "_policy_store",
+    )
+    # sys.modules lookup, not an import, as in ``_reset_runner_catalog_cache``.
+    module = sys.modules.get("omnigent.runtime._globals")
+    saved = {name: getattr(module, name, None) for name in names}
+    yield
+    module = sys.modules.get("omnigent.runtime._globals")
+    if module is not None:
+        for name, value in saved.items():
+            setattr(module, name, value)
+
+
+@pytest.fixture(autouse=True)
+def _forget_policy_specs() -> Generator[None, None, None]:
+    """
+    Forget the policy specs read from a test's database after every test.
+
+    The caches are process-global and the default policies are keyed by
+    workspace, not by database, so one test's defaults would decide another
+    test's requests until they expire.
+    """
+    yield
+    # sys.modules lookup, not an import, as in ``_reset_runner_catalog_cache``.
+    module = sys.modules.get("omnigent.runtime.policies.builder")
+    if module is not None:
+        module._DEFAULT_POLICY_SPECS_CACHE.clear()
+        module._SESSION_POLICY_SPECS_CACHE.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_runner_catalog_cache() -> Generator[None, None, None]:
     """
     Clear smart routing's per-session runner-catalog cache after every test.
@@ -1312,6 +1356,8 @@ def _restore_package_logger_state() -> Generator[None, None, None]:
     ]
     handlers = {logger: list(logger.handlers) for logger, _, _ in saved}
     file_handlers_before = {h for _, h in _file_handlers()}
+    root = logging.getLogger()
+    root_handlers_before = set(root.handlers)
     tracing_enabled = getattr(sys.modules.get("omnigent.inner.tracing"), "_tracing_enabled", False)
     runner_id_env = os.environ.get("OMNIGENT_RUNNER_ID")
     yield
@@ -1327,6 +1373,11 @@ def _restore_package_logger_state() -> Generator[None, None, None]:
         logger.propagate = propagate
         logger.setLevel(level)
         logger.handlers[:] = handlers[logger]
+    # The terminal mirror writes to the stream of the test that installed it. Once that is
+    # closed, the next warning prints a logging traceback into another test's output.
+    for h in list(root.handlers):
+        if h not in root_handlers_before and getattr(h, "_omnigent_process_log_stderr", False):
+            root.removeHandler(h)
     # A FileHandler a test left on any logger (e.g. uvicorn's dictConfig in `server`) points
     # into its tmp_path; once pytest deletes that dir (retention "failed") the next log
     # line on the worker raises FileNotFoundError, so close and detach it here.
