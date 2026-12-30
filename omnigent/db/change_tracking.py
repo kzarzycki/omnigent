@@ -347,7 +347,9 @@ def _begin(conn: Connection) -> None:
 
 
 def _rollback(conn: Connection) -> None:
-    conn.info.pop(_PENDING_KEY, None)
+    # A lost connection has no info left, and asking for it would hide why it was lost.
+    if not conn.invalidated:
+        conn.info.pop(_PENDING_KEY, None)
 
 
 def _checkin(_dbapi_connection: Any, record: Any) -> None:
