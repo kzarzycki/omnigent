@@ -5188,12 +5188,6 @@ def _find_subagent_child_by_title(
     ``"codex-native-ui-subagent:<thread_id>"``), so an exact title match
     under the same parent identifies the same physical sub-agent.
 
-    Includes archived conversations so that recovery finds children even
-    when they have been archived. This prevents ``create_conversation`` from
-    raising ``NameAlreadyExistsError`` on a retry when the existing child
-    row is archived (the unique index on ``(parent_conversation_id, title)``
-    still fires for archived rows).
-
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param title: Exact child title, e.g. ``"Explore:a5c7effac5a9a35ab"``.
