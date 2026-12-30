@@ -218,6 +218,24 @@ export class SpacePushHub {
         ));
     this.open = options.open ?? ((url) => new WebSocket(url) as unknown as SpacePushSocket);
     this.routingKeyOf = options.routingKeyOf ?? spaceRoutingKey;
+    // The hub lives as long as its page, so nothing removes this.
+    if (typeof window !== "undefined") window.addEventListener("online", this.onOnline);
+  }
+
+  /** The network is back: retry the shown spaces soon instead of sitting out the offline wait. */
+  private readonly onOnline = (): void => {
+    for (const channel of this.channels.values()) {
+      const shown = Array.from(channel.subscribers).some((subscriber) => !subscriber.hidden);
+      if (shown && channel.retryTimer !== null) this.retrySoon(channel, 1);
+    }
+  };
+
+  private retrySoon(channel: Channel, failures: number): void {
+    if (channel.retryTimer !== null) clearTimeout(channel.retryTimer);
+    channel.retryTimer = setTimeout(
+      () => this.connect(channel),
+      nextReconnectDelay(failures, false, true),
+    );
   }
 
   /**
@@ -299,11 +317,7 @@ export class SpacePushHub {
         if (!hidden && current.parked) this.unpark(current);
         // A page shown again retries a pending hidden-tab reconnect on the visible cadence.
         if (!hidden && !current.parked && current.retryTimer !== null) {
-          clearTimeout(current.retryTimer);
-          current.retryTimer = setTimeout(
-            () => this.connect(current),
-            nextReconnectDelay(Math.max(current.failures, 1), false, true),
-          );
+          this.retrySoon(current, Math.max(current.failures, 1));
         }
       },
       release: () => {
