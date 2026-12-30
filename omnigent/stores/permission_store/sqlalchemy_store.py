@@ -68,6 +68,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.managed_tasks import managed_task_header_message
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
+    LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_RANKS,
     RESERVED_USER_LOCAL,
@@ -1446,14 +1447,18 @@ class SqlAlchemyPermissionStore(PermissionStore):
         if user_id is None:
             return False
 
-        if self._resolve_cache_ttl_s > 0:
+        # Another replica's revoke reaches this cache only when the entry expires, so it
+        # answers up to edit; a manage or owner check always reads the grant. A cached
+        # standing that is too low isn't an answer either: the grant may have been raised.
+        if self._resolve_cache_ttl_s > 0 and level_satisfies(LEVEL_EDIT, required_level):
             cached = self._resolve_cache_lookup(conversation_id, user_id)
-            if cached is not None:
-                user_level = cached.user_grant_level
-                if user_level is not None and user_level >= required_level:
-                    return True
-                public_level = effective_public_level(cached.public_grant_level)
-                return public_level is not None and public_level >= required_level
+            if cached is not None and (
+                level_satisfies(cached.user_grant_level, required_level)
+                or level_satisfies(
+                    effective_public_level(cached.public_grant_level), required_level
+                )
+            ):
+                return True
 
         grant = self.get(user_id, conversation_id)
         if grant is not None and level_satisfies(grant.level, required_level):

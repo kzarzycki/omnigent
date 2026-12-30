@@ -40,6 +40,7 @@ from omnigent.server.auth import (
     session_admin,
 )
 from omnigent.server.permissions import (
+    authorized_write_watched,
     check_session_access,
     conversation_parent_id,
     project_level,
@@ -643,8 +644,12 @@ def try_require_access_and_level_cached(
     the caller's authorization decision are warm in memory and satisfy
     *required_level*. Returns ``None`` on any cache miss, sub-agent parent
     delegation, unauthenticated request, or denial so the authoritative sync
-    path runs and produces the exact error status.
+    path runs and produces the exact error status. A write whose authorization is
+    watched (:func:`~omnigent.server.permissions.authorized_write_hook`) takes that
+    path too: it reports the decision, and the hook may write to the database.
     """
+    if authorized_write_watched(required_level):
+        return None
     try_get_conv = getattr(conversation_store, "try_get_conversation_cached", None)
     if not callable(try_get_conv):
         return None

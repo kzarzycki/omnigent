@@ -556,6 +556,37 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
     assert actual_ws == expected_ws
 
 
+def test_session_list_item_dict_ranks_a_comment_grant_below_the_projects_level() -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import LEVEL_COMMENT, LEVEL_MANAGE
+    from omnigent.server.routes._sessions.orchestration import _build_session_list_item_dict
+    from omnigent.stores.permission_store import SessionPermission
+
+    row = _build_session_list_item_dict(
+        Conversation(
+            id="conv_1",
+            root_conversation_id="conv_1",
+            created_at=100,
+            updated_at=200,
+            agent_id="ag_1",
+        ),
+        agent_names_by_id={"ag_1": "demo-agent"},
+        grants=[
+            SessionPermission(
+                conversation_id="conv_1", user_id="peer@example.test", level=LEVEL_COMMENT
+            )
+        ],
+        user_id="peer@example.test",
+        user_is_admin=False,
+        permissions_enabled=True,
+        pending_count=0,
+        child_session_ids=[],
+        comments_fingerprint=None,
+        project_level=LEVEL_MANAGE,
+    )
+    assert row["permission_level"] == LEVEL_MANAGE
+
+
 def test_host_store_mutations_invalidate_conversation_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

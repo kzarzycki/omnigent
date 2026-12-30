@@ -4326,7 +4326,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             owner_grants = select(SqlSessionPermission.conversation_id).where(
                 SqlSessionPermission.workspace_id == ws_id,
                 SqlSessionPermission.user_id == owned_by,
-                SqlSessionPermission.level >= LEVEL_OWNER,
+                SqlSessionPermission.level == LEVEL_OWNER,
             )
             if self._conv_engine is self._engine:
                 # One database: check the grant in the same query.

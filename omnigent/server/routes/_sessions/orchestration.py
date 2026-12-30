@@ -2094,7 +2094,7 @@ def _build_session_list_item_dict(
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
     if project_level is not None:
-        level = project_level if level is None else max(level, project_level)
+        level = project_level if level is None else max(level, project_level, key=level_rank)
     level = client_permission_level(level)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     shared_with_others = (

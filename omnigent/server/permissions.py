@@ -286,6 +286,13 @@ def authorized_write_hook(hook: AuthorizedWriteHook) -> Iterator[None]:
         _authorized_write_hook.reset(token)
 
 
+def authorized_write_watched(required_level: int) -> bool:
+    """Whether :func:`report_authorized` would call this request's hook for *required_level*."""
+    return _authorized_write_hook.get() is not None and level_satisfies(
+        required_level, LEVEL_COMMENT
+    )
+
+
 def report_authorized(user_id: str | None, conversation_id: str, required_level: int) -> None:
     """Tell this request's :func:`authorized_write_hook`, if any, of a granted check."""
     hook = _authorized_write_hook.get()
