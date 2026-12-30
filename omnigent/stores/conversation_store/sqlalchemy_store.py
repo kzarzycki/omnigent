@@ -7273,6 +7273,21 @@ class SqlAlchemyConversationStore(ConversationStore):
             cursor = meta_ids[-1]
         return results
 
+    def _with_pending_inputs(self, conversation_ids: list[str]) -> set[str]:
+        """The given sessions that hold a saved input."""
+        with self._conv_session("select_conversations_with_pending_inputs") as session:
+            return set(
+                session.scalars(
+                    select(SqlConversationItem.conversation_id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id.in_(conversation_ids),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    )
+                    .distinct()
+                )
+            )
+
     def list_host_recovery_conversation_ids(
         self,
         host_id: str,
@@ -7280,24 +7295,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: str | None = None,
         limit: int = 256,
         active_only: bool = False,
+        include_queued: bool = False,
     ) -> list[str]:
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         if self._conv_engine is self._engine:
             ws_id = current_workspace_id()
-            query = (
-                select(SqlConversationMetadata.id)
-                .join(
-                    SqlConversationLabel,
-                    and_(
-                        SqlConversationLabel.workspace_id == SqlConversationMetadata.workspace_id,
-                        SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
-                        SqlConversationLabel.key == RECOVERY_LABEL_PREFIX + "host_id",
-                    ),
-                )
-                .where(
-                    SqlConversationMetadata.workspace_id == ws_id,
-                    SqlConversationMetadata.host_id == host_id,
+            recovers = exists(
+                select(1).where(
+                    SqlConversationLabel.workspace_id == SqlConversationMetadata.workspace_id,
+                    SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                    SqlConversationLabel.key == RECOVERY_LABEL_PREFIX + "host_id",
                 )
             )
             if active_only:
@@ -7310,7 +7318,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                         phase_label.value.in_((json.dumps("stopped"), json.dumps("failed"))),
                     )
                 )
-                query = query.where(~stopped_or_failed)
+                recovers = and_(recovers, ~stopped_or_failed)
+            if include_queued:
+                recovers = or_(
+                    recovers,
+                    exists(
+                        select(1).where(
+                            SqlConversationItem.workspace_id
+                            == SqlConversationMetadata.workspace_id,
+                            SqlConversationItem.conversation_id == SqlConversationMetadata.id,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                    ),
+                )
+            query = select(SqlConversationMetadata.id).where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.host_id == host_id,
+                recovers,
+            )
             if after is not None:
                 query = query.where(SqlConversationMetadata.id > after)
             with self._session("list_host_recovery_conversations") as session:
@@ -7326,11 +7351,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if not ids:
                     break
                 recoveries = self.get_session_recoveries(ids)
+                queued = self._with_pending_inputs(ids) if include_queued else set()
                 for conv_id in ids:
                     recovery = recoveries.get(conv_id)
-                    if recovery is None:
-                        continue
-                    if active_only and recovery.phase in {"stopped", "failed"}:
+                    if conv_id not in queued and (
+                        recovery is None
+                        or (active_only and recovery.phase in {"stopped", "failed"})
+                    ):
                         continue
                     collected.append(conv_id)
                     if len(collected) >= limit:
