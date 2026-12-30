@@ -4581,7 +4581,7 @@ def test_resolve_cascade_id_uses_the_running_root_after_conversation_rotation(
             "status": "CASCADE_RUN_STATUS_RUNNING",
         },
     }
-    monkeypatch.setattr(reader, "_resolve_rpc_port", lambda conversation_id: _PORT)
+    monkeypatch.setattr(reader, "_resolve_rpc_port", lambda conversation_id, **_options: _PORT)
     monkeypatch.setattr(
         reader, "get_all_cascade_trajectories", lambda port: {"trajectorySummaries": summaries}
     )
