@@ -1939,6 +1939,10 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
 
     grace = 0.4
     monkeypatch.setattr("omnigent.server.routes.sessions.RUNNER_DISCONNECT_GRACE_S", grace)
+    # Wait telemetry looks the sessions up too, on the worker this test drains.
+    monkeypatch.setattr(
+        "omnigent.server.session_wait_telemetry._supports_wait_transitions", lambda _store: False
+    )
     _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
 
     create_resp = await ap_client.post(

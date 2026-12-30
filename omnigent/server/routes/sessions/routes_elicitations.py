@@ -79,8 +79,8 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.server.session_orchestration import (
-    require_orchestration_source,
     require_owned_session,
+    require_private_orchestration,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -219,7 +219,7 @@ def register_elicitations_routes(
         ``ORCHESTRATION_SOURCE_HEADER`` is present, ``session_id`` in the
         URL is the resolving session (``resolver_id``) and ``body.session_id``
         is the target session; self-resolution and ``question_*`` cards are
-        strictly refused and ``require_orchestration_source`` is enforced.
+        strictly refused and ``require_private_orchestration`` is enforced.
 
         :param request: The inbound request, used for identity
             extraction.
@@ -261,7 +261,7 @@ def register_elicitations_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             source = await asyncio.to_thread(
-                require_orchestration_source,
+                require_private_orchestration,
                 request,
                 user_id,
                 conversation_store,
@@ -473,7 +473,7 @@ def register_elicitations_routes(
             if resolver_conv.id not in ancestors:
                 if ORCHESTRATION_SOURCE_HEADER in request.headers:
                     source = await asyncio.to_thread(
-                        require_orchestration_source,
+                        require_private_orchestration,
                         request,
                         user_id,
                         conversation_store,

@@ -61,7 +61,8 @@ def test_skipping_modes_rank_looser_than_every_asking_mode(harness: str) -> None
     order = PERMISSION_MODE_STRICTNESS[harness]
     skipping = [i for i, mode in enumerate(order) if mode in APPROVAL_SKIPPING_PERMISSION_MODES]
     asking = [i for i, mode in enumerate(order) if mode not in APPROVAL_SKIPPING_PERMISSION_MODES]
-    assert min(skipping) > max(asking)
+    # A harness can have only asking modes, e.g. pi-native.
+    assert max(asking) < min(skipping, default=len(order))
 
 
 @pytest.mark.parametrize(

@@ -451,7 +451,7 @@ async def _capture_claude_sdk_turn_options(
         captured["options"] = options
         raise RuntimeError("stop after options built")
 
-    with patch.object(executor, "_get_or_create_client", side_effect=_capture):
+    with patch.object(executor, "_get_or_create_client_state", side_effect=_capture):
         with pytest.raises(RuntimeError, match="stop after options built"):
             async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], "", config):
                 pass

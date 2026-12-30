@@ -39,10 +39,17 @@ def record_runner_connect_wait(duration_s: float, outcome: RunnerConnectWaitOutc
     """
     from opentelemetry import metrics
 
-    metrics.get_meter("omnigent.server").create_histogram(
+    from omnigent.server.performance_metrics import (
+        HTTP_REQUEST_DURATION_BUCKETS_SECONDS,
+        _create_histogram_with_advisory,
+    )
+
+    _create_histogram_with_advisory(
+        metrics.get_meter("omnigent.server"),
         "omnigent.server.runner.connect_wait.duration",
         unit="s",
         description="Time spent waiting for a runner tunnel, by wait outcome.",
+        explicit_bucket_boundaries_advisory=HTTP_REQUEST_DURATION_BUCKETS_SECONDS,
     ).record(duration_s, {"outcome": outcome})
 
 

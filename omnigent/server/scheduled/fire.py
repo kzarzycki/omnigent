@@ -2611,7 +2611,10 @@ def _online_owner_hosts(deps: FireDeps, task: ScheduledTask) -> list[str]:
         for host_id, conn in connections
         if conn is not None
         and (conn.owner == owner or (task.user_id is None and conn.owner is None))
-        and (task.user_id is None or conn.account_generation == task.account_generation)
+        and (
+            task.user_id is None
+            or host_generation_accepted(task.account_generation, conn.account_generation)
+        )
         and not conn.registered_with_managed_token
     )
     return [

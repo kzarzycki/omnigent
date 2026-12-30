@@ -194,12 +194,17 @@ async def test_antigravity_native_runner_interrupt_and_stop_forward_without_live
 ) -> None:
     """``antigravity-native`` returns from ``run_turn`` right after prompt injection,
     so active generation has no in-process ``_active_turns`` slot. Server-pushed
-    ``interrupt`` must still reach ``AntigravityNativeExecutor.interrupt_session``
-    (``CancelCascadeSteps``), and ``stop_session`` must also close the
+    ``interrupt`` must still cancel agy's turn through this session's bridge, and
+    ``stop_session`` must also close the
     ``antigravity:main`` terminal so a runaway cascade is terminated cleanly.
     """
     import httpx
 
+    from omnigent.harnesses.antigravity_native.bridge import (
+        AntigravityNativeBridgeState,
+        bridge_dir_for_bridge_id,
+        write_bridge_state,
+    )
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.resource_registry import (
         SessionResourceRegistry,
@@ -208,22 +213,20 @@ async def test_antigravity_native_runner_interrupt_and_stop_forward_without_live
     )
     from omnigent.spec.types import AgentSpec, ExecutorSpec
 
-    forwarded_interrupts: list[str] = []
+    stopped_bridges: list[Path] = []
     closed_terminals: list[tuple[str, str]] = []
 
-    class _FakeHarnessClient:
-        async def post(self, path: str, *, json: dict[str, Any], timeout: float = 3.0) -> Any:
-            del timeout
-            if json.get("type") == "interrupt":
-                forwarded_interrupts.append(path)
-            return httpx.Response(204)
+    def _stop_turn(bridge_dir: Path, **_kwargs: Any) -> str:
+        stopped_bridges.append(bridge_dir)
+        return "cascade"
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.interrupt.stop_running_agy_turn", _stop_turn
+    )
 
     class _FakeProcessManager:
-        async def get_client(
-            self, conv_id: str, mode: str = "any", **_kwargs: Any
-        ) -> _FakeHarnessClient:
-            del conv_id, mode, _kwargs
-            return _FakeHarnessClient()
+        async def get_client(self, *_args: Any, **_kwargs: Any) -> object:
+            return object()
 
         def has_active_turn(self, conv_id: str) -> bool:
             del conv_id
@@ -256,6 +259,10 @@ async def test_antigravity_native_runner_interrupt_and_stop_forward_without_live
         return agy_spec
 
     session_id = "0123456789abcdef0123456789abcdef"
+    bridge_dir = bridge_dir_for_bridge_id(session_id)
+    write_bridge_state(
+        bridge_dir, AntigravityNativeBridgeState(session_id=session_id, conversation_id="cascade")
+    )
     resource_registry = SessionResourceRegistry()
 
     async def fake_close_terminal(sid: str, terminal_id: str) -> bool:
@@ -294,7 +301,7 @@ async def test_antigravity_native_runner_interrupt_and_stop_forward_without_live
                     json={"type": "interrupt"},
                 )
                 assert r_int.status_code == 204
-                assert forwarded_interrupts == [f"/v1/sessions/{session_id}/events"]
+                assert stopped_bridges == [bridge_dir]
                 assert closed_terminals == []
 
                 r_stop = await client.post(
@@ -302,10 +309,7 @@ async def test_antigravity_native_runner_interrupt_and_stop_forward_without_live
                     json={"type": "stop_session"},
                 )
                 assert r_stop.status_code == 204
-                assert forwarded_interrupts == [
-                    f"/v1/sessions/{session_id}/events",
-                    f"/v1/sessions/{session_id}/events",
-                ]
+                assert stopped_bridges == [bridge_dir, bridge_dir]
                 assert closed_terminals == [
                     (session_id, terminal_resource_id("antigravity", "main")),
                 ]
@@ -439,7 +443,7 @@ async def test_runner_steer_active_turn_only_never_wakes_idle_session(
         lambda _dir, *, content, timeout_s=5.0: native_injected.append(content),
     )
 
-    native_sid = "0123456789abcdef0123456789abcde3"
+    native_sid = "0123456789abcdef0123456789abcde3"  # pragma: allowlist secret
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
         base_url="http://omnigent.test",

@@ -9,7 +9,7 @@ import json
 import logging
 import uuid
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,7 +22,7 @@ from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER
-from omnigent.runner import create_runner_app
+from omnigent.runner import create_runner_app, session_history
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
@@ -1849,6 +1849,28 @@ def _build_history_helpers(
     )
 
 
+def _newest_first_page_requests(
+    monkeypatch: pytest.MonkeyPatch, total: int
+) -> Callable[[int], list[dict[str, str]]]:
+    """Read history 100 items a page, and give the requests expected for *pages* pages.
+
+    History is read newest first, so each page starts after the oldest item read so far.
+    """
+    monkeypatch.setattr(session_history, "HISTORY_LOAD_PAGE_SIZE", 100)
+
+    def requests(pages: int) -> list[dict[str, str]]:
+        return [
+            {
+                "limit": "100",
+                "order": "desc",
+                **({"after": f"item_{total - 100 * page_index}"} if page_index else {}),
+            }
+            for page_index in range(pages)
+        ]
+
+    return requests
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("snapshot_kind", ["summary", "snapshot", "empty-snapshot", "no-summary"])
 @pytest.mark.parametrize(
@@ -1875,10 +1897,12 @@ def _build_history_helpers(
     ],
 )
 async def test_history_load_prunes_to_latest_retained_compaction(
+    monkeypatch: pytest.MonkeyPatch,
     snapshot_kind: str,
     compaction_indices: tuple[int, ...],
     drop_index: int | None,
 ) -> None:
+    page_requests = _newest_first_page_requests(monkeypatch, total=350)
     history: list[dict[str, Any]] = [
         {
             "id": f"item_{index}",
@@ -1935,18 +1959,17 @@ async def test_history_load_prunes_to_latest_retained_compaction(
 
     assert loaded == expected
     assert last_server_item_id == {"history": "item_349"}
-    assert server_client.get_calls == [
-        {
-            "limit": "100",
-            "order": "asc",
-            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
-        }
-        for page_index in range(4)
-    ]
+    # Nothing older than the page holding that compaction is read.
+    pages = 4 if latest_compaction < 0 else (349 - latest_compaction) // 100 + 1
+    assert server_client.get_calls == page_requests(pages)
 
 
 @pytest.mark.asyncio
-async def test_history_load_releases_compacted_pages_while_paginating() -> None:
+async def test_history_load_holds_no_pages_older_than_the_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_requests = _newest_first_page_requests(monkeypatch, total=1000)
+
     class TrackedItem(dict[str, Any]):
         pass
 
@@ -1990,31 +2013,37 @@ async def test_history_load_releases_compacted_pages_while_paginating() -> None:
         history
     )
     assert last_server_item_id == {"history": "item_999"}
-    assert len(server_client.get_calls) == 10
-    assert len(seen_items) == 1000
+    # The newest compaction, item_899, opens the second page.
+    assert server_client.get_calls == page_requests(2)
+    assert len(seen_items) == 200
     assert max(live_item_counts) <= 200
 
 
 @pytest.mark.asyncio
-async def test_history_load_empty_preserves_existing_anchor() -> None:
+async def test_history_load_empty_preserves_existing_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page_requests = _newest_first_page_requests(monkeypatch, total=0)
     server_client = _FakeServerClient([])
     last_server_item_id = {"history": "previous_anchor"}
     helpers = _build_history_helpers(server_client, last_server_item_id)
 
     assert await helpers.load_history_as_input("history") == []
     assert last_server_item_id == {"history": "previous_anchor"}
-    assert server_client.get_calls == [{"limit": "100", "order": "asc"}]
+    assert server_client.get_calls == page_requests(1)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [404, 503, "connection"])
 @pytest.mark.parametrize("failure_page", [1, 2, 3])
 @pytest.mark.parametrize("compacted", [False, True])
-async def test_history_load_http_failure_keeps_chronological_prefix(
+async def test_history_load_http_failure_keeps_the_newest_items(
+    monkeypatch: pytest.MonkeyPatch,
     failure: int | str,
     failure_page: int,
     compacted: bool,
 ) -> None:
+    page_requests = _newest_first_page_requests(monkeypatch, total=250)
     history = [
         {
             "id": f"item_{index}",
@@ -2047,23 +2076,18 @@ async def test_history_load_http_failure_keeps_chronological_prefix(
     server_client = FailingServerClient(history)
     last_server_item_id = {"history": "previous_anchor"}
     helpers = _build_history_helpers(server_client, last_server_item_id)
-    expected_count = (failure_page - 1) * 100
+    # item_50, the compaction that counts, is on the second page, so no third is asked for.
+    pages_read = min(failure_page - 1, 2) if compacted else failure_page - 1
+    kept = history[250 - 100 * pages_read :] if pages_read else []
     expected = helpers.convert_raw_items_to_input(
-        [item for item in history[:expected_count] if item["id"] != "item_150"]
+        [item for item in kept if item["id"] != "item_150"]
     )
 
     assert await helpers.load_history_as_input("history", drop_item_id="item_150") == expected
-    assert last_server_item_id == {
-        "history": f"item_{expected_count - 1}" if expected_count else "previous_anchor"
-    }
-    assert server_client.get_calls == [
-        {
-            "limit": "100",
-            "order": "asc",
-            **({"after": f"item_{100 * page_index - 1}"} if page_index else {}),
-        }
-        for page_index in range(failure_page)
-    ]
+    assert last_server_item_id == {"history": "item_249" if pages_read else "previous_anchor"}
+    assert server_client.get_calls == page_requests(
+        min(failure_page, 2) if compacted else failure_page
+    )
 
 
 @pytest.mark.asyncio
@@ -2088,7 +2112,7 @@ async def test_history_load_invalid_json_is_not_retried(invalid_page: int) -> No
             await helpers.load_history_as_input("history")
 
     assert len(calls) == invalid_page
-    assert all(call["order"] == "asc" for call in calls)
+    assert all(call["order"] == "desc" for call in calls)
 
 
 def _build_recovery_app(

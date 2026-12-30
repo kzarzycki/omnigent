@@ -116,6 +116,8 @@ def test_reconcile_is_conditional_and_marks_scheduled_run_incomplete(
         del error
         completions.append((conversation_id, status, error_code))
 
+    # An app an earlier test built may have left its own store wired here.
+    monkeypatch.setattr(session_live_state, "_store", None)
     monkeypatch.setattr(session_live_state, "persist_scheduled_run_completion", _record_completion)
 
     assert reconcile_orphaned_running_status(sid, store, int(time.time()) - 90)

@@ -485,7 +485,12 @@ async def test_skip_approval_session_allows_reminder_and_caps_scheduled_task_ask
     create = await engine.evaluate(
         EvaluationContext(
             phase=Phase.TOOL_CALL,
-            content={"name": "sys_scheduled_task_create", "arguments": _CREATE_ARGS},
+            # A mode the person picked runs routine tasks unasked; one that would itself
+            # skip approval still asks.
+            content={
+                "name": "sys_scheduled_task_create",
+                "arguments": {**_CREATE_ARGS, "permission_mode": "bypassPermissions"},
+            },
             tool_name="sys_scheduled_task_create",
         )
     )
@@ -517,16 +522,14 @@ async def test_interactive_session_keeps_reminder_ask_and_default_timeout(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    spec = _harness_spec(tmp_path, "claude-native")
-    conv = conversation_store.create_conversation(
-        terminal_launch_args=["--permission-mode", "default"],
-    )
+    # Native Claude and Codex set a reminder unasked, like their own timers; Cursor asks.
+    spec = _harness_spec(tmp_path, "cursor-native")
+    conv = conversation_store.create_conversation()
     engine = build_policy_engine(
         spec=spec,
         conversation_id=conv.id,
         conversation_store=conversation_store,
     )
-    assert engine.permission_mode == "default"
 
     reminder = await engine.evaluate(
         EvaluationContext(
@@ -543,7 +546,7 @@ async def test_interactive_session_keeps_reminder_ask_and_default_timeout(
 
 
 @pytest.mark.asyncio
-async def test_reported_bypass_label_without_launch_args_does_not_bypass_reminder_ask(
+async def test_reported_bypass_label_without_launch_args_does_not_bypass_the_review(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -559,17 +562,14 @@ async def test_reported_bypass_label_without_launch_args_does_not_bypass_reminde
     )
     assert engine.permission_mode is None
 
-    reminder = await engine.evaluate(
+    create = await engine.evaluate(
         EvaluationContext(
             phase=Phase.TOOL_CALL,
-            content={
-                "name": "sys_reminder_set",
-                "arguments": {"message": "Check CI on PR #12.", "delay_seconds": 2700},
-            },
-            tool_name="sys_reminder_set",
+            content={"name": "sys_scheduled_task_create", "arguments": _CREATE_ARGS},
+            tool_name="sys_scheduled_task_create",
         )
     )
-    assert reminder.action == PolicyAction.ASK
+    assert create.action == PolicyAction.ASK
 
 
 @pytest.mark.asyncio

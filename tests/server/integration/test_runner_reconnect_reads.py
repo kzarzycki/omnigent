@@ -26,7 +26,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
 from omnigent.runtime import get_artifact_store
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import session_live_state
+from omnigent.server import session_live_state, session_wait_telemetry
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature
@@ -199,8 +199,13 @@ def _contains_id(context: Any, session_id: str) -> bool:
 
 
 async def test_idle_reconnect_final_refresh_statement_budget(
-    budget_app: FastAPI, db_uri: str, caplog: pytest.LogCaptureFixture
+    budget_app: FastAPI,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Wait telemetry reads and writes per session, on its own worker thread.
+    monkeypatch.setattr(session_wait_telemetry, "_supports_wait_transitions", lambda _store: False)
     # A real 200-root reconnect catches accidental per-root reads that small journeys hide.
     roots = _roots(budget_app)
     assert not budget_app.state.feature_flags.enabled(Feature.FACTORY)
@@ -223,8 +228,9 @@ async def test_idle_reconnect_final_refresh_statement_budget(
     final_reads = reads - 9
     print(f"RECONNECT COUNTS: reads={reads} final_reads={final_reads} writes={writes}")
     # This row guards reads only; disconnect cleanup writes finish asynchronously.
-    assert final_reads <= 6
-    assert reads <= 15
+    # One of them lists the roots' children, to re-send the loss notices they are owed.
+    assert final_reads <= 7
+    assert reads <= 16
 
 
 @pytest.mark.parametrize("timing", ["before_attach", "before_recovery", "before_initialize"])

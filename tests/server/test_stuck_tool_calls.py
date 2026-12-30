@@ -187,6 +187,9 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
 
     _session_status_cache.clear()
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    if scenario.endswith("-budget"):
+        # The statement counts must not depend on how recently a row was read.
+        monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
     state_path = tmp_path / "reliability" / "stuck-sessions.json"
     stores = SqlAlchemyConversationStore(db_uri)
     projects = SqlAlchemyProjectStore(db_uri)
