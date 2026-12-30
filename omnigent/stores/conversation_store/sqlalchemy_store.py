@@ -9037,6 +9037,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         if mutated:
             _invalidate_activity_context(conversation_id)
         self._invalidate_conv(conversation_id)
+        if delivery_claim is not None:
+            # The claim is a label of the session the notice is about, not of this one.
+            self._invalidate_conv(delivery_claim.conversation_id)
         return persisted_items
 
     @staticmethod
