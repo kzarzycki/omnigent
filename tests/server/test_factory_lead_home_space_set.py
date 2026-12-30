@@ -841,6 +841,7 @@ async def test_shared_project_home_keeps_session_restrictions(
     assert not [sql for sql in statements if is_write_statement(sql)]
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_call_is_audited(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -875,8 +876,8 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
             r" AND conversations\.id = \S+"
         )
         assert reads(row) == 4, statements
-        assert reads(r"FROM omnigent_conversation_metadata") == 6
-        assert reads(r"FROM conversation_labels") == 6
+        assert reads(r"FROM omnigent_conversation_metadata") == 5
+        assert reads(r"FROM conversation_labels") == 5
         # The gateway gate, the caller and the locked write: authorizing reads no more.
         assert reads(r"\bFROM projects\b") == 3
         # One bounded project-share scan gates linking; session grants still enforce privacy.
