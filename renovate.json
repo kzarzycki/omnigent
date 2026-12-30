@@ -7,7 +7,6 @@
   ],
   "timezone": "UTC",
   "pre-commit": { "enabled": true },
-  "copier": { "enabled": false },
   "labels": ["dependencies"],
   "lockFileMaintenance": {
     "description": "Routine: refreshes the lock files once a week, so a package pinned only there (a transitive one in uv.lock) updates too.",
@@ -144,11 +143,44 @@
       }
     },
     {
+      "description": "Verify: the template, one draft PR a night, which an agent reviews before it lands. Its own branch: copier refuses a tree another manager already changed. Listed after the non-major rules so none of them automerges it.",
+      "matchManagers": [
+        "copier"
+      ],
+      "groupName": "template",
+      "schedule": [
+        "* 0-5 * * *"
+      ],
+      "minimumReleaseAge": null,
+      "addLabels": [
+        "verify"
+      ],
+      "draftPR": true,
+      "automerge": false,
+      "ignoreScripts": false,
+      "postUpgradeTasks": {
+        "commands": [
+          "mise run agent:sync -- --refresh"
+        ],
+        "executionMode": "branch"
+      }
+    },
+    {
       "description": "mise pins conda tools by bare name and installs them from conda-forge; anaconda.org names a package by channel.",
       "matchManagers": ["mise"],
       "matchDatasources": ["conda"],
       "matchPackageNames": ["!/\\//"],
       "overridePackageName": "conda-forge/{{{packageName}}}"
+    },
+    {
+      "description": "Copier records gh:owner/repo, which Renovate's git-tags lookup cannot read.",
+      "matchManagers": [
+        "copier"
+      ],
+      "matchPackageNames": [
+        "/^gh:/"
+      ],
+      "overridePackageName": "https://github.com/{{{replace '^gh:' '' packageName}}}"
     }
   ]
 }
