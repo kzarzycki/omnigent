@@ -149,27 +149,6 @@ object NativeBridgeScript {
             },
           });
 
-          // getPushToken waiters by request. The name includes this page, so an answer meant
-          // for an earlier one finds no waiter.
-          const pushTokenWaiters = new Map();
-          const pushTokenCallbacks = new Set();
-          const pushTokenPage = Math.random().toString(36).slice(2);
-          Object.defineProperty(window, "__omnigentNativeEmitPushToken", {
-            configurable: false, enumerable: false, writable: false,
-            value(request, token) {
-              const resolve = pushTokenWaiters.get(request);
-              if (!resolve) return;
-              pushTokenWaiters.delete(request);
-              try { resolve(typeof token === "string" ? token : null); } catch (_) {}
-            },
-          });
-          Object.defineProperty(window, "__omnigentNativeEmitPushTokenChanged", {
-            configurable: false, enumerable: false, writable: false,
-            value() {
-              for (const cb of pushTokenCallbacks) { try { cb(); } catch (_) {} }
-            },
-          });
-
           const insetCallbacks = new Set();
           // Cache the last footprint so a subscriber that registers AFTER native
           // first emitted (the React app mounts later than document-start) still
@@ -337,20 +316,6 @@ object NativeBridgeScript {
               const pending = new Promise((resolve) => { browserTabWaiters.set(state, resolve); });
               post({ method: "openBrowserTab", url, state });
               return pending;
-            },
-            getPushToken() {
-              const request = pushTokenPage + "-" + Math.random().toString(36).slice(2);
-              const pending = new Promise((resolve) => { pushTokenWaiters.set(request, resolve); });
-              post({ method: "getPushToken", request });
-              return pending;
-            },
-            onPushTokenChanged(callback) {
-              if (typeof callback !== "function") return () => {};
-              pushTokenCallbacks.add(callback);
-              return () => pushTokenCallbacks.delete(callback);
-            },
-            deletePushToken() {
-              post({ method: "deletePushToken" });
             },
             openServerSetup() {
               post({ method: "openServerSetup" });

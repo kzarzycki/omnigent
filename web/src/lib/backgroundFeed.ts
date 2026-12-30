@@ -23,7 +23,7 @@ export function backgroundFeed(): BackgroundFeed {
   if (!isPhoneClient()) return "full";
   // Mobile browsers refuse notifications from a page, so only a shell can show one.
   const canNotify = (isAndroidShell() || isIOSShell()) && readNotificationMode() !== "off";
-  // With push the server notifies, and the page needs no connection to do it.
+  // With phone notices the server notifies, and the page needs no connection to do it.
   return canNotify && !isPhonePushActive() ? "quiet" : "closed";
 }
 

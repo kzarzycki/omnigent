@@ -4,66 +4,29 @@ import { writeHoldNotificationsForBackgroundWork } from "./backgroundWorkNotific
 import { authenticatedFetch } from "./identity";
 import { writeNotificationMode } from "./notificationPreferences";
 import {
+  checkPhonePush,
   followPhonePush,
-  INSTALLATION_STORAGE_KEY,
+  followScreen,
   isPhonePushActive,
   leavePhonePush,
+  ON_SCREEN_EVERY_MS,
+  PHONE_PUSH_STORAGE_KEY,
   resetPhonePushForTests,
+  sendPhonePushTest,
+  turnOffPhonePush,
+  turnOnPhonePush,
 } from "./phonePush";
 
 vi.mock("./identity", () => ({ authenticatedFetch: vi.fn() }));
 const fetchMock = vi.mocked(authenticatedFetch);
 
-/** A phone shell whose token the test can change. */
-class FakeShell {
-  token: string | null = "token-a";
-  deleted = 0;
-  private listeners = new Set<() => void>();
+/** The server's side: what it stores and how it answers. */
+let server: { offered: boolean; on: boolean; failure: string | null; down: boolean };
 
-  readonly api = {
-    kind: "android",
-    getPushToken: () => Promise.resolve(this.token),
-    onPushTokenChanged: (callback: () => void) => {
-      this.listeners.add(callback);
-      return () => this.listeners.delete(callback);
-    },
-    deletePushToken: () => {
-      this.deleted += 1;
-    },
-  };
-
-  changeToken(token: string): void {
-    this.token = token;
-    for (const listener of this.listeners) listener();
-  }
-}
-
-let shell: FakeShell;
-let stop: () => void;
-
-function follow(available = true): void {
-  stop = followPhonePush(available);
-}
-
-function answer(...statuses: number[]): void {
-  for (const status of statuses) {
-    fetchMock.mockResolvedValueOnce(new Response(null, { status }));
-  }
-}
-
-function sent(): { method?: string; id: string; body: unknown }[] {
-  return fetchMock.mock.calls.map(([url, init]) => ({
-    method: init?.method,
-    id: String(url).replace("/v1/push/devices/", ""),
-    body: init?.body ? JSON.parse(String(init.body)) : undefined,
-  }));
-}
-
-/** Let started requests run on. */
-async function settled(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, 0);
-  });
+function sent(method: string): unknown[] {
+  return fetchMock.mock.calls
+    .filter(([, init]) => (init?.method ?? "GET") === method)
+    .map(([, init]) => (init?.body ? JSON.parse(String(init.body)) : undefined));
 }
 
 function showPage(hidden: boolean): void {
@@ -71,140 +34,218 @@ function showPage(hidden: boolean): void {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
+function relyOnNotices(): void {
+  window.localStorage.setItem(PHONE_PUSH_STORAGE_KEY, "on");
+  server.on = true;
+}
+
+const settled = () => vi.waitFor(() => expect(sent("GET").length).toBeGreaterThan(0));
+
 beforeEach(() => {
-  shell = new FakeShell();
-  stop = () => {};
-  vi.stubGlobal("omnigentNative", shell.api);
-  fetchMock.mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
+  server = { offered: true, on: false, failure: null, down: false };
+  vi.stubGlobal("omnigentNative", { kind: "android" });
+  fetchMock.mockImplementation((_url, init) => {
+    if (server.down) return Promise.reject(new TypeError("Failed to fetch"));
+    if (!server.offered) return Promise.resolve(new Response(null, { status: 404 }));
+    if (init?.method === "PUT") server.on = true;
+    if (init?.method === "DELETE") server.on = false;
+    return Promise.resolve(
+      init?.method
+        ? new Response(null, { status: 204 })
+        : Response.json({
+            on: server.on,
+            topic_link: "ntfy://ntfy.example/t",
+            failure: server.failure,
+          }),
+    );
+  });
 });
 
 afterEach(() => {
-  stop();
+  window.localStorage.removeItem(PHONE_PUSH_STORAGE_KEY);
   resetPhonePushForTests();
   writeNotificationMode("all");
   writeHoldNotificationsForBackgroundWork(false);
-  window.localStorage.removeItem(INSTALLATION_STORAGE_KEY);
   Reflect.deleteProperty(document, "hidden");
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   fetchMock.mockReset();
 });
 
-describe("followPhonePush", () => {
-  it("registers the phone, and is active only once the server confirms", async () => {
-    let confirm = (_response: Response): void => {};
-    fetchMock.mockReturnValueOnce(
-      new Promise((resolve) => {
-        confirm = resolve;
-      }),
-    );
-    follow();
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+describe("turning notices on and off", () => {
+  it("relies on the server only once it has this phone's settings", async () => {
+    await checkPhonePush();
     expect(isPhonePushActive()).toBe(false);
 
-    confirm(new Response(null, { status: 204 }));
-    await vi.waitFor(() => expect(isPhonePushActive()).toBe(true));
-    const [request] = sent();
-    expect(request.method).toBe("PUT");
-    expect(request.id).toBe(window.localStorage.getItem(INSTALLATION_STORAGE_KEY));
-    expect(request.body).toEqual({
-      platform: "android",
-      token: "token-a",
+    server.down = true;
+    expect(await turnOnPhonePush()).toBe(false);
+    expect(isPhonePushActive()).toBe(false);
+
+    server.down = false;
+    expect(await turnOnPhonePush()).toBe(true);
+    expect(isPhonePushActive()).toBe(true);
+    expect(sent("PUT").at(-1)).toEqual({
       filter: "all",
       hold_for_background_work: false,
+      app_origin: window.location.origin,
     });
   });
 
-  it("registers again when the token, the filter or the hold changes", async () => {
-    follow();
-    await vi.waitFor(() => expect(isPhonePushActive()).toBe(true));
-    shell.changeToken("token-b");
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    writeNotificationMode("questions");
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
-    writeHoldNotificationsForBackgroundWork(true);
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+  it("stays on when the server can't be told to stop", async () => {
+    relyOnNotices();
+    server.down = true;
+    expect(await turnOffPhonePush()).toBe(false);
+    expect(isPhonePushActive()).toBe(true);
 
-    expect(new Set(sent().map((request) => request.id)).size).toBe(1);
-    expect(sent().at(-1)?.body).toEqual({
-      platform: "android",
-      token: "token-b",
-      filter: "questions",
-      hold_for_background_work: true,
-    });
-    // The same token again is no news.
-    shell.changeToken("token-b");
-    await settled();
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-  });
-
-  it("stays off when registering fails, and tries again when the page is shown", async () => {
-    answer(503);
-    follow();
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    showPage(true);
+    server.down = false;
+    expect(await turnOffPhonePush()).toBe(true);
     expect(isPhonePushActive()).toBe(false);
-    expect(fetchMock).toHaveBeenCalledOnce();
-
-    showPage(false);
-    await vi.waitFor(() => expect(isPhonePushActive()).toBe(true));
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(server.on).toBe(false);
   });
 
-  it("takes a new installation id when the last user of this phone holds the old one", async () => {
-    window.localStorage.setItem(INSTALLATION_STORAGE_KEY, "old-id");
-    answer(409, 204);
-    follow();
-    await vi.waitFor(() => expect(isPhonePushActive()).toBe(true));
-    const ids = sent().map((request) => request.id);
-    expect(ids[0]).toBe("old-id");
-    expect(ids[1]).not.toBe("old-id");
-    expect(window.localStorage.getItem(INSTALLATION_STORAGE_KEY)).toBe(ids[1]);
-  });
-
-  it.each([
-    ["the server has no push", () => follow(false)],
-    [
-      "the shell predates push",
-      () => {
-        vi.stubGlobal("omnigentNative", { kind: "android" });
-        follow();
-      },
-    ],
-    [
-      "the shell was built without push",
-      () => {
-        shell.token = null;
-        follow();
-      },
-    ],
-  ])("registers nothing when %s", async (_why, start) => {
-    start();
-    await settled();
+  it("turns off on sign-out, on this phone even when the server is out of reach", async () => {
+    await leavePhonePush();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(isPhonePushActive()).toBe(false);
+
+    relyOnNotices();
+    await leavePhonePush();
+    expect(server.on).toBe(false);
+
+    relyOnNotices();
+    server.down = true;
+    await leavePhonePush();
+    expect(window.localStorage.getItem(PHONE_PUSH_STORAGE_KEY)).toBeNull();
   });
 });
 
-describe("leavePhonePush", () => {
-  it("forgets the phone on the server and in the shell, and doesn't register it again", async () => {
-    follow();
-    await vi.waitFor(() => expect(isPhonePushActive()).toBe(true));
-    const left = leavePhonePush();
-    // The shell reports the replacement token while the page is still up.
-    shell.changeToken("token-b");
-    await left;
+describe("sendPhonePushTest", () => {
+  const answerWith = (accepted: boolean, ...levels: (number | null)[]) =>
+    fetchMock.mockImplementation((url) =>
+      Promise.resolve(
+        Response.json(
+          String(url).startsWith("/v1/sessions")
+            ? { data: levels.map((level, n) => ({ id: `s${n}`, permission_level: level })) }
+            : { accepted, on: false, topic_link: null, failure: null },
+        ),
+      ),
+    );
 
-    expect(shell.deleted).toBe(1);
-    expect(isPhonePushActive()).toBe(false);
-    expect(sent().map((request) => request.method)).toEqual(["PUT", "DELETE"]);
-    expect(sent()[1].id).toBe(sent()[0].id);
+  it.each([
+    [true, "accepted"],
+    [false, "refused"],
+  ] as const)("opens the user's newest own session (accepted=%s)", async (accepted, result) => {
+    answerWith(accepted, 1, null, null);
+    expect(await sendPhonePushTest()).toBe(result);
+    expect(sent("POST")).toEqual([{ session_id: "s1", app_origin: window.location.origin }]);
   });
 
-  it("lets signing out go ahead when the server can't be reached", async () => {
-    follow();
+  it("sends nothing without a session of the user's own", async () => {
+    answerWith(true, 1);
+    expect(await sendPhonePushTest()).toBe("no session");
+    expect(sent("POST")).toEqual([]);
+  });
+});
+
+describe("followPhonePush", () => {
+  it("does nothing outside the Android app", () => {
+    vi.stubGlobal("omnigentNative", { kind: "ios" });
+    followPhonePush(vi.fn())();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ntfy refused the last notice", () => (server.failure = "HTTP 403")],
+    ["another phone turned them off", () => (server.on = false)],
+    ["the server no longer offers them", () => (server.offered = false)],
+  ])("takes over with one warning when %s, until they work again", async (_name, breakIt) => {
+    relyOnNotices();
+    const onTrouble = vi.fn();
+    const stop = followPhonePush(onTrouble);
+    expect(isPhonePushActive()).toBe(true);
+    await settled();
+    breakIt();
+    showPage(false);
+    await vi.waitFor(() => expect(isPhonePushActive()).toBe(false));
+    showPage(false);
+    await vi.waitFor(() => expect(sent("GET")).toHaveLength(3));
+    expect(onTrouble).toHaveBeenCalledOnce();
+
+    server = { offered: true, on: true, failure: null, down: false };
+    showPage(false);
     await vi.waitFor(() => expect(isPhonePushActive()).toBe(true));
-    fetchMock.mockRejectedValueOnce(new Error("offline"));
-    await expect(leavePhonePush()).resolves.toBeUndefined();
-    expect(shell.deleted).toBe(1);
+    stop();
+  });
+
+  it("goes by the newest answer when an older one arrives late", async () => {
+    relyOnNotices();
+    let answerLate = (_response: Response): void => {};
+    fetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerLate = resolve;
+      }),
+    );
+    const first = checkPhonePush();
+    server.on = false;
+    await checkPhonePush();
+    answerLate(Response.json({ on: true, topic_link: null, failure: null }));
+    await first;
+    expect(isPhonePushActive()).toBe(false);
+  });
+
+  it("changes nothing while the server can't be asked", async () => {
+    relyOnNotices();
+    server.down = true;
+    await checkPhonePush();
+    expect(isPhonePushActive()).toBe(true);
+  });
+
+  it("sends a changed filter or hold, and an unchanged one only once", async () => {
+    relyOnNotices();
+    const stop = followPhonePush(vi.fn());
+    await vi.waitFor(() => expect(sent("PUT")).toHaveLength(1));
+    showPage(false);
+    await vi.waitFor(() => expect(sent("GET")).toHaveLength(2));
+    writeNotificationMode("questions");
+    writeHoldNotificationsForBackgroundWork(true);
+    await vi.waitFor(() =>
+      expect(sent("PUT").at(-1)).toMatchObject({
+        filter: "questions",
+        hold_for_background_work: true,
+      }),
+    );
+    expect(sent("PUT")).toHaveLength(3);
+    stop();
+    writeNotificationMode("off");
+    expect(sent("PUT")).toHaveLength(3);
+  });
+});
+
+describe("followScreen", () => {
+  it("names the open session while it is on screen, and on every new connection", () => {
+    vi.useFakeTimers();
+    let reconnect = () => {};
+    const showOnScreen = vi.fn();
+    const stop = followScreen("a", {
+      showOnScreen,
+      subscribeStatus: (listener) => {
+        reconnect = listener;
+        return () => {};
+      },
+    });
+    vi.advanceTimersByTime(ON_SCREEN_EVERY_MS);
+    reconnect();
+    expect(showOnScreen.mock.calls).toEqual([["a"], ["a"], ["a"]]);
+
+    showOnScreen.mockClear();
+    showPage(true);
+    vi.advanceTimersByTime(3 * ON_SCREEN_EVERY_MS);
+    expect(showOnScreen.mock.calls).toEqual([[null]]);
+    showPage(false);
+    expect(showOnScreen).toHaveBeenLastCalledWith("a");
+    stop();
+    expect(showOnScreen).toHaveBeenLastCalledWith(null);
+    showOnScreen.mockClear();
+    vi.advanceTimersByTime(ON_SCREEN_EVERY_MS);
+    expect(showOnScreen).not.toHaveBeenCalled();
   });
 });

@@ -19,8 +19,8 @@
 import { withBasePath } from "./basePath";
 import { withRoutingKey } from "./host";
 import type { HandoffLoginFields } from "./mobileHandoff";
-import { observeServerResponse } from "./serverRestart";
 import { leavePhonePush } from "./phonePush";
+import { observeServerResponse } from "./serverRestart";
 import { endSessionRenewal } from "./sessionKeepalive";
 import type { SerializedAuthenticationCredential, ServerAuthenticationOptions } from "./webauthn";
 

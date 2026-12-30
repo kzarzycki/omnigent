@@ -16,6 +16,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { resetPhonePushForTests } from "@/lib/phonePush";
 import { SettingsPage } from "@/pages/SettingsPage";
 import type { SettingsSectionId } from "@/shell/settingsNav";
 import {
@@ -316,6 +317,8 @@ interface InlineAction {
 function resetScenario() {
   localStorage.clear();
   setOmnigentHostConfig({});
+  resetPhonePushForTests();
+  Reflect.deleteProperty(window, "omnigentNative");
 }
 
 interface SettingsAuditScenario {
@@ -382,6 +385,7 @@ const hostsRoute = (hosts: readonly object[]): SettingsRoute => ({
 // Settings installs harnesses here: the server offers it and lists which ones.
 // What shows the title instructions loaded empty, saved, or failed to load, apart from their buttons.
 const DESKTOP_ONLY = "Only the desktop shell shows it.";
+const ANDROID_ONLY = "Only the Android app shows it, where the server offers it.";
 const ADMIN_VIEW_NOT_LOADED =
   "Shows only to an admin whose identity is loaded, which no scenario loads yet.";
 const PROJECT_KANBAN_OFF =
@@ -454,6 +458,7 @@ const GENERAL_WEB_HIDES_CORE = {
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
   "pull-request-refresh": READ_BUDGET_OFF,
+  "phone-notices": ANDROID_ONLY,
 };
 const GENERAL_WEB_HIDES_WITH_SUMMARIES = {
   ...GENERAL_WEB_HIDES_CORE,
@@ -986,6 +991,53 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     hides: GENERAL_WEB_HIDES_WITH_BADGE,
     states: { "session-title-instructions": ["loaded"], "inbox-badge": ["load failed"] },
     routes: [{ url: "/v1/settings/inbox-badge", body: { detail: "Unavailable" }, status: 503 }],
+  },
+  {
+    section: "general",
+    scenario: "android › phone notices",
+    ready: [TITLES_LOADED, { row: "phone-notices" }],
+    hides: {
+      ...Object.fromEntries(
+        Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "phone-notices"),
+      ),
+      "open-in-desktop-app": "Already running in the Android app.",
+    },
+    states: { "session-title-instructions": ["loaded"] },
+    routes: [
+      {
+        url: "/v1/settings/phone-notices",
+        body: { on: false, topic_link: "ntfy://ntfy.example/omnigent", failure: null },
+      },
+      {
+        url: "/v1/sessions?order=desc&sort_by=updated_at&limit=20&visibility=mine",
+        body: { data: [{ id: "session_1", permission_level: null }] },
+      },
+      {
+        url: "/v1/settings/phone-notices/test",
+        method: "POST",
+        body: { accepted: true, failure: null },
+      },
+    ],
+    setup: () => {
+      (window as unknown as Record<string, unknown>).omnigentNative = { kind: "android" };
+    },
+    inlineActions: [
+      {
+        name: "phone notices set up",
+        open: async () => {
+          await userEvent.click(
+            screen.getByRole("switch", { name: "Get notices through ntfy on this phone" }),
+          );
+          await userEvent.click(screen.getByRole("button", { name: "Send test notice" }));
+        },
+        witness: "ntfy accepted the test notice. Did it arrive on this phone?",
+        states: { "phone-notices": ["setting up", "test sent"] },
+        close: () =>
+          userEvent.click(
+            screen.getByRole("switch", { name: "Get notices through ntfy on this phone" }),
+          ),
+      },
+    ],
   },
   {
     section: "git",

@@ -1,164 +1,269 @@
-// Registers this phone with the server for push notices, so agents can reach it while the
-// app is closed and the page can drop its background connection.
+// Notices on this phone through the user's own ntfy server, sent by the Omnigent server.
 //
-// The native shell holds the push token; the page knows who is signed in and what they want
-// to hear, so it does the registering. A shell or server without push leaves it off.
+// While they are on, the page notifies about nothing itself and drops its background
+// connection. So it checks at every start and return that the server still sends them, and
+// takes over again, with a warning, when it doesn't.
+
+import { useSyncExternalStore } from "react";
 
 import {
   readHoldNotificationsForBackgroundWork,
   subscribeHoldNotificationsForBackgroundWork,
 } from "@/lib/backgroundWorkNotifications";
 import { authenticatedFetch } from "@/lib/identity";
-import {
-  deletePushToken,
-  getPushToken,
-  isIOSShell,
-  onPushTokenChanged,
-  supportsPhonePush,
-} from "@/lib/nativeBridge";
+import { isAndroidShell } from "@/lib/nativeBridge";
 import { readNotificationMode, subscribeNotificationMode } from "@/lib/notificationPreferences";
-import { randomUUID } from "@/lib/randomUUID";
+import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isPageHidden } from "@/lib/reconnectBackoff";
+import { createStoredPreference } from "@/lib/storedChoicePreference";
 
-export const INSTALLATION_STORAGE_KEY = "omnigent:push-installation";
-/** Sign-out waits at most this long for the server to forget the phone. */
+const URL = "/v1/settings/phone-notices";
+export const PHONE_PUSH_STORAGE_KEY = "omnigent:phone-notices";
+/** The server counts a session as on screen for twice this long. */
+export const ON_SCREEN_EVERY_MS = 10_000;
+/** Sign-out waits at most this long for the server to stop. */
 export const LEAVE_TIMEOUT_MS = 2_000;
 
-let active = false;
-// Kept here too, for a page that can't store it.
-let installation: string | null = null;
-let leaving = false;
+/**
+ * - `unavailable`: the server can't notify this user, or this isn't the Android app.
+ * - `off`: offered, and not turned on here.
+ * - `on`: the server notifies, and the page doesn't.
+ * - `failing`: ntfy refused the last notice, so the page notifies too.
+ * - `stopped`: turned on here, but the server has it off, so only the page notifies.
+ */
+export type PhonePushState = "unavailable" | "off" | "on" | "failing" | "stopped";
 
-/** Whether the server tells this phone about its sessions, so a hidden page needn't. */
+export interface PhonePush {
+  state: PhonePushState;
+  /** Opens the topic in the ntfy app. */
+  topicLink: string | null;
+}
+
+// Whether this phone relies on the notices; other phones of the same user may not.
+const relied = createStoredPreference<boolean>(
+  PHONE_PUSH_STORAGE_KEY,
+  (stored) => (stored === "on" ? true : undefined),
+  false,
+);
+const listeners = new Set<() => void>();
+let current: PhonePush | null = null;
+// The settings the server last confirmed, so an unchanged one isn't sent again.
+let saved: string | null = null;
+// Counts checks, so a slow answer can't undo a newer one.
+let checks = 0;
+
+function read(): PhonePush {
+  // Trusted until the first check answers, or a start would notify twice.
+  current ??= { state: isAndroidShell() && relied.read() ? "on" : "unavailable", topicLink: null };
+  return current;
+}
+
+function set(next: PhonePush): void {
+  const before = read();
+  if (before.state === next.state && before.topicLink === next.topicLink) return;
+  current = next;
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** Live state of the notices on this phone. */
+export function usePhonePush(): PhonePush {
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+/** Whether the server notifies this phone, so the page needn't. */
 export function isPhonePushActive(): boolean {
-  return active;
+  return read().state === "on";
 }
 
-function installationId(): string {
+/** The settings to notify by, which are this device's. */
+function wanted(): string {
+  return JSON.stringify({
+    filter: readNotificationMode(),
+    hold_for_background_work: readHoldNotificationsForBackgroundWork(),
+    app_origin: window.location.origin,
+  });
+}
+
+async function save(): Promise<boolean> {
+  const body = wanted();
+  if (body === saved) return true;
   try {
-    installation ??= window.localStorage.getItem(INSTALLATION_STORAGE_KEY);
-  } catch {
-    // Unreadable storage: an id for this page's life.
-  }
-  return installation ?? replaceInstallationId();
-}
-
-function replaceInstallationId(): string {
-  installation = randomUUID();
-  try {
-    window.localStorage.setItem(INSTALLATION_STORAGE_KEY, installation);
-  } catch {
-    // Kept in memory only.
-  }
-  return installation;
-}
-
-async function register(body: string): Promise<boolean> {
-  const put = (id: string) =>
-    authenticatedFetch(`/v1/push/devices/${id}`, {
+    const response = await authenticatedFetch(URL, {
       method: "PUT",
       retryRateLimited: true,
-      replaces: `push-device:${id}:registration`,
+      replaces: "phone-notices",
       headers: { "Content-Type": "application/json" },
       body,
     });
-  try {
-    let response = await put(installationId());
-    // The id belongs to whoever was signed in before on this phone.
-    if (response.status === 409) response = await put(replaceInstallationId());
+    if (response.ok) saved = body;
     return response.ok;
   } catch {
     return false;
   }
 }
 
-/**
- * Keep this phone registered while a user is signed in.
- *
- * @param available Whether the server sends push notices.
- * @returns Stops following; the phone stays registered.
- */
-export function followPhonePush(available: boolean): () => void {
-  if (!available || !supportsPhonePush()) return () => {};
-  let stopped = false;
-  let running = false;
-  let again = false;
-  let registered: string | null = null;
-
-  const syncOnce = async (): Promise<void> => {
-    const token = await getPushToken();
-    if (stopped || leaving) return;
-    if (token === null) {
-      active = false;
+/** Ask the server whether notices are on and getting through. */
+export async function checkPhonePush(): Promise<void> {
+  if (!isAndroidShell()) return;
+  checks += 1;
+  const check = checks;
+  let next: PhonePush;
+  try {
+    const response = await authenticatedFetch(URL);
+    if (response.status === 404) {
+      next = { state: relied.read() ? "stopped" : "unavailable", topicLink: null };
+    } else if (response.ok) {
+      const answer = (await response.json()) as {
+        on: boolean;
+        topic_link: string | null;
+        failure: string | null;
+      };
+      const working = answer.failure === null ? "on" : "failing";
+      const state = answer.on ? working : "stopped";
+      next = { state: relied.read() ? state : "off", topicLink: answer.topic_link };
+    } else {
       return;
     }
-    const body = JSON.stringify({
-      platform: isIOSShell() ? "ios" : "android",
-      token,
-      filter: readNotificationMode(),
-      hold_for_background_work: readHoldNotificationsForBackgroundWork(),
-    });
-    if (active && body === registered) return;
-    const ok = await register(body);
-    if (stopped || leaving) return;
-    active = ok;
-    registered = body;
-  };
-  // One at a time, so the server ends with the latest settings.
-  const sync = (): void => {
-    again = running;
-    if (running || stopped) return;
-    running = true;
-    void syncOnce().finally(() => {
-      running = false;
-      if (again) sync();
-    });
-  };
-  const retry = (): void => {
-    if (!active && !document.hidden) sync();
-  };
+  } catch {
+    // Out of reach: the next return asks again.
+    return;
+  }
+  if (check !== checks) return;
+  set(next);
+  if (next.state === "on" || next.state === "failing") await save();
+}
 
+export type PhonePushTest = "accepted" | "refused" | "no session";
+
+/** Send a notice now that opens the user's newest session, and say what ntfy made of it. */
+export async function sendPhonePushTest(): Promise<PhonePushTest> {
+  const list = await authenticatedFetch(
+    "/v1/sessions?order=desc&sort_by=updated_at&limit=20&visibility=mine",
+  );
+  if (!list.ok) throw new Error(`Session list failed: ${list.status}`);
+  const { data } = (await list.json()) as {
+    data: { id: string; permission_level: number | null }[];
+  };
+  const own = data.find((session) => isOwnerLevel(session.permission_level));
+  if (own === undefined) return "no session";
+  const response = await authenticatedFetch(`${URL}/test`, {
+    method: "POST",
+    retryRateLimited: true,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: own.id, app_origin: window.location.origin }),
+  });
+  if (!response.ok) throw new Error(`Test notice failed: ${response.status}`);
+  const accepted = ((await response.json()) as { accepted: boolean }).accepted;
+  void checkPhonePush();
+  return accepted ? "accepted" : "refused";
+}
+
+/** Leave notifying to the server. Call once the user says a test notice arrived. */
+export async function turnOnPhonePush(): Promise<boolean> {
+  saved = null;
+  if (!(await save()) || !relied.write(true)) return false;
+  checks += 1;
+  set({ ...read(), state: "on" });
+  return true;
+}
+
+/** Notify from the page again, and stop the server. */
+export async function turnOffPhonePush(signal?: AbortSignal): Promise<boolean> {
+  try {
+    const response = await authenticatedFetch(URL, {
+      method: "DELETE",
+      retryRateLimited: true,
+      replaces: "phone-notices",
+      signal,
+    });
+    // A server that no longer offers them sends none.
+    if (!response.ok && response.status !== 404) return false;
+  } catch {
+    return false;
+  }
+  saved = null;
+  checks += 1;
+  relied.write(false);
+  set({ ...read(), state: "off" });
+  return true;
+}
+
+/** Stop the notices on sign-out, on this phone whatever the server answers. */
+export async function leavePhonePush(): Promise<void> {
+  if (!relied.read()) return;
+  await turnOffPhonePush(AbortSignal.timeout(LEAVE_TIMEOUT_MS));
+  relied.write(false);
+}
+
+/**
+ * Keep checking the notices, and keep the server's settings the same as this device's.
+ *
+ * @param onTrouble - Called when notices this phone relied on stop getting through.
+ * @returns Stops following.
+ */
+export function followPhonePush(onTrouble: () => void): () => void {
+  if (!isAndroidShell()) return () => {};
+  const inTrouble = () => ["failing", "stopped"].includes(read().state);
+  let troubled = false;
   const unsubscribes = [
-    onPushTokenChanged(sync),
-    subscribeNotificationMode(sync),
-    subscribeHoldNotificationsForBackgroundWork(sync),
+    subscribe(() => {
+      if (inTrouble() && !troubled) onTrouble();
+      troubled = inTrouble();
+    }),
+    ...[subscribeNotificationMode, subscribeHoldNotificationsForBackgroundWork].map((follow) =>
+      follow(() => {
+        if (isPhonePushActive()) void save();
+      }),
+    ),
   ];
-  document.addEventListener("visibilitychange", retry);
-  window.addEventListener("online", retry);
-  sync();
+  const onVisibilityChange = () => {
+    if (!isPageHidden()) void checkPhonePush();
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  void checkPhonePush();
   return () => {
-    stopped = true;
-    active = false;
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     for (const unsubscribe of unsubscribes) unsubscribe();
-    document.removeEventListener("visibilitychange", retry);
-    window.removeEventListener("online", retry);
   };
 }
 
 /**
- * Forget this phone before signing out. The shell also drops its token, so a server that
- * can't be reached now stops notifying once the token stops working.
+ * Tell the server which session is on this phone's screen, so its notices can wait there.
+ *
+ * @param sessionId - The open session, if any.
+ * @param socket - The connection to tell it over.
+ * @returns Stops telling, and says the session is gone.
  */
-export async function leavePhonePush(): Promise<void> {
-  if (!supportsPhonePush()) return;
-  leaving = true;
-  active = false;
-  deletePushToken();
-  const id = installationId();
-  try {
-    await authenticatedFetch(`/v1/push/devices/${id}`, {
-      method: "DELETE",
-      retryRateLimited: true,
-      replaces: `push-device:${id}:registration`,
-      signal: AbortSignal.timeout(LEAVE_TIMEOUT_MS),
-    });
-  } catch {
-    // Signing out goes ahead.
-  }
+export function followScreen(
+  sessionId: string | undefined,
+  socket: {
+    showOnScreen: (sessionId: string | null) => void;
+    subscribeStatus: (listener: () => void) => () => void;
+  },
+): () => void {
+  const tell = () => socket.showOnScreen(isPageHidden() ? null : (sessionId ?? null));
+  // A new connection knows nothing yet.
+  const unsubscribe = socket.subscribeStatus(tell);
+  const timer = setInterval(() => {
+    if (sessionId !== undefined && !isPageHidden()) tell();
+  }, ON_SCREEN_EVERY_MS);
+  document.addEventListener("visibilitychange", tell);
+  tell();
+  return () => {
+    unsubscribe();
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", tell);
+    socket.showOnScreen(null);
+  };
 }
 
-/** Forget the page's state, as a page load does. */
+/** Test hook: forget everything but what is stored. */
 export function resetPhonePushForTests(): void {
-  active = false;
-  installation = null;
-  leaving = false;
+  current = null;
+  saved = null;
 }

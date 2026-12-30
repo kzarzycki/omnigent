@@ -54,19 +54,6 @@ require(
     "databricksOAuthRedirectUrl must be an HTTPS URL with a host and path or the Android private callback"
 }
 
-// The public settings of the Google project that delivers push notices. The Firebase library
-// reads them from these resources; without them push is off and it never starts.
-val firebaseSettings =
-    mapOf(
-        "google_app_id" to buildProperty("firebaseAppId"),
-        "google_api_key" to buildProperty("firebaseApiKey"),
-        "project_id" to buildProperty("firebaseProjectId"),
-        "gcm_defaultSenderId" to buildProperty("firebaseSenderId"),
-    )
-require(firebaseSettings.values.all { it == null } || firebaseSettings.values.none { it == null }) {
-    "Set all of firebaseAppId, firebaseApiKey, firebaseProjectId and firebaseSenderId, or none"
-}
-
 fun quotedBuildConfig(value: String): String =
     "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
@@ -90,9 +77,6 @@ android {
             "DATABRICKS_OAUTH_REDIRECT_URL",
             quotedBuildConfig(databricksOAuthRedirectUrl),
         )
-        firebaseSettings.forEach { (name, value) ->
-            if (value != null) resValue("string", name, value)
-        }
         manifestPlaceholders["databricksOAuthRedirectScheme"] =
             databricksOAuthRedirectUri.scheme
         manifestPlaceholders["databricksOAuthRedirectHost"] =
@@ -131,7 +115,6 @@ android {
 
     buildFeatures {
         buildConfig = true // for BuildConfig.DEBUG (gates authLog + WebView remote debugging)
-        resValues = true // for the Google push settings
     }
 
     compileOptions {
@@ -192,7 +175,6 @@ dependencies {
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.browser)
     implementation(libs.androidx.webkit)
-    implementation(libs.firebase.messaging)
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core)

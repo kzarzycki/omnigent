@@ -274,36 +274,6 @@ adb shell am start -a android.intent.action.VIEW \
 Tests: `DeepLinkTest.kt`, `DeepLinkActivityTest.kt` and the two link cases in
 `MainActivityTest.kt`, under `app/src/test/java/ai/omnigent/android/`.
 
-## Push notices
-
-With push, the phone hears that an agent finished or needs input while the app is
-closed, and the app keeps no connection of its own in the background. Google
-delivers the notices, so the server needs `phone_push` set up too (see
-`omnigent/server/API.md`, Phone Push).
-
-It takes a Firebase project, which is free:
-
-1. In the Firebase console, create a project and add an Android app with the
-   package name `ai.omnigent.android`.
-2. Build the app with the four public settings from the `google-services.json`
-   it offers. Set all four or none; a build without them has push off and never
-   contacts Google.
-
-   ```sh
-   ./gradlew bundleRelease \
-     -PfirebaseAppId=<mobilesdk_app_id> \
-     -PfirebaseApiKey=<current_key> \
-     -PfirebaseProjectId=<project_id> \
-     -PfirebaseSenderId=<project_number>
-   ```
-
-3. In the project's settings, under Service accounts, create a key for the
-   server. That file is a secret; it never goes into the app.
-
-The page asks the shell for its token (`getPushToken`) and registers it with the
-server it is signed in to. Switching server or signing out deletes the token
-(`PhonePush.kt`), so the server left behind can't notify this phone any more.
-
 ## Managed configuration (org-preset servers)
 
 Organizations can preconfigure server URLs so users don't type one. The app
@@ -479,3 +449,18 @@ in Chrome.
 
 To check it by hand, connect to an HTTPS server on a port other than 443 with the approval broker on, add a
 passkey, and see it listed. Repeat with a browser without Auth Tab, and once closing the tab instead.
+
+## Notices while the app is closed
+
+Android stops the app sooner or later, and its own notifications with it. A server set up
+for [ntfy](https://docs.ntfy.sh) (see `omnigent/server/API.md`, Phone Notices) can reach
+the phone then, through the ntfy app:
+
+1. Install the ntfy app and sign in to your ntfy server there.
+2. In Omnigent, open Settings → General → Notifications and turn on **Get notices through
+   ntfy on this phone**. It opens the topic, sends a test notice and turns on once you say
+   it arrived.
+
+Omnigent then posts no notifications of its own and closes its connection 30 seconds after
+you leave it. A tap on a notice opens the session through an `omnigent://` link. This app
+needs no push library or service for it.

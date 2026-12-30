@@ -35,10 +35,6 @@ class OmnigentBridgeListener(
     private val onSignOutOfServer: () -> Unit = {},
     /** Web asked for one of its own pages in a browser tab: its URL, and the tab's `state`. */
     private val onOpenBrowserTab: (url: String, state: String) -> Unit = { _, _ -> },
-    /** Web asked for the push token; the answer carries the request's name. */
-    private val onPushTokenRequested: (request: String) -> Unit = {},
-    /** Web is signing out: the push token must stop working. */
-    private val onDeletePushToken: () -> Unit = {},
 ) : WebViewCompat.WebMessageListener {
     override fun onPostMessage(
         view: WebView,
@@ -137,14 +133,6 @@ class OmnigentBridgeListener(
                     json.optString("url").ifEmpty { return },
                     json.optString("state").ifEmpty { return },
                 )
-            }
-
-            "getPushToken" -> {
-                onPushTokenRequested(json.optString("request").ifEmpty { return })
-            }
-
-            "deletePushToken" -> {
-                onDeletePushToken()
             }
         }
     }

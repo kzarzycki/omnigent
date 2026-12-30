@@ -48,11 +48,11 @@ describe("backgroundFeed", () => {
   });
 });
 
-describe("with push notices", () => {
+describe("with phone notices", () => {
   it.each([
-    ["confirmed", true, "closed"],
-    ["not confirmed", false, "quiet"],
-  ] as const)("a registration %s leaves the feed right", (_state, active, feed) => {
+    ["on", true, "closed"],
+    ["not on", false, "quiet"],
+  ] as const)("a phone that has them %s gets the right feed", (_state, active, feed) => {
     runOn("android");
     vi.spyOn(phonePush, "isPhonePushActive").mockReturnValue(active);
     const setBackground = vi.fn();
