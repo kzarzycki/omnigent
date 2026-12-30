@@ -2671,21 +2671,34 @@ def _pending_descendants_by_session(
                 next_ids.append(parent_id)
         frontier = list(dict.fromkeys(next_ids))
 
-    below: dict[str, list[str]] = {session_id: [] for session_id in requested}
-    for candidate_id in candidates:
-        visited: set[str] = set()
-        current: str | None = candidate_id
-        while current is not None and current not in visited:
-            visited.add(current)
+    # Requested sessions above each walked one, kept so a shared path is followed once.
+    above: dict[str, tuple[str, ...]] = {}
+
+    def requested_above(session_id: str) -> tuple[str, ...]:
+        path: dict[str, ConversationLineage | Conversation] = {}
+        current: str | None = session_id
+        while current is not None and current not in above and current not in path:
             node = known.get(current)
             if node is None or not on_visible_path(node):
+                above[current] = ()
                 break
+            path[current] = node
             current = node.parent_conversation_id
+        for walked_id, node in reversed(path.items()):
+            parent_id = node.parent_conversation_id
+            found = above.get(parent_id, ()) if parent_id is not None else ()
             if (
-                current in requested
-                and requested[current].root_conversation_id == node.root_conversation_id
+                parent_id in requested
+                and requested[parent_id].root_conversation_id == node.root_conversation_id
             ):
-                below[current].append(candidate_id)
+                found = (parent_id, *found)
+            above[walked_id] = found
+        return above[session_id]
+
+    below: dict[str, list[str]] = {session_id: [] for session_id in requested}
+    for candidate_id in candidates:
+        for session_id in requested_above(candidate_id):
+            below[session_id].append(candidate_id)
     return below
 
 
