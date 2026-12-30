@@ -409,8 +409,9 @@ def invalidate_conversation_connectivity_caches(engine: Engine) -> None:
             if store._engine is engine or store._conv_engine is engine
         ]
     for store in stores:
-        if store._conv_engine is not engine:
-            bump_db_write_generation(store._conv_engine, structural=True)
+        conv_engine = store._conv_engine
+        if conv_engine is not engine:
+            bump_db_write_generation(conv_engine, structural=True)
         store._connectivity_cache.invalidate_where(lambda key: key[0] == ws)
         store._conv_cache.invalidate_where(lambda key: key[0] == ws)
         store._list_conv_cache.invalidate_where(lambda key: key[0] == ws)

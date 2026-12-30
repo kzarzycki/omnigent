@@ -1261,12 +1261,10 @@ def register_core_routes(
         conv_gen_fn = (
             get_structural_db_write_generation if structural_only else get_db_write_generation
         )
-        parts: list[Any] = [
-            current_workspace_id(),
-            conv_gen_fn(conversation_store._conv_engine),
-        ]
-        if conversation_store._engine is not conversation_store._conv_engine:
-            parts.append(conv_gen_fn(conversation_store._engine))
+        engine, conv_engine = conversation_store._engine, conversation_store._conv_engine
+        parts: list[Any] = [current_workspace_id(), conv_gen_fn(conv_engine)]
+        if engine is not conv_engine:
+            parts.append(conv_gen_fn(engine))
         for store in (permission_store, agent_store, comment_store, pull_request_store):
             if store is None:
                 continue

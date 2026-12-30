@@ -81,6 +81,7 @@
     ]
   },
   "implementations": {
+    "omnigent.runtime._globals._agent_store": "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore",
     "omnigent.stores.host_store:HostStore": "omnigent.stores.host_store:HostStore",
     "omnigent.stores.proactive_agent_settings_store:ProactiveAgentSettingsStore": "omnigent.stores.proactive_agent_settings_store:ProactiveAgentSettingsStore",
     "omnigent.stores.conversation_store:ConversationStore": "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore",
