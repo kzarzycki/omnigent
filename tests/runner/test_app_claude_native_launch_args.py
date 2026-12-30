@@ -2162,7 +2162,9 @@ async def test_auto_launch_prepares_configured_caller_settings(
         )
         try:
             await prepare_terminal(instance)
-            settings = json.loads((private / "claude-caller-settings.json").read_text())
+            # Claude reads only the last ``--settings``, whichever file it names.
+            settings_at = max(i for i, arg in enumerate(instance.args) if arg == "--settings")
+            settings = json.loads(Path(instance.args[settings_at + 1]).read_text())
             observed.append(settings)
             if not stdin_enabled:
                 # The config-edit guard pins the hook launch environment on top
@@ -2205,7 +2207,8 @@ async def test_auto_launch_prepares_configured_caller_settings(
             )
     assert observed[0]["env"]["CALLER_VALUE"] == "configured"
     assert "UserPromptSubmit" in observed[0]["hooks"]
-    assert validator.await_args.kwargs["selected_command"] == command
+    # Configured settings are already in the invocation settings, so nothing is left to compose.
+    validator.assert_not_awaited()
 
 
 @pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])

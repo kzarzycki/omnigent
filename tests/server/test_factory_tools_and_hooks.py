@@ -168,6 +168,7 @@ async def test_sessions_get_factory_tools_only_when_both_gates_are_open(
     assert await _selection(client, session_id) == expected
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "added"), [("", 0), ("factory", 1)], ids=["flag-off", "not-opted-in"]

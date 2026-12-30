@@ -40,6 +40,7 @@ from omnigent.server.auth import (
     session_admin,
 )
 from omnigent.server.permissions import (
+    authorized_write_watched,
     check_session_access,
     conversation_parent_id,
     project_level,
@@ -479,7 +480,7 @@ def require_access_and_level_sync(
         # check_session_access's admin short-circuit, which never reads the
         # conversation). A missing conversation is left for the snapshot builder
         # to 404 on, exactly as today.
-        if effective_admin(access.is_admin):
+        if session_admin(access.is_admin):
             report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(
                 level=level,
@@ -602,11 +603,16 @@ def authorize_session_with_agent(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> tuple[SessionAccess, ConversationWithAgent]:
     """Authorize a caller, then read the session and its agent, on one checkout.
 
     Nothing is kept past the call: each request authorizes against, and gets,
     rows read for it.
+
+    :param ancestry: Request-scoped rows to collect: the session and, for a
+        sub-agent, the parents its access walked.
 
     :returns: The access result, exactly as :func:`require_access_and_level_sync`
         gives it, and the session, also for callers whose access check reads no
@@ -622,6 +628,7 @@ def authorize_session_with_agent(
             permission_store,
             conversation_store,
             load_agent=True,
+            ancestry=ancestry,
         )
         loaded = access.loaded or conversation_with_agent(conversation_store, conversation_id)
         conversation = loaded.conversation
@@ -643,8 +650,12 @@ def try_require_access_and_level_cached(
     the caller's authorization decision are warm in memory and satisfy
     *required_level*. Returns ``None`` on any cache miss, sub-agent parent
     delegation, unauthenticated request, or denial so the authoritative sync
-    path runs and produces the exact error status.
+    path runs and produces the exact error status. A write whose authorization is
+    watched (:func:`~omnigent.server.permissions.authorized_write_hook`) takes that
+    path too: it reports the decision, and the hook may write to the database.
     """
+    if authorized_write_watched(required_level):
+        return None
     try_get_conv = getattr(conversation_store, "try_get_conversation_cached", None)
     if not callable(try_get_conv):
         return None

@@ -300,7 +300,12 @@ async def validate_caller_settings(
     wrapper = None
     selected_env: dict[str, str] = bootstrap_env
     if sandbox is not None and sandbox.active and Path(command).name != "env":
-        command = shutil.which(command) or command
+        # The same lookup the terminal launch does, so the CLI checked is the one that runs.
+        command = (
+            shutil.which(command, path=bootstrap_env.get("PATH"))
+            or shutil.which(command)
+            or command
+        )
     if Path(command).name == "env":
         wrapper = env_wrapper_launch(command, prefix, bootstrap_env)
         if wrapper is None:

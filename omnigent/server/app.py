@@ -1841,6 +1841,9 @@ class _ServerMetricsMiddleware:
 
     Avoids Starlette's ``BaseHTTPMiddleware`` per-request TaskGroup/stream overhead
     and uses :class:`CompiledRouteIndex` for O(1) pre-routing audit resolution.
+
+    A request's duration is the time to its response start, so a long-lived stream
+    doesn't count as a slow request.
     """
 
     def __init__(
@@ -1927,9 +1930,9 @@ class _ServerMetricsMiddleware:
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = int(message["status"])
-                response_started_duration = self._server_metrics.elapsed_seconds(started_at)
                 # Populate the access-log duration ContextVar BEFORE uvicorn's
                 # send() writes the access line on http.response.start.
+                response_started_duration = self._server_metrics.elapsed_seconds(started_at)
                 set_request_duration_for_access_log(response_started_duration)
                 raw_headers = list(message.get("headers") or ())
                 filtered = [pair for pair in raw_headers if pair[0].lower() != b"x-request-id"]
@@ -1967,14 +1970,18 @@ class _ServerMetricsMiddleware:
             if response_started or (current_task is not None and current_task.cancelling() > 0):
                 raise
             await _send_cancelled_499()
-        except RuntimeError as exc:
-            if str(exc) != _NO_RESPONSE_RETURNED or response_started:
-                failed = True
+        except Exception as exc:
+            if (
+                isinstance(exc, RuntimeError)
+                and str(exc) == _NO_RESPONSE_RETURNED
+                and not response_started
+            ):
+                await _send_cancelled_499()
+            else:
+                # Once a response started its status is committed: a stream that breaks
+                # later, or a client that leaves it, isn't a failed request.
+                failed = not response_started
                 raise
-            await _send_cancelled_499()
-        except Exception:
-            failed = True
-            raise
         finally:
             request_failed = failed or (status_code is not None and status_code >= 500)
             duration_seconds = self._server_metrics.request_finished(
@@ -1988,7 +1995,15 @@ class _ServerMetricsMiddleware:
             _bag = current_request_audit_attrs()
             if operation == "create_session":
                 creation_failed = failed or status_code is None or status_code >= 400
-                creation_log = _logger.error if creation_failed else _logger.info
+                # Client rejections are warnings; ERROR tracks server faults.
+                creation_server_fault = failed or status_code is None or status_code >= 500
+                creation_log = (
+                    _logger.error
+                    if creation_server_fault
+                    else _logger.warning
+                    if creation_failed
+                    else _logger.info
+                )
                 creation_log(
                     "Session creation request finished",
                     extra=debug_event(

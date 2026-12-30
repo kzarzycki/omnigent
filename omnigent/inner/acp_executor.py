@@ -279,11 +279,24 @@ _APPLY_PATCH_FILE_MARKERS: tuple[str, ...] = (
 )
 
 
+# ``_meta`` key in which Omnigent's own ACP bridges name the tool a call runs.
+_OMNIGENT_TOOL_NAME_META = "omnigent/toolName"
+
+
+def _omnigent_tool_name(tool_call: _AcpJsonObject) -> str | None:
+    """The tool name an Omnigent bridge gave this call, e.g. ``"WebFetch"``."""
+    meta = tool_call.get("_meta")
+    name = meta.get(_OMNIGENT_TOOL_NAME_META) if isinstance(meta, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
 def _machine_tool_candidates(tool_call: _AcpJsonObject) -> list[str]:
     """Extract machine names supplied in harness metadata, never raw arguments."""
     meta = tool_call.get("_meta")
     goose = meta.get("goose") if isinstance(meta, dict) else None
     candidates: list[str] = []
+    if (omnigent_name := _omnigent_tool_name(tool_call)) is not None:
+        candidates.append(omnigent_name)
     if isinstance(goose, dict):
         inner = goose.get("toolCall")
         meta_tool = (inner.get("toolName") if isinstance(inner, dict) else None) or goose.get(
@@ -657,6 +670,9 @@ def _protocol_identity(
                 "sys_os_write": "sys_os_edit",
                 "sys_os_shell": "sys_os_shell",
             }.get(registered, registered)
+        if machine_name is None:
+            # A bridge's tool without a canonical class keeps its own name.
+            machine_name = _omnigent_tool_name(tool_call)
     machine_class = "sys_os_read" if machine_name in _NATIVE_SEARCH_TOOL_NAMES else machine_name
     # A registered alias keeps its own identity, even under an execute kind.
     alias = bool(registered) and machine_class not in {

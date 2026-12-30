@@ -24,6 +24,8 @@ import { ApiError } from "@/lib/apiError";
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
+  subscribeIdentity: () => () => {},
+  getCurrentUserId: () => null,
 }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof sessionsApi>()),

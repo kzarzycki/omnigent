@@ -1917,11 +1917,12 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
 
 
 # Queries one bound connected poll runs, excluding connection PRAGMAs.
-BOUND_CONNECTED_POLL_STATEMENTS = 45
+BOUND_CONNECTED_POLL_STATEMENTS = 46
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
 # the gate change looks behaviour-neutral.
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
     app, _client, _project, _binding, task = await _manager(make)

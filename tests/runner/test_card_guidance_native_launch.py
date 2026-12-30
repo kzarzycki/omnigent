@@ -31,7 +31,7 @@ from omnigent.runner.session_init_protocol import (
 from omnigent.runtime.prompt import ASK_USER_QUESTION_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests.runner.test_app_sessions_native_terminals_autocreate import (
-    _launch_pi_terminal_args,
+    _launch_pi_terminal_spec,
     _no_op_forwarder,
     _stub_devin_launch,
 )
@@ -95,7 +95,7 @@ async def test_devin_rule_file_carries_guidance_only_when_offered(
 
     with pytest.raises(_Stop):
         await _auto_create_devin_terminal(
-            "5f0c2d7e9a8b4c6d8e1f2a3b4c5d6e7f",
+            "5f0c2d7e9a8b4c6d8e1f2a3b4c5d6e7f",  # pragma: allowlist secret
             _Registry(),  # type: ignore[arg-type]
             lambda _sid, _evt: None,
             server_client=None,
@@ -107,7 +107,9 @@ async def test_devin_rule_file_carries_guidance_only_when_offered(
     # The shared workspace rule is reserved for authored roles.
     assert not (workspace / ".windsurf" / "rules" / "omnigent-agent-instructions.md").exists()
     preamble = devin_bridge.read_agent_instructions_preamble(
-        devin_bridge.prepare_bridge_dir("5f0c2d7e9a8b4c6d8e1f2a3b4c5d6e7f")
+        devin_bridge.prepare_bridge_dir(
+            "5f0c2d7e9a8b4c6d8e1f2a3b4c5d6e7f"  # pragma: allowlist secret
+        )
     )
     assert preamble is not None
     _assert_guidance(preamble, offered)
@@ -163,7 +165,7 @@ async def test_claude_append_system_prompt_carries_guidance_only_when_offered(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"labels": {}})),
     )
     await _auto_create_claude_terminal(
-        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",  # pragma: allowlist secret
         _Registry(),  # type: ignore[arg-type]
         lambda _sid, _evt: None,
         server_client=client,
@@ -171,10 +173,10 @@ async def test_claude_append_system_prompt_carries_guidance_only_when_offered(
     )
 
     args = captured["spec"].args
-    appended = args[args.index("--append-system-prompt") + 1]
+    appended = Path(args[args.index("--append-system-prompt-file") + 1]).read_text("utf-8")
     assert appended.startswith(_AUTHOR_TEXT)
     _assert_guidance(appended, offered)
-    _assert_guidance("\n".join(args), offered)
+    _assert_guidance("\n".join(args), False)
 
 
 @_OFFERED
@@ -238,15 +240,16 @@ async def test_pi_instructions_file_carries_guidance_only_when_offered(
     offered: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _set_offered(monkeypatch, offered)
-    args = await _launch_pi_terminal_args(
+    spec = await _launch_pi_terminal_spec(
         tmp_path,
         monkeypatch,
         model_override=None,
         agent_spec=_spec("pi-native", _AUTHOR_TEXT),
     )
 
-    instructions_path = Path(args[args.index("--append-system-prompt") + 1])
+    # Pi's Omnigent extension reads the file and appends it to the system prompt.
+    instructions_path = Path(spec.env["OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS"])
     text = instructions_path.read_text(encoding="utf-8")
     assert text.startswith(_AUTHOR_TEXT)
     _assert_guidance(text, offered)
-    _assert_guidance("\n".join(args), False)
+    _assert_guidance("\n".join(spec.args), False)

@@ -88,12 +88,12 @@ def test_encrypt_decrypt_roundtrip() -> None:
 def test_kms_envelope_roundtrip_for_large_payload() -> None:
     """Payloads > 4096 UTF-8 bytes transparently use KMS GenerateDataKey + AES-GCM."""
     client = _FakeKmsClient()
-    box = KmsSecretCipher("alias/omnigent-credentials", client=client)
+    box = _cipher(client)
     large_codex_blob = '{"tokens":{"access_token":"' + ("x" * 4400) + '"}}'
     assert len(large_codex_blob.encode("utf-8")) > 4096
 
     ct = box.encrypt(large_codex_blob, context=CTX_ALICE)
-    assert ct.startswith("oskmsv2:")
+    assert ct.startswith("kms-envelope-v1:")
     assert large_codex_blob not in ct
     assert box.decrypt(ct, context=CTX_ALICE) == large_codex_blob
     # Context binding enforced both in KMS EncryptionContext and AES-GCM AAD.
@@ -111,7 +111,7 @@ def test_kms_envelope_handles_tampered_and_malformed_ciphertexts() -> None:
         return real_decrypt(**kwargs)
 
     client.decrypt = _counting_decrypt  # type: ignore[method-assign]
-    box = KmsSecretCipher("alias/omnigent-credentials", client=client)
+    box = _cipher(client)
     large = "k" * 5000
     ct = box.encrypt(large, context=CTX_ALICE)
     parts = ct.split(":")
@@ -138,9 +138,9 @@ def test_kms_envelope_operational_error_propagates() -> None:
                 {"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Decrypt"
             )
 
-    box = KmsSecretCipher("k", client=_DenyingClient())
+    box = _cipher(_DenyingClient())
     ct = box.encrypt("x" * 4500, context=CTX_ALICE)
-    assert ct.startswith("oskmsv2:")
+    assert ct.startswith("kms-envelope-v1:")
     with pytest.raises(ClientError):
         box.decrypt(ct, context=CTX_ALICE)
 

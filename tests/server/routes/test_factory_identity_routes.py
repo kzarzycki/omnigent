@@ -2265,11 +2265,8 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
         assert worktrees[-1].branch_name.startswith("worktree-")
 
 
-async def test_an_ordinary_project_create_still_takes_no_saved_host(
-    board: Any, db_uri: str
-) -> None:
-    """Only identity starts take the saved host: an ordinary create's client chooses its
-    own, so the server still leaves it off, and a saved worktree still needs one sent."""
+async def test_an_ordinary_project_create_takes_the_saved_host(board: Any, db_uri: str) -> None:
+    """The project's saved host is any create's default, so its saved worktree is made there."""
     client, app, project_id = board
     async with _alice_host(app, db_uri) as (host_id, worktrees):
         await _save_launch_defaults(client, project_id, host_id=host_id)
@@ -2278,22 +2275,25 @@ async def test_an_ordinary_project_create_still_takes_no_saved_host(
         )
         assert created.status_code == 201, created.text
         session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
-        assert session is not None and session.host_id is None
+        assert session is not None and session.host_id == host_id
+        assert worktrees == []
         git = {"branch_name": "feature/project"}
         await _save_launch_defaults(client, project_id, host_id=host_id, git=git)
-        refused = await client.post(
+        branched = await client.post(
             "/v1/sessions", json={"project_id": project_id}, headers=AS_ALICE
         )
-        assert refused.status_code == 400, refused.text
-        assert "git worktree creation requires host_id" in refused.text
-    assert worktrees == []
+        assert branched.status_code == 201, branched.text
+        session = SqlAlchemyConversationStore(db_uri).get_conversation(branched.json()["id"])
+        assert session is not None and session.host_id == host_id
+        assert session.git_branch == "feature/project"
+    assert [frame.branch_name for frame in worktrees] == ["feature/project"]
 
 
-async def test_with_factory_off_an_identity_create_takes_no_saved_host(
+async def test_with_factory_off_an_identity_create_is_an_ordinary_one(
     board: Any, db_uri: str, tmp_path: Path
 ) -> None:
     """With the factory flag off the server ignores the identity, as before, so the
-    create takes neither its overrides nor the project's saved host."""
+    create takes the project's defaults but not the identity's overrides."""
     client, app, project_id = board
     received_frames: list[Any] = []
     async with _alice_host(app, db_uri, received_frames=received_frames) as (host_id, worktrees):
@@ -2303,13 +2303,9 @@ async def test_with_factory_off_an_identity_create_takes_no_saved_host(
         )
         worktree_baseline = list(worktrees)
         host_work_baseline = list(received_frames)
-        off, _provider = _app(db_uri, tmp_path / "off", "")
-        off_frames: list[Any] = []
+        off, _provider = _app(db_uri, tmp_path, "")
         try:
-            async with _alice_host(off, db_uri, host_id=host_id, received_frames=off_frames) as (
-                _,
-                off_worktrees,
-            ):
+            async with _alice_host(off, db_uri, host_id=host_id) as (_, off_worktrees):
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=off), base_url="http://test"
                 ) as off_client:
@@ -2322,8 +2318,8 @@ async def test_with_factory_off_an_identity_create_takes_no_saved_host(
             off.state.factory.close()
     assert created.status_code == 201, created.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
-    assert session is not None and session.host_id is None and session.git_branch is None
+    assert session is not None and session.host_id == host_id and session.git_branch is None
+    assert PROJECT_IDENTITY_LABEL_KEY not in session.labels
     assert worktrees == worktree_baseline
     assert received_frames == host_work_baseline
-    assert off_frames == []
     assert off_worktrees == []

@@ -104,7 +104,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
       reason: "Credentials section: no catalog entry yet, so search can't reveal its controls.",
     },
   "src/pages/settings/SettingsPasskeysSection.tsx › SettingsPasskeysSection › Button": {
-    count: 3,
+    count: 4,
+    reason: "Passkeys section: no catalog entry yet, so search can't reveal its controls.",
+  },
+  "src/pages/settings/SettingsPasskeysSection.tsx › SettingsPasskeysSection › button": {
+    count: 1,
     reason: "Passkeys section: no catalog entry yet, so search can't reveal its controls.",
   },
   "src/pages/settings/SettingsPasskeysSection.tsx › SettingsPasskeysSection › Input": {

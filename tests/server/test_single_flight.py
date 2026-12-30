@@ -49,10 +49,12 @@ async def test_default_startup_preserves_other_middleware(
                 "_RejectAgentBrowserMiddleware",
                 "_RejectInternalPathsMiddleware",
                 "ProjectSessionAccessMiddleware",
+                "ServerHttpSpanMiddleware",
+                "SessionIdPathMiddleware",
                 "PublicSharingPolicyMiddleware",
                 "AccountAuthorityMiddleware",
                 "ForeignSessionWriteMiddleware",
-                "_HttpMetricsMiddleware",
+                "_ServerMetricsMiddleware",
                 "WebSocketOriginMiddleware",
                 "ClientCapabilitiesMiddleware",
                 "_WebSocketMetricsMiddleware",
@@ -144,6 +146,7 @@ def _blocked_reads(db_uri: str, operation: str) -> Iterator[Any]:
         sa.event.remove(engine, "before_cursor_execute", read)
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "isolation",
@@ -200,7 +203,8 @@ async def test_poll_burst_shares_only_the_same_viewer(
             (b"host", b"test"),
             *(reversed(credentials) if isolation == "duplicate_order" else credentials),
         ]
-        executions = 2
+        # The list route shares one load per signed-in viewer, whatever headers named it.
+        executions = 2 if isolation == "duplicate_order" else 1
     elif isolation == "custom_auth":
         for poll, user in zip(polls, (ALICE, BOB), strict=True):
             poll.headers = [(b"host", b"test"), (b"x-request-id", user.encode())]

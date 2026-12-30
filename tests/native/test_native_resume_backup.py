@@ -51,9 +51,10 @@ def _items(*texts: str) -> list[dict[str, Any]]:
 
 def _server(items: list[dict[str, Any]]) -> httpx.AsyncClient:
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "GET" and request.url.path == f"/v1/sessions/{_SESSION}/items", (
-            request.url
-        )
+        assert request.method == "GET", request.url
+        if request.url.path == f"/v1/sessions/{_SESSION}":
+            return httpx.Response(200, json={"id": _SESSION, "labels": {}})
+        assert request.url.path == f"/v1/sessions/{_SESSION}/items", request.url
         return httpx.Response(200, json={"data": items, "has_more": False})
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://test")

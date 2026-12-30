@@ -52,11 +52,11 @@ OTHER_ROLE_ID = "role-other"
 _BACKGROUND_TASK_PREFIXES = ("project-text-refresh:", "relaunch-stale-runner:")
 MakeApp = Callable[[str], Awaitable[tuple[httpx.AsyncClient, Any]]]
 # Measured on one page of matches: the edit and its refresh reads, then the statements one
-# refresh-only request costs. Flat in the number of runners; a project with no candidates
-# costs the edit alone (18 statements).
-FIXED_STATEMENTS = 28
+# refresh-only request costs, both without the setup of a new pooled connection. Flat in the
+# number of runners; a project with no candidates costs the edit alone.
+FIXED_STATEMENTS = 12
 _UNLABELLED_PAST_CAP = 60
-PUSH_STATEMENTS = 9
+PUSH_STATEMENTS = 3
 
 
 @pytest_asyncio.fixture
@@ -350,6 +350,7 @@ async def test_a_session_without_a_push_path_is_left_exactly_as_it_is(
     assert requests == []
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["reads", "fails"])
 async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
@@ -394,6 +395,7 @@ async def test_an_edit_handles_at_most_the_cap_and_logs_the_rest(
     pushed = _pushed(requests)
     assert len(pushed) == MAX_SESSIONS_PER_EDIT
     assert len({session_id for session_id, _ in pushed}) == MAX_SESSIONS_PER_EDIT
+    statements = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert len(statements) == FIXED_STATEMENTS + PUSH_STATEMENTS * MAX_SESSIONS_PER_EDIT
     past_cap = f"{5 + _UNLABELLED_PAST_CAP} matching session(s)"
     assert any(past_cap in record.getMessage() for record in caplog.records)

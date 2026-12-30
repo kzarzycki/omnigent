@@ -363,6 +363,7 @@ class _TurnRequest:
         body: _JsonObject,
         env: dict[str, str] | None,
         *,
+        headers: dict[str, str] | None = None,
         owned: Callable[[], bool],
         interrupted: Callable[[], bool],
         on_lost: Callable[[], None],
@@ -374,6 +375,7 @@ class _TurnRequest:
         # The history in it grows with the turn, and only its last item names the prompt.
         self.body = {**body, "content": list(content)} if isinstance(content, list) else body
         self.env = env
+        self.headers = headers
         self.owned = owned
         self.interrupted = interrupted
         self.on_lost = on_lost
@@ -399,12 +401,14 @@ class TurnPickups:
         owned: Callable[[], bool],
         interrupted: Callable[[], bool],
         on_lost: Callable[[], None],
+        headers: dict[str, str] | None = None,
     ) -> AsyncIterator[TurnStream]:
         """Send a turn as :func:`stream_event` does, and pick it up if its shared worker dies.
 
         :param owned: Whether the turn is still the conversation's live one.
         :param interrupted: Whether a person stopped it.
         :param on_lost: Called when the worker is gone, to drop what was running for it.
+        :param headers: Extra headers of the turn, sent again when it is picked up.
         """
         if (stopping := self._stops.get(conversation_id)) is not None:
             await asyncio.wait({stopping})
@@ -414,6 +418,7 @@ class TurnPickups:
             url,
             json,
             env,
+            headers=headers,
             owned=owned,
             interrupted=interrupted,
             on_lost=on_lost,
@@ -488,6 +493,7 @@ class TurnPickups:
             request.url,
             json=body,
             env=request.env,
+            headers=request.headers,
         )
 
     def stop_later(self, request: _TurnRequest) -> None:

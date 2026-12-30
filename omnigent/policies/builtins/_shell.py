@@ -20,16 +20,7 @@ from __future__ import annotations
 import re
 import shlex
 
-from omnigent.policies.builtins._tools import SHELL_TOOLS as _BASE_SHELL_TOOLS
-
-# Combine the shared shell-tool taxonomy with the session-watcher tools so
-# shell-surface policies stay active across every harness and watcher path.
-SHELL_TOOLS: frozenset[str] = _BASE_SHELL_TOOLS | frozenset(
-    {
-        "sys_watch_set",  # Omnigent built-in session watcher (runs command via shell)
-        "mcp__omnigent__sys_watch_set",  # Native MCP-relayed session watcher
-    }
-)
+from omnigent.policies.builtins._tools import SHELL_TOOLS as SHELL_TOOLS
 
 # Leading tokens to skip when finding the real command in a segment — command
 # wrappers that take the real command as their trailing arguments and accept no

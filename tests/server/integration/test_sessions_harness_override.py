@@ -996,9 +996,9 @@ async def test_routing_guards_see_the_users_default_harness_for_an_unpinned_spec
     seen: list[str | None] = []
     real = orchestration._fixed_native_routing_harness
 
-    def spy(body: Any, agent: Any, agent_cache: Any) -> str | None:
-        seen.append(body.harness_override)
-        return real(body, agent, agent_cache)
+    def spy(body: Any, harness: str | None) -> str | None:
+        seen.append(harness)
+        return real(body, harness)
 
     monkeypatch.setattr(orchestration, "_fixed_native_routing_harness", spy)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))

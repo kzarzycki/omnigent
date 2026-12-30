@@ -870,6 +870,7 @@ def register_agent_routes(
         user_id = _require_user(request, auth_provider)
         # Starlette keeps the body, so a slow upload can't age the rows below.
         await request.body()
+        ancestry: dict[str, Conversation | None] = {}
         _, loaded_session = await asyncio.to_thread(
             _authorize_session_with_agent,
             user_id,
@@ -878,6 +879,7 @@ def register_agent_routes(
             permission_store,
             conversation_store,
             agent_store,
+            ancestry=ancestry,
         )
 
         # Parse JSON-RPC body. Return a parse-error response (not HTTP
@@ -980,6 +982,8 @@ def register_agent_routes(
 
             # Reuse the rows read for this request's access check.
             conv = loaded_session.conversation
+            if conv is not None:
+                ancestry.setdefault(session_id, conv)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
             return await _handle_mcp_tools_call(
                 rpc_id,
@@ -993,7 +997,7 @@ def register_agent_routes(
                 request=request,
                 conversation=conv,
                 agent=loaded_session.agent,
-                ancestry={session_id: conv} if conv is not None else None,
+                ancestry=ancestry,
                 authorized_caller=user_id,
                 required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
             )

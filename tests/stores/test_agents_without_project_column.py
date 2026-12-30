@@ -20,6 +20,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import sqlalchemy as sa
+from alembic import command
 from fastapi import FastAPI
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session, undefer
@@ -28,6 +29,7 @@ from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlAgent, workspace_scope
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.utils import (
+    _build_alembic_config,
     _engine_cache,
     _engine_lock,
     generate_agent_id,
@@ -48,6 +50,8 @@ from tests.server.helpers import build_agent_bundle
 
 # The down_revision of b6331f2646e7, which adds ``agents.project_id``.
 _REVISION_WITHOUT_COLUMN = "84d572255c16"
+# The fork's own schema, on a separate branch that joins the column's later.
+_FORK_REVISION = "zm1f2a3b4c5d"
 # A statement that reads or writes the ``agents`` table itself.
 _ON_AGENTS = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[`\"]?agents\b", re.IGNORECASE)
 _ALICE = {"X-Forwarded-Email": "alice@example.com"}
@@ -71,6 +75,7 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         root_uri=root_uri,
     ) as scratch:
         uri = scratch.url.render_as_string(hide_password=False)
+        command.upgrade(_build_alembic_config(uri), _FORK_REVISION)
         try:
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(db_utils, "_initialize_or_verify_schema", lambda *_: None)

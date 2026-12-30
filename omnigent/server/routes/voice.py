@@ -20,10 +20,6 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from omnigent.entities.conversation import Conversation, ConversationItem, MessageData
-from omnigent.harnesses.codex_native.app_server import (
-    CodexAppServerClient,
-    CodexAppServerResponseError,
-)
 from omnigent.host.frames import (
     HostVoiceEventFrame,
     HostVoiceSpeakFrame,
@@ -34,7 +30,7 @@ from omnigent.host.frames import (
     HostVoiceStopResultFrame,
     encode_host_frame,
 )
-from omnigent.host.voice import probe_codex_voice_availability
+from omnigent.host.voice import load_codex_app_server, probe_codex_voice_availability
 from omnigent.inner import _proc
 from omnigent.inner.codex_executor import _clean_codex_env, _codex_cli_version
 from omnigent.onboarding.harness_accounts import probe_harness_account
@@ -51,6 +47,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.codex_native.app_server import CodexAppServerClient
     from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _logger = logging.getLogger(__name__)
@@ -158,6 +155,7 @@ class VoiceCall:
         )
 
     async def start(self, offer: str, prompt: str) -> str:
+        app_server = await load_codex_app_server()
         env = _clean_codex_env()
         self.cwd = tempfile.TemporaryDirectory(prefix="omnigent-voice-")
         process = await create_subprocess_exec(
@@ -172,7 +170,9 @@ class VoiceCall:
             **_proc.spawn_kwargs(),
         )
         _proc.remember_process_group(process)
-        self.client = CodexAppServerClient(stdio_process=process, client_name="omnigent-voice")
+        self.client = app_server.CodexAppServerClient(
+            stdio_process=process, client_name="omnigent-voice"
+        )
         await asyncio.wait_for(self.client.connect(), 15)
         result = await self.rpc(
             "thread/start", {"sandbox": "read-only", "approvalPolicy": "never", "ephemeral": True}
@@ -251,6 +251,10 @@ class VoiceCall:
                 if method == "thread/realtime/sdp" and not self.answer.done():
                     self.answer.set_result(params["sdp"])
                 elif method == "turn/started":
+                    from omnigent.harnesses.codex_native.app_server import (
+                        CodexAppServerResponseError,
+                    )
+
                     with contextlib.suppress(CodexAppServerResponseError):
                         await self.rpc(
                             "turn/interrupt",
@@ -550,6 +554,8 @@ class HostVoiceCall(VoiceCall):
 
 
 def _safe_start_error_reason(error: BaseException) -> str:
+    from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
+
     if isinstance(error, TimeoutError):
         return "Codex timed out while starting the voice call."
     if isinstance(error, CodexAppServerResponseError):

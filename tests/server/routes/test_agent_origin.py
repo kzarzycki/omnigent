@@ -37,6 +37,8 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.factory.test_notifications import _Board
 
+pytestmark = pytest.mark.usefixtures("no_hot_read_cache")
+
 _ALICE = "alice@example.com"
 _BOB = "bob@example.com"
 _TOKEN = "runner-binding-token"
