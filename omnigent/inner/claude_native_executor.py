@@ -17,6 +17,9 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    CLAUDE_PROMPT_BUSY_CODE,
+    CLAUDE_PROMPT_BUSY_KEEPS,
+    CLAUDE_PROMPT_TIMEOUT_CODE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -518,7 +521,27 @@ class ClaudeNativeExecutor(Executor):
             )
             # Missing composer evidence does not prove the terminal died. A
             # follow-up must not kill an existing turn or its queued inputs.
-            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
+            key = str(self._bridge_dir)
+            kept = _kept_prompt_timeouts.get(key, 0)
+            if kept < CLAUDE_PROMPT_BUSY_KEEPS:
+                # The pane is most likely mid-tool-call with no prompt drawn yet. Leave it and
+                # let the runner resend later.
+                _kept_prompt_timeouts[key] = kept + 1
+                yield ExecutorError(
+                    message=describe_exception(exc),
+                    code=CLAUDE_PROMPT_BUSY_CODE,
+                    undelivered=True,
+                )
+                return
+            # The pane is still alive here: this turn's error reports the close,
+            # so the runner must not also report the pane's exit as a failure.
+            cleanup_error = self._reap_failed_turn(expected_close=True)
+            message = describe_exception(exc)
+            if cleanup_error is not None:
+                message = f"{message} Cleanup also failed: {cleanup_error}"
+            # The code lets the runner recycle the reaped terminal and resend the
+            # message once, instead of leaving the sender to stop and resend.
+            yield ExecutorError(message=message, code=CLAUDE_PROMPT_TIMEOUT_CODE, undelivered=True)
             return
         except ClaudeSignInPending as exc:
             # The pane is parked on a launcher sign-in the person finishes from
@@ -617,7 +640,7 @@ class ClaudeNativeExecutor(Executor):
             raise
 
     def _reap_failed_turn(self, *, expected_close: bool = False) -> str | None:
-        """Clean up a terminal that exited or whose delivery was cancelled."""
+        """Clean up a terminal that exited, stayed unready, or whose delivery was cancelled."""
         try:
             kill_session(self._bridge_dir, timeout_s=1.0, expected_close=expected_close)
         except TmuxSessionNotAdvertised:
