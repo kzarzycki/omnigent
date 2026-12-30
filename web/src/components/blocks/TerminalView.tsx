@@ -39,6 +39,7 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { resolveSessionHost } from "@/lib/identity";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -126,6 +127,9 @@ function isReconnectableTerminalClose(code: number): boolean {
     isUnexpectedTerminalClose(code) || (code === WS_CLOSE_WRONG_REPLICA && !isDatabricksWorkspace())
   );
 }
+
+/** How long a phone's page stays hidden before its terminal detaches. */
+export const DETACH_AFTER_HIDDEN_MS = 30_000;
 
 interface TerminalClipboardRequest {
   scope: string;
@@ -648,6 +652,9 @@ export function TerminalView({
   );
   const waitingForCreate = launchMode === "wait";
 
+  // Set while a phone's page has been hidden long enough to detach.
+  const detachedWhileHiddenRef = useRef(false);
+
   const attachSession = useCallback(
     (node: HTMLDivElement | null) => {
       if (node === null) return;
@@ -667,7 +674,7 @@ export function TerminalView({
       // handshake. The session's WS ``open`` handler transitions us
       // to ``connected``.
       notifyState({ kind: "connecting" });
-      if (waitingForCreate) return;
+      if (waitingForCreate || detachedWhileHiddenRef.current) return;
 
       // Defer the actual session construction by one microtask so
       // React 19 StrictMode's synchronous attach → cleanup → attach
@@ -986,13 +993,14 @@ export function TerminalView({
       setReconnectPending(false);
       return;
     }
-    const delay = RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current];
+    const step = RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current];
+    // Jittered to 50-100% of the step, so terminals that dropped together don't redial together.
+    const delay = step / 2 + Math.random() * (step / 2);
     reconnectAttemptsRef.current += 1;
     setReconnectPending(true);
-    // Re-dial on whichever fires first: the backoff timer (visible
-    // tabs), or the tab becoming visible again — frozen background
-    // tabs don't run timers, but they do deliver visibilitychange on
-    // thaw, which is exactly the moment the user is back and looking.
+    // Re-dial on whichever fires first: the backoff timer, or the page
+    // becoming visible again. Nobody sees a hidden page's terminal, so its
+    // timer waits for that too.
     let redialed = false;
     const redial = () => {
       if (redialed) return;
@@ -1000,7 +1008,9 @@ export function TerminalView({
       disposeActiveSession();
       setConnectAttempt((attempt) => attempt + 1);
     };
-    const timer = window.setTimeout(redial, delay);
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "hidden") redial();
+    }, delay);
     const onVisible = () => {
       if (document.visibilityState === "visible") redial();
     };
@@ -1010,6 +1020,37 @@ export function TerminalView({
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [state, disposeActiveSession, sessionId]);
+
+  // A phone in someone's pocket detaches its terminal, so a busy program's output doesn't
+  // keep the radio awake; the return attaches it again and tmux redraws the screen.
+  const isMobile = useIsMobileViewport();
+  useEffect(() => {
+    let timer: number | undefined;
+    const onVisibilityChange = () => {
+      window.clearTimeout(timer);
+      if (document.visibilityState === "hidden") {
+        if (!isMobile) return;
+        timer = window.setTimeout(() => {
+          // A closed terminal has nothing attached, and its own retry waits for the return.
+          if (stateRef.current.kind === "closed") return;
+          detachedWhileHiddenRef.current = true;
+          attachGenerationRef.current += 1;
+          upgradeCtlRef.current?.abort();
+          disposeActiveSession();
+        }, DETACH_AFTER_HIDDEN_MS);
+      } else if (detachedWhileHiddenRef.current) {
+        detachedWhileHiddenRef.current = false;
+        reconnectAttemptsRef.current = 0;
+        setConnectAttempt((attempt) => attempt + 1);
+      }
+    };
+    onVisibilityChange();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isMobile, disposeActiveSession]);
 
   // `isolate` scopes the status overlay's z-index to this surface so it
   // can't paint over body-portaled UI such as the header's session menu.

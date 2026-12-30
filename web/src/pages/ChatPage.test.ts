@@ -46,6 +46,7 @@ import {
   shouldShowWorkingIndicator,
   MAX_WARM_TERMINAL_SURFACES,
   shouldMountTerminalSurface,
+  terminalSurfacesToRender,
   shouldShowTerminalSurface,
   updateWarmTerminalSurfaces,
   type WarmTerminalEntry,
@@ -210,6 +211,14 @@ describe("Terminal-first surface selection", () => {
     ).toBe(true);
   });
 
+  it("mounts only the surface on screen when pre-warming is off, as on a phone", () => {
+    const session = { isTerminalFirst: true, terminalsAvailable: true };
+    expect(shouldMountTerminalSurface("conv_a", { ...session, view: "chat" }, false)).toBe(false);
+    expect(shouldMountTerminalSurface("conv_a", { ...session, view: "terminal" }, false)).toBe(
+      true,
+    );
+  });
+
   it("keeps the surface mounted while the view is open even with no terminal", () => {
     // The surface owns the "No terminals available" / reconnect states.
     expect(
@@ -260,6 +269,16 @@ describe("failedSessionLastError", () => {
 });
 
 describe("Warm terminal-surface LRU", () => {
+  it("renders every warm surface on a desktop and only the mounted one on a phone", () => {
+    const warm = [
+      { conversationId: "conv_a", readOnly: false },
+      { conversationId: "conv_b", readOnly: true },
+    ];
+    expect(terminalSurfacesToRender(warm, "conv_b", true)).toEqual(warm);
+    expect(terminalSurfacesToRender(warm, "conv_b", false)).toEqual([warm[1]]);
+    expect(terminalSurfacesToRender(warm, null, false)).toEqual([]);
+  });
+
   it("moves a revisited session to the most-recent end without duplicating it", () => {
     const warmed = updateWarmTerminalSurfaces(
       [
