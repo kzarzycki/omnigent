@@ -11937,6 +11937,10 @@ def create_runner_app(
                         had_live_turn=_had_live_turn,
                         epoch=_interrupt_epoch,
                     )
+                    if _stop_resp.status_code in (200, 204):
+                        await resource_registry.close_terminal(
+                            conversation_id, terminal_resource_id("antigravity", "main")
+                        )
                 return _stop_resp
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
