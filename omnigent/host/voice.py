@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import logging
 import tempfile
 import time
 from asyncio import create_subprocess_exec
 from collections.abc import Awaitable, Callable
 from shutil import which as find_codex
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-from omnigent.harnesses.codex_native.app_server import (
-    CodexAppServerClient,
-    CodexAppServerResponseError,
-)
 from omnigent.host.frames import (
     HostVoiceEventFrame,
     HostVoiceSpeakFrame,
@@ -29,6 +26,9 @@ from omnigent.inner import _proc
 from omnigent.inner.codex_executor import _clean_codex_env, _codex_cli_version
 from omnigent.onboarding.harness_accounts import probe_harness_account
 
+if TYPE_CHECKING:
+    from omnigent.harnesses.codex_native.app_server import CodexAppServerClient
+
 _logger = logging.getLogger(__name__)
 
 _MIN_CODEX_VOICE_VERSION = (0, 170, 0)
@@ -39,6 +39,16 @@ _RPC_TIMEOUT_S = 15.0
 _CONNECT_TIMEOUT_S = 15.0
 _SDP_ANSWER_TIMEOUT_S = 30.0
 _STOP_RPC_TIMEOUT_S = 2.0
+
+
+async def load_codex_app_server() -> Any:
+    """The Codex client module, loaded for a call rather than when the server or host starts.
+
+    Off the event loop: importing it reads files.
+    """
+    return await asyncio.to_thread(
+        importlib.import_module, "omnigent.harnesses.codex_native.app_server"
+    )
 
 
 async def probe_codex_voice_availability(
@@ -99,6 +109,7 @@ class HostVoiceSession:
             raise RuntimeError("Voice session closed during RPC.") from None
 
     async def start(self, offer: str, prompt: str) -> str:
+        app_server = await load_codex_app_server()
         env = _clean_codex_env()
         self.cwd = tempfile.TemporaryDirectory(prefix="omnigent-voice-")
         process = await create_subprocess_exec(
@@ -114,7 +125,9 @@ class HostVoiceSession:
         )
         _proc.remember_process_group(process)
         self.process = process
-        self.client = CodexAppServerClient(stdio_process=process, client_name="omnigent-voice")
+        self.client = app_server.CodexAppServerClient(
+            stdio_process=process, client_name="omnigent-voice"
+        )
         await asyncio.wait_for(self.client.connect(), _CONNECT_TIMEOUT_S)
         result = await self.rpc(
             "thread/start",
@@ -200,6 +213,10 @@ class HostVoiceSession:
                 if method == "thread/realtime/sdp" and not self.answer.done():
                     self.answer.set_result(params["sdp"])
                 elif method == "turn/started":
+                    from omnigent.harnesses.codex_native.app_server import (
+                        CodexAppServerResponseError,
+                    )
+
                     with contextlib.suppress(CodexAppServerResponseError):
                         await self.rpc(
                             "turn/interrupt",
@@ -261,6 +278,7 @@ class HostVoiceManager:
         frame: HostVoiceStartFrame,
         on_event: Callable[[HostVoiceEventFrame], Awaitable[None]],
     ) -> HostVoiceStartResultFrame:
+        app_server = await load_codex_app_server()
         if not frame.sdp or len(frame.sdp) > _MAX_SDP_CHARS:
             return HostVoiceStartResultFrame(
                 request_id=frame.request_id,
@@ -324,7 +342,7 @@ class HostVoiceManager:
                 error="Codex timed out while starting the voice call.",
                 error_code="timeout",
             )
-        except CodexAppServerResponseError as exc:
+        except app_server.CodexAppServerResponseError as exc:
             await session.close(notify=False)
             return HostVoiceStartResultFrame(
                 request_id=frame.request_id,
