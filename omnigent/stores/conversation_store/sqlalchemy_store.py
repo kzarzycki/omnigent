@@ -5114,7 +5114,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # delivery claims and resets all serialize on this conversation.
             pending_keys = [
                 (row.id, row.created_at)
-                for row in _pending_inputs_to_settle(session, conversation_id)
+                for row in self._startup_inputs_to_settle(session, conversation_id)
                 if row.status == encode_item_status("in_progress")
             ]
             if not pending_keys:
@@ -7748,12 +7748,27 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
 
+    def _startup_inputs_to_settle(
+        self, session: Session, conversation_id: str
+    ) -> list[SqlConversationItem]:
+        """The queue to settle, without messages held for the session to go idle.
+
+        Those wait for a turn to end, whatever happens to this startup.
+        """
+        rows = _pending_inputs_to_settle(session, conversation_id)
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        return [
+            row
+            for row, data in zip(rows, decoded, strict=True)
+            if not (json.loads(data).get("startup_options") or {}).get("queue_on_idle")
+        ]
+
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
         def write(session: Session) -> list[str]:
             self._lock_conversation(session, conversation_id)
-            rows = _pending_inputs_to_settle(session, conversation_id)
+            rows = self._startup_inputs_to_settle(session, conversation_id)
             submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
             label = None
             if cancel or rows:
