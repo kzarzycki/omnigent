@@ -2034,8 +2034,8 @@ def test_a_set_up_enterprise_host_missing_from_gh_listing_can_attach_and_read(
         if args == ["auth", "status"]:
             return 0, "Logged in to github.com account octocat", ""
         assert args[:3] != ["auth", "status", "-h"], args
-        if args[:2] == ["auth", "token"]:  # the fork reads the host's token for its cache identity
-            return 1, "", "no token"
+        if args[:2] == ["auth", "token"]:  # a local lookup of the account the read runs as
+            return 0, "active-token", ""
         if args[:2] == ["pr", "view"]:
             assert args[args.index("-R") + 1] == "github.example.org/example/one"
             return 0, json.dumps({"number": 42, "url": url, "title": "Enterprise PR"}), ""
