@@ -53,6 +53,7 @@ from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.cli_invocation import cli_invocation
 from omnigent.context_fill import fallback_context_window
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
@@ -202,7 +203,6 @@ from omnigent.runtime.policies.builder import (
     any_policies_apply,
     load_session_usage,
     load_session_usage_and_spawn_tree,
-    load_session_usage_and_tree_usage,
     load_session_usage_tree,
 )
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
@@ -2330,7 +2330,7 @@ def _publish_ancestor_subtree_costs(
     :func:`asyncio.to_thread`.
 
     :param tree: The session's spawn tree as returned by
-        :func:`load_session_tree` or :func:`load_session_usage_and_tree_usage`,
+        :func:`load_session_tree` or :func:`load_session_usage_and_spawn_tree`,
         which verify that it is the tree the session currently belongs to.
     :param session_id: The session whose usage just changed, e.g.
         ``"conv_child123"``.
@@ -3569,11 +3569,6 @@ def _accumulate_session_usage(
             source="relay_turn",
         )
 
-    # Load conversation metadata for pricing only (NOT for reading session_usage —
-    # the atomic increment_session_usage call below handles that separately to
-    # avoid the read-modify-write race).
-    conv = conversation or conversation_store.get_conversation(session_id)
-
     prior_acc = _relay_turn_usage_accumulator.pop(acc_key, None) if record_snapshot else None
     try:
         if not isinstance(usage_obj, dict):
@@ -3640,7 +3635,7 @@ def _accumulate_session_usage(
         # Load conversation metadata for pricing only (NOT for reading session_usage —
         # the atomic increment_session_usage call below handles that separately to
         # avoid the read-modify-write race).
-        conv = conversation_store.get_conversation(session_id)
+        conv = conversation or conversation_store.get_conversation(session_id)
 
         # Compute cost delta if pricing is available for the model. Resolve
         # the model to price with, most-specific first:
@@ -3850,8 +3845,13 @@ async def _publish_relay_session_usage(
     *,
     resp_usage: dict[str, Any],
     update_context_labels: bool,
+    root_conversation_id: str | None = None,
 ) -> None:
-    """Persist optional context-window labels and publish ``session.usage`` + ancestor rollups."""
+    """Persist optional context-window labels and publish ``session.usage`` + ancestor rollups.
+
+    *root_conversation_id* spares reading the session for its tree root; the tree loader
+    verifies it against fresh rows.
+    """
     context_labels: dict[str, str] = {}
     if update_context_labels and resp_usage:
         context_labels = await asyncio.to_thread(_context_labels_from_turn_usage, resp_usage)
@@ -3865,6 +3865,7 @@ async def _publish_relay_session_usage(
         load_session_usage_and_spawn_tree,
         session_id,
         conversation_store,
+        root_conversation_id=root_conversation_id,
     )
     subtree_cost = _priced_cost_for_display(subtree_usage)
     usage_by_model = _usage_by_model_for_display(subtree_usage)
@@ -4504,8 +4505,8 @@ async def _persist_external_session_usage(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    # Coalesce own cumulative usage persist, optional context-window label upsert,
-    # and cached spawn-tree usage load into a single worker-thread hop.
+    # The own cumulative usage persist and the optional context-window label upsert
+    # share a single worker-thread hop.
     _n_in = body.data.get("cumulative_input_tokens")
     _n_out = body.data.get("cumulative_output_tokens")
     _n_cost = body.data.get("cumulative_cost_usd")
@@ -4528,7 +4529,9 @@ async def _persist_external_session_usage(
             )
         )
 
-    def _persist_and_load_usage() -> tuple[int | None, dict[str, Any] | None, Any]:
+    def _persist_usage() -> tuple[
+        int | None, tuple[dict[str, Any], Sequence[SpawnTreeUsage | Conversation]] | None
+    ]:
         nonlocal raw_window
         from omnigent.stores.conversation_store.sqlalchemy_store import (
             SqlAlchemyConversationStore,
@@ -4564,52 +4567,95 @@ async def _persist_external_session_usage(
                 existing_labels.get(k) != v for k, v in label_updates.items()
             ):
                 conversation_store.set_labels(session_id, label_updates)
-        if baseline is not None and baseline.usage_and_tree is not None and not baseline.changed:
-            subtree, loaded_tree = baseline.usage_and_tree
-        else:
-            subtree, loaded_tree = load_session_usage_and_spawn_tree(
+        if baseline is not None and not baseline.changed:
+            return raw_window, baseline.usage_and_tree
+        return raw_window, None
+
+    raw_window, unchanged_usage = await asyncio.to_thread(_persist_usage)
+    if not has_cumulative:
+        # A context-only report persists no usage, so no subtree total moved:
+        # publish its context fields and let every badge keep its cost.
+        _publish_session_context(session_id, raw_tokens, raw_window)
+        return raw_tokens
+    root_conversation_id = conv.root_conversation_id if conv is not None else None
+    # Context fields a newer report from this session publishes during the tree
+    # read below; those stay as the newer report set them.
+    superseded: set[str] = set()
+
+    async def publish_now() -> None:
+        # The displayed cost is this session's SUBTREE total (itself + its
+        # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
+        # its own child conversation, so broadcasting only this session's own cost
+        # would drop a parent's badge back to own-cost on every parent flush and
+        # hide in-flight sub-agent spend until the next child flush (the badge would
+        # oscillate own ⇄ subtree). For a childless session the subtree is just
+        # itself, so this equals own cost. The caller's row supplies the root so
+        # the tree scan needs no extra row read.
+        subtree_usage, tree = (
+            unchanged_usage
+            if unchanged_usage is not None
+            else await asyncio.to_thread(
+                load_session_usage_and_spawn_tree,
                 session_id,
                 conversation_store,
-                root_conversation_id=conv.root_conversation_id if conv is not None else None,
+                root_conversation_id=root_conversation_id,
             )
-        return raw_window, subtree, loaded_tree
-
-    raw_window, subtree_usage, tree = await asyncio.to_thread(_persist_and_load_usage)
-    subtree_cost = _priced_cost_for_display(subtree_usage) if subtree_usage is not None else None
-    usage_by_model = (
-        _usage_by_model_for_display(subtree_usage) if subtree_usage is not None else None
-    )
-    # Only include fields that were sent; the client treats absent
-    # fields as "no change" so a window-only update doesn't zero tokens.
-    # ``total_cost_usd`` is included only when the subtree is priced
-    # (``exclude_none`` strips it otherwise) — an unpriced session keeps
-    # showing "—" from the snapshot rather than a misleading $0.00.
-    event_payload: dict[str, Any] = {
-        "type": "session.usage",
-        "conversation_id": session_id,
-    }
-    if raw_tokens is not None:
-        event_payload["context_tokens"] = raw_tokens
-    if raw_window is not None:
-        event_payload["context_window"] = raw_window
-        event_payload["compaction_window"] = resolve_compaction_window(raw_window)
-    if subtree_cost is not None:
-        event_payload["total_cost_usd"] = subtree_cost
-    if cost_display_hidden():
-        event_payload["cost_hidden"] = True
-    if usage_by_model is not None:
-        event_payload["usage_by_model"] = usage_by_model
-    event = SessionUsageEvent(**event_payload)
-    session_stream.publish(session_id, event.model_dump(exclude_none=True))
-    # Skip the ancestor-publish thread hop for top-level sessions (no ancestors).
-    # Check the freshly loaded tree (not the caller's possibly stale row) so a
-    # stale row claiming parent_conversation_id=None cannot skip ancestor updates.
-    if tree:
-        has_parent = any(
-            row.id == session_id and row.parent_conversation_id is not None for row in tree
         )
-        if has_parent:
+        subtree_cost = _priced_cost_for_display(subtree_usage)
+        usage_by_model = _usage_by_model_for_display(subtree_usage)
+        # Only include fields that were sent; the client treats absent
+        # fields as "no change" so a window-only update doesn't zero tokens.
+        # ``total_cost_usd`` is included only when the subtree is priced
+        # (``exclude_none`` strips it otherwise) — an unpriced session keeps
+        # showing "—" from the snapshot rather than a misleading $0.00.
+        event_payload: dict[str, Any] = {
+            "type": "session.usage",
+            "conversation_id": session_id,
+        }
+        if raw_tokens is not None and "context_tokens" not in superseded:
+            event_payload["context_tokens"] = raw_tokens
+        if raw_window is not None and "context_window" not in superseded:
+            event_payload["context_window"] = raw_window
+            event_payload["compaction_window"] = resolve_compaction_window(raw_window)
+        if subtree_cost is not None:
+            event_payload["total_cost_usd"] = subtree_cost
+        if cost_display_hidden():
+            event_payload["cost_hidden"] = True
+        if usage_by_model is not None:
+            event_payload["usage_by_model"] = usage_by_model
+        event = SessionUsageEvent(**event_payload)
+        session_stream.publish(session_id, event.model_dump(exclude_none=True))
+        # This session's usage also moves its ANCESTORS' subtree cost, so re-publish
+        # each of them from the tree summed above. Skip that thread hop for top-level
+        # sessions (no ancestors), going by the loaded tree: the caller's row may be
+        # stale and claim there is no parent.
+        if any(row.id == session_id and row.parent_conversation_id is not None for row in tree):
             await asyncio.to_thread(_publish_ancestor_subtree_costs, tree, session_id)
+
+    async def publish_now_watched() -> None:
+        with _watching_superseded_context(session_id, superseded):
+            await publish_now()
+
+    async def publish_batch(session_ids: list[str]) -> None:
+        await asyncio.to_thread(
+            _publish_subtree_costs_for_sessions,
+            session_ids,
+            conversation_store,
+            root_conversation_id,
+        )
+
+    # A busy tree's flushes share one bounded-rate roll-up, keyed by workspace too
+    # since tree ids repeat across workspaces. A request-scoped store can supply
+    # ``create_background_task`` to keep that scope for the deferred roll-up.
+    ran_now = await _SUBTREE_USAGE_ROLLUPS.run_or_defer(
+        f"{current_workspace_id()}:{root_conversation_id or session_id}",
+        session_id,
+        publish_now_watched,
+        publish_batch,
+        getattr(conversation_store, "create_background_task", None),
+    )
+    if not ran_now and (raw_tokens is not None or raw_window is not None):
+        _publish_session_context(session_id, raw_tokens, raw_window)
     return raw_tokens
 
 
@@ -4634,6 +4680,7 @@ def _publish_session_context(
         payload["context_tokens"] = context_tokens
     if context_window is not None:
         payload["context_window"] = context_window
+        payload["compaction_window"] = resolve_compaction_window(context_window)
     if cost_display_hidden():
         payload["cost_hidden"] = True
     event = SessionUsageEvent(**payload)
@@ -4695,11 +4742,11 @@ def _publish_subtree_costs_for_sessions(
     :param session_ids: Sessions whose usage changed, in report order.
     :param conversation_store: Store used to load the tree.
     :param root_conversation_id: The tree root the reports named, verified as
-        in :func:`load_session_usage_and_tree_usage`; ``None`` resolves it from
+        in :func:`load_session_usage_and_spawn_tree`; ``None`` resolves it from
         the first session.
     :returns: None.
     """
-    _, first = load_session_usage_and_tree_usage(
+    _, first = load_session_usage_and_spawn_tree(
         session_ids[0], conversation_store, root_conversation_id=root_conversation_id
     )
     loaded = [({row.id for row in first}, first)]
@@ -4707,7 +4754,7 @@ def _publish_subtree_costs_for_sessions(
     for session_id in session_ids:
         rows = next((tree for ids, tree in loaded if session_id in ids), None)
         if rows is None:
-            _, rows = load_session_usage_and_tree_usage(session_id, conversation_store)
+            _, rows = load_session_usage_and_spawn_tree(session_id, conversation_store)
             loaded.append(({row.id for row in rows}, rows))
         for target_id in (session_id, *ancestor_ids_from_tree(rows, session_id)):
             if target_id not in published:
@@ -15941,6 +15988,12 @@ async def _relay_runner_stream_once(
                                 conversation_store,
                                 resp_usage=_resp_usage,
                                 update_context_labels=evt_type == "response.completed",
+                                # The snapshot itself predates this turn's usage write.
+                                root_conversation_id=(
+                                    terminal_snapshot.root_conversation_id
+                                    if terminal_snapshot is not None
+                                    else None
+                                ),
                             )
 
                     failed_response = event.get("response")
