@@ -1592,7 +1592,9 @@ _SELECT_ITEM_ROWS_BOUNDED = _SELECT_ITEM_ROWS_BASE.add_columns(
 )
 _SELECT_PENDING_INPUTS_TO_SETTLE = (
     select(SqlConversationItem)
-    .options(load_only(SqlConversationItem.id, SqlConversationItem.status))
+    .options(
+        load_only(SqlConversationItem.id, SqlConversationItem.status, SqlConversationItem.data)
+    )
     .where(
         SqlConversationItem.workspace_id == bindparam("workspace_id"),
         SqlConversationItem.conversation_id == bindparam("conversation_id"),
@@ -2697,6 +2699,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     store._child_ids_cache.invalidate_where(lambda key: key[0] == ws)
         if connectivity and conversation_ids:
             invalidate_pr_summary_cache(self._engine, *conversation_ids)
+
+    def _note_label_commit(self, conversation_id: str, commit_seq: int) -> None:
+        """Keep an older label commit that finishes later from overwriting this one's row."""
+        seq_key = (current_workspace_id(), normalize_uuid(conversation_id) or conversation_id)
+        with self._label_seq_lock:
+            if commit_seq > self._label_applied_seq.get(seq_key, 0):
+                self._label_applied_seq[seq_key] = commit_seq
 
     def _apply_labels_to_conv_cache(
         self,
@@ -5153,6 +5162,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # A new launch also removes its predecessor's failure labels.
             restarts = prepared_updates.get(STARTUP_LABEL) == "pending"
             if closes_session or touches_connectivity or restarts:
+                self._note_label_commit(conversation_id, commit_seq)
                 self._invalidate_conv(conversation_id, connectivity=touches_connectivity)
             else:
                 self._apply_labels_to_conv_cache(
@@ -7910,9 +7920,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 self._write_automatic_expiry(session, conversation_id, label, value)
             return dropped
 
-        return run_write_transaction(
+        changed = run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
         )
+        if changed and (label_change is not None or expired_since is not None):
+            self._invalidate_conv(conversation_id)
+        return changed
 
     def find_item_matches(
         self,
@@ -8063,9 +8076,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._write_automatic_expiry(session, conversation_id, label, value)
             return True
 
-        return run_write_transaction(
+        replaced = run_write_transaction(
             self._conv_session_immediate, "replace_automatic_expiry", write
         )
+        if replaced:
+            self._invalidate_conv(conversation_id)
+        return replaced
 
     def get_automatic_expiry(self, conversation_id: str) -> str | None:
         from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
@@ -9176,7 +9192,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_labels(session, conversation_id, {key: timer_id}, now_epoch())
             return labels.get(key)
 
-        return run_write_transaction(self._conv_session_immediate, "arm_loop", write)
+        previous = run_write_transaction(self._conv_session_immediate, "arm_loop", write)
+        self._invalidate_conv(conversation_id)
+        return previous
 
     def replace_label_if(
         self,
@@ -10913,7 +10931,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 return _to_conversation(row, metadata, labels)
 
-        return run_write_transaction(self._session_immediate, "archive_if_runner", write)
+        archived = run_write_transaction(self._session_immediate, "archive_if_runner", write)
+        if archived is not None:
+            self._invalidate_conv(conversation_id, connectivity=True, family=True, children=True)
+        return archived
 
     def restore_session_settings_if_matches(
         self,
@@ -11212,6 +11233,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     clear,
                     max_retries=0,
                 )
+                self._invalidate_conv(conversation_id)
         except Exception:
             _logger.warning(
                 "Could not clear stuck-call labels for %s", conversation_id, exc_info=True
@@ -11795,7 +11817,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _bind_runner(source, None)
                 return True
 
-        return run_write_transaction(self._session_immediate, "handoff_archived_host", write)
+        handed_off = run_write_transaction(self._session_immediate, "handoff_archived_host", write)
+        if handed_off:
+            self._invalidate_conv(source_id, target_id, connectivity=True)
+        return handed_off
 
     def clear_host_binding(
         self,

@@ -587,6 +587,25 @@ def test_session_list_item_dict_ranks_a_comment_grant_below_the_projects_level()
     assert row["permission_level"] == LEVEL_MANAGE
 
 
+def test_archive_if_runner_and_arm_loop_are_seen_by_the_next_read(tmp_path: Path) -> None:
+    from omnigent.stores.conversation_store import LOOP_TIMER_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    db_uri = f"sqlite:///{tmp_path / 'next_read.db'}"
+    store, reader = SqlAlchemyConversationStore(db_uri), SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    row = reader.get_conversation(session_id)
+    assert row is not None and not row.archived
+
+    store.arm_loop(session_id, "timer_1")
+    row = reader.get_conversation(session_id)
+    assert row is not None and row.labels[LOOP_TIMER_LABEL_KEY] == "timer_1"
+
+    assert store.archive_conversation_if_runner(session_id, expected_runner=row) is not None
+    row = reader.get_conversation(session_id)
+    assert row is not None and row.archived
+
+
 def test_host_store_mutations_invalidate_conversation_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
