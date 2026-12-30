@@ -12,6 +12,7 @@
 // the first subscriber and is torn down when the last one leaves — no leaks.
 
 import { useSyncExternalStore } from "react";
+import { startVisibleClock } from "@/lib/visibleClock";
 
 // How often the shared clock advances. Deliberately coarse: the next-run label
 // is minute-granular, so a 30s cadence keeps it at most ~30s stale while
@@ -20,7 +21,7 @@ import { useSyncExternalStore } from "react";
 export const TICK_MS = 30_000;
 
 let currentNow = new Date();
-let intervalId: ReturnType<typeof setInterval> | null = null;
+let stopClock: (() => void) | null = null;
 const listeners = new Set<() => void>();
 
 function subscribe(callback: () => void): () => void {
@@ -28,9 +29,9 @@ function subscribe(callback: () => void): () => void {
   // Lazily start the one shared timer on the first subscriber. Refresh `now`
   // right away so a freshly-mounted subscriber doesn't briefly show a value
   // left over from a previous mount (the timer only advanced it while mounted).
-  if (intervalId === null) {
+  if (stopClock === null) {
     currentNow = new Date();
-    intervalId = setInterval(() => {
+    stopClock = startVisibleClock(() => {
       currentNow = new Date();
       for (const listener of listeners) listener();
     }, TICK_MS);
@@ -38,9 +39,9 @@ function subscribe(callback: () => void): () => void {
   return () => {
     listeners.delete(callback);
     // Tear the timer down once nothing is listening.
-    if (listeners.size === 0 && intervalId !== null) {
-      clearInterval(intervalId);
-      intervalId = null;
+    if (listeners.size === 0) {
+      stopClock?.();
+      stopClock = null;
     }
   };
 }
