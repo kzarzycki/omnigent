@@ -2413,7 +2413,8 @@ async def test_oversized_launch_script_is_private_and_removed_on_failure(
         """Check the launch argv and its script, then fail the launch."""
         del stdout, stderr, env
         assert sum(len(os.fsencode(arg)) + 1 for arg in cmd) < 16384
-        shell, script = shlex.split(cmd[-1])
+        start_dir = cmd.index(f"#{{{terminal_mod._TMUX_START_DIR_OPTION}}}")
+        shell, script = cmd[start_dir + 1 : start_dir + 3]
         assert shell == "/bin/sh"
         scripts.append(Path(script))
         assert not scripts[0].is_relative_to(private_dir)
