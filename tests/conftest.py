@@ -1373,10 +1373,13 @@ def _restore_package_logger_state() -> Generator[None, None, None]:
         logger.propagate = propagate
         logger.setLevel(level)
         logger.handlers[:] = handlers[logger]
-    # The terminal mirror writes to the stream of the test that installed it. Once that is
-    # closed, the next warning prints a logging traceback into another test's output.
+    # The migrations' log config puts a console handler on the root logger, and the terminal
+    # mirror is one too. It writes to the captured stderr of the test it was added in; once
+    # that is closed, the next warning prints a logging traceback into another test's output.
     for h in list(root.handlers):
-        if h not in root_handlers_before and getattr(h, "_omnigent_process_log_stderr", False):
+        if h not in root_handlers_before and (
+            type(h) is logging.StreamHandler or getattr(h, "_omnigent_process_log_stderr", False)
+        ):
             root.removeHandler(h)
     # A FileHandler a test left on any logger (e.g. uvicorn's dictConfig in `server`) points
     # into its tmp_path; once pytest deletes that dir (retention "failed") the next log
