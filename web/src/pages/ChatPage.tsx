@@ -1620,6 +1620,9 @@ export function shouldShowTerminalSurface(
  * no reachable terminal the surface still mounts while the view is open
  * (it owns the "No terminals available" / reconnect states), but a hidden
  * mount would just dial a dead runner, so it stays unmounted.
+ *
+ * On a phone (`prewarm` false) only the surface on screen mounts: a hidden one keeps
+ * receiving and drawing its program's output, which drains the battery.
  */
 export function shouldMountTerminalSurface(
   conversationId: string | null,
@@ -1631,9 +1634,10 @@ export function shouldMountTerminalSurface(
       }
     | null
     | undefined,
+  prewarm = true,
 ): boolean {
   if (!conversationId || terminalFirst?.isTerminalFirst !== true) return false;
-  return terminalFirst.view === "terminal" || terminalFirst.terminalsAvailable;
+  return terminalFirst.view === "terminal" || (prewarm && terminalFirst.terminalsAvailable);
 }
 
 /**
@@ -1674,6 +1678,18 @@ export function updateWarmTerminalSurfaces(
 ): WarmTerminalEntry[] {
   const rest = prev.filter((e) => e.conversationId !== conversationId);
   return [...rest, { conversationId, readOnly }].slice(-MAX_WARM_TERMINAL_SURFACES);
+}
+
+/**
+ * The warm surfaces to keep mounted: all of them on a desktop, and on a phone only the
+ * one on screen (`mountedId`, null when none is).
+ */
+export function terminalSurfacesToRender(
+  warm: WarmTerminalEntry[],
+  mountedId: string | null,
+  keepWarm: boolean,
+): WarmTerminalEntry[] {
+  return keepWarm ? warm : warm.filter((entry) => entry.conversationId === mountedId);
 }
 
 /**
@@ -1936,7 +1952,11 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Pre-warm terminal attaches across Chat/Terminal flips and session switches.
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
-  const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
+  const mountTerminal = shouldMountTerminalSurface(
+    conversationId,
+    terminalFirst,
+    !isMobileViewport,
+  );
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -1952,7 +1972,11 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // avoid the one-frame delay; that optimization is removed so the terminal
   // chunk defers until after first paint. Returning to an already-warm
   // background session is still same-commit (it's already in warmTerminals).
-  const renderedTerminals = warmTerminals;
+  const renderedTerminals = terminalSurfacesToRender(
+    warmTerminals,
+    mountTerminal ? conversationId : null,
+    !isMobileViewport,
+  );
   const handleTerminalResume = useCallback(async () => {
     if (!conversationId) throw new Error("Session is not available");
     if (liveness.kind === "host_offline" || liveness.kind === "local_stranded") {
