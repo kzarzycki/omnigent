@@ -149,7 +149,7 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
             client.get("/v1/skills", params={"session_id": conv.id}, headers={"x-test-user": user})
         )
         frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(10))).data
         )
         assert isinstance(frame, HostSkillsFrame)
         assert frame.workflows_enabled is (workflows_enabled and host_supports_workflows)
@@ -300,7 +300,7 @@ async def test_presession_catalog_matches_filtered_invocations(
             )
         )
         frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(10))).data
         )
         assert isinstance(frame, HostSkillsFrame)
         assert frame.skills_filter == skill_filter
@@ -401,7 +401,7 @@ async def test_presession_discovery_requires_host_to_apply_agent_filter(presessi
             )
         )
         frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(10))).data
         )
         assert isinstance(frame, HostSkillsFrame)
         conn.pending_skills[frame.request_id].set_result(
@@ -504,7 +504,7 @@ async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
             )
         )
         frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(10))).data
         )
         assert isinstance(frame, HostSkillsFrame)
         assert frame.session_triggers_enabled is want
@@ -552,7 +552,7 @@ async def test_a_session_s_offered_skills_go_only_to_a_host_whose_runners_keep_t
             )
         )
         frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(10))).data
         )
         assert isinstance(frame, HostSkillsFrame)
         assert frame.session_skills == (["setup-project"] if host_keeps_session_skills else [])

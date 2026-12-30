@@ -2046,12 +2046,17 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
     removed = []
     live: set[str] = set()
     cleanup_snapshots: list[set[str]] = []
+    # Two starts share one only while the first runs, so its worktree waits for the second.
+    release_worktrees = asyncio.Event()
+    if starts != 2:
+        release_worktrees.set()
     overrides = {"use_worktree": True} if worktree_from == "identity" else {}
     builder = await _create(client, project_id, "Builder", session_overrides=overrides)
     async with _alice_host(
         app,
         db_uri,
         fail_worktrees=int(fail_first),
+        release_worktrees=release_worktrees,
         removed_worktrees=removed,
         cleanup_sessions=(live, cleanup_snapshots) if starts == -1 else None,
     ) as (host_id, worktrees):
@@ -2245,12 +2250,21 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
             view = await client.get(_url(project_id, f"/{builder}"), headers=AS_ALICE)
             assert "starting" not in view.json()
         # Joined starts must create only one worktree through the real host protocol.
-        responses = await asyncio.gather(
-            *(
+        pending = [
+            asyncio.create_task(
                 client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
-                for _ in range(starts)
             )
-        )
+            for _ in range(starts)
+        ]
+        try:
+            if starts == 2:
+                joinable = app.state.role_sessions._starts
+                await poll_until_async(
+                    lambda: any(entry.shared for entry in joinable.values()), timeout_s=30
+                )
+        finally:
+            release_worktrees.set()
+            responses = await asyncio.gather(*pending)
         assert all(response.status_code == 200 for response in responses), [
             r.text for r in responses
         ]

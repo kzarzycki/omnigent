@@ -36,6 +36,7 @@ from tests.server.scheduled.test_fire import (
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _MINUTE = 60
+_CREATED_AT = 1_800_000_000  # 08:00 UTC
 
 
 class _Reminder:
@@ -142,6 +143,9 @@ async def _waiting_reminder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> _Reminder:
     """A reminder an hour past due, still waiting for its host."""
+    # Created in the morning: a reminder still waiting after midnight would find its
+    # new daily time already past.
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: _CREATED_AT)
     reminder = _Reminder(store)
     # The store stamps edits with its own clock; keep it on the test's.
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(reminder.clock.now()))
