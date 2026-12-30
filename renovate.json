@@ -6,6 +6,7 @@
     ":semanticCommitTypeAll(chore)"
   ],
   "timezone": "UTC",
+  "baseBranchPatterns": ["mine"],
   "pre-commit": { "enabled": true },
   "labels": ["dependencies"],
   "lockFileMaintenance": {
