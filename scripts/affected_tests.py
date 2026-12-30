@@ -22,6 +22,9 @@ change touches, it selects the narrowest set it can still name, never nothing fo
 - Every product change also selects the sweeps.
 - A change whose every path is non-product, and read by no test, selects nothing: the output is empty and stderr
   says `0 selected: non-product`. The task then runs no test, since pytest with no target runs the whole suite.
+- A test file the fast tier skips with `--ignore` or `--ignore-glob` (read from TESTMON_PYTEST_OPTS, PYTEST_ADDOPTS and
+  `addopts`) is left out of the selection: pytest runs an explicit target despite them, so a test needing a setup the
+  job lacks (a container) would hang it.
 - A selection over half the test files runs as picked: only the nightly runs the whole suite.
 
 In a merge queue's check (`GATE_IN_QUEUE=1`), under .gatekeeper.yml's `select.build_inputs_in_queue: floor` (the
@@ -91,6 +94,10 @@ class Rules(NamedTuple):
     python_files: list[str]
     norecurse: list[str]
     in_venv: bool
+    ignores: list[str]  # `--ignore` paths, in git's path space
+    ignore_globs: list[
+        str
+    ]  # `--ignore-glob` patterns, matched against the absolute path as pytest does
 
 
 def say(line: str) -> None:
@@ -208,7 +215,17 @@ def rules() -> Rules:
     select, own, config = policy_select(), own_rules(), pytest_config()
     where = ".gatekeeper.yml select:"
     roots = strings(own, "test_roots", "pyproject.toml [tool.affected_tests]")
-    addopts = [*ini_args(config.get("addopts")), *shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))]
+    from_config = ini_args(config.get("addopts"))
+    from_env = shlex.split(os.environ.get("PYTEST_ADDOPTS", ""))
+    addopts = [*from_config, *from_env]
+    # the options the fast tier runs with: addopts (PYTEST_ADDOPTS after it), then the task's own
+    ignores, ignore_globs = ignore_options(
+        {
+            "addopts": from_config,
+            "PYTEST_ADDOPTS": from_env,
+            "TESTMON_PYTEST_OPTS": shlex.split(os.environ.get("TESTMON_PYTEST_OPTS", "")),
+        }
+    )
     build_inputs = strings(select, "build_inputs", where)
     in_queue = select.get("build_inputs_in_queue", "floor")
     if in_queue not in ("floor", "full"):
@@ -234,7 +251,61 @@ def rules() -> Rules:
         # ponytail: of addopts only this flag is read; another that widens collection (`-o python_files=…`,
         # `--doctest-modules`) is not, so add it here the first time a project sets one
         in_venv="--collect-in-virtualenv" in addopts,
+        ignores=ignores,
+        ignore_globs=ignore_globs,
     )
+
+
+def ignore_options(sources: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """The `--ignore` paths (in git's path space; one outside the project is dropped) and `--ignore-glob` patterns of
+    pytest options (by where they come from), read with argparse as pytest reads them, so `--ignore X`, `--ignore=X`
+    and what counts as a value (`-1`) follow the running Python. One with no value, or an `--ignore` that is the repo
+    root (a symlink or `../<project>` to it too), would drop every target and leave `test:affected` green running
+    nothing: it exits naming the option and its source."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--ignore", action="append", default=[])
+    parser.add_argument("--ignore-glob", action="append", default=[])
+    paths: list[str] = []
+    globs: list[str] = []
+    for source, opts in sources.items():
+        try:
+            found, _ = parser.parse_known_args(opts)
+        except argparse.ArgumentError as e:
+            raise SystemExit(
+                f"affected-tests: {e.argument_name} has no value in {source}: it would ignore every test"
+            ) from None
+        for value in found.ignore_glob:
+            if not value:
+                raise SystemExit(
+                    f"affected-tests: --ignore-glob has no value in {source}: it would ignore every test"
+                )
+            globs.append(value)
+        for value in found.ignore:
+            path = repo_path(value) if value else None
+            if not value or path == "." or Path(value).resolve() == Path.cwd().resolve():
+                what = "is the repo root" if value else "has no value"
+                raise SystemExit(
+                    f"affected-tests: --ignore {value} {what} in {source}: it would ignore every test"
+                )
+            if path is not None:
+                paths.append(path)
+    return paths, globs
+
+
+def ignored(path: Path, r: Rules) -> bool:
+    """Whether pytest's pytest_ignore_collect skips `path` (a test file) or a directory above it, by `--ignore` or
+    `--ignore-glob`."""
+    here = path.as_posix()
+    if any(under(here, ignore) for ignore in r.ignores):
+        return True
+    absolute = path.absolute()
+    below = [
+        absolute,
+        *(p for p in absolute.parents if p != Path.cwd() and Path.cwd() in p.parents),
+    ]
+    # pytest makes each pattern absolute first (`*/slow/*` is `<cwd>/*/slow/*`, `./tests/slow` is `<cwd>/tests/slow`)
+    patterns = [os.path.abspath(pattern) for pattern in r.ignore_globs]
+    return any(fnmatch.fnmatch(str(p), pattern) for p in below for pattern in patterns)
 
 
 def fnmatch_ex(pattern: str, path: Path) -> bool:
@@ -324,7 +395,7 @@ def changed(base: str) -> tuple[str, list[str]] | None:
 
 def queue_build_inputs(r: Rules) -> str:
     """`floor` or `full`: what a build input selects. `full` outside a merge queue's check; inside it (GATE_IN_QUEUE=1)
-    gatekeeper.md's `select.build_inputs_in_queue`, `floor` when unset."""
+    .gatekeeper.yml's `select.build_inputs_in_queue`, `floor` when unset."""
     return r.in_queue if os.environ.get("GATE_IN_QUEUE") == "1" else "full"
 
 
@@ -483,6 +554,11 @@ def targets(files: list[str], base: str, r: Rules) -> list[str]:
         say("0 selected: non-product")
         return []
     picked.update(sweep_files(r.sweeps))
+    if skipped := sorted(t for t in picked if ignored(Path(t), r)):
+        say(
+            f"{len(skipped)} selected test files left out: the fast tier ignores them ({skipped[0]}...)"
+        )
+        picked.difference_update(skipped)
     return sorted(picked)
 
 

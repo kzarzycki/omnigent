@@ -3,6 +3,8 @@
 Guidance for AI agents (Claude Code, Copilot, Cursor, etc.) working in this
 repository. See `CONTRIBUTING.md` for the full contributor workflow.
 
+Before any change, read `CLAUDE.local.md` and `AGENTS.local.md` if they exist; unless `workflow.enabled: false` is set in `.agents/loop.local.yml`, load the `engineering-loop` skill.
+
 ## Reuse and design
 
 - Search for and reuse existing helpers before adding code. Refactor an existing
@@ -373,6 +375,6 @@ upstream/main`) before reporting done.
 
 - **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`). Optional scope: `feat(api):`.
 - **Branches:** `feat/<kebab-case>`, `fix/<kebab-case>`.
-- **Before committing:** show the diff and the message. Hooks run each `lint:` task on the staged files on commit; `mise run check` is this fork's gate (`check:all`: pre-commit on the branch's changes plus the fork skills' tests), and `mise tasks` lists the rest.
+- **Before committing:** show the diff and the message. The hooks in `.pre-commit-config.yaml` lint the staged files on commit; `mise run check` is this fork's gate (`check:all`: pre-commit on the branch's changes plus the fork skills' tests), and `mise tasks` lists the rest.
 - **Secrets:** never commit `.env`. CI fails if `.env` is tracked. Add false positives to `.gitleaks.toml`.
 - **Decisions:** record architecture decisions as ADRs in `docs/adr/` (start from `docs/adr/0001-record-architecture-decisions.md`).
