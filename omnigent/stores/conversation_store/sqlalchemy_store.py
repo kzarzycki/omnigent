@@ -5807,6 +5807,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 for member_id in member_ids:
                     _upsert_prepared_labels(labels_session, member_id, updates, now_epoch())
 
+        affected_ids: set[str] = {source_id, session_id}
+
         def write(session: Session) -> None:
             leaving: list[str] = []
             lock_ids = {family_id}
@@ -5873,6 +5875,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     if len(leaving) < overflow:
                         raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                    affected_ids.update(leaving)
                     if self._conv_engine is not self._engine:
                         # The pin commit precedes detachment; a retry can safely clear it again.
                         clear_departing_pins(labels_session, leaving)
@@ -5897,9 +5900,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_meta.family_id = family_id
             target_meta.family_id = family_id
 
-        run_write_transaction(self._session_immediate, "create_sibling_membership", write)
-        affected_ids: set[str] = {source_id, session_id}
         try:
+            run_write_transaction(self._session_immediate, "create_sibling_membership", write)
             if self._conv_engine is not self._engine:
                 # Copy the admitted member's labels after membership commits in the other database.
                 def finish_labels(session: Session) -> None:
