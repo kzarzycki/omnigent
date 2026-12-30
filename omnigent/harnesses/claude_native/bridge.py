@@ -84,6 +84,7 @@ from omnigent.harnesses.claude_native import (
     PEER_MESSAGE_WAKE_TEXT,
     delivery_diagnostics,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import is_compaction_rewrite
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import CONTEXT_RAW_FILE
@@ -6233,6 +6234,11 @@ def read_transcript_items_since_with_position(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
+        if is_compaction_rewrite(entry, transcript_path, record.byte_offset):
+            record_items.append(
+                TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
+            )
+            continue
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
             line_number=record.line_number,
@@ -6488,6 +6494,11 @@ def read_transcript_items_from_offset(
             message = entry.get("message")
             if not (isinstance(message, dict) and isinstance(message.get("role"), str)):
                 undecodable_records += 1
+        if is_compaction_rewrite(entry, transcript_path, record.byte_offset):
+            record_items.append(
+                TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
+            )
+            continue
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,

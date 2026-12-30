@@ -10,11 +10,110 @@ from __future__ import annotations
 
 import json
 import logging
+import mmap
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
+from omnigent.harnesses.claude_native.submit_verification import transcript_timestamp
+
 _logger = logging.getLogger(__name__)
+
+
+def _is_boundary(record: Mapping[str, object]) -> bool:
+    return record.get("type") == "system" and record.get("subtype") == "compact_boundary"
+
+
+def _may_be_rebuilt(entry: Mapping[str, object]) -> bool:
+    """Whether *entry* carries the markers of a record a compaction rebuilt."""
+    if entry.get("isCompactSummary") is True:
+        return False
+    if entry.get("type") == "assistant":
+        return entry.get("madeBy") == "other"
+    return entry.get("type") == "user" and entry.get("rowSource") == "hook"
+
+
+def _is_stamped_by(entry: Mapping[str, object], boundary: Mapping[str, object]) -> bool:
+    written = transcript_timestamp(entry.get("timestamp"))
+    compacted = transcript_timestamp(boundary.get("timestamp"))
+    return written is not None and compacted is not None and written <= compacted
+
+
+def _latest_boundary(transcript_path: Path, end: int | None) -> tuple[int, dict] | None:
+    """Return the offset and record of the last ``compact_boundary`` before *end*."""
+    with (
+        transcript_path.open("rb") as handle,
+        mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data,
+    ):
+        end = len(data) if end is None else end
+        while (hit := data.rfind(b'"compact_boundary"', 0, end)) != -1:
+            start = data.rfind(b"\n", 0, hit) + 1
+            stop = data.find(b"\n", hit)
+            try:
+                record = json.loads(data[start : stop if stop != -1 else len(data)])
+            except ValueError:
+                record = None
+            if isinstance(record, dict) and _is_boundary(record):
+                return start, record
+            end = start
+    return None
+
+
+def is_compaction_rewrite(entry: Mapping[str, object], transcript_path: Path, offset: int) -> bool:
+    """
+    Whether a compaction re-appended *entry*, so it is not a new turn.
+
+    A compaction that keeps the conversation (``/compact shake``) writes its
+    surviving records again after the boundary: copies name their original in
+    ``copyOf``, and rebuilt ones are stamped no later than the boundary they
+    follow, which no new record is.
+
+    :param entry: Decoded transcript record.
+    :param transcript_path: Transcript the record was read from.
+    :param offset: Byte offset the record starts at.
+    :returns: ``True`` for a copy or a rebuilt record.
+    """
+    if isinstance(entry.get("copyOf"), str):
+        return True
+    if not _may_be_rebuilt(entry):
+        return False
+    found = _latest_boundary(transcript_path, offset)
+    return found is not None and _is_stamped_by(entry, found[1])
+
+
+def compaction_kept_history(transcript_path: Path, *, not_before: float | None = None) -> bool:
+    """
+    Whether the latest compaction rewrote the conversation instead of summarizing it.
+
+    Such a boundary never gets an ``isCompactSummary`` record.
+
+    :param transcript_path: Claude transcript path.
+    :param not_before: Ignore a boundary written before this Unix timestamp; it
+        belongs to an earlier compaction.
+    :returns: ``True`` when rewritten records, and no summary, follow the boundary.
+    """
+    found = _latest_boundary(transcript_path, None)
+    if found is None:
+        return False
+    offset, boundary = found
+    written = transcript_timestamp(boundary.get("timestamp"))
+    if not_before is not None and (written is None or written < not_before):
+        return False
+    rewritten = False
+    with transcript_path.open("rb") as handle:
+        handle.seek(offset)
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if record.get("isCompactSummary") is True:
+                return False
+            rewritten = rewritten or isinstance(record.get("copyOf"), str)
+            rewritten = rewritten or (_may_be_rebuilt(record) and _is_stamped_by(record, boundary))
+    return rewritten
 
 
 class PreservedCompactionSnapshot(NamedTuple):

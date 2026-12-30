@@ -29,6 +29,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
     _transcript_items_from_entry,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import is_compaction_rewrite
 
 # Records read before the cursor to find the prompt that precedes a new one.
 # A longer turn is not compared, so a rewind inside it is not found.
@@ -139,6 +140,41 @@ def _parent_uuid(entry: dict[str, object]) -> str | None:
     return parent if isinstance(parent, str) else None
 
 
+class _Originals:
+    """
+    Read a record a compaction rewrote as the original it replaces.
+
+    Claude continues from the rewritten records after a compaction, so a rewind
+    names one of them as its parent. Feed records in file order to :meth:`note`.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._original: dict[str, str] = {}
+        self._child: dict[str, str] = {}
+
+    def of(self, uuid: str | None) -> str | None:
+        return None if uuid is None else self._original.get(uuid, uuid)
+
+    def note(self, record: _Record) -> bool:
+        """Note *record* and return whether a compaction rewrote it."""
+        rewrite = is_compaction_rewrite(record.entry, self._path, record.offset)
+        uuid = _chained_uuid(record.entry)
+        if uuid is None:
+            return rewrite
+        parent = self.of(_parent_uuid(record.entry))
+        if not rewrite:
+            if parent is not None:
+                self._child[parent] = uuid
+            return False
+        copied = record.entry.get("copyOf")
+        # A rebuilt record names no original: it stands where its parent's child stood.
+        original = self.of(copied) if isinstance(copied, str) else self._child.get(parent or "")
+        if original is not None:
+            self._original[uuid] = original
+        return True
+
+
 def _is_human_prompt(items: list[ClaudeTranscriptItem]) -> bool:
     return any(
         item.item_type == "message"
@@ -220,21 +256,26 @@ def _point_before(
     last_item_response: dict[str, str] = {}
     abandoned: AbandonedPrompt | None = None
     active_response_id: str | None = None
+    originals = _Originals(path)
     for line_number, record in enumerate(_read_records(path, 0, end), start=1):
-        active_response_id, items = _transcript_items_from_entry(
-            record.entry,
-            line_number=line_number,
-            record_offset=record.offset,
-            agent_name=agent_name,
-            current_response_id=active_response_id,
-        )
+        items: list[ClaudeTranscriptItem] = []
+        rewrite = originals.note(record)
+        if not rewrite:
+            active_response_id, items = _transcript_items_from_entry(
+                record.entry,
+                line_number=line_number,
+                record_offset=record.offset,
+                agent_name=agent_name,
+                current_response_id=active_response_id,
+            )
         uuid = _chained_uuid(record.entry)
         if uuid is None:
             continue
         parents[uuid] = _parent_uuid(record.entry)
         if items:
             last_item_response[uuid] = items[-1].response_id
-        if abandoned is None and _parent_uuid(record.entry) == parent_uuid:
+        continues = originals.of(_parent_uuid(record.entry)) == parent_uuid
+        if abandoned is None and not rewrite and continues:
             abandoned = _abandoned_prompt(record, items)
     if parent_uuid not in parents:
         return None
@@ -308,8 +349,12 @@ def find_branched_prompt(
         if window_start:
             # A window starting mid-record would yield one undecodable line; start on the next.
             window_start = _next_line_start(path, window_start)
+        originals = _Originals(path)
         for record in _read_records(path, window_start, cursor):
-            if human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name):
+            rewrite = originals.note(record)
+            if not rewrite and human_prompt_item(
+                record.entry, offset=record.offset, agent_name=agent_name
+            ):
                 since_previous_prompt = set()
                 if mark is not None and record.offset >= mark.resume_offset:
                     resume_prompt_seen = True
@@ -321,11 +366,11 @@ def find_branched_prompt(
             resume_prompt_seen = True
         for record, prompt in tail:
             uuid = _chained_uuid(record.entry)
-            if prompt is None:
+            if originals.note(record) or prompt is None:
                 if since_previous_prompt is not None and uuid:
                     since_previous_prompt.add(uuid)
                 continue
-            parent = _parent_uuid(record.entry)
+            parent = originals.of(_parent_uuid(record.entry))
             exempt = (
                 mark is not None
                 and not resume_prompt_seen
