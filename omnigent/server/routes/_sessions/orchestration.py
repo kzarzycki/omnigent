@@ -15082,19 +15082,16 @@ async def _relay_runner_stream_once(
         ``session.heartbeat``. The supervisor uses it for one recovery row;
         it is synchronous and does not create a helper task.
     """
-    conversation_events = ConversationEventAccumulator()
-    text_acc: list[str] = []
     # A turn still in flight across a transport retry keeps its id for the
     # items still to come; after a restart the runner's first heartbeat names it.
-    current_response_id: str | None = _session_active_response_cache.get(session_id)
+    conversation_events = ConversationEventAccumulator(
+        response_id=_session_active_response_cache.get(session_id)
+    )
     turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
     # Subscribers already heard this turn end; a repeated status must not re-notify.
     turn_end_notified = False
-    # Model/agent label from the turn header, stamped on text segments
-    # flushed at tool-call boundaries (the boundary event carries no model).
-    current_model: str | None = None
     failure_agent_name: str | None = None
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
@@ -15191,7 +15188,7 @@ async def _relay_runner_stream_once(
                             # attempt, so it never overrides its own in_progress.
                             _heartbeat_rid = event.get("response_id")
                             if isinstance(_heartbeat_rid, str) and _heartbeat_rid:
-                                current_response_id = _heartbeat_rid
+                                conversation_events.response_id = _heartbeat_rid
                             _logger.info(
                                 "Relay: runner stream ready for session=%s",
                                 session_id,
@@ -15526,7 +15523,6 @@ async def _relay_runner_stream_once(
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
-                            current_response_id = _rid
                             if _prior_response_id != _rid:
                                 turn_last_item_id = None
                             # Keep the turn identity across transport retries until final status.
@@ -15549,8 +15545,6 @@ async def _relay_runner_stream_once(
                                 _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
-                        if isinstance(_model, str) and _model:
-                            current_model = _model
                     elif (
                         evt_type == "response.output_text.delta"
                         and _turn_start_s is not None
@@ -15566,16 +15560,6 @@ async def _relay_runner_stream_once(
                         "response.output_item.done",
                     ):
                         turn_wedged.record_activity(session_id)
-
-                    # Buffer id-less (scaffold) text deltas for a runner that does
-                    # not close its own segments; a segment item below replaces
-                    # this buffer. Message-scoped native deltas persist via their
-                    # own output_item.done(message). Guard on non-empty str so a
-                    # malformed delta can't break the later "".join(text_acc).
-                    if evt_type == "response.output_text.delta" and not event.get("message_id"):
-                        _delta = event.get("delta")
-                        if isinstance(_delta, str) and _delta:
-                            text_acc.append(_delta)
 
                     _raw_item = event.get("item")
                     _item = _raw_item if isinstance(_raw_item, dict) else {}
@@ -15609,11 +15593,12 @@ async def _relay_runner_stream_once(
                             )
                             is not None
                         ):
-                            text_acc.clear()
+                            conversation_events.text.clear()
                             inflight_text.reset_text(session_id)
                             continue
                         _segment_content = _item.get("content")
-                        text_acc[:] = [
+                        # The runner's whole segment replaces the deltas buffered for it.
+                        conversation_events.text[:] = [
                             part.get("text") or ""
                             for part in (
                                 _segment_content if isinstance(_segment_content, list) else []
@@ -15622,22 +15607,24 @@ async def _relay_runner_stream_once(
                         ]
                         _segment_agent = _item.get("agent")
                         _segment_deny = _llm_response_denied_turns.pop(session_id, None)
-                        await _flush_relay_text(
-                            conversation_store,
-                            session_id,
-                            text_acc,
-                            current_response_id,
-                            _segment_agent
-                            if isinstance(_segment_agent, str) and _segment_agent
-                            else current_model,
-                            deny_reason=_segment_deny,
-                            evaluate_response_phase=_segment_deny is None,
-                            turn_final=_segment_boundary == "response.completed",
-                            stable_id=_segment_stable_id,
-                        )
-                        # A failed append leaves text_acc for the boundary
+                        turn_last_item_id = (
+                            await _flush_relay_text(
+                                conversation_store,
+                                session_id,
+                                conversation_events.text,
+                                conversation_events.response_id,
+                                _segment_agent
+                                if isinstance(_segment_agent, str) and _segment_agent
+                                else conversation_events.model_id,
+                                deny_reason=_segment_deny,
+                                evaluate_response_phase=_segment_deny is None,
+                                turn_final=_segment_boundary == "response.completed",
+                                stable_id=_segment_stable_id,
+                            )
+                        ) or turn_last_item_id
+                        # A failed append leaves the buffered text for the boundary
                         # flush that follows — re-arm the marker for it.
-                        if _segment_deny is not None and text_acc:
+                        if _segment_deny is not None and conversation_events.text:
                             _llm_response_denied_turns[session_id] = _segment_deny
                         continue
 
@@ -15873,7 +15860,7 @@ async def _relay_runner_stream_once(
                                 response_id=(
                                     _delta_rid
                                     if isinstance(_delta_rid, str) and _delta_rid
-                                    else current_response_id
+                                    else conversation_events.response_id
                                 ),
                                 is_delta=True,
                             )
@@ -15919,7 +15906,7 @@ async def _relay_runner_stream_once(
                             response_id=(
                                 _term_rid
                                 if isinstance(_term_rid, str) and _term_rid
-                                else current_response_id
+                                else conversation_events.response_id
                             ),
                             record_snapshot=True,
                             conversation=terminal_snapshot,
