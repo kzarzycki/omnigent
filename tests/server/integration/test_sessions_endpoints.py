@@ -14294,6 +14294,7 @@ async def test_unreadable_claude_pane_reports_no_mode_over_saved_args(
 
 
 _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+_CODEX_DEFAULT = ["--dangerously-bypass-approvals-and-sandbox"]
 
 
 @pytest.mark.parametrize(
@@ -14301,7 +14302,8 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
     [
         # A create that names its harness starts as before unless it asks.
         pytest.param({"harness": "claude-native"}, {}, None, id="claude-unchanged"),
-        pytest.param({"harness": "codex-native"}, {}, None, id="codex-unchanged"),
+        # Codex starts without approvals unless something asks for another mode.
+        pytest.param({"harness": "codex-native"}, {}, _CODEX_DEFAULT, id="codex-unchanged"),
         pytest.param(
             {"harness": "claude-native"}, {"automatic_approval": True}, _CLAUDE_AUTO, id="claude"
         ),
@@ -14335,7 +14337,7 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
                 "automatic_approval": True,
                 "labels": {"omnigent.codex_native.bypass_sandbox": "1"},
             },
-            None,
+            _CODEX_DEFAULT,
             id="codex-bypass",
         ),
         pytest.param(
@@ -14344,7 +14346,7 @@ _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
                 "automatic_approval": True,
                 "labels": {"omnigent.codex_native.bridge_id": "conv_cleared"},
             },
-            None,
+            _CODEX_DEFAULT,
             id="codex-clear-replacement",
         ),
         pytest.param(

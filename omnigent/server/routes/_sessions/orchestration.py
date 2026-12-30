@@ -19161,7 +19161,11 @@ async def _create_session_from_existing_agent(
     # its explicit native-bypass opt-ins; one tolerant load serves both.
     own_spec = root_spec if not body.sub_agent_name else None
     # Trusted provenance: an owner-controlled spec or inherited choice may create launch memory.
-    trusted_spec_launch = False
+    trusted_spec_launch = (
+        launch_args_spec_consulted
+        and sub_spec is not None
+        and _spec_pins_launch_mode(sub_spec, validated_launch_args)
+    )
     inherited_launch_choice = False
     # A requested or inherited mode, even the harness default, replaces the spec's
     # own opt-ins.
@@ -19328,8 +19332,6 @@ async def _create_session_from_existing_agent(
         and not (own_spec is not None and _spec_declares_stance(own_spec))
     ):
         validated_launch_args = launch_args_for_mode(selected_harness, configured_default_mode)
-    if validated_launch_args is None and not approval_required:
-        validated_launch_args = spec_default_launch_args
 
     # A person's own top-level Smart Routing session starts in the routed harness's
     # automatic-review mode, or its explicit manual mode when it opts out, when nothing
@@ -19351,28 +19353,6 @@ async def _create_session_from_existing_agent(
             selected_harness=selected_harness,
             spec=own_spec,
         )
-
-    # No spec spoke for this harness (not loaded, or it names another one, as for a
-    # named child overridden to codex): codex still gets the default bypass stance.
-    if (
-        not approval_required
-        and selected_harness == _CODEX_NATIVE_HARNESS
-        and validated_launch_args is None
-        and not launch_args_spec_consulted
-        # A spec that could not be read might set its own mode; a worker another session
-        # created never widens to bypass on that. A session created directly keeps the default.
-        and not (
-            needs_launch_args_from_spec
-            and own_spec is None
-            and not body.sub_agent_name
-            and created_by is not None
-        )
-        and body.permission_mode is None
-        and configured_default_mode is None
-        and not (selection_spec is not None and _spec_declares_stance(selection_spec))
-        and (body.sub_agent_name or needs_launch_args_from_spec)
-    ):
-        validated_launch_args = list(_CODEX_DEFAULT_LAUNCH_ARGS)
 
     # An unflagged Genie session runs with full access, which only a person picks, so a
     # Genie session another session or an automation starts asks unless it names a mode.
@@ -19436,6 +19416,33 @@ async def _create_session_from_existing_agent(
                 else None
             ),
         )
+
+    # The codex default bypass comes last: a requested automatic review and a Factory
+    # worker's default are choices, and it isn't.
+    if validated_launch_args is None and not approval_required:
+        validated_launch_args = spec_default_launch_args
+
+    # No spec spoke for this harness (not loaded, or it names another one, as for a
+    # named child overridden to codex): codex still gets the default bypass stance.
+    if (
+        not approval_required
+        and selected_harness == _CODEX_NATIVE_HARNESS
+        and validated_launch_args is None
+        and not launch_args_spec_consulted
+        # A spec that could not be read might set its own mode; a worker another session
+        # created never widens to bypass on that. A session created directly keeps the default.
+        and not (
+            needs_launch_args_from_spec
+            and own_spec is None
+            and not body.sub_agent_name
+            and created_by is not None
+        )
+        and body.permission_mode is None
+        and configured_default_mode is None
+        and not (selection_spec is not None and _spec_declares_stance(selection_spec))
+        and (body.sub_agent_name or needs_launch_args_from_spec)
+    ):
+        validated_launch_args = list(_CODEX_DEFAULT_LAUNCH_ARGS)
 
     if (
         sub_spec is not None
