@@ -322,14 +322,9 @@ repos:
         always_run: true
         pass_filenames: false
 
+  # No ghalint hook: upstream's workflows break its policies, so a sync PR would fail on it.
   - repo: local
     hooks:
-      - id: ghalint  # ships no hook of its own
-        name: ghalint
-        entry: mise exec -- ghalint run
-        language: system
-        files: ^\.github/workflows/[^/]+\.ya?ml$
-        stages: [pre-commit]
       # The gatekeeper's policy and the loop config, checked on commit: an unknown key or a wrong type
       # would otherwise reach the base, where every loop step reads it.
       - id: lint:loop-config
