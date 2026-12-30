@@ -1246,6 +1246,15 @@ def db_uri(
 
 
 @pytest.fixture()
+def no_hot_read_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the stores' short-lived read cache off, for tests that count statements.
+
+    With the cache on, the count depends on how recently a row was last read.
+    """
+    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
+
+
+@pytest.fixture()
 def lowered_idle_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Lower the terminal-idle thresholds so watcher tests don't burn

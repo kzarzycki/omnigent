@@ -679,15 +679,6 @@ def fresh_allow_windows(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture()
-def no_hot_read_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Turn the stores' short-lived read cache off, for tests that count statements.
-
-    With the cache on, the count depends on how recently a row was last read.
-    """
-    monkeypatch.setenv("OMNIGENT_HOT_READ_CACHE_TTL_S", "0")
-
-
-@pytest.fixture()
 def app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
     """
     Build the FastAPI app with real stores and real workflow
