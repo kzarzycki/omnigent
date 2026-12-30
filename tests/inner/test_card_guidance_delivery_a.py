@@ -187,7 +187,7 @@ async def _claude_sdk_system_prompt_option(system_prompt: str, preset: str | Non
         captured["options"] = options
         raise RuntimeError("stop after options built")
 
-    with patch.object(executor, "_get_or_create_client", side_effect=capture_options):
+    with patch.object(executor, "_get_or_create_client_state", side_effect=capture_options):
         with pytest.raises(RuntimeError, match="stop after options built"):
             async for _ in executor.run_turn(
                 [{"role": "user", "content": "hi"}], [], system_prompt

@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import command
 from sqlalchemy.engine import Engine
 
-from omnigent.db.utils import _build_alembic_config
+from omnigent.db.utils import _build_alembic_config, _get_current_db_revision
 
 
 @contextmanager
@@ -56,3 +56,15 @@ def scratch_migration_engine(
                         conn.execute(sa.text(f"DROP DATABASE {quoted}"))
             finally:
                 admin.dispose()
+
+
+def recorded_revisions(engine: Engine) -> set[str]:
+    """Return every revision the database is at.
+
+    Going back past a merge of the fork's schema branch leaves that branch's own
+    revision recorded beside the one a test moved to.
+    """
+    current = _get_current_db_revision(engine)
+    if current is None:
+        return set()
+    return {current} if isinstance(current, str) else set(current)

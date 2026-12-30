@@ -536,6 +536,7 @@ async def test_single_dispatch_and_safe_fallback(
         provider.shutdown()
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["absent", "local", "remote", "missing"])
 async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:

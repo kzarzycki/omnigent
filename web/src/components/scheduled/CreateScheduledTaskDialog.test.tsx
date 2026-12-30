@@ -7165,7 +7165,7 @@ describe("automation harness settings", () => {
     ["pi-native", true, true, false],
     ["devin-native", true, true, true],
     ["cursor-native", true, false, true],
-    ["antigravity-native", false, false, true],
+    ["antigravity-native", true, true, true],
     ["opencode-native", false, false, false],
   ])("shows independent settings for %s", (harness, model, effort, permission) => {
     mockHarness(harness);
@@ -7388,7 +7388,7 @@ describe("automation harness settings", () => {
     });
   });
 
-  it("clears Codex overrides when switching to a permission-only harness", async () => {
+  it("drops the Codex overrides when switching to another harness", async () => {
     const codex = mockHarness("codex-native");
     const antigravity = testAgent("antigravity-agent", "antigravity-native-ui", {
       harness: "antigravity-native",
@@ -7409,7 +7409,7 @@ describe("automation harness settings", () => {
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "pick antigravity-native" }));
-    expect(screen.queryByTestId("task-model-trigger")).not.toBeInTheDocument();
+    expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Default");
     expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Default");
     await choose("permission", "Skip permissions");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
@@ -7418,7 +7418,7 @@ describe("automation harness settings", () => {
       agentId: antigravity.id,
       permissionMode: "skip",
     });
-    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("modelOverride");
+    expect(updateMutateAsync.mock.calls[0][0].input.modelOverride).toBeNull();
   });
 
   it.each(["codex-native", "cursor-native", "claude-native", "pi-native"])(
@@ -7560,7 +7560,7 @@ describe("automation harness settings", () => {
   );
 
   it("clears sandbox model settings when the connected-host harness has no model controls", async () => {
-    const agent = mockHarness("antigravity-native");
+    const agent = mockHarness("opencode-native");
     vi.mocked(sandboxModelsHook.useSandboxModelOptions).mockReturnValue({
       data: { models, configured: false, status: "ready" },
     } as ReturnType<typeof sandboxModelsHook.useSandboxModelOptions>);

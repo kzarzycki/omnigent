@@ -41,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
+from omnigent.util import http_retry
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.integration.conversation_helpers import set_created_at
@@ -2010,7 +2011,8 @@ async def test_a_worker_ignores_a_request_for_automatic_review(
     assert created.status_code == 201, created.text
     worker = conversations.get_conversation(created.json()["id"])
     assert worker is not None
-    assert worker.terminal_launch_args is None
+    # The worker's own default, not the automatic review the request asked for.
+    assert worker.terminal_launch_args == ["--dangerously-bypass-approvals-and-sandbox"]
 
 
 @pytest.mark.parametrize(
@@ -3359,6 +3361,9 @@ async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
         app.state.feature_flags = resolve_feature_flags(
             {FEATURES_ENV_VAR: "factory,scripted_sessions"}
         )
+        app.state.scripted_host_policy = load_scripted_host_policy(
+            {"scripted_host_policy": {"rules": [{"host_id": creator["host_id"], "agents": ["*"]}]}}
+        )
         arguments.update(placement="host", host_id=creator["host_id"], workspace="/tmp")
     with recorded_statements(db_uri) as statements:
         raw = await execute_tool(
@@ -3436,8 +3441,9 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
         owner=ALICE_EMAIL,
     )
     if creator_mode is None and state != "cross-harness":
+        # The Codex default bypass it was created with isn't this harness's mode.
         SqlAlchemyConversationStore(db_uri).update_conversation(
-            creator["session_id"], harness_override=harness
+            creator["session_id"], harness_override=harness, terminal_launch_args=[]
         )
     if role:
         SqlAlchemyConversationStore(db_uri).set_labels(
@@ -3449,6 +3455,9 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
     if state == "explicit":
         arguments["permission_mode"] = "default"
     if placement == "host":
+        app.state.scripted_host_policy = load_scripted_host_policy(
+            {"scripted_host_policy": {"rules": [{"host_id": creator["host_id"], "agents": ["*"]}]}}
+        )
         arguments.update(host_id=creator["host_id"], workspace="/tmp")
     app.state.sandbox_config = ManagedSandboxDeployment(
         configs=(
@@ -6607,6 +6616,15 @@ async def test_session_message_offline_host_returns_host_offline_error_code(
         return None
 
     monkeypatch.setattr(routes_events, "_get_runner_client", no_runner)
+
+    # The send retries until its budget is spent; the clock moves instead of waiting.
+    clock = [0.0]
+
+    async def advance(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock[0])
+    monkeypatch.setattr(http_retry, "_sleep", advance)
 
     result = await _send(auth_client, source, target, "Host offline check")
     assert result["error_code"] == "host_offline", result

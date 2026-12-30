@@ -245,7 +245,9 @@ it.each([
       pageParams: [null, "older"],
     });
   });
-  await waitFor(() => expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(2));
+  // The bare number is labelled with its repository; the author's own link keeps its text.
+  await within(detail).findByRole("link", { name: "repo-a#42" });
+  expect(within(detail).getAllByRole("link", { name: "#42" })).toHaveLength(1);
   const qualified = within(detail).getByRole("link", { name: "example/repo-a#42" });
   expect(qualified).toHaveAttribute("href", linkedUrl);
   expect(qualified).toHaveAttribute("target", "_blank");
@@ -255,10 +257,11 @@ it.each([
     const guide = within(detail).getByRole("link", { name: "the guide" });
     expect(guide).toHaveAttribute("href", "https://example.test/guide");
     expect(
-      within(detail).getByRole("link", { name: "https://example.test/check" }),
+      // A bare address shows without its scheme.
+      within(detail).getByRole("link", { name: "example.test/check" }),
     ).toHaveAttribute("href", "https://example.test/check");
     expect(within(detail).queryByRole("link", { name: "#99" })).toBeNull();
-    const references = within(detail).getAllByRole("link", { name: "#42" });
+    const references = within(detail).getAllByRole("link", { name: /^(repo-a)?#42$/ });
     expect(references.map((link) => link.getAttribute("href"))).toEqual([
       linkedUrl,
       "https://example.test/existing",
@@ -272,7 +275,7 @@ it.each([
     onCardClick.mockClear();
     fireEvent.click(guide, { ctrlKey: true });
     // A resolved pull request link stays off the card's actions too.
-    fireEvent.click(within(detail).getAllByRole("link", { name: "#42" })[0], { ctrlKey: true });
+    fireEvent.click(within(detail).getByRole("link", { name: "repo-a#42" }), { ctrlKey: true });
     expect(onCardClick).not.toHaveBeenCalled();
     expect(toggle).toHaveAttribute("aria-expanded", String(expanded));
     expect(onShowAsk).not.toHaveBeenCalled();
@@ -323,7 +326,7 @@ it.each([
     url: "https://github.com/example/project/pull/73",
     responders: [OTHER],
     text: "Review Example/Project#73, example/PROJECT#73, other/project#73, PR 73 and PR #73 before PR 99?",
-    links: ["Example/Project#73", "example/PROJECT#73", "73", "#73"],
+    links: ["Example/Project#73", "example/PROJECT#73", "73", "project#73"],
     plain: ["other/project#73", "PR 99"],
   },
   {
@@ -331,7 +334,8 @@ it.each([
     url: "https://github.com/example/project/pull/42",
     responders: [VIEWER],
     text: ("Which layout? See #42\nA. Compact\nB. " + "Spacious ".repeat(60)).slice(0, 500),
-    links: ["#42"],
+    // A bare number on GitHub is labelled with its repository.
+    links: ["project#42"],
     plain: [],
   },
   ...["example/repo.test", "docs/project"].map((repository) => ({

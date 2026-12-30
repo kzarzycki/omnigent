@@ -22,6 +22,8 @@ SHELL_TOOLS: frozenset[str] = frozenset(
         "developer__shell",  # Goose
         "shell",  # codex in-process harness / opencode
         "run_command",  # antigravity-native (agy)
+        "sys_watch_set",  # Omnigent session watcher (runs its command in a shell)
+        "mcp__omnigent__sys_watch_set",  # The watcher as native harnesses name it
     }
 )
 

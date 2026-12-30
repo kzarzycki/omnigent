@@ -453,17 +453,18 @@ def test_get_conversation_parent_id_and_lightweight_access_check(tmp_path: Path)
         )
         assert child_access.conversation is None
         assert child_access.conversation_verified is True
-
-        with pytest.raises(OmnigentError) as exc_info:
-            require_access_and_level_sync(
-                "bob", root.id, LEVEL_EDIT, perm_store, conv_store, load_conversation=False
-            )
-        assert exc_info.value.code == ErrorCode.FORBIDDEN
     finally:
         detach()
     assert all(
         "conversation_metadata" not in s and "conversation_labels" not in s for s in selects
     )
+
+    # A grant that doesn't decide it needs the row: its project may give more access.
+    with pytest.raises(OmnigentError) as exc_info:
+        require_access_and_level_sync(
+            "bob", root.id, LEVEL_EDIT, perm_store, conv_store, load_conversation=False
+        )
+    assert exc_info.value.code == ErrorCode.FORBIDDEN
 
     # check_session_access on child also uses lightweight parent lookup.
     selects, detach = _record_selects(conv_store._conv_engine)

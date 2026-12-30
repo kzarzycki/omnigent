@@ -14124,7 +14124,7 @@ def test_post_connect_auth_rejections_stay_retryable(
     capsys.readouterr()
 
     # Sustained rejections keep staying retryable without becoming fatal.
-    for _ in range(_AUTH_REJECT_ESCALATE_ATTEMPTS, 201):
+    for _ in range(_AUTH_REJECT_ESCALATE_ATTEMPTS, 202):
         assert host._classify_http_status(403) is None
     assert host._auth_retry_streak == 201
 
@@ -14336,17 +14336,17 @@ async def test_dead_login_slow_retry_and_recovery_after_new_login(
     assert not any("check your VPN/network" in r.message for r in caplog.records)
 
 
-async def test_403_with_working_refresh_keeps_network_wording_and_normal_cap(
+async def test_403_with_working_refresh_keeps_network_wording_and_backs_off(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A 403 while refresh succeeds keeps VPN/network wording and the 3-second cap."""
+    """A 403 while refresh succeeds keeps VPN/network wording; later refusals back off."""
     import httpx
     import websockets.asyncio.client as ws_client
 
     from omnigent.cli_auth import store_token
-    from omnigent.host.connect import _RECONNECT_CAP_S
+    from omnigent.host.connect import _DEAD_LOGIN_RECONNECT_S, _RECONNECT_CAP_S
     from omnigent.inner.databricks_executor import _ReusedDatabricksTokenSource
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
@@ -14404,8 +14404,9 @@ async def test_403_with_working_refresh_keeps_network_wording_and_normal_cap(
     with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
         await host.run()
 
-    assert len(observed_waits) == 3
-    assert all(w <= _RECONNECT_CAP_S for w in observed_waits)
+    first, second, third = observed_waits
+    assert first <= _RECONNECT_CAP_S
+    assert _RECONNECT_CAP_S < second < third < _DEAD_LOGIN_RECONNECT_S
     assert host._dead_login is False
     assert any("Retrying — check your VPN/network." in r.message for r in caplog.records)
 

@@ -356,6 +356,7 @@ async def test_role_creation_starts_once_with_the_creators_authority(
     )
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("state", ["flag-off", "project-off", "flag-off-patch"])
 async def test_role_write_off_path_matches_mains_statement_count(
     client_for: Any, db_uri: str, state: str
@@ -375,7 +376,7 @@ async def test_role_write_off_path_matches_mains_statement_count(
         else:
             response = await client.post(url, json={"name": "Not started"}, headers=HEADERS)
     assert response.status_code == 404, response.text
-    assert len(statements) == (0 if flag_off else 3), statements
+    assert len(statements) == (0 if flag_off else 1), statements
 
 
 # Complete-init statements, the same as main's instructions-only init for each case.
@@ -385,20 +386,21 @@ def _initialized_runner() -> _Client:
     return runner
 
 
-LAUNCH_WINDOW_ROLE_BUDGET = 15
-LAUNCH_WINDOW_LEAD_BUDGET = 12
+LAUNCH_WINDOW_ROLE_BUDGET = 5
+LAUNCH_WINDOW_LEAD_BUDGET = 4
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     ("client_flag", "factory_on", "label_source", "expected"),
     [
         # Factory off on the deployment reads nothing.
         ("", True, "role", 0),
-        ("factory", True, "none", 9),  # a session that isn't an identity's
+        ("factory", True, "none", 3),  # a session that isn't an identity's
         ("factory", True, "role", LAUNCH_WINDOW_ROLE_BUDGET),
         ("factory", True, "lead", LAUNCH_WINDOW_LEAD_BUDGET),
-        # Deployment on, project off: one project read, with its connection PRAGMAs.
-        ("factory", False, "role", 3),
+        # Deployment on, project off: one project read.
+        ("factory", False, "role", 1),
     ],
 )
 async def test_launch_window_statement_budget(
@@ -3125,13 +3127,15 @@ async def test_http_role_create_preserves_revoked_account_authority(
 
 @pytest.mark.parametrize("routing", ["keyed", "unkeyed", "changed"])
 async def test_http_role_create_routes_to_the_saved_host(
-    client_for: Any, db_uri: str, routing: str
+    client_for: Any, db_uri: str, routing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Separate replica registries expose loss of structured host-affinity recovery.
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
     from tests.server.routes.test_factory_identity_routes import _alice_host
 
     left, right = client_for("factory"), client_for("factory")
+    # Only a host-sharded deployment sends a caller to another replica.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
     project_id, identity_id = await _project_with_identity(left, db_uri, factory_on=True)
     apps = [
         create_session_plane_app(c._transport.app, auth=SharedTokenAuth("role-test-token"))
@@ -3972,12 +3976,14 @@ async def test_a_digest_wakes_the_same_lead_after_stop(
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 @pytest.mark.parametrize("race", ["replace", "move", "other-stop"])
 async def test_owner_and_manager_lead_start_and_stop_races(
-    client_for: Any, db_uri: str, form: str, race: str
+    client_for: Any, db_uri: str, form: str, race: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real routes and a database barrier guard shared creation and stale Stop snapshots.
     from tests._helpers.polling import poll_until_async
     from tests.server.helpers import all_session_ids
 
+    # The held access read would otherwise answer the other stop's read too.
+    monkeypatch.setenv("OMNIGENT_ACL_RESOLVE_CACHE_TTL_S", "0")
     client = client_for("factory")
     app = client._transport.app
     project_id, _role = await _project_with_identity(client, db_uri, factory_on=True)
@@ -4575,6 +4581,7 @@ def _application_statement_count(statements: list[str]) -> int:
     return sum(not sql.startswith(("PRAGMA", "BEGIN")) for sql in statements)
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("parent", PARENT_AGENT_IDS, ids=["native-parent", "sdk-parent"])
 async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
     client_for: Any, db_uri: str, parent: str, monkeypatch: pytest.MonkeyPatch
@@ -4661,11 +4668,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 32, ordinary),
-            ("", "read_only", read_only, 32, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
-            ("factory", "default_native", manual, 34, ordinary),
-            ("factory", "default_native", automatic, 34, named),
+            ("factory", "read_only", read_only, 33, ordinary),
+            ("", "read_only", read_only, 33, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 33, ordinary),
+            ("factory", "default_native", manual, 35, ordinary),
+            ("factory", "default_native", automatic, 35, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -6253,11 +6260,14 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
             assert conversations.get_conversation(target.id) == before
         else:
             expected_status = 400 if "permission_mode" in edit or "approval_mode" in edit else 200
+            if actor != "person" and "labels" in edit:
+                # An agent never sets the server's own labels.
+                expected_status = 403
             assert response.status_code == expected_status, (edit, response.text)
             assert "skips approval" not in response.text, (edit, response.text)
             saved = conversations.get_conversation(target.id)
             assert saved is not None and before is not None
-            if expected_status == 400:
+            if expected_status != 200:
                 assert saved == before
             else:
                 assert saved.terminal_launch_args == edit.get(
@@ -6283,9 +6293,12 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
         )
         assert response.status_code == 400 and "exceeds" in response.text, response.text
     else:
-        # The controls still save a raw skip flag, as they do today.
+        # A person's controls still save a raw skip flag, as they do today.
         saved = SqlAlchemyConversationStore(db_uri).get_conversation(target.id)
-        assert saved is not None and saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
+        assert saved is not None
+        assert saved.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == (
+            "1" if actor == "person" else None
+        )
 
 
 @pytest.mark.parametrize(
@@ -6493,6 +6506,9 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
             child.terminal_launch_args
             == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         )
+    elif child_harness == "codex-native":
+        # Outside a named worker, codex keeps its default without approvals.
+        assert child.terminal_launch_args == ["--dangerously-bypass-approvals-and-sandbox"]
     else:
         assert child.terminal_launch_args is None
     if mode == "same-name":
@@ -6636,6 +6652,7 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
     assert child.terminal_launch_args == expected
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     ("scenario", "expected"),
     [
@@ -6739,7 +6756,8 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         else ["--dangerously-bypass-approvals-and-sandbox"]
     )
     if scenario in ("claude-bundle", "approve-for-me"):
-        assert _application_statement_count(statements) == 24
+        # Three read the new session back to file it by its workspace.
+        assert _application_statement_count(statements) == 27
     if scenario in ("claude-bundle", "approve-for-me", "custom-codex-to-claude"):
         assert (
             sum(
@@ -6755,12 +6773,13 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
             scenario == "direct-grant"
         )
         if globally_off:
-            assert _application_statement_count(statements) == 21
+            assert _application_statement_count(statements) == 22
         assert SqlAlchemyPermissionStore(db_uri).revoke(BOB, parent)
         refused = await post_session_bundle(client.post, "/v1/sessions", bundle, metadata=metadata)
         assert refused.status_code == 404, refused.text
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     client_for: Any, db_uri: str
 ) -> None:
@@ -8851,6 +8870,7 @@ async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: A
 
 # A role session stays in its Factory project on every move path, which the UI's row gate
 # can't promise for a family's hidden role member or for API callers.
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_moves(
     client_for: Any, db_uri: str
 ) -> None:
@@ -8955,7 +8975,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 71, statements
+    assert len(statements) == 28, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

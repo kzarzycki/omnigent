@@ -355,7 +355,7 @@ def test_build_app_mounts_harness_credentials_when_cipher_configured(
 ) -> None:
     """Docker entrypoint mounts harness credential routes iff a credential cipher is configured."""
     app_without_cipher = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
-    routes_without = {route.path for route in app_without_cipher.routes}
+    routes_without = {route.path for route in iter_effective_routes(app_without_cipher.routes)}
     assert app_without_cipher.state.harness_credential_store is None
     assert "/v1/credentials/harnesses" not in routes_without
 
@@ -364,7 +364,7 @@ def test_build_app_mounts_harness_credentials_when_cipher_configured(
     monkeypatch.setenv("OMNIGENT_CREDENTIAL_KEY_FILE", str(key_file))
 
     app_with_cipher = _build_app_from_config(monkeypatch, tmp_path, "{}\n")
-    routes_with = {route.path for route in app_with_cipher.routes}
+    routes_with = {route.path for route in iter_effective_routes(app_with_cipher.routes)}
     assert app_with_cipher.state.harness_credential_store is not None
     assert "/v1/credentials/harnesses" in routes_with
     assert "/v1/hosts/{host_id}/credentials/harness/{harness}" in routes_with

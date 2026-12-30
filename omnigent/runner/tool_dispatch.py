@@ -4817,10 +4817,11 @@ async def _execute_session_create(
         if project_error is not None:
             return project_error
         create_requested = True
-        create_timeout: httpx.Timeout | float = (
+        # Only the read waits longer: connecting and writing still fail fast.
+        create_timeout = (
             _SESSION_CREATE_TIMEOUT
             if placement == "child"
-            else _ORCHESTRATED_CREATE_READ_TIMEOUT_S
+            else httpx.Timeout(30.0, read=_ORCHESTRATED_CREATE_READ_TIMEOUT_S)
         )
         requested_at = time.time()
 

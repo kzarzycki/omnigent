@@ -415,15 +415,17 @@ async def _run_turn_with_approval_request(
     session.interrupt_turn = AsyncMock(return_value=True)  # type: ignore[method-assign]
     session._events.put_nowait(request)
     session._events.put_nowait({"method": "turn/completed", "params": {"turn": {"id": "turn-1"}}})
-    async for _event in session.run_turn(
-        messages=[{"role": "user", "content": "make notes"}],
-        tools=[],
-        system_prompt="",
-        model=None,
-        cwd="/work",
-        sandbox="workspace-write",
-    ):
-        pass
+    # No later answer is coming, so there is no tail to wait for.
+    with patch("omnigent.inner.codex_executor._TURN_COMPLETED_DRAIN_SECONDS", 0.0):
+        async for _event in session.run_turn(
+            messages=[{"role": "user", "content": "make notes"}],
+            tools=[],
+            system_prompt="",
+            model=None,
+            cwd="/work",
+            sandbox="workspace-write",
+        ):
+            pass
     return session, sent
 
 

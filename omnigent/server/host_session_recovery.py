@@ -425,6 +425,7 @@ class HostSessionRecoverer:
                 after=after,
                 limit=_RECOVERY_PAGE_LIMIT,
                 active_only=True,
+                include_queued=True,
             )
             for session_id in ids:
                 if self.hosts.get(connection.host_id) is not connection:

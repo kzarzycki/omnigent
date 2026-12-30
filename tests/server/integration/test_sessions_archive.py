@@ -34,7 +34,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
-from tests.server.helpers import create_test_session
+from tests.server.helpers import create_test_session, register_test_runner
 
 pytestmark = pytest.mark.asyncio
 
@@ -381,6 +381,7 @@ async def test_archive_tears_down_host_spawned_runner(
 
 @pytest.mark.parametrize("unbind_first", [False, True], ids=["bound", "unbind-then-heal"])
 async def test_archive_sub_agent_keeps_parent_runner(
+    app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     unbind_first: bool,
@@ -397,6 +398,8 @@ async def test_archive_sub_agent_keeps_parent_runner(
     """
     host_id = "a1b2c3d4e5f61234567890abcdef0123"
     runner_id = "b1b2c3d4e5f61234567890abcdef0123"
+    # The binding heals only onto a runner that is online here.
+    register_test_runner(app, runner_id, owner=None)
     parent = await create_test_session(client, name="archive-shared-runner-parent")
     conv_store = SqlAlchemyConversationStore(db_uri)
     conv_store.set_host_id(parent["id"], host_id, workspace="/tmp/archive-ws")

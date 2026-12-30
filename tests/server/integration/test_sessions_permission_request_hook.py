@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import json
 import threading
+import uuid
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
@@ -3668,7 +3669,7 @@ async def test_hook_forged_mirror_target_cannot_resolve_another_session(
         forwarded.append(session_id)
 
     monkeypatch.setattr(orchestration, "_forward_approval_to_runner", record_forward)
-    forged_id = "elicit_forged_target"
+    forged_id = f"elicit_agy_{uuid.uuid4().hex}"
     forged_hook = asyncio.create_task(
         client.post(
             f"/v1/sessions/{own_id}/hooks/antigravity-elicitation-request",

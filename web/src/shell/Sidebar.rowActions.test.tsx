@@ -1963,9 +1963,10 @@ describe("pinned row project flyout", () => {
   });
 
   it("shows the session's status line in the flyout for a pinned, project-owned row", async () => {
+    mocks.projects = ["Moonshot"];
     mocks.pinnedStore.set(["conv_1"]);
     mockConversations([
-      { ...CONV, labels: { omni_project: "Moonshot", "status.line": "waits on CI" } },
+      { ...CONV, project_id: "p_Moonshot", labels: { "status.line": "waits on CI" } },
     ]);
     renderSidebar();
 
@@ -1975,8 +1976,9 @@ describe("pinned row project flyout", () => {
   });
 
   it("omits the status line from the flyout when the session has none", async () => {
+    mocks.projects = ["Moonshot"];
     mocks.pinnedStore.set(["conv_1"]);
-    mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+    mockConversations([{ ...CONV, project_id: "p_Moonshot", labels: {} }]);
     renderSidebar();
 
     fireEvent.focus(screen.getByRole("link", { name: /My Session/ }));
@@ -2997,8 +2999,7 @@ describe("session id and details from the row menu", () => {
   };
 
   it("has no copy item; the details dialog copies the session id", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    mocks.copyText.mockResolvedValue(undefined);
     renderSidebar();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
@@ -3008,7 +3009,7 @@ describe("session id and details from the row menu", () => {
 
     const dialog = screen.getByTestId("session-details-dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: /^Copy session id/ }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith("conv_1"));
+    await waitFor(() => expect(mocks.copyText).toHaveBeenCalledWith("conv_1"));
   });
 
   it("opens a details dialog from the loaded row, with a copy button per value", () => {
@@ -3053,12 +3054,7 @@ describe("session id and details from the row menu", () => {
   it("offers Details… and no copy item on a shared row the viewer doesn't own", () => {
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
     renderSidebar();
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    openSharedTab();
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
 

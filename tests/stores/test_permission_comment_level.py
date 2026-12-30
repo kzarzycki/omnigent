@@ -36,6 +36,35 @@ def test_store_check_access_ranks_comment(db_uri: str, required: int, expected: 
     assert store.check_access("commenter@example.com", conv_id, required) is expected
 
 
+@pytest.mark.parametrize(
+    "required,expected", [(lvl, True) for lvl in _ALLOWED] + [(lvl, False) for lvl in _DENIED]
+)
+@pytest.mark.parametrize("grantee", ["commenter@example.com", RESERVED_USER_PUBLIC])
+def test_store_check_access_ranks_a_cached_comment_grant(
+    db_uri: str, grantee: str, required: int, expected: bool
+) -> None:
+    # Comment's raw level (5) is above every other, so a cached one compared by number
+    # would pass even an owner check.
+    _, conv_id = _session_with(db_uri, {grantee: LEVEL_COMMENT})
+    store = SqlAlchemyPermissionStore(db_uri)
+    with public_sharing_policy_scope(lambda: PublicSharingMaxLevel.EDIT):
+        store.resolve_access("commenter@example.com", conv_id)
+        assert store.try_resolve_access_cached("commenter@example.com", conv_id) is not None
+        assert store.check_access("commenter@example.com", conv_id, required) is expected
+
+
+def test_a_commenters_label_lookup_lists_no_session_as_owned(db_uri: str) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conv_id = conversations.create_conversation(labels={"team": "a"}).id
+    for user_id, level in (("owner", LEVEL_OWNER), ("commenter", LEVEL_COMMENT)):
+        permissions.ensure_user(user_id)
+        permissions.grant(user_id, conv_id, level)
+    lookup = conversations.list_conversation_ids_by_label
+    assert lookup("team", "a", owned_by="owner") == [conv_id]
+    assert lookup("team", "a", owned_by="commenter") == []
+
+
 def test_store_checks_rank_a_public_comment_grant_under_an_edit_ceiling(db_uri: str) -> None:
     # An Edit ceiling keeps a public Comment grant (5), which a raw compare puts above
     # Edit (2): it would pass an Edit check and outrank the editor's own grant.

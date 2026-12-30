@@ -254,10 +254,10 @@ def test_ask_on_os_tools_asks_for_agy_tools(
     assert expected_preview in result["reason"]
 
 
-def test_ask_on_os_tools_allows_codex_apply_patch() -> None:
-    """Codex in-process observational ``apply_patch`` remains ALLOW in ask_on_os_tools."""
+def test_ask_on_os_tools_asks_before_codex_apply_patch() -> None:
+    """Codex's ``apply_patch`` edits files, so it asks like every other write tool."""
     result = ask_on_os_tools(tc("apply_patch", {"patch": "*** Begin Patch"}))
-    assert result["result"] == "ALLOW"
+    assert result["result"] == "ASK"
 
 
 @pytest.mark.parametrize("tool", AGY_WRITE_TOOLS)

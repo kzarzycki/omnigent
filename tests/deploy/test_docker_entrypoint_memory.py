@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import click
 import pytest
 
 from deploy.docker import entrypoint
@@ -28,22 +27,22 @@ def _build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str) -> entr
 
 
 def test_memory_block_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(click.ClickException, match="Unknown memory backend 'nope'"):
+    with pytest.raises(ValueError, match="Unknown memory backend 'nope'"):
         _build(tmp_path, monkeypatch, "memory:\n  backend: nope\n")
 
 
 def test_no_memory_block_keeps_the_database_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import omnigent.cli
+    from omnigent.stores import memory_store
 
     made: list[object] = []
-    real = omnigent.cli._create_memory_store
+    real = memory_store.create_memory_store
 
     def spy(*args: object) -> object:
         made.append(real(*args))
         return made[-1]
 
-    monkeypatch.setattr(omnigent.cli, "_create_memory_store", spy)
+    monkeypatch.setattr(memory_store, "create_memory_store", spy)
     _build(tmp_path, monkeypatch, "{}\n")
     assert len(made) == 1 and isinstance(made[0], SqlAlchemyMemoryStore)

@@ -13,6 +13,7 @@ import { usePullRequestAttachStore } from "@/store/pullRequestAttach";
 
 vi.mock("@/lib/routing", () => ({
   useNavigate: () => vi.fn(),
+  useParams: () => ({}),
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
 }));
 // The tabs sidebar's flag, under which features offer ⌘K their commands.

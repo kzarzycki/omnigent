@@ -8,7 +8,7 @@ import {
   ELICITATION_RESPONSE_PREFIX,
   type AnyBlock,
   type ElicitationBlock,
-  isPendingBlockingElicitation,
+  isParkingElicitation,
   orderedTranscriptItemIds,
 } from "@/lib/blocks";
 import { buildBubbles, type Bubble } from "@/lib/renderItems";
@@ -654,7 +654,7 @@ describe("AssistantBubble approval scans", () => {
       scan.mock.results.filter(
         (_, index) =>
           scan.mock.contexts[index] === snapshot &&
-          scan.mock.calls[index]?.[0] === isPendingBlockingElicitation,
+          scan.mock.calls[index]?.[0] === isParkingElicitation,
       );
     useChatStore.setState({ blocks });
     render(

@@ -649,6 +649,7 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
         monkeypatch.setattr(app.state, "session_interrupt", interrupt_ignored, raising=False)
     elif damage == "other_replica":
         # The watcher's runner and its live host are connected to another replica.
+        monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
         conversations.set_runner_id(watcher.session_id, "runner_elsewhere")
         host_id = conversations.get_conversation(watcher.session_id).host_id
         app.state.host_store.upsert_on_connect(host_id, "stub", watcher.user_id, managed_token="t")

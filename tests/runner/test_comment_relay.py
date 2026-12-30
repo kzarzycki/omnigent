@@ -37,6 +37,7 @@ from omnigent.entities.session_resources import (
     terminal_resource_id,
     terminal_resource_view,
 )
+from omnigent.harnesses import native_mcp_server
 from omnigent.harnesses.claude_native import bridge
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
@@ -196,6 +197,7 @@ class _StubResourceRegistry:
         sandbox_override: str | None = None,
         parent_os_env: object | None = None,
         resource_role: str | None = None,
+        prepare_terminal: object | None = None,
     ) -> SessionResourceView:
         """Return a required terminal resource view for a fake instance."""
         return await self._launch(
@@ -466,12 +468,17 @@ async def test_cli_caller_settings_reach_terminal_preparation(
         (
             "--settings",
             '{"env":{"CONFIGURED":"preserved"}}',
-            "--settings",
-            '{"env":{"CALLER_VALUE":"preserved"}}',
         ),
         command=command,
         bridge_dir=relay_env.bridge_dir,
     )
+    # The CLI folds its own --settings into the bridge settings. A client that leaves one in
+    # the launch args, as older CLIs do, relies on the runner to compose it.
+    body["spec"]["args"] = [
+        *body["spec"]["args"],
+        "--settings",
+        '{"env":{"CALLER_VALUE":"preserved"}}',
+    ]
     response = await relay_env.client.post(
         f"/v1/sessions/{relay_env.session_id}/resources/terminals",
         json=body,
@@ -594,6 +601,13 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_session_link_pr",
         "ui_open_file",
         "sys_session_keep",
+        "sys_session_move",
+        "sys_session_rebind",
+        "sys_session_alias_bind",
+        "sys_session_alias_unbind",
+        "sys_session_alias_resolve",
+        "sys_session_alias_list",
+        "sys_compact",
         "sys_ask_user_question",
         "sys_read_answer",
         "sys_resolve_question",
@@ -1273,7 +1287,9 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         params: dict[str, Any] = {"name": name, "arguments": {"session_id": parent}}
         if thread_id is not None:
             params["_meta"] = {"threadId": thread_id}
-        result = await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
+        result = await asyncio.to_thread(
+            native_mcp_server._call_mcp_tool, params, relay_env.bridge_dir
+        )
         assert "isError" not in result, result
 
     async with httpx.AsyncClient(
@@ -2907,7 +2923,7 @@ async def test_superseded_transfer_start_keeps_the_new_session_advertised(
 
     monkeypatch.setattr(runner_app, "register_resource_routes", capture)
     monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.5)
-    monkeypatch.setattr(bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
     agent_id = "ag_transfer"
     spec = _spec_without_terminals()
     spec.tool_groups.memory = False
@@ -2962,7 +2978,7 @@ async def test_superseded_transfer_start_keeps_the_new_session_advertised(
 
             assert bridge.tool_relay_session_id(bridge_dir) == current
             answer = await asyncio.to_thread(
-                bridge._call_relay_tool, bridge_dir, "list_comments", {}
+                native_mcp_server._call_relay_tool, bridge_dir, "list_comments", {}
             )
             # The stub server's MCP reply is not an object, so dispatch itself errors; what
             # matters is that the call reached the current session's relay executor.
@@ -2994,7 +3010,7 @@ async def test_transfer_start_advertises_before_the_bridge_names_the_new_session
         return register(*args, **kwargs)
 
     monkeypatch.setattr(runner_app, "register_resource_routes", capture)
-    monkeypatch.setattr(bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
     agent_id = "ag_transfer"
     spec = _spec_without_terminals()
     spec.tool_groups.memory = False

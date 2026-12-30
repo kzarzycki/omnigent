@@ -1615,6 +1615,7 @@ PR_READ_FAILED_REASONS = frozenset(
 )
 _PR_ANSWERED = PrReadOutcome(PR_READ_ANSWERED)
 _PR_UNKNOWN_HOST = PrReadOutcome(PR_READ_FAILED, "other")
+_PR_UNEXPLAINED = PrReadOutcome(PR_READ_FAILED, "other")
 # gh's exit for "not signed in", and the command_timer wrapper's refusal (EX_TEMPFAIL).
 _GH_AUTH_REQUIRED_EXIT = 4
 _GH_TEMPFAIL_EXIT = 75
@@ -2344,7 +2345,9 @@ def _rate_limit_reset(stderr: str, *, cwd: str, token: str | None) -> float:
     """
     now = time.time()
     resource = "graphql" if "graphql" in stderr.lower() else "core"
-    rc, out, _ = _gh(["api", "rate_limit"], cwd=cwd, token=token)
+    # In its own watch, so a caller still hears of the limit its read ran into.
+    with watch_rate_limit():
+        rc, out, _ = _gh(["api", "rate_limit"], cwd=cwd, token=token)
     try:
         quota = json.loads(out)["resources"][resource]
         reset = float(quota["reset"]) if rc == 0 and int(quota["remaining"]) == 0 else 0.0
@@ -2469,8 +2472,11 @@ def _active_gh_token(root: str, host: str) -> str | None:
 
     Remembered while ``hosts.yml`` keeps its stat, and dropped when a ``gh`` call fails to
     authenticate. A host with no token is asked again after the accounts window, or at
-    once when ``hosts.yml`` changes.
+    once when ``hosts.yml`` changes. ``None`` for a host that isn't set up for GitHub,
+    where gh would answer with an environment token.
     """
+    if not _known_github_host(host):
+        return None
     config_dir = gh_config_dir()
     stat = hosts_file_stat(config_dir)
     miss_key = (config_dir, host)
@@ -2611,14 +2617,31 @@ def _open_pr_listing(
         return read[0]
 
 
+def _cached_pr_read(value: Any) -> tuple[dict[str, Any] | None, PrReadOutcome]:
+    """A cached PR read: the PR's data, or how the read that gave none ended."""
+    if isinstance(value, dict):
+        return value, _PR_ANSWERED
+    if isinstance(value, list) and len(value) == 2:
+        return None, PrReadOutcome(*value)
+    return None, _PR_UNEXPLAINED
+
+
 def _reference_pr_data(
     root: str, reference: PullRequestRef, *, background: bool
 ) -> dict[str, Any] | None:
+    """:func:`_reference_pr_read`'s data alone."""
+    return _reference_pr_read(root, reference, background=background)[0]
+
+
+def _reference_pr_read(
+    root: str, reference: PullRequestRef, *, background: bool
+) -> tuple[dict[str, Any] | None, PrReadOutcome]:
     """One tracked PR's ``gh`` data for the panel, shared across sessions and refreshes.
 
     A background refresh reads open PRs from the repository's shared listing, which
     has no conversation. A viewer reads the PR itself, cached for the poll window.
     A merged PR is cached for long, as is a closed one a background refresh read.
+    The outcome says how the read ended, also when a failed one is answered from the cache.
     """
     fields = _LISTING_FIELDS if background else _PR_VIEW_FIELDS + _REFERENCE_EXTRA_FIELDS
     token, identity = _pr_read(root, reference)
@@ -2632,36 +2655,38 @@ def _reference_pr_data(
         str(reference.number),
         "background" if background else "full",
     )
-    hit, data = _cache_get(key, shared=True)
+    hit, cached = _cache_get(key, shared=True)
     if hit:
-        return data
+        return _cached_pr_read(cached)
     with _single_flight(key):
-        hit, data = _cache_get(key, shared=True)
+        hit, cached = _cache_get(key, shared=True)
         if hit:
-            return data
+            return _cached_pr_read(cached)
         if background and reference.host == "github.com" and not unbound:
             listing = _open_pr_listing(root, reference, identity, token)
             for entry in listing or []:
                 if isinstance(entry, dict) and entry.get("number") == reference.number:
-                    return entry
+                    return entry, _PR_ANSWERED
             if _background_reads_paused():
-                return None
+                return None, PrReadOutcome(PR_READ_NO_ANSWER, "rate_limited")
         started = time.time()
-        data = _pr_json(root, reference, fields, token)
+        data, outcome = _pr_json_outcome(root, reference, fields, token)
         if data is None:
             if not unbound:
-                _cache_put(key, None, _FAILED_READ_TTL_SECONDS, shared=True, started=started)
-            return None
+                _cache_put(
+                    key, list(outcome), _FAILED_READ_TTL_SECONDS, shared=True, started=started
+                )
+            return None, outcome
         state = data.get("state")
         finished = state == "MERGED" or (background and state == "CLOSED")
         if unbound and not finished:
-            return data  # no known identity: only a finished PR's read is shared
+            return data, outcome  # no known identity: only a finished PR's read is shared
         if finished:
             ttl = _FINISHED_PR_TTL_SECONDS
         else:
             ttl = _BACKGROUND_PR_TTL_SECONDS if background else _OPEN_PR_TTL_SECONDS
         _cache_put(key, data, ttl, shared=True, started=started)
-        return data
+        return data, outcome
 
 
 def _scope_of(key: Sequence[str]) -> tuple[str, str | None] | None:
@@ -2962,16 +2987,11 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
                 reference,
                 _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
             )
-            info["pr_read"] = outcome.read
-            if outcome.reason is not None:
-                info["pr_read_reason"] = outcome.reason
         else:
-            data = _reference_pr_data(root, reference, background=_background_read.get())
-            if data is not None:
-                info["pr_read"] = PR_READ_ANSWERED
-            else:
-                info["pr_read"] = PR_READ_FAILED
-                info["pr_read_reason"] = "other"
+            data, outcome = _reference_pr_read(root, reference, background=_background_read.get())
+        info["pr_read"] = outcome.read
+        if outcome.reason is not None:
+            info["pr_read_reason"] = outcome.reason
     if data is None:
         if (read_limit := watch.limit) is not None:
             info["rate_limited"] = read_limit.payload(reference.host)

@@ -25,6 +25,7 @@ from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.util.trailing_batch_throttle import TrailingBatchThrottle
 from tests._helpers.hot_routes import (
     Route,
     cap_tool_calls,
@@ -191,6 +192,11 @@ async def test_policy_decisions_count_every_call_and_see_other_writers(
 async def test_usage_events_publish_the_tree_as_it_is_now(
     hot_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A busy tree shares roll-ups; with no gap between them, every report gets its own.
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._SUBTREE_USAGE_ROLLUPS",
+        TrailingBatchThrottle(min_interval_s=0.0, duration_multiple=0.0, max_interval_s=0.0),
+    )
     session_id = await create_session(hot_client)
     store = SqlAlchemyConversationStore(db_uri)
     published: list[float | None] = []

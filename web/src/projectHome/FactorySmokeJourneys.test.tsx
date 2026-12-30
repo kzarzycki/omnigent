@@ -1665,13 +1665,14 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   await resolveIdentity();
   const view = mount(<TicketView />);
   const region = await screen.findByRole("region", { name: server.ticket.title });
-  const [reference] = await screen.findAllByRole("link", { name: "#18551" });
+  // A bare number is labelled with its repository.
+  const reference = await screen.findByRole("link", { name: "repo#18551" });
   expect(reference).toHaveAttribute("href", linkedPullRequest);
-  expect(reference.parentElement?.tagName).toBe("P");
-  expect(reference.parentElement).toHaveTextContent("plus docs.");
+  const paragraph = reference.closest("p");
+  expect(paragraph).toHaveTextContent("plus docs.");
   expect(screen.queryByRole("link", { name: "docs" })).toBeNull();
-  expect(reference.parentElement?.textContent?.match(/#18551/g)).toHaveLength(4);
-  expect(screen.getAllByRole("link", { name: "#18551" })).toHaveLength(1);
+  expect(paragraph?.textContent?.match(/#18551/g)).toHaveLength(4);
+  expect(screen.queryByRole("link", { name: "#18551" })).toBeNull();
   const partial = screen.getByText(/^文{597}/);
   expect(partial).toHaveTextContent(/#18…$/);
   expect(within(partial).queryByRole("link")).toBeNull();
@@ -1680,7 +1681,7 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   });
   expect(fold).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(fold);
-  const expandedLinks = await screen.findAllByRole("link", { name: "#18551" });
+  const expandedLinks = await screen.findAllByRole("link", { name: /^(repo)?#18551$/ });
   expect(expandedLinks.map((link) => link.getAttribute("href"))).toEqual([
     linkedPullRequest,
     "https://example.test/notes",

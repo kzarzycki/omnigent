@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHostModelOptions } from "@/hooks/useHosts";
+import { withoutBlockedModels } from "@/lib/capabilities";
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import { findNativeModelOption } from "@/lib/codexNativeModels";
 import {
@@ -38,9 +39,10 @@ export function useAgentModelChoices(
   );
   const modelOptions = useMemo(() => {
     const live = (hostModelOptions ?? []).map((o) => ({ id: o.id, label: o.displayName ?? o.id }));
-    if (live.length > 0) return live;
+    // The server's block list hides a model from every project form alike.
+    if (live.length > 0) return [...withoutBlockedModels(live)];
     return harness === "claude-native"
-      ? CLAUDE_NATIVE_MODELS.map((m) => ({ id: m.id, label: m.label }))
+      ? withoutBlockedModels(CLAUDE_NATIVE_MODELS).map((m) => ({ id: m.id, label: m.label }))
       : [];
   }, [hostModelOptions, harness]);
   // The effort ladder follows the composer's; Codex varies per model.

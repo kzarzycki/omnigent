@@ -165,7 +165,7 @@ def _stub_resume_calls(monkeypatch, running, calls: list[str]) -> None:
             "labels": {antigravity_main._WRAPPER_LABEL_KEY: antigravity_main._WRAPPER_LABEL_VALUE}
         }
 
-    async def find(client, session_id):
+    async def find(client, session_id, *, wait_s=0.0):
         return running
 
     async def bind(client, session_id, runner_id):
