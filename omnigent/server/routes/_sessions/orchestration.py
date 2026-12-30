@@ -19009,11 +19009,16 @@ async def _create_session_from_existing_agent(
         try:
             if is_acp_session:
                 acp_permission_mode = validate_acp_permission_mode(body.permission_mode)
-            check_permission_mode_not_looser(
-                "acp" if is_acp_session else selected_harness,
-                body.permission_mode,
-                agent_default_mode,
-            )
+            # A role's saved mode is its owner's setting, held to the role rules below.
+            if not (
+                project_identity_id is not None
+                and (role_session is not None or "permission_mode" not in caller_fields_set)
+            ):
+                check_permission_mode_not_looser(
+                    "acp" if is_acp_session else selected_harness,
+                    body.permission_mode,
+                    agent_default_mode,
+                )
             if not is_acp_session:
                 permission_launch_args = launch_args_for_mode(
                     selected_harness, body.permission_mode
