@@ -36,6 +36,7 @@ import {
 import type { ConnectionState } from "./TerminalSession";
 import {
   TerminalView,
+  DETACH_AFTER_HIDDEN_MS,
   RECONNECT_BACKOFF_MS,
   RECONNECT_STABLE_MS,
   buildAttachPath,
@@ -2237,6 +2238,111 @@ describe("automatic reconnect", () => {
       // Restore the default prototype getter for later tests.
       delete (document as { visibilityState?: unknown }).visibilityState;
     }
+  });
+
+  describe("while the page is hidden", () => {
+    let visibility: DocumentVisibilityState;
+
+    beforeEach(() => {
+      visibility = "visible";
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visibility,
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    });
+
+    async function show(next: DocumentVisibilityState): Promise<void> {
+      visibility = next;
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await act(async () => {});
+    }
+
+    function connectNewest(): void {
+      act(() => {
+        terminalSessionMock.instances.at(-1)!.onState({ kind: "connected" });
+      });
+    }
+
+    function useViewport(layout: "phone" | "desktop"): void {
+      vi.spyOn(window, "matchMedia").mockImplementation(
+        (query) =>
+          ({
+            matches: layout === "phone" && query.includes("max-width"),
+            addEventListener: () => {},
+            removeEventListener: () => {},
+          }) as unknown as MediaQueryList,
+      );
+    }
+
+    it("detaches a phone's terminal after a while, and attaches it once on return", async () => {
+      useViewport("phone");
+      await renderAndAttach();
+      connectNewest();
+      const [first] = terminalSessionMock.instances;
+
+      await show("hidden");
+      await elapse(DETACH_AFTER_HIDDEN_MS - 1);
+      await show("visible");
+      await elapse(DETACH_AFTER_HIDDEN_MS);
+      expect(first.dispose).not.toHaveBeenCalled();
+
+      await show("hidden");
+      await elapse(DETACH_AFTER_HIDDEN_MS);
+      expect(first.dispose).toHaveBeenCalled();
+      await elapse(3_600_000);
+      expect(terminalSessionMock.instances).toHaveLength(1);
+
+      await show("visible");
+      await elapse(60_000);
+      expect(terminalSessionMock.instances).toHaveLength(2);
+    });
+
+    it("leaves a desktop's terminal attached", async () => {
+      useViewport("desktop");
+      await renderAndAttach();
+      connectNewest();
+      await show("hidden");
+      await elapse(3_600_000);
+      expect(terminalSessionMock.instances[0].dispose).not.toHaveBeenCalled();
+    });
+
+    it.each(["phone", "desktop"] as const)(
+      "waits for the return to re-dial a dropped terminal on a %s",
+      async (layout) => {
+        useViewport(layout);
+        await renderAndAttach();
+        connectNewest();
+        await show("hidden");
+        closeNewest(1006);
+        await elapse(3_600_000);
+        expect(terminalSessionMock.instances).toHaveLength(1);
+
+        await show("visible");
+        await elapse(0);
+        expect(terminalSessionMock.instances).toHaveLength(2);
+      },
+    );
+  });
+
+  it.each([
+    [0, 0.5],
+    [0.5, 0.75],
+  ])("jitters a visible re-dial within its backoff step (random %s)", async (random, share) => {
+    vi.spyOn(Math, "random").mockReturnValue(random);
+    await renderAndAttach();
+    closeNewest(1006);
+    await elapse(RECONNECT_BACKOFF_MS[0] * share - 1);
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    await elapse(1);
+    expect(terminalSessionMock.instances).toHaveLength(2);
+    vi.restoreAllMocks();
   });
 
   it.each([1006, 4400])(
