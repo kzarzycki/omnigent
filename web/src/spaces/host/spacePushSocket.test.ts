@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Guards shared Space push subscriptions, recovery, and terminal shutdown. The owner key and URL are injected.
 
+import { restoreNetwork, serveFromRemoteHost, setOnline } from "@/test/network";
 import { noteRoutingKey, spaceRoutingKey } from "../api/spaceApi";
 import {
   HEARTBEAT_DEAD_MS,
@@ -132,6 +133,19 @@ describe("SpacePushHub", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("retries slowly while offline and soon after the network returns", () => {
+    serveFromRemoteHost();
+    setOnline(false);
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
+    lastSocket().drop(1006);
+    vi.advanceTimersByTime(40_000);
+    expect(opened).toHaveLength(1);
+    setOnline(true);
+    vi.advanceTimersByTime(250);
+    expect(opened).toHaveLength(2);
+    restoreNetwork();
   });
 
   it("opens nothing for a space with no owner key yet", () => {

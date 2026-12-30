@@ -30,7 +30,12 @@ import {
 } from "@/lib/host";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
-import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
+import {
+  isPageHidden,
+  isPageOffline,
+  nextReconnectDelay,
+  RECONNECT_MAX_MS,
+} from "@/lib/reconnectBackoff";
 import { subscribeServerRecovered } from "@/lib/serverRestart";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import {
@@ -191,6 +196,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private openedAt: number | null = null;
   // Set when the pending reconnect timer was scheduled on the hidden cadence.
   private hiddenRetryPending = false;
+  // Set when it was scheduled on that cadence because the device was offline.
+  private offlineRetryPending = false;
   // Set once the pending reconnect has waited for a rate-limit window that
   // opened or grew after it was scheduled; it then dials, whatever comes next.
   private redialDeferred = false;
@@ -244,6 +251,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
+      window.addEventListener("online", this.onOnline);
     }
     this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
     if (this.background === "closed") return;
@@ -260,6 +268,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.failedAttempts = 0;
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      window.removeEventListener("online", this.onOnline);
     }
     this.unsubscribeRecovered?.();
     this.unsubscribeRecovered = null;
@@ -522,6 +531,18 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     }
   };
 
+  /** The network is back: retry soon instead of sitting out the offline wait. */
+  private readonly onOnline = (): void => {
+    if (this.reconnectTimer === null || !this.offlineRetryPending || isPageHidden()) return;
+    clearTimeout(this.reconnectTimer);
+    this.offlineRetryPending = false;
+    this.hiddenRetryPending = false;
+    const delay = nextReconnectDelay(1, false);
+    this.reconnectScheduledAt = Date.now();
+    this.reconnectDueAt = this.reconnectScheduledAt + delay;
+    this.reconnectTimer = setTimeout(this.redial, delay);
+  };
+
   /**
    * A request got through after refused ones, so the limit may have lifted: a reconnect
    * waiting out the page's rate-limit window goes now, and an ordinary one keeps its
@@ -586,6 +607,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
+    this.offlineRetryPending = isPageOffline();
     const delay = nextReconnectDelay(this.failedAttempts, hidden, true);
     this.waitingOutWindow = false;
     this.reconnectScheduledAt = Date.now();

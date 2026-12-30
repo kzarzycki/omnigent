@@ -7,6 +7,7 @@ import {
   RECONNECT_MAX_MS,
   RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
+import { restoreNetwork, serveFromRemoteHost, setOnline } from "@/test/network";
 import { observeServerResponse } from "./serverRestart";
 import {
   RATE_LIMIT_WAIT_JITTER,
@@ -500,6 +501,45 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  describe("while offline", () => {
+    beforeEach(() => {
+      serveFromRemoteHost();
+      vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    });
+    afterEach(restoreNetwork);
+
+    it("dials at most 14 times in 10 minutes, then once soon after the network returns", () => {
+      setOnline(false);
+      sessionUpdatesSocket.start();
+      for (let elapsed = 0; elapsed < 600_000; elapsed += 100) {
+        if (latestWs().readyState === 0) latestWs().close();
+        vi.advanceTimersByTime(100);
+      }
+      expect(FakeWebSocket.instances.length).toBeLessThanOrEqual(14);
+      if (latestWs().readyState === 0) latestWs().close();
+
+      const dialed = FakeWebSocket.instances.length;
+      setOnline(true);
+      vi.advanceTimersByTime(RECONNECT_BASE_MS);
+      expect(FakeWebSocket.instances).toHaveLength(dialed + 1);
+      latestWs().open();
+      vi.advanceTimersByTime(60_000);
+      expect(FakeWebSocket.instances).toHaveLength(dialed + 1);
+    });
+
+    it("leaves a hidden page on its slow cadence when the network returns", () => {
+      setOnline(false);
+      setPageHidden(true);
+      sessionUpdatesSocket.start();
+      latestWs().close();
+      setOnline(true);
+      vi.advanceTimersByTime(HIDDEN_FLOOR_MS - 1);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      fireVisibilityChange(false);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+    });
   });
 
   it("fires only the retry already pending when the page hides mid-outage", () => {

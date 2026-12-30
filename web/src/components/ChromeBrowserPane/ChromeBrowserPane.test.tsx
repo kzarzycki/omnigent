@@ -6,6 +6,7 @@ import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { restoreNetwork, serveFromRemoteHost, setOnline } from "@/test/network";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import {
   chromeFrame as frame,
@@ -1066,6 +1067,33 @@ describe("ChromeBrowserPane", () => {
       vi.advanceTimersByTime(250);
     });
     expect(FakeWebSocket.instances).toHaveLength(10);
+  });
+
+  it("retries slowly while offline, and once soon after the network returns", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    serveFromRemoteHost();
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    setOnline(false);
+    const dialed = FakeWebSocket.instances.length;
+    act(() => FakeWebSocket.instances.at(-1)!.drop(1006));
+    act(() => {
+      vi.advanceTimersByTime(40_000);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(dialed);
+    act(() => setOnline(true));
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(dialed + 1);
+    // A later online event finds no offline retry to hurry, so it opens no second socket.
+    act(() => setOnline(true));
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(dialed + 1);
+    restoreNetwork();
   });
 
   it("reopens the page the user asked for once setup signs the browser in", async () => {
