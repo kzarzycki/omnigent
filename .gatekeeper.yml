@@ -2,15 +2,65 @@
 # Why each setting is what it is, and how to undo it: .agents/loop.md, Approvals.
 
 spec:
-  auto:
-    - paths:   # fork tooling only: the gate, loop settings, agent docs, the fork's own skills
-        - mise.toml
-        - .agents/loop.md
-        - .agents/loop.yml
-        - AGENTS.md
-        - CLAUDE.md
-        - .claude/skills/cloud-dev/**
-        - .claude/skills/fork-sync/**
+  auto: true   # every spec, except one a level below holds for an approval
+
+risk:   # lowest first; a change takes the highest level whose label or `when` holds, else the first
+  levels:
+    - name: low
+      spec: policy
+      merge: gates
+    - name: high
+      label: risk:high
+      when:
+        verifier: true
+        labels: [risk:high]   # `label` alone rates the merge; this also holds the spec for the owner
+        paths:
+          # the gate, CI, the merge queue and the loop's settings
+          - .github/**
+          - CODEOWNERS
+          - .gatekeeper.yml
+          - .mergify.yml
+          - .agents/loop.*
+          # sign-in, accounts, grants and credentials
+          - omnigent/cli_auth.py
+          - omnigent/cli_credentials.py
+          - omnigent/cli_passkeys.py
+          - omnigent/db/account_authority.py
+          - omnigent/factory/sharing_policy.py
+          - omnigent/git_credential_github.py
+          - omnigent/host/*credential*
+          - omnigent/host/mcp_secrets.py
+          - omnigent/host/workspace_tokens.py
+          - omnigent/inner/*credential*
+          - omnigent/inner/databricks_token.py
+          - omnigent/inner/egress/grants.py
+          - omnigent/inner/model_auth.py
+          - omnigent/runtime/credentials/**
+          - omnigent/server/scheduled/run_sharing.py
+          - omnigent/spaces/accounts.py
+          - omnigent/server/accounts_*
+          - omnigent/server/auth.py
+          - omnigent/server/device_grant_store.py
+          - omnigent/server/identity_migration.py
+          - omnigent/server/oidc*
+          - omnigent/server/passwords.py
+          - omnigent/server/permissions.py
+          - omnigent/server/session_sharing.py
+          - omnigent/server/sharing_settings.py
+          - omnigent/server/step_up.py
+          - omnigent/server/webauthn_service.py
+          - omnigent/server/routes/*auth*
+          - omnigent/server/routes/*credentials.py
+          - omnigent/server/routes/*permissions.py
+          - omnigent/server/routes/passkeys.py
+          - omnigent/server/routes/sharing.py
+          - omnigent/stores/credential_store/**
+          - omnigent/stores/permission_store/**
+      spec: approval
+      merge: gates
+    - name: critical
+      label: risk:critical
+      merge: approval
 
 checks:
   changed: mise run check-fast
