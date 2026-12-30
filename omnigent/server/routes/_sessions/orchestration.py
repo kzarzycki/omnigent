@@ -19382,6 +19382,16 @@ async def _create_session_from_existing_agent(
 
                 validated_launch_args = role_permission_args(selected_harness, stored_mode)
 
+    # A named worker's codex default bypass is a fallback too: Factory's default outranks it.
+    if (
+        sub_spec is not None
+        and body.permission_mode is None
+        and validated_launch_args == list(_CODEX_DEFAULT_LAUNCH_ARGS)
+        and _spec_leaves_permission_mode_open(sub_spec)
+    ):
+        spec_default_launch_args = validated_launch_args
+        validated_launch_args = None
+
     # Apply only to new roles and workers. A continuation keeps its source's mode.
     worker_source = _parent_for_routing or created_by
     same_agent_source = worker_source is not None and worker_source.agent_id == agent.id
