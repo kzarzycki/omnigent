@@ -7596,6 +7596,7 @@ def _iter_complete_jsonl_records(
     max_bytes: int | None = None,
     byte_limit: int | None = None,
     resume_check: bytes | None = None,
+    decode_errors: str = "strict",
 ) -> Iterator[_JsonlRecord]:
     """
     Yield what :func:`_read_complete_jsonl_records` reads, holding one record at a time.
@@ -7609,6 +7610,8 @@ def _iter_complete_jsonl_records(
     :param byte_limit: Stop before a record that would pass this many bytes
         past where the read began, e.g. ``1048576``. ``None`` reads to the end.
     :param resume_check: See :func:`_read_complete_jsonl_records`.
+    :param decode_errors: How to treat a record that is not valid UTF-8:
+        ``"strict"`` yields it without text, ``"replace"`` reads what it can.
     :returns: Complete records in file order.
     """
     if cursor.byte_offset < 0:
@@ -7657,7 +7660,7 @@ def _iter_complete_jsonl_records(
                 if emit_after_line is not None and cursor.line <= emit_after_line:
                     continue
                 try:
-                    text = raw.decode("utf-8")
+                    text = raw.decode("utf-8", errors=decode_errors)
                 except UnicodeDecodeError:
                     text = None
                 yielded_bytes += len(raw)
