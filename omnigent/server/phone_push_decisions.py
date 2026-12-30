@@ -1,7 +1,7 @@
 """When a session is worth a push notice: a plain state machine with no I/O.
 
-A turn end is told once the session has stayed idle for a while, and not again until
-its owner opens the session or writes to it. A question is told at once.
+A turn end is due once the session has stayed idle for a while. Each phone is told once
+until the owner opens the session or writes to it. A question is told at once.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ class _TurnEnd:
     failed: bool
     # When to tell; ``None`` while a child session still runs.
     due: float | None
-    # Tell only the phones that asked to wait for background work.
+    # Background work ended, not a turn: only phones that held out for it are left to tell.
     after_background_work: bool = False
 
 
@@ -40,7 +40,6 @@ class DueTurnEnd[Key: Hashable]:
 
     session: Key
     kind: NoticeKind
-    after_background_work: bool
 
 
 class PushDecisions[Key: Hashable]:
@@ -60,26 +59,18 @@ class PushDecisions[Key: Hashable]:
         self._has_open_question = has_open_question
         self._waiting: dict[Key, _TurnEnd] = {}
         self._held_for_work: LRUCache[Key, bool] = LRUCache(_REMEMBERED)
-        self._told: LRUCache[Key, bool] = LRUCache(_REMEMBERED)
-        # Told on some phones, while one that held out never heard.
-        self._owed: LRUCache[Key, bool] = LRUCache(_REMEMBERED)
+        # The phones told about each session since its owner last opened it.
+        self._told: LRUCache[Key, set[str]] = LRUCache(_REMEMBERED)
         self._questions: LRUCache[tuple[Key, str], bool] = LRUCache(_REMEMBERED)
 
     def turn_started(self, session: Key) -> None:
         """The session works again, so its last turn end was only a step."""
-        waiting = self._waiting.pop(session, None)
-        held = self._held_for_work.pop(session, None)
-        if held or (waiting is not None and waiting.after_background_work):
-            self._owed[session] = True
+        self._waiting.pop(session, None)
+        self._held_for_work.pop(session, None)
 
     def turn_ended(self, session: Key, *, failed: bool) -> None:
         """A running turn finished or stopped with an error."""
-        owed = self._owed.pop(session, None)
-        told = session in self._told
-        if owed or not told:
-            self._waiting[session] = _TurnEnd(
-                failed, self._clock() + SETTLE_S, after_background_work=told
-            )
+        self._waiting[session] = _TurnEnd(failed, self._clock() + SETTLE_S)
 
     def turn_failed_late(self, session: Key) -> None:
         """An error arrived for a turn that had already gone idle."""
@@ -112,15 +103,22 @@ class PushDecisions[Key: Hashable]:
     def session_opened(self, session: Key) -> None:
         """The owner opened the session or wrote to it."""
         self._told.pop(session, None)
-        self._held_for_work.pop(session, None)
-        self._owed.pop(session, None)
+        self.stop_holding(session)
+
+    def claim(self, session: Key, phone: str) -> bool:
+        """Whether *phone* is still to be told of a turn end; claiming counts as telling it."""
+        told = self._told.setdefault(session, set())
+        if phone in told:
+            return False
+        told.add(phone)
+        return True
 
     def hold_for_background_work(self, session: Key) -> None:
         """Some phones wait for the session's background work to end."""
         self._held_for_work[session] = True
 
     def stop_holding(self, session: Key) -> None:
-        """No phone waits for background work after all."""
+        """No phone waits for background work any more."""
         self._held_for_work.pop(session, None)
         waiting = self._waiting.get(session)
         if waiting is not None and waiting.after_background_work:
@@ -132,10 +130,6 @@ class PushDecisions[Key: Hashable]:
             self._waiting[session] = _TurnEnd(
                 False, self._clock() + SETTLE_S, after_background_work=True
             )
-
-    def not_told(self, session: Key) -> None:
-        """Nobody was told after all, so the next turn end may be."""
-        self._told.pop(session, None)
 
     def next_due(self) -> float | None:
         """When to call :meth:`take_due` next."""
@@ -157,7 +151,6 @@ class PushDecisions[Key: Hashable]:
             # The open question was told already, and says more.
             if self._has_open_question(session):
                 continue
-            self._told[session] = True
             kind = NoticeKind.FAILED if end.failed else NoticeKind.FINISHED
-            settled.append(DueTurnEnd(session, kind, end.after_background_work))
+            settled.append(DueTurnEnd(session, kind))
         return settled

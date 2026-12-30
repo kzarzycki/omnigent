@@ -156,42 +156,34 @@ class PhonePush:
     def _tell_due(self) -> None:
         self._timer = None
         for end in self._decisions.take_due():
-            self._start(end.session, end.kind, after_background_work=end.after_background_work)
+            self._start(end.session, end.kind)
         self._set_timer()
 
-    def _start(self, key: _Key, kind: NoticeKind, *, after_background_work: bool = False) -> None:
-        task = self._loop.create_task(
-            self._tell(key, kind, after_background_work), name="phone-push"
-        )
+    def _start(self, key: _Key, kind: NoticeKind) -> None:
+        task = self._loop.create_task(self._tell(key, kind), name="phone-push")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _tell(self, key: _Key, kind: NoticeKind, after_background_work: bool) -> None:
+    async def _tell(self, key: _Key, kind: NoticeKind) -> None:
         try:
             with workspace_scope(key[0]):
-                told = self._enabled() and await self._tell_owner(key, kind, after_background_work)
+                if self._enabled():
+                    await self._tell_owner(key, kind)
         except Exception as exc:  # noqa: BLE001 - one notice must not stop the next
             _logger.warning("phone push failed (%s)", type(exc).__name__)
-            told = False
-        if not told and kind is not NoticeKind.QUESTION:
-            self._decisions.not_told(key)
 
-    async def _tell_owner(self, key: _Key, kind: NoticeKind, after_background_work: bool) -> bool:
+    async def _tell_owner(self, key: _Key, kind: NoticeKind) -> None:
         if kind is NoticeKind.FINISHED:
             # Before the read, so work that ends during it isn't missed.
             self._decisions.hold_for_background_work(key)
         target = await asyncio.to_thread(self._target, key[1])
+        if target is not None:
+            self._owners[key] = target.owner
         devices = [] if target is None else target.devices
         if kind is NoticeKind.QUESTION:
-            wanted = [device for device in devices if device.notify_filter != "off"]
-            held = []
+            now = [device for device in devices if device.notify_filter != "off"]
         else:
-            wanted = [
-                device
-                for device in devices
-                if device.notify_filter == "all"
-                and (device.hold_for_background_work or not after_background_work)
-            ]
+            wanted = [device for device in devices if device.notify_filter == "all"]
             held = [
                 device
                 for device in wanted
@@ -203,12 +195,12 @@ class PhonePush:
             if not held:
                 self._decisions.stop_holding(key)
                 self._set_timer()
-        if target is None or not wanted:
-            return False
-        self._owners[key] = target.owner
-        now = [device for device in wanted if device not in held]
+            now = [
+                device
+                for device in wanted
+                if device not in held and self._decisions.claim(key, device.token)
+            ]
         await asyncio.gather(*(self._send(device, kind, key[1]) for device in now))
-        return bool(now)
 
     async def _send(self, device: PushDevice, kind: NoticeKind, session_id: str) -> None:
         result = await self._sender.send(

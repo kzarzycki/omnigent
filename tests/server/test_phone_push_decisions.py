@@ -13,7 +13,7 @@ import pytest_asyncio
 from omnigent.runtime import pending_elicitations
 from omnigent.server import phone_push, session_live_state
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
-from omnigent.server.phone_push_decisions import SETTLE_S, DueTurnEnd, NoticeKind, PushDecisions
+from omnigent.server.phone_push_decisions import SETTLE_S, NoticeKind, PushDecisions
 from omnigent.server.phone_push_sender import SendResult
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes._sessions.common import _session_status_cache
@@ -62,7 +62,11 @@ class _World:
 
     def after(self, seconds: float) -> list[tuple[str, NoticeKind]]:
         self.now += seconds
-        return [(end.session, end.kind) for end in self.decisions.take_due()]
+        return [
+            (end.session, end.kind)
+            for end in self.decisions.take_due()
+            if self.decisions.claim(end.session, "phone")
+        ]
 
 
 def test_a_turn_end_is_told_once_until_the_owner_opens_the_session() -> None:
@@ -145,12 +149,24 @@ def test_background_work_ending_tells_the_phones_that_held_out() -> None:
     world = _World()
     world.start("s")
     world.end("s")
-    world.after(SETTLE_S)
+    world.now += SETTLE_S
+    world.decisions.take_due()
     world.decisions.hold_for_background_work("s")
     world.decisions.background_work_ended("s")
-    world.now += SETTLE_S
-    assert world.decisions.take_due() == [DueTurnEnd("s", NoticeKind.FINISHED, True)]
+    assert world.after(SETTLE_S) == [("s", NoticeKind.FINISHED)]
     world.decisions.background_work_ended("s")
+    assert world.after(SETTLE_S) == []
+
+
+def test_opening_the_session_ends_the_wait_after_background_work() -> None:
+    """Otherwise a phone told before the owner looked would be told again."""
+    world = _World()
+    world.start("s")
+    world.end("s")
+    assert world.after(SETTLE_S) == [("s", NoticeKind.FINISHED)]
+    world.decisions.hold_for_background_work("s")
+    world.decisions.background_work_ended("s")
+    world.decisions.session_opened("s")
     assert world.after(SETTLE_S) == []
 
 
@@ -459,6 +475,69 @@ async def test_a_phone_that_holds_out_hears_a_later_turn(
     assert sorted(token for token, _, _ in server.phone.sent) == ["other"] * other_phone + [
         "phone"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", range(20))
+async def test_each_phone_is_told_once_in_any_order_of_events(server: _Server, seed: int) -> None:
+    """One phone holds out for background work and one doesn't; neither affects the other."""
+    rng = random.Random(seed)
+    server.register(hold_for_background_work=True)
+    server.devices.register(None, "2" * 32, PushDevice("android", "other", "all", False))
+    session = server.store.create_conversation(title="a").id
+    told: list[str] = []
+    background = False
+
+    async def wait() -> None:
+        before = len(server.phone.sent)
+        await server.wait()
+        new = [token for token, _, _ in server.phone.sent[before:]]
+        assert not (background and "phone" in new)
+        told.extend(new)
+        assert len(told) == len(set(told))
+
+    events = ["turn"] * 5 + ["start", "work", "work", "open", "wait"]
+    for _ in range(40):
+        event = rng.choice(events)
+        if event == "turn":
+            _publish(session, "running", "idle")
+            if rng.random() < 0.7:
+                await wait()
+        elif event == "start":
+            _publish(session, "running")
+        elif event == "work":
+            background = not background
+            session_helpers._set_background_work_running(session, background)
+        elif event == "open":
+            await wait()
+            phone_push.session_opened(session, None)
+            told.clear()
+        else:
+            await wait()
+    background = False
+    session_helpers._set_background_work_running(session, False)
+    _publish(session, "running", "idle")
+    await wait()
+    assert sorted(told) == ["other", "phone"]
+
+
+@pytest.mark.asyncio
+async def test_a_phone_told_already_is_not_told_again_for_one_that_holds_out(
+    server: _Server,
+) -> None:
+    server.register(hold_for_background_work=True)
+    server.devices.register(None, "2" * 32, PushDevice("android", "other", "all", False))
+    session = server.store.create_conversation(title="a").id
+    server.store.set_background_work_running(session, True)
+    for _ in range(2):
+        _publish(session, "running", "idle")
+        await server.wait()
+        assert [token for token, _, _ in server.phone.sent] == ["other"]
+    _publish(session, "running")
+    session_helpers._set_background_work_running(session, False)
+    _publish(session, "idle")
+    await server.wait()
+    assert [token for token, _, _ in server.phone.sent] == ["other", "phone"]
 
 
 @pytest.mark.asyncio
