@@ -3215,7 +3215,7 @@ def register_core_routes(
                         enriched = await with_execution_source(enriched, conv)
                         send = _rc.post("/v1/sessions", json=enriched, timeout=10.0)
                         # An id-only fallback isn't a full setup, so it isn't recorded.
-                        if initializer is not None and len(enriched) > 3:
+                        if initializer is not None and "session_init" in enriched:
                             # Recorded for the runner's tunnel, so recovering the parent's tree
                             # joins this setup instead of resuming the session's first turn again.
                             send = initializer.record(conv, _rc, send, read=instructions_read)
