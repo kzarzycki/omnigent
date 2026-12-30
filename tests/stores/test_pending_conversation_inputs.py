@@ -681,6 +681,8 @@ def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_u
         "id",
         "created_at",
         "status",
+        # Names the messages held until the session goes idle, which stay queued.
+        "data",
     }
     assert [item.id for item in store.list_pending_inputs(session.id)] == (
         [submitted.id] if cancel else [submitted.id, queued.id]
