@@ -2136,7 +2136,7 @@ async def test_run_turn_preserves_refused_input_but_keeps_post_submit_failures_a
         == {
             # The runner resends only the persisted draft.
             "draft_persisted": "claude_submit_not_accepted",
-            "pending_prompt": "claude_prompt_pending",
+            "pending_prompt": None if submitted else "claude_prompt_pending",
             "missing_target": "claude_terminal_not_advertised",
             "capture_lost": None,
         }[refusal]

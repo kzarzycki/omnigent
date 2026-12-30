@@ -372,6 +372,13 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     )
 
 
+def _parent_transcript_cost(
+    path: Path, cache: dict[Path, forwarder._TranscriptUsageCacheEntry]
+) -> float | None:
+    usage = forwarder._transcript_usage_size_cached(path, include_sidechains=False, cache=cache)
+    return usage.cost_usd if usage is not None else None
+
+
 def test_transcript_cost_reprices_only_appended_records(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -391,10 +398,8 @@ def test_transcript_cost_reprices_only_appended_records(
             for index in range(2000)
         ],
     )
-    cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
-    assert forwarder._transcript_cost_size_cached(
-        path, include_sidechains=False, cache=cache
-    ) == pytest.approx(60_000.0)
+    cache: dict[Path, forwarder._TranscriptUsageCacheEntry] = {}
+    assert _parent_transcript_cost(path, cache) == pytest.approx(60_000.0)
 
     priced_size = path.stat().st_size
     appended = "".join(
@@ -407,7 +412,7 @@ def test_transcript_cost_reprices_only_appended_records(
     with path.open("a", encoding="utf-8") as handle:
         handle.write(appended)
     bytes_read = count_bytes_read(monkeypatch, tmp_path)
-    cost = forwarder._transcript_cost_size_cached(path, include_sidechains=False, cache=cache)
+    cost = _parent_transcript_cost(path, cache)
 
     assert cost == pytest.approx(60_080.0)
     reread = bytes_read.get("session.jsonl", 0)
@@ -453,17 +458,13 @@ def test_transcript_cost_reprices_a_rewritten_transcript_from_its_start(
         file_access.run_at_end_of_file(
             monkeypatch, path, lambda: write_records("new", new_count, 2)
         )
-    cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
-    assert forwarder._transcript_cost_size_cached(
-        path, include_sidechains=False, cache=cache
-    ) == pytest.approx(90.0)
+    cache: dict[Path, forwarder._TranscriptUsageCacheEntry] = {}
+    assert _parent_transcript_cost(path, cache) == pytest.approx(90.0)
 
     if rewrite != "rewritten_as_read_ends":
         write_records("new", new_count, 2)
     assert (path.stat().st_size > priced_size) == (rewrite != "shrunk")
-    assert forwarder._transcript_cost_size_cached(
-        path, include_sidechains=False, cache=cache
-    ) == pytest.approx(60.0 * new_count)
+    assert _parent_transcript_cost(path, cache) == pytest.approx(60.0 * new_count)
 
 
 def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(

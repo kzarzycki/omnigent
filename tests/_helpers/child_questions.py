@@ -223,10 +223,17 @@ async def question_family(
                 else frozenset()
             )
         )
+
+        async def resolve_as_person(request: httpx.Request) -> None:
+            # Agents name their session in this header; a person's own resolve has none.
+            if request.url.path.endswith("/resolve"):
+                request.headers.pop("X-Omnigent-Orchestration-Source", None)
+
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://example.com",
             headers={"X-Omnigent-Orchestration-Source": parent.id},
+            event_hooks={"request": [resolve_as_person]},
         ) as client:
             try:
                 yield QuestionFamily(
