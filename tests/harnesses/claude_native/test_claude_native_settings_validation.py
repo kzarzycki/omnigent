@@ -360,7 +360,8 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
             startup_patch.setattr(terminal_module, "create_exec_launcher", stop_before_spawn)
             with pytest.raises(RuntimeError, match="stop before spawning"):
                 await instance._launch_impl()
-        assert startup_targets == [str(runner_tools / "claude")]
+        # A sandboxed launch finds the CLI on the terminal's own PATH first.
+        assert startup_targets == [str(terminal_tools / "claude")]
         selected_command = startup_targets[0]
     launches = []
     payloads = []
