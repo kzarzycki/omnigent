@@ -1618,6 +1618,15 @@ def _pending_inputs_to_settle(session: Session, conversation_id: str) -> list[Sq
     return rows
 
 
+def _select_conversation_row(session: Session, conversation_id: str) -> SqlConversation | None:
+    """Read one conversation's columns without building an ORM object."""
+    row = session.execute(
+        _SELECT_CONVERSATION_ROW,
+        {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+    ).one_or_none()
+    return cast("SqlConversation | None", row)
+
+
 def _fetch_labels(
     session: Session,
     conversation_id: str,
@@ -3577,7 +3586,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return ConversationWithAgent(cached)
         if label_keys is not None:
             with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-                row = session.get(SqlConversation, (ws, conversation_id))
+                row = _select_conversation_row(session, conversation_id)
                 if row is None:
                     return ConversationWithAgent(None)
                 meta = self._get_meta(conversation_id)
@@ -3588,7 +3597,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
             joined = self._fetch_joined(session, [conversation_id], include_agent=include_agent)
             if joined is None:
-                row = session.get(SqlConversation, (ws, conversation_id))
+                row = _select_conversation_row(session, conversation_id)
                 if row is None:
                     return ConversationWithAgent(None)
                 meta = self._get_meta(conversation_id)
