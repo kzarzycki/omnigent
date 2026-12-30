@@ -101,7 +101,8 @@ def test_with_the_refusal_off_an_exposed_host_launches_as_before_and_warns(
 
     argv = build()
 
-    assert any(arg.startswith("--csrf_token=") for arg in argv)
+    # The token goes through the environment, so the command line never shows it.
+    assert not any(arg.startswith("--csrf_token") for arg in argv)
     assert any(
         "Set" in r.getMessage() and launch.REQUIRE_HIDEPID_ENV_VAR in r.getMessage()
         for r in caplog.records

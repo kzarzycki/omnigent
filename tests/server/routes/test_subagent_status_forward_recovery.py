@@ -366,6 +366,7 @@ async def test_recover_real_body_retry_resolves_healed_runner() -> None:
 )
 async def test_boot_failure_wakes_parent_through_its_own_runner(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     parent_runner: str,
 ) -> None:
     """
@@ -373,11 +374,11 @@ async def test_boot_failure_wakes_parent_through_its_own_runner(
 
     The boot/launch failure forward goes to the child's runner first; when
     that runner is gone, the failure is delivered on the parent's runner
-    instead of failing the request while the parent waits forever. A parent
-    on that same, unreachable runner still fails loudly.
+    instead of leaving the parent to wait forever. A parent on that same,
+    unreachable runner is not told, and the server logs it: the failed turn is
+    already stored, so failing the request would only invite a resend.
     """
     from omnigent.entities import ErrorData
-    from omnigent.errors import OmnigentError
 
     child = _conv("conv_child", runner_id="runner_child", parent_id="conv_parent")
     child.kind = "sub_agent"
@@ -403,11 +404,11 @@ async def test_boot_failure_wakes_parent_through_its_own_runner(
     error = ErrorData(source="execution", code="workspace_missing", message="Workspace is gone.")
 
     if parent_runner == "runner_child":
-        with pytest.raises(OmnigentError):
-            await sessions_mod._forward_native_subagent_terminal_failure(
-                "conv_child", child, error, None, store
-            )
+        await sessions_mod._forward_native_subagent_terminal_failure(
+            "conv_child", child, error, None, store
+        )
         assert posted == []
+        assert "its parent's runner wasn't told" in caplog.text
         return
     await sessions_mod._forward_native_subagent_terminal_failure(
         "conv_child", child, error, None, store

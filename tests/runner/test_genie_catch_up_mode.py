@@ -107,10 +107,9 @@ async def test_a_catch_up_turn_spawns_genie_in_the_sessions_mode(
     _conv, _harness, env = pm.get_client_calls[-1]
     assert env is not None
     assert env["HARNESS_GENIE_PERMISSION_MODE"] == expected
-    # The mode comes from init: catch-up makes no session read of its own.
-    assert not any(
-        url.rstrip("/") == f"/v1/sessions/{SESSION_ID}" for url in server_client.get_urls
-    )
+    # The mode comes from init: catch-up's one session read is for a model picked meanwhile.
+    reads = [url for url in server_client.get_urls if url.rstrip("/").endswith(SESSION_ID)]
+    assert reads == [f"/v1/sessions/{SESSION_ID}"]
 
 
 @pytest.mark.asyncio
