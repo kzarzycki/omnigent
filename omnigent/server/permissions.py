@@ -376,6 +376,7 @@ def _check_session_access(
         return True
 
     visited: set[str] = set()
+    conv: Conversation | None = None
     while True:
         if max_ancestors is not None:
             if conversation_id in visited or len(visited) >= max_ancestors:
@@ -385,6 +386,16 @@ def _check_session_access(
             conv = conversation
         elif ancestry is not None and conversation_id in ancestry:
             conv = ancestry[conversation_id]
+        elif ancestry is None:
+            # Nobody keeps the rows, so walk by parent id alone.
+            conv = None
+            found, parent_id = conversation_parent_id(conversation_store, conversation_id)
+            if not found:
+                return False
+            if parent_id is None:
+                break
+            conversation_id = parent_id
+            continue
         else:
             conv = (
                 conversation_store.get_conversation(conversation_id)
@@ -400,11 +411,12 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if permission_store.check_access(user_id, conv.id, required_level):
+    root_id = conv.id if conv is not None else conversation_id
+    if permission_store.check_access(user_id, root_id, required_level):
         return True
     if _project_session_access.get() is None:
         return False
-    conv = conversation or (
+    conv = conv or (
         conversation_store.get_conversation(conversation_id)
         if label_keys is None
         else conversation_store.get_conversation(conversation_id, label_keys=label_keys)

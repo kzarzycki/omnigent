@@ -603,11 +603,16 @@ def authorize_session_with_agent(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> tuple[SessionAccess, ConversationWithAgent]:
     """Authorize a caller, then read the session and its agent, on one checkout.
 
     Nothing is kept past the call: each request authorizes against, and gets,
     rows read for it.
+
+    :param ancestry: Request-scoped rows to collect: the session and, for a
+        sub-agent, the parents its access walked.
 
     :returns: The access result, exactly as :func:`require_access_and_level_sync`
         gives it, and the session, also for callers whose access check reads no
@@ -623,6 +628,7 @@ def authorize_session_with_agent(
             permission_store,
             conversation_store,
             load_agent=True,
+            ancestry=ancestry,
         )
         loaded = access.loaded or conversation_with_agent(conversation_store, conversation_id)
         conversation = loaded.conversation

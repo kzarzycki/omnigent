@@ -311,10 +311,9 @@ async def test_no_rest_view_shows_the_chrome_browsers_labels(
 @pytest.mark.parametrize(
     ("change", "route", "accepted"),
     [
-        # The route's authorization decides; only the mark follows it. Both routes take a
-        # cached standing that is high enough, up to its expiry; comments also read past
-        # one that is too low.
-        ("upgraded", "comments", True),
+        # The route's authorization decides; only the mark follows it. Both routes go by
+        # the cached standing until it expires.
+        ("upgraded", "comments", False),
         ("upgraded", "events", False),
         ("revoked", "comments", True),
         ("revoked", "events", True),

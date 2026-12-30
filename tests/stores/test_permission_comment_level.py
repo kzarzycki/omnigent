@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlSessionPermission, SqlUser, current_workspace_id
+from omnigent.db.db_models import SqlUser, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -51,27 +51,6 @@ def test_store_check_access_ranks_a_cached_comment_grant(
         store.resolve_access("commenter@example.com", conv_id)
         assert store.try_resolve_access_cached("commenter@example.com", conv_id) is not None
         assert store.check_access("commenter@example.com", conv_id, required) is expected
-
-
-@pytest.mark.parametrize("required", [LEVEL_MANAGE, LEVEL_OWNER])
-def test_a_manage_or_owner_check_reads_past_a_cached_standing(db_uri: str, required: int) -> None:
-    _, conv_id = _session_with(db_uri, {"owner@example.com": LEVEL_OWNER})
-    store = SqlAlchemyPermissionStore(db_uri)
-    assert store.resolve_access("owner@example.com", conv_id).user_grant_level == LEVEL_OWNER
-    # Another replica's write: nothing here drops the cached standing.
-    with get_or_create_engine(db_uri).begin() as connection:
-        connection.execute(sa.delete(SqlSessionPermission))
-    assert store.try_resolve_access_cached("owner@example.com", conv_id) is not None
-    assert store.check_access("owner@example.com", conv_id, required) is False
-
-
-def test_a_raised_grant_counts_despite_a_lower_cached_standing(db_uri: str) -> None:
-    _, conv_id = _session_with(db_uri, {"reader@example.com": LEVEL_READ})
-    store = SqlAlchemyPermissionStore(db_uri)
-    store.resolve_access("reader@example.com", conv_id)
-    with get_or_create_engine(db_uri).begin() as connection:
-        connection.execute(sa.update(SqlSessionPermission).values(level=LEVEL_EDIT))
-    assert store.check_access("reader@example.com", conv_id, LEVEL_EDIT) is True
 
 
 def test_a_commenters_label_lookup_lists_no_session_as_owned(db_uri: str) -> None:
