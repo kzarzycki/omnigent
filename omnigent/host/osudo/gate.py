@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pwd
@@ -25,6 +26,7 @@ import yaml
 from omnigent.host.osudo.attribution import CallerAttribution, attribute_caller
 from omnigent.host.osudo.constants import (
     DEFAULT_AUDIT_LOG_PATH,
+    DEFAULT_CONFIG_D_DIR,
     DEFAULT_CONFIG_PATH,
     DEFAULT_CONSUMED_DB_PATH,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -46,6 +48,11 @@ from omnigent.host.osudo.security import (
     snapshot_executable,
     verify_root_owned_path,
     verify_sudo_grant_offline,
+)
+from omnigent.host.osudo.sudoers import (
+    SudoersValidationError,
+    config_path_for_user,
+    validate_username,
 )
 from omnigent.host.osudo.templates import COMMAND_TEMPLATES
 
@@ -195,6 +202,47 @@ def _safe_json_bytes(raw: bytes) -> dict[str, Any]:
         return {"detail": raw.decode("utf-8", errors="replace").strip()}
 
 
+def resolve_gate_config_path(
+    env: Mapping[str, str],
+    *,
+    config_d_dir: Path = DEFAULT_CONFIG_D_DIR,
+    legacy_config_path: Path = DEFAULT_CONFIG_PATH,
+    check_permissions: bool = True,
+) -> Path:
+    """Resolve the root-owned config for ``SUDO_USER``, with read-only legacy fallback.
+
+    1. Validate ``SUDO_USER`` (set by ``sudo`` from the real invoking UID); fail closed if
+       missing or invalid.
+    2. If ``<config_d_dir>/<SUDO_USER>.yaml`` exists (or is a symlink), return it after
+       verifying ``config_d_dir`` is root-owned and not group/world-writable.
+    3. Otherwise fall back read-only to ``legacy_config_path`` if it exists.
+    4. Fail closed (exit 126) if neither exists.
+    """
+    raw_user = env.get("SUDO_USER")
+    if raw_user is None or not raw_user or raw_user != raw_user.strip():
+        raise SudoGateSecurityError(
+            "SUDO_USER is missing or invalid; omnigent-sudo-gate must be invoked via sudo"
+        )
+    try:
+        valid_user = validate_username(raw_user)
+        per_user_path = config_path_for_user(valid_user, config_d_dir=config_d_dir)
+    except SudoersValidationError as exc:
+        raise SudoGateSecurityError(f"Invalid SUDO_USER: {raw_user!r}") from exc
+
+    if os.path.lexists(per_user_path):
+        if check_permissions:
+            verify_root_owned_path(config_d_dir, require_private=False, check_owner=True)
+        return per_user_path
+
+    if os.path.lexists(legacy_config_path):
+        return legacy_config_path
+
+    raise SudoGateSecurityError(
+        f"No sudo-gate config found for user {valid_user!r} at {per_user_path} "
+        f"or legacy {legacy_config_path}"
+    )
+
+
 def load_config(
     config_path: Path = DEFAULT_CONFIG_PATH,
     *,
@@ -326,7 +374,11 @@ def append_audit_entry(audit_log_path: Path, entry: dict[str, Any]) -> None:
             0o640,
         )
         try:
-            os.write(fd, line)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                os.write(fd, line)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
     except OSError:
@@ -371,7 +423,9 @@ def _parse_caller_identity(env: Mapping[str, str]) -> tuple[int, int, str | None
 def run_gate(
     raw_argv: Sequence[str],
     *,
-    config_path: Path = DEFAULT_CONFIG_PATH,
+    config_path: Path | None = None,
+    config_d_dir: Path = DEFAULT_CONFIG_D_DIR,
+    legacy_config_path: Path = DEFAULT_CONFIG_PATH,
     env: Mapping[str, str] | None = None,
     cwd: str | None = None,
     check_root: bool = True,
@@ -403,13 +457,24 @@ def run_gate(
         return _refuse("must run with euid 0 via /usr/bin/sudo")
 
     try:
-        config = load_config(config_path, check_permissions=check_root)
+        resolved_config_path = (
+            config_path
+            if config_path is not None
+            else resolve_gate_config_path(
+                source_env,
+                config_d_dir=config_d_dir,
+                legacy_config_path=legacy_config_path,
+                check_permissions=check_root,
+            )
+        )
+        config = load_config(resolved_config_path, check_permissions=check_root)
         audit_path = config.audit_log_path
         audit_base["host_id"] = config.host_id
 
         caller_uid, caller_gid, caller_user, caller_groups = _parse_caller_identity(source_env)
         audit_base["caller_uid"] = caller_uid
         audit_base["caller_user"] = caller_user
+        audit_base["sudo_user"] = caller_user
         if caller_uid not in config.allowed_uids:
             raise SudoGateSecurityError(f"Calling UID {caller_uid} is not in allowed_uids")
 

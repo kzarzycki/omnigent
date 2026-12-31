@@ -595,14 +595,16 @@ def test_timeout_outside_the_range_is_a_usage_error(value: str) -> None:
     assert "--timeout" in result.output
 
 
-def _installed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **overrides: str) -> Path:
-    """Point the installer at a ``sudo-gate.yaml`` that already holds a token."""
+def _installed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, username: str = "alice", **overrides: str
+) -> Path:
+    """Point the installer at a per-user ``sudo-gate.d/<user>.yaml`` holding a token."""
     config = {"server_url": "https://srv.example", "host_id": "host_1", "token": "tok_old"}
-    path = tmp_path / "sudo-gate.yaml"
+    paths = installer_mod.OsudoPaths(config_path=tmp_path / "sudo-gate.yaml")
+    path = paths.user_config_path(username)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(config | overrides), encoding="utf-8")
-    monkeypatch.setattr(
-        installer_mod, "DEFAULT_OSUDO_PATHS", installer_mod.OsudoPaths(config_path=path)
-    )
+    monkeypatch.setattr(installer_mod, "DEFAULT_OSUDO_PATHS", paths)
     return path
 
 
@@ -712,3 +714,75 @@ def test_refresh_refuses_a_token_it_cannot_reuse(
     assert captured == {} and path.read_bytes() == before
     if overrides:
         assert checked == [], "a token must not be sent for another server or host"
+
+
+def test_second_user_install_does_not_reuse_first_user_or_legacy_token(
+    fake_omnigent: Path, non_root: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _installed(monkeypatch, tmp_path, username="alice")
+    # Also place a legacy sudo-gate.yaml on disk.
+    legacy = tmp_path / "sudo-gate.yaml"
+    legacy.write_text(
+        yaml.safe_dump({"server_url": "https://srv.example", "host_id": "host_1", "token": "old"}),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        host_osudo_install,
+        ["--user", "bob", "--allow", _ALLOW, "--print-sudo"],
+        obj={},
+    )
+    assert result.exit_code == 0, result.output
+    # Bob has no sudo-gate.d/bob.yaml yet, so a fresh token is minted for bob.
+    assert len(non_root) == 1
+    assert Path(non_root[0]).read_text(encoding="utf-8") == "tok_secret\n"
+    assert "--token-file" in result.output
+
+
+def test_cli_uninstall_and_status_accept_user_option(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.cli import host_osudo_status, host_osudo_uninstall
+
+    captured_uninstall: dict[str, Any] = {}
+
+    def _fake_uninstall(**kwargs: Any) -> dict[str, Any]:
+        captured_uninstall.update(kwargs)
+        return {"uninstalled": True, "removed": ["/etc/omnigent/sudo-gate.d/bob.yaml"]}
+
+    monkeypatch.setattr(installer_mod, "uninstall_osudo", _fake_uninstall)
+    res_un = CliRunner().invoke(host_osudo_uninstall, ["--user", "bob"], obj={})
+    assert res_un.exit_code == 0, res_un.output
+    assert captured_uninstall["username"] == "bob"
+
+    captured_status: dict[str, Any] = {}
+
+    def _fake_status(**kwargs: Any) -> dict[str, Any]:
+        captured_status.update(kwargs)
+        return {
+            "installed": True,
+            "platform": "Linux",
+            "files": {},
+            "sudoers_valid": True,
+            "sudoers_detail": "",
+            "allowed_commands": ["/usr/bin/systemctl *"],
+            "allow_all": False,
+            "config": {
+                "host_id": "h1",
+                "server_url": "https://srv.example",
+                "allowed_uids": [1001],
+            },
+            "users": {},
+        }
+
+    monkeypatch.setattr(installer_mod, "status_osudo", _fake_status)
+    res_st = CliRunner().invoke(host_osudo_status, ["--user", "bob", "--json"], obj={})
+    assert res_st.exit_code == 0, res_st.output
+    assert captured_status["username"] == "bob"
+
+    # As root with no --user, status passes username=None to show all installed users.
+    captured_status.clear()
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    res_root = CliRunner().invoke(host_osudo_status, ["--json"], obj={})
+    assert res_root.exit_code == 0, res_root.output
+    assert captured_status["username"] is None

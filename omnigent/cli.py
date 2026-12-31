@@ -14101,18 +14101,24 @@ def host_osudo_install(
     if new_token and token_file is not None:
         raise click.UsageError("--new-token cannot be combined with --token-file")
 
-    from omnigent.host.osudo.installer import has_installed_config
-
-    # Minting revokes the previous token at once, so a refresh must not do it.
-    reuse_token = token_file is None and not new_token and has_installed_config()
+    from omnigent.host.osudo.installer import OsudoInstallError, has_installed_config
 
     if os.geteuid() == 0 and delete_token_file and token_file is not None:
         # Runs when the command ends, even if resolving the target below fails.
         root_token_file = token_file
         ctx.call_on_close(lambda: root_token_file.unlink(missing_ok=True))
 
-    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
     resolved_user = username or os.environ.get("SUDO_USER") or getpass.getuser()
+
+    # Minting revokes the previous token at once, so a refresh must not do it.
+    try:
+        reuse_token = (
+            token_file is None and not new_token and has_installed_config(username=resolved_user)
+        )
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
 
     def _mint_osudo_token() -> str:
         data = _mint_osudo_token_request(
@@ -14197,7 +14203,9 @@ def host_osudo_install(
         return
 
     if reuse_token:
-        token_value = _reusable_osudo_token(base_url=base_url, host_id=target_host_id)
+        token_value = _reusable_osudo_token(
+            base_url=base_url, host_id=target_host_id, username=resolved_user
+        )
     elif token_file is not None:
         token_value = token_file.read_text(encoding="utf-8").strip()
     else:
@@ -14217,7 +14225,7 @@ def host_osudo_install(
     )
 
 
-def _reusable_osudo_token(*, base_url: str, host_id: str) -> str:
+def _reusable_osudo_token(*, base_url: str, host_id: str, username: str | None = None) -> str:
     """Return the installed osudo token once the server still accepts it."""
     import httpx as _httpx
 
@@ -14227,7 +14235,7 @@ def _reusable_osudo_token(*, base_url: str, host_id: str) -> str:
     from omnigent.util.tls import client_ssl_context
 
     try:
-        token = read_installed_token(server_url=base_url, host_id=host_id)
+        token = read_installed_token(server_url=base_url, host_id=host_id, username=username)
     except OsudoInstallError as exc:
         raise click.ClickException(str(exc)) from exc
     # A wait on a request that does not exist: 401 means the token, anything else passed auth.
@@ -14324,6 +14332,15 @@ def _host_osudo_install_as_root(
 
 @host_osudo.command("uninstall")
 @click.option(
+    "--user",
+    "username",
+    default=None,
+    help=(
+        "Local non-root Unix user to uninstall osudo for "
+        "(default: SUDO_USER / current user; omit as root without SUDO_USER for legacy uninstall)."
+    ),
+)
+@click.option(
     "--keep-audit-log",
     is_flag=True,
     default=False,
@@ -14340,16 +14357,25 @@ def _host_osudo_install_as_root(
 @click.pass_context
 def host_osudo_uninstall(
     ctx: click.Context,
+    username: str | None,
     keep_audit_log: bool,
     revoke_token: bool,
     server: str | None,
     host_id: str | None,
 ) -> None:
-    """Remove /etc/sudoers.d/omnigent, omnigent-sudo-gate, osudo, and root config."""
+    """Remove per-user (or legacy) osudo config and sudoers drop-in."""
+    import getpass
+
     from omnigent.host.osudo.installer import OsudoInstallError, uninstall_osudo
 
+    resolved_user = username or (os.environ.get("SUDO_USER") or "").strip() or None
+    if resolved_user is None and os.geteuid() != 0:
+        current_user = getpass.getuser()
+        if current_user != "root":
+            resolved_user = current_user
+
     try:
-        result = uninstall_osudo(keep_audit_log=keep_audit_log)
+        result = uninstall_osudo(username=resolved_user, keep_audit_log=keep_audit_log)
     except OsudoInstallError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -14375,16 +14401,36 @@ def host_osudo_uninstall(
         except _httpx.HTTPError as exc:
             click.echo(f"Warning: could not revoke server osudo token: {exc}", err=True)
 
-    click.echo(f"Uninstalled omnigent-sudo-gate ({len(result['removed'])} item(s) removed).")
+    user_note = f" for {resolved_user}" if resolved_user else ""
+    click.echo(
+        f"Uninstalled omnigent-sudo-gate{user_note} ({len(result['removed'])} item(s) removed)."
+    )
 
 
 @host_osudo.command("status")
+@click.option(
+    "--user",
+    "username",
+    default=None,
+    help="Inspect a specific Unix user's osudo config (when omitted as root, shows all users).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Print JSON output.")
-def host_osudo_status(as_json: bool) -> None:
-    """Show installation state, /etc/sudoers.d/omnigent validation, and config summary."""
-    from omnigent.host.osudo.installer import status_osudo
+def host_osudo_status(username: str | None, as_json: bool) -> None:
+    """Show installation state, sudoers validation, and per-user or legacy config summary."""
+    import getpass
 
-    info = status_osudo()
+    from omnigent.host.osudo.installer import OsudoInstallError, status_osudo
+
+    target_user = username
+    if target_user is None and os.geteuid() != 0:
+        candidate = (os.environ.get("SUDO_USER") or "").strip() or getpass.getuser()
+        if candidate and candidate != "root":
+            target_user = candidate
+
+    try:
+        info = status_osudo(username=target_user)
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps(info, indent=2, sort_keys=True))
         return
@@ -14408,6 +14454,14 @@ def host_osudo_status(as_json: bool) -> None:
             click.echo(f"  uids:    {info['config'].get('allowed_uids')}")
         elif info["config"].get("note"):
             click.echo(f"  config:  {info['config']['note']}")
+    users = info.get("users")
+    if isinstance(users, dict) and len(users) > 1:
+        click.echo("  per-user configs:")
+        for user_name, user_info in users.items():
+            cfg = user_info.get("config") if isinstance(user_info, dict) else None
+            host_id_val = cfg.get("host_id") if isinstance(cfg, dict) and "host_id" in cfg else "?"
+            installed_flag = user_info.get("installed")
+            click.echo(f"    - {user_name}: installed={installed_flag} host_id={host_id_val}")
 
 
 @cli.command(hidden=True)

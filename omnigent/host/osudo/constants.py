@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-DEFAULT_SUDOERS_PATH = Path("/etc/sudoers.d/omnigent")
+DEFAULT_SUDOERS_DIR = Path("/etc/sudoers.d")
+DEFAULT_SUDOERS_PATH = DEFAULT_SUDOERS_DIR / "omnigent"
 DEFAULT_CONFIG_DIR = Path("/etc/omnigent")
+DEFAULT_CONFIG_D_DIR = DEFAULT_CONFIG_DIR / "sudo-gate.d"
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "sudo-gate.yaml"
 DEFAULT_GATE_PATH = Path("/usr/local/libexec/omnigent-sudo-gate")
 DEFAULT_RUNTIME_DIR = Path("/usr/local/lib/omnigent-sudo-gate")

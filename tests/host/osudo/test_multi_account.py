@@ -1,0 +1,682 @@
+"""Multi-account osudo unit and concurrent integration tests."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import http.server
+import io
+import json
+import os
+import sqlite3
+import stat
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from omnigent.host.osudo.constants import (
+    EXIT_REFUSED,
+    OSUDO_HOST_ID_HEADER,
+    OSUDO_TOKEN_HEADER,
+)
+from omnigent.host.osudo.gate import resolve_gate_config_path, run_gate
+from omnigent.host.osudo.installer import (
+    OsudoPaths,
+    has_installed_config,
+    install_osudo,
+    read_installed_token,
+    status_osudo,
+    uninstall_osudo,
+)
+from omnigent.host.osudo.security import SudoGateSecurityError
+from omnigent.host.osudo.sudoers import (
+    SudoersValidationError,
+    config_path_for_user,
+    find_visudo,
+    sanitize_sudoers_username,
+    sudoers_path_for_user,
+    validate_username,
+)
+from omnigent.server.approval_signing import GrantSigner
+
+
+def _make_paths(tmp_path: Path) -> OsudoPaths:
+    return OsudoPaths(
+        sudoers_path=tmp_path / "etc" / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "etc" / "omnigent" / "sudo-gate.yaml",
+        gate_path=tmp_path / "usr" / "local" / "libexec" / "omnigent-sudo-gate",
+        runtime_dir=tmp_path / "usr" / "local" / "lib" / "omnigent-sudo-gate",
+        wrapper_path=tmp_path / "usr" / "local" / "bin" / "osudo",
+        audit_log_path=tmp_path / "var" / "log" / "omnigent-sudo-gate" / "audit.jsonl",
+        consumed_db_path=tmp_path / "var" / "lib" / "omnigent-sudo-gate" / "consumed.db",
+    )
+
+
+def _make_executable(path: Path, content: str = "#!/bin/sh\necho ok\n") -> Path:
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _write_config_file(
+    path: Path,
+    signer: GrantSigner,
+    *,
+    server_url: str = "https://omnigent.example.com",
+    host_id: str,
+    token: str,
+    allowed_uids: list[int],
+    audit_log_path: Path,
+    consumed_db_path: Path,
+) -> Path:
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "server_url": server_url,
+                "host_id": host_id,
+                "token": token,
+                "pinned_public_key": signer.public_jwk(),
+                "pinned_kid": signer.kid,
+                "allowed_uids": allowed_uids,
+                "require_session_attribution": False,
+                "allow_unattributed": True,
+                "audit_log_path": str(audit_log_path),
+                "consumed_db_path": str(consumed_db_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(path, 0o600)
+    return path
+
+
+class _MockApprovalServer:
+    """Real HTTP approval broker stub signing Ed25519 grants for one host/token."""
+
+    def __init__(self, *, signer: GrantSigner, host_id: str, expected_token: str) -> None:
+        self.signer = signer
+        self.host_id = host_id
+        self.expected_token = expected_token
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._counter = 0
+
+        server_ref = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                _ = (format, args)
+
+            def do_POST(self) -> None:
+                if self.path != "/v1/approvals/requests":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                tok = self.headers.get(OSUDO_TOKEN_HEADER)
+                hid = self.headers.get(OSUDO_HOST_ID_HEADER)
+                if tok != server_ref.expected_token or hid != server_ref.host_id:
+                    body = json.dumps({"detail": "Unauthorized"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                with server_ref._lock:
+                    server_ref._counter += 1
+                    seq = server_ref._counter
+                    server_ref.requests.append(payload)
+
+                now = int(time.time())
+                grant_id = f"grant_{server_ref.host_id[:8]}_{seq}"
+                signed = server_ref.signer.sign_grant_claims(
+                    grant_id=grant_id,
+                    user_id=f"user_{server_ref.host_id[:6]}",
+                    action_kind="sudo",
+                    target_pattern=" ".join(payload["argv"]),
+                    scope_type="host",
+                    scope_value=server_ref.host_id,
+                    duration_kind="once",
+                    created_at=now,
+                    expires_at=now + 120,
+                    exec_constraints={
+                        "hid": server_ref.host_id,
+                        "argv": payload["argv"],
+                        "cwd": payload["cwd"],
+                        "ruid": 0,
+                        "rgid": 0,
+                        "cuid": payload["caller_uid"],
+                        "nonce": payload["request_nonce"],
+                        "argv0_sha256": payload["argv0_sha256"],
+                    },
+                )
+                resp = json.dumps(
+                    {
+                        "request_id": f"apr_{server_ref.host_id[:8]}_{seq}",
+                        "status": "approved",
+                        "approved": True,
+                        "grant": {"id": grant_id, "signed_token": signed},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        port = self._httpd.server_address[1]
+        return f"http://127.0.0.1:{port}"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+def test_username_validation_and_sudoers_sanitization(tmp_path: Path) -> None:
+    assert validate_username("alice") == "alice"
+    assert validate_username("bob.smith") == "bob.smith"
+    assert validate_username("svc_user-1") == "svc_user-1"
+
+    assert sanitize_sudoers_username("alice") == "alice"
+    assert sanitize_sudoers_username("bob.smith") == "bob_smith"
+    assert sudoers_path_for_user("bob.smith", sudoers_dir=tmp_path) == (
+        tmp_path / "omnigent-bob_smith"
+    )
+    assert config_path_for_user("bob.smith", config_d_dir=tmp_path) == tmp_path / "bob.smith.yaml"
+
+    for bad in (
+        "",
+        "root",
+        "../alice",
+        "alice/bob",
+        "alice\\bob",
+        "a..b",
+        "alice\x00",
+        "alice\nbob",
+        "alice bob",
+        ".alice",
+        "-alice",
+    ):
+        with pytest.raises(SudoersValidationError):
+            validate_username(bad)
+        with pytest.raises(SudoersValidationError):
+            config_path_for_user(bad, config_d_dir=tmp_path)
+        with pytest.raises(SudoersValidationError):
+            sudoers_path_for_user(bad, sudoers_dir=tmp_path)
+
+
+def test_resolve_gate_config_path_per_user_legacy_fallback_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    config_d = tmp_path / "sudo-gate.d"
+    config_d.mkdir(mode=0o755)
+    legacy = tmp_path / "sudo-gate.yaml"
+
+    # Neither per-user nor legacy exists -> fail closed.
+    with pytest.raises(SudoGateSecurityError, match="No sudo-gate config found"):
+        resolve_gate_config_path(
+            {"SUDO_USER": "alice"},
+            config_d_dir=config_d,
+            legacy_config_path=legacy,
+            check_permissions=False,
+        )
+
+    # Legacy exists -> read-only fallback for bob.
+    legacy_bytes = b"legacy: true\n"
+    legacy.write_bytes(legacy_bytes)
+    assert (
+        resolve_gate_config_path(
+            {"SUDO_USER": "bob"},
+            config_d_dir=config_d,
+            legacy_config_path=legacy,
+            check_permissions=False,
+        )
+        == legacy
+    )
+    assert legacy.read_bytes() == legacy_bytes
+
+    # Per-user config takes precedence over legacy for alice.
+    alice_cfg = config_d / "alice.yaml"
+    alice_cfg.write_text("user: alice\n", encoding="utf-8")
+    assert (
+        resolve_gate_config_path(
+            {"SUDO_USER": "alice"},
+            config_d_dir=config_d,
+            legacy_config_path=legacy,
+            check_permissions=False,
+        )
+        == alice_cfg
+    )
+    # Bob still falls back to legacy.
+    assert (
+        resolve_gate_config_path(
+            {"SUDO_USER": "bob"},
+            config_d_dir=config_d,
+            legacy_config_path=legacy,
+            check_permissions=False,
+        )
+        == legacy
+    )
+
+    # Missing or invalid SUDO_USER fails closed even when legacy exists.
+    for bad_env in (
+        {},
+        {"SUDO_USER": ""},
+        {"SUDO_USER": "root"},
+        {"SUDO_USER": "../sudo-gate"},
+        {"SUDO_USER": "alice/bob"},
+        {"SUDO_USER": " alice"},
+    ):
+        with pytest.raises(SudoGateSecurityError):
+            resolve_gate_config_path(
+                bad_env,
+                config_d_dir=config_d,
+                legacy_config_path=legacy,
+                check_permissions=False,
+            )
+
+
+def test_run_gate_fail_closed_on_missing_invalid_sudo_user_and_cross_user_uid(
+    tmp_path: Path,
+) -> None:
+    signer = GrantSigner()
+    exe = _make_executable(tmp_path / "cmd.sh")
+    config_d = tmp_path / "sudo-gate.d"
+    legacy = tmp_path / "sudo-gate.yaml"
+    _write_config_file(
+        config_d / "bob.yaml",
+        signer,
+        host_id="b" * 32,
+        token="tok-bob",
+        allowed_uids=[1001],
+        audit_log_path=tmp_path / "audit.jsonl",
+        consumed_db_path=tmp_path / "consumed.db",
+    )
+
+    # Missing SUDO_USER -> exit 126.
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_d_dir=config_d,
+        legacy_config_path=legacy,
+        env={"SUDO_UID": "1001", "SUDO_GID": "1001"},
+        cwd=str(tmp_path),
+        check_root=False,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert "SUDO_USER" in err.getvalue()
+
+    # Path traversal SUDO_USER -> exit 126.
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_d_dir=config_d,
+        legacy_config_path=legacy,
+        env={"SUDO_UID": "1001", "SUDO_GID": "1001", "SUDO_USER": "../bob"},
+        cwd=str(tmp_path),
+        check_root=False,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+
+    # Alice (UID 1000) trying to use bob's config -> refused by allowed_uids.
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_d_dir=config_d,
+        legacy_config_path=legacy,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000", "SUDO_USER": "bob"},
+        cwd=str(tmp_path),
+        check_root=False,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert "allowed_uids" in err.getvalue()
+
+
+def test_run_gate_rejects_symlink_and_unsafe_permissions_on_per_user_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signer = GrantSigner()
+    config_d = tmp_path / "sudo-gate.d"
+    config_d.mkdir(mode=0o755)
+    legacy = tmp_path / "sudo-gate.yaml"
+
+    # Symlinked per-user config is refused even when legacy exists.
+    target = tmp_path / "real.yaml"
+    _write_config_file(
+        target,
+        signer,
+        host_id="a" * 32,
+        token="tok-a",
+        allowed_uids=[1000],
+        audit_log_path=tmp_path / "audit.jsonl",
+        consumed_db_path=tmp_path / "consumed.db",
+    )
+    _write_config_file(
+        legacy,
+        signer,
+        host_id="l" * 32,
+        token="tok-legacy",
+        allowed_uids=[1000],
+        audit_log_path=tmp_path / "audit.jsonl",
+        consumed_db_path=tmp_path / "consumed.db",
+    )
+    link_cfg = config_d / "alice.yaml"
+    link_cfg.symlink_to(target)
+
+    # Bypass euid check and owner check so we test symlink/permission rejection as non-root.
+    real_verify = __import__(
+        "omnigent.host.osudo.security", fromlist=["verify_root_owned_path"]
+    ).verify_root_owned_path
+    monkeypatch.setattr(
+        "omnigent.host.osudo.gate.verify_root_owned_path",
+        lambda p, *, require_private=False, check_owner=True: real_verify(
+            p, require_private=require_private, check_owner=False
+        ),
+    )
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    exe = _make_executable(tmp_path / "cmd.sh")
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_d_dir=config_d,
+        legacy_config_path=legacy,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000", "SUDO_USER": "alice"},
+        cwd=str(tmp_path),
+        check_root=True,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert "symlink" in err.getvalue().lower()
+
+    # Replace symlink with 0644 file -> refused as unsafe permissions.
+    link_cfg.unlink()
+    _write_config_file(
+        link_cfg,
+        signer,
+        host_id="a" * 32,
+        token="tok-a",
+        allowed_uids=[1000],
+        audit_log_path=tmp_path / "audit.jsonl",
+        consumed_db_path=tmp_path / "consumed.db",
+    )
+    os.chmod(link_cfg, 0o644)
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_d_dir=config_d,
+        legacy_config_path=legacy,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000", "SUDO_USER": "alice"},
+        cwd=str(tmp_path),
+        check_root=True,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert "unsafe permissions" in err.getvalue().lower()
+
+
+def test_dual_user_install_status_and_uninstall_isolation(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    signer_a = GrantSigner()
+    signer_b = GrantSigner()
+
+    # Pre-existing legacy config and sudoers must never be clobbered.
+    paths.config_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_cfg_bytes = yaml.safe_dump(
+        {
+            "server_url": "https://legacy.example.com",
+            "host_id": "0" * 32,
+            "token": "tok-legacy",
+            "pinned_public_key": signer_a.public_jwk(),
+            "allowed_uids": [999],
+        }
+    ).encode("utf-8")
+    paths.config_path.write_bytes(legacy_cfg_bytes)
+    paths.sudoers_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_sudoers_bytes = b"# legacy single-account sudoers\n"
+    paths.sudoers_path.write_bytes(legacy_sudoers_bytes)
+
+    use_visudo = bool(find_visudo())
+
+    res_alice = install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/systemctl *"],
+        server_url="https://server-a.example.com",
+        host_id="a" * 32,
+        token="tok-alice",
+        pinned_public_key=signer_a.public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=use_visudo,
+    )
+    alice_cfg = paths.user_config_path("alice")
+    alice_sudoers = paths.user_sudoers_path("alice")
+    assert res_alice["config_path"] == str(alice_cfg)
+    assert res_alice["sudoers_path"] == str(alice_sudoers)
+    alice_cfg_snapshot = alice_cfg.read_bytes()
+    alice_sudoers_snapshot = alice_sudoers.read_bytes()
+
+    # Install second user with a dot in username -> sanitized sudoers filename.
+    res_bob = install_osudo(
+        username="bob.smith",
+        allowed_uid=1001,
+        allowed_commands=["/usr/bin/journalctl *"],
+        server_url="https://server-b.example.com",
+        host_id="b" * 32,
+        token="tok-bob",
+        pinned_public_key=signer_b.public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=use_visudo,
+    )
+    bob_cfg = paths.user_config_path("bob.smith")
+    bob_sudoers = paths.user_sudoers_path("bob.smith")
+    assert bob_sudoers.name == "omnigent-bob_smith"
+    assert res_bob["config_path"] == str(bob_cfg)
+    assert res_bob["sudoers_path"] == str(bob_sudoers)
+
+    # Permissions check.
+    assert stat.S_IMODE(os.stat(paths.resolved_config_d_dir).st_mode) == 0o755
+    assert stat.S_IMODE(os.stat(alice_cfg).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(bob_cfg).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(alice_sudoers).st_mode) == 0o440
+    assert stat.S_IMODE(os.stat(bob_sudoers).st_mode) == 0o440
+
+    # Installing bob did not touch alice or legacy files.
+    assert alice_cfg.read_bytes() == alice_cfg_snapshot
+    assert alice_sudoers.read_bytes() == alice_sudoers_snapshot
+    assert paths.config_path.read_bytes() == legacy_cfg_bytes
+    assert paths.sudoers_path.read_bytes() == legacy_sudoers_bytes
+
+    # Per-user token lookup is isolated.
+    assert has_installed_config(username="alice", paths=paths) is True
+    assert has_installed_config(username="bob.smith", paths=paths) is True
+    assert has_installed_config(username="carol", paths=paths) is False
+    assert (
+        read_installed_token(
+            server_url="https://server-a.example.com",
+            host_id="a" * 32,
+            username="alice",
+            paths=paths,
+        )
+        == "tok-alice"
+    )
+    assert (
+        read_installed_token(
+            server_url="https://server-b.example.com",
+            host_id="b" * 32,
+            username="bob.smith",
+            paths=paths,
+        )
+        == "tok-bob"
+    )
+
+    # Status reports all users when username=None, and one user when username is given.
+    st_all = status_osudo(paths=paths)
+    assert st_all["installed"] is True
+    assert set(st_all["users"]) == {"alice", "bob.smith"}
+    assert st_all["users"]["alice"]["config"]["host_id"] == "a" * 32
+    assert st_all["users"]["bob.smith"]["config"]["host_id"] == "b" * 32
+    assert st_all["legacy_installed"] is True
+
+    st_alice = status_osudo(username="alice", paths=paths)
+    assert st_alice["installed"] is True
+    assert st_alice["username"] == "alice"
+    assert st_alice["config"]["host_id"] == "a" * 32
+    assert st_alice["allowed_commands"] == ["/usr/bin/systemctl *"]
+
+    # Uninstall alice: bob, legacy, and shared binaries/runtime remain intact.
+    rm_alice = uninstall_osudo(username="alice", paths=paths, require_root=False)
+    assert rm_alice["uninstalled"] is True
+    assert rm_alice["shared_removed"] is False
+    assert not alice_cfg.exists()
+    assert not alice_sudoers.exists()
+    assert bob_cfg.exists()
+    assert bob_sudoers.exists()
+    assert paths.gate_path.exists()
+    assert paths.wrapper_path.exists()
+    assert paths.runtime_dir.exists()
+    assert paths.config_path.exists()
+    assert paths.sudoers_path.exists()
+
+    # Uninstall bob.smith: shared binaries STILL remain because legacy sudo-gate.yaml exists.
+    rm_bob = uninstall_osudo(username="bob.smith", paths=paths, require_root=False)
+    assert rm_bob["uninstalled"] is True
+    assert rm_bob["shared_removed"] is False
+    assert not bob_cfg.exists()
+    assert not bob_sudoers.exists()
+    assert paths.gate_path.exists()
+    assert paths.wrapper_path.exists()
+    assert paths.runtime_dir.exists()
+
+    # Uninstall legacy: now nothing remains, so shared binaries and runtime are removed.
+    rm_legacy = uninstall_osudo(username=None, paths=paths, require_root=False)
+    assert rm_legacy["uninstalled"] is True
+    assert rm_legacy["shared_removed"] is True
+    assert not paths.config_path.exists()
+    assert not paths.sudoers_path.exists()
+    assert not paths.gate_path.exists()
+    assert not paths.wrapper_path.exists()
+    assert not paths.runtime_dir.exists()
+
+
+def test_concurrent_two_user_gate_execution_against_distinct_servers(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    signer_a = GrantSigner()
+    signer_b = GrantSigner()
+    host_a = "a" * 32
+    host_b = "b" * 32
+
+    server_a = _MockApprovalServer(signer=signer_a, host_id=host_a, expected_token="tok-alice")
+    server_b = _MockApprovalServer(signer=signer_b, host_id=host_b, expected_token="tok-bob")
+    try:
+        install_osudo(
+            username="alice",
+            allowed_uid=1000,
+            allowed_commands=["/bin/true"],
+            server_url=server_a.url,
+            host_id=host_a,
+            token="tok-alice",
+            pinned_public_key=signer_a.public_jwk(),
+            allow_unattributed=True,
+            paths=paths,
+            require_root=False,
+            validate_sudoers=False,
+        )
+        install_osudo(
+            username="bob",
+            allowed_uid=1001,
+            allowed_commands=["/bin/true"],
+            server_url=server_b.url,
+            host_id=host_b,
+            token="tok-bob",
+            pinned_public_key=signer_b.public_jwk(),
+            allow_unattributed=True,
+            paths=paths,
+            require_root=False,
+            validate_sudoers=False,
+        )
+
+        exe = _make_executable(tmp_path / "cmd.sh")
+        per_user_calls = 6
+        total_calls = per_user_calls * 2
+        barrier = threading.Barrier(total_calls)
+
+        def _invoke(user: str, uid: int, idx: int) -> tuple[str, int, str]:
+            barrier.wait(timeout=10)
+            err = io.StringIO()
+            executed: list[list[str]] = []
+            rc = run_gate(
+                ["--", str(exe), f"--call={user}-{idx}"],
+                config_d_dir=paths.resolved_config_d_dir,
+                legacy_config_path=paths.config_path,
+                env={
+                    "SUDO_UID": str(uid),
+                    "SUDO_GID": str(uid),
+                    "SUDO_USER": user,
+                },
+                cwd=str(tmp_path),
+                check_root=False,
+                exec_fn=lambda _path, argv, _env: executed.append(argv),
+                attribution_fn=lambda _u: None,
+                stderr=err,
+            )
+            assert len(executed) == (1 if rc == 0 else 0)
+            return user, rc, err.getvalue()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=total_calls) as pool:
+            futures = [
+                pool.submit(_invoke, "alice", 1000, idx) for idx in range(per_user_calls)
+            ] + [pool.submit(_invoke, "bob", 1001, idx) for idx in range(per_user_calls)]
+            results = [f.result(timeout=30) for f in futures]
+
+        for user, rc, stderr_text in results:
+            assert rc == 0, f"{user} failed: {stderr_text}"
+
+        # Each mock server saw only its own user's requests.
+        assert len(server_a.requests) == per_user_calls
+        assert len(server_b.requests) == per_user_calls
+        assert all(req["caller_uid"] == 1000 for req in server_a.requests)
+        assert all(req["caller_uid"] == 1001 for req in server_b.requests)
+
+        # Shared consumed.db recorded all 12 distinct grants cleanly in WAL mode.
+        conn = sqlite3.connect(str(paths.consumed_db_path))
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            assert mode.lower() == "wal"
+            count = conn.execute("SELECT COUNT(*) FROM consumed_grants").fetchone()[0]
+            assert count == total_calls
+        finally:
+            conn.close()
+
+        # Shared audit.jsonl has 12 valid JSON lines with sudo_user and host_id.
+        raw_lines = paths.audit_log_path.read_text(encoding="utf-8").strip().splitlines()
+        assert len(raw_lines) == total_calls
+        entries = [json.loads(line) for line in raw_lines]
+        alice_entries = [e for e in entries if e.get("sudo_user") == "alice"]
+        bob_entries = [e for e in entries if e.get("sudo_user") == "bob"]
+        assert len(alice_entries) == per_user_calls
+        assert len(bob_entries) == per_user_calls
+        assert all(e["host_id"] == host_a and e["outcome"] == "exec" for e in alice_entries)
+        assert all(e["host_id"] == host_b and e["outcome"] == "exec" for e in bob_entries)
+    finally:
+        server_a.close()
+        server_b.close()

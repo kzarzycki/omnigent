@@ -10,7 +10,11 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from omnigent.host.osudo.constants import DEFAULT_GATE_PATH
+from omnigent.host.osudo.constants import (
+    DEFAULT_CONFIG_D_DIR,
+    DEFAULT_GATE_PATH,
+    DEFAULT_SUDOERS_DIR,
+)
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.\-]{0,63}$")
 _FORBIDDEN_RULE_CHARS = ("\n", "\r", "\x00", ",", ":", ";", "\\", "=", "(", ")")
@@ -24,13 +28,48 @@ class SudoersValidationError(ValueError):
 
 
 def validate_username(username: str) -> str:
-    """Validate a POSIX username safe to emit in a sudoers rule."""
+    """Validate a POSIX username safe for sudoers rules and per-user config filenames."""
+    if not isinstance(username, str) or any(
+        ch in username for ch in ("/", "\\", "\x00", "\n", "\r")
+    ):
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
     cleaned = username.strip()
-    if not cleaned or not _USERNAME_RE.fullmatch(cleaned):
+    if not cleaned or ".." in cleaned or not _USERNAME_RE.fullmatch(cleaned):
         raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
     if cleaned == "root":
         raise SudoersValidationError("Refusing to generate sudoers allowlist rules for root")
     return cleaned
+
+
+def sanitize_sudoers_username(username: str) -> str:
+    """Return a sudoers drop-in safe username (dots replaced so ``sudo`` never skips it)."""
+    return validate_username(username).replace(".", "_")
+
+
+def sudoers_path_for_user(
+    username: str,
+    *,
+    sudoers_dir: Path = DEFAULT_SUDOERS_DIR,
+) -> Path:
+    """Return ``<sudoers_dir>/omnigent-<sanitized_user>`` for a validated username."""
+    safe_name = f"omnigent-{sanitize_sudoers_username(username)}"
+    candidate = sudoers_dir / safe_name
+    if candidate.parent != sudoers_dir:
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
+    return candidate
+
+
+def config_path_for_user(
+    username: str,
+    *,
+    config_d_dir: Path = DEFAULT_CONFIG_D_DIR,
+) -> Path:
+    """Return ``<config_d_dir>/<username>.yaml`` for a validated username."""
+    valid_user = validate_username(username)
+    candidate = config_d_dir / f"{valid_user}.yaml"
+    if candidate.parent != config_d_dir:
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
+    return candidate
 
 
 def validate_allowed_command(rule: str) -> str:
