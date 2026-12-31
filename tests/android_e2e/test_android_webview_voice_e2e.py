@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
 import pytest
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Browser, Page, Playwright, expect, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 
 from tests.e2e_ui.auth._accounts_server import (
@@ -638,6 +638,11 @@ def _wait_for_cdp_target(cdp_port: int, url_prefix: str, timeout: float = 20.0) 
     raise TimeoutError(f"Timed out waiting for WebView DevTools target at {url_prefix}")
 
 
+def _connect_to_webview(pw: Playwright, cdp_port: int) -> Browser:
+    """Attach without Playwright's download setup, a browser-wide command a WebView rejects."""
+    return pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}", no_defaults=True)
+
+
 def _wait_for_cdp_page(cdp_browser: Browser, url_prefix: str, timeout: float = 20.0) -> Page:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -717,7 +722,7 @@ def _webview_identity(adb_bin: str, serial: str, server_url: str) -> tuple[str, 
     try:
         _wait_for_cdp_target(cdp_port, server_url, timeout=30.0)
         with sync_playwright() as pw:
-            webview = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            webview = _connect_to_webview(pw, cdp_port)
             try:
                 page = _wait_for_cdp_page(webview, server_url)
                 expect(page.locator(".app-shell")).to_be_visible(timeout=20_000)
@@ -728,8 +733,11 @@ def _webview_identity(adb_bin: str, serial: str, server_url: str) -> tuple[str, 
                         return r.ok ? (await r.json()).id : null;
                     }"""
                 )
-                [cookie] = [c for c in page.context.cookies() if c["name"] == "ap_session"]
-                return user_id, dict(cookie)
+                # Asked of the page: a WebView rejects Playwright's browser-wide cookie read.
+                cdp = page.context.new_cdp_session(page)
+                cookies = cdp.send("Network.getCookies", {"urls": [server_url]})["cookies"]
+                [cookie] = [c for c in cookies if c["name"] == "ap_session"]
+                return user_id, cookie
             finally:
                 webview.close()
     finally:
@@ -866,7 +874,7 @@ def test_android_webview_live_voice_on_real_emulator() -> None:
 
         test_start = time.monotonic()
         with sync_playwright() as pw:
-            cdp_browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            cdp_browser = _connect_to_webview(pw, cdp_port)
             try:
                 page = _wait_for_cdp_page(cdp_browser, server.url)
                 if f"/c/{SESSION_ID}" not in page.url:

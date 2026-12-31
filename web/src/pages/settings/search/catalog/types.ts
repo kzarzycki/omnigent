@@ -170,6 +170,8 @@ export interface SettingsRowOverlay {
 export interface SettingsAvailability {
   /** The desktop shell returned notification settings. */
   notificationSettings: boolean;
+  /** The Android app, on a server that can notify this user through ntfy. */
+  phoneNotices: boolean;
   /** The desktop shell offers ⇧⌘Space for New Agent from anywhere. */
   globalShortcut: boolean;
   /** `floating_composer` is on and the shell can change the New Agent panel's shortcut. */

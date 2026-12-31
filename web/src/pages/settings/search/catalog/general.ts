@@ -138,6 +138,28 @@ export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
   keywords: ["notifications", "unread", "badge", "background tasks", "sub-agents", "mcp", "quiet"],
 });
 
+export const PHONE_NOTICES_ENTRY = settingsEntry({
+  id: "phone-notices",
+  section: "general",
+  available: (availability) => availability.phoneNotices,
+  label: "Get notices through ntfy on this phone",
+  description:
+    "The server sends notices to the ntfy app, so Omnigent needs no connection in the background and saves battery.",
+  keywords: ["notifications", "push", "phone", "android", "battery", "background", "ntfy"],
+  parts: {
+    topic: "Open the topic in ntfy",
+    test: "Send test notice",
+    arrived: "It arrived",
+    missing: "It didn't arrive",
+  },
+  presence: {
+    topic: { states: ["setting up"] },
+    test: { states: ["setting up", "on", "in trouble"] },
+    arrived: { states: ["test sent"] },
+    missing: { states: ["test sent"] },
+  },
+});
+
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
   id: "terminal-clipboard",
   section: "general",
@@ -450,6 +472,7 @@ export const GENERAL_SETTINGS = [
   THINKING_SUMMARIES_ENTRY,
   NOTIFICATIONS_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
+  PHONE_NOTICES_ENTRY,
   INBOX_BADGE_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,

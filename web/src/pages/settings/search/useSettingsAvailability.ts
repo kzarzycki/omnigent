@@ -16,6 +16,7 @@ import {
 } from "@/lib/nativeBridge";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 
+import { usePhonePush } from "@/lib/phonePush";
 import type { SettingsAvailability } from "./catalog/types";
 
 export function useSettingsAvailability(): SettingsAvailability {
@@ -34,6 +35,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       cancelled = true;
     };
   }, []);
+  const phoneNotices = usePhonePush().state !== "unavailable";
   const globalShortcut = supportsGlobalShortcut();
   const floatingComposerFlag = isFeatureEnabled(info, "floating_composer");
   // The shell answers asynchronously; until then the New Agent row counts as absent.
@@ -72,6 +74,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   return useMemo(
     () => ({
       notificationSettings,
+      phoneNotices,
       globalShortcut,
       floatingComposerShortcut,
       widenWindowForRightSidebar,
@@ -95,6 +98,7 @@ export function useSettingsAvailability(): SettingsAvailability {
     }),
     [
       notificationSettings,
+      phoneNotices,
       globalShortcut,
       floatingComposerShortcut,
       widenWindowForRightSidebar,
