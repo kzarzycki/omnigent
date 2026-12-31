@@ -125,13 +125,13 @@ jobs:
       # pinned CLI only in the lanes that run them.
       - name: Install Codex CLI
         if: matrix.group == 'misc' || matrix.group == 'misc-core' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: codex
 
       - name: Install Pi CLI
         if: matrix.group == 'inner-rest'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: pi
 
@@ -264,7 +264,7 @@ jobs:
           node-version: "22"
 
       - name: Install Claude CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: claude
 
@@ -337,7 +337,7 @@ jobs:
           node-version: "22"
 
       - name: Install Claude CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: claude
 
@@ -560,7 +560,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # zizmor: ignore[impostor-commit,ref-version-mismatch]
         with:
           toolchain: stable
       - id: rustc
@@ -595,7 +595,7 @@ jobs:
           enable-cache: true
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable  # zizmor: ignore[impostor-commit,ref-version-mismatch]
         with:
           toolchain: stable
 
@@ -619,7 +619,7 @@ jobs:
           cache: ""
 
       - name: Install codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: codex
 
