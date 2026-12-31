@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_AFTER_MS, backgroundFeed, followPageVisibility } from "./backgroundFeed";
 import * as nativeBridge from "./nativeBridge";
 import { writeNotificationMode } from "./notificationPreferences";
+import * as phonePush from "./phonePush";
 
 type Client = "android" | "ios" | "electron" | "touch browser" | "mouse browser";
 
@@ -44,6 +45,24 @@ describe("backgroundFeed", () => {
     runOn(client);
     writeNotificationMode(mode);
     expect(backgroundFeed()).toBe(feed);
+  });
+});
+
+describe("with phone notices", () => {
+  it.each([
+    ["on", true, "closed"],
+    ["not on", false, "quiet"],
+  ] as const)("a phone that has them %s gets the right feed", (_state, active, feed) => {
+    runOn("android");
+    vi.spyOn(phonePush, "isPhonePushActive").mockReturnValue(active);
+    const setBackground = vi.fn();
+    const stop = followPageVisibility({ setBackground });
+    setHidden(true);
+    vi.advanceTimersByTime(BACKGROUND_AFTER_MS - 1);
+    expect(setBackground).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(setBackground.mock.calls).toEqual([[feed]]);
+    stop();
   });
 });
 

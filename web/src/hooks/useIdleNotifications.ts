@@ -66,6 +66,8 @@ import {
 } from "@/lib/idleTransitions";
 import { hasSeenSince, isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
 import { type NotificationMode, useNotificationMode } from "@/lib/notificationPreferences";
+import { isPhonePushActive } from "@/lib/phonePush";
+import { isPageHidden } from "@/lib/reconnectBackoff";
 import { prepareLaunchRoute } from "@/shell/floatingComposer/floatingLaunch";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import {
@@ -273,6 +275,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
     const activation = badgeActivationFor(ids, conversations);
     const key = `${count}|${activation?.navigatePath ?? ""}|${activation?.title ?? ""}|${activation?.body ?? ""}`;
     if (key === lastSentBadge.current) return;
+    // The badge is a notification on Android, and the server already sent one.
+    if (count > 0 && isPhonePushActive() && isPageHidden()) return;
     lastSentBadge.current = key;
     // Omit the second arg when there's nothing unread, so shells expecting the
     // bare-count call (and its tests) keep matching.
@@ -613,6 +617,8 @@ function notify(
   body: string,
   navigate: ReturnType<typeof useNavigate>,
 ): void {
+  // The server sends this phone its notices, so another here would be a second one.
+  if (isPhonePushActive()) return;
   const path = `/c/${conversation.id}`;
   showNotification({
     title: conversationDisplayLabel(conversation),

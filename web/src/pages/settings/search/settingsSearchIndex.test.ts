@@ -52,6 +52,7 @@ const HIDDEN_SECTION: SettingsEntry = {
 
 const SHOWN: SettingsAvailability = {
   notificationSettings: true,
+  phoneNotices: true,
   globalShortcut: true,
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
@@ -75,6 +76,7 @@ const SHOWN: SettingsAvailability = {
 };
 const HIDDEN: SettingsAvailability = {
   notificationSettings: false,
+  phoneNotices: false,
   globalShortcut: false,
   floatingComposerShortcut: false,
   widenWindowForRightSidebar: false,

@@ -160,6 +160,10 @@ class FakeTransport implements UpdatesTransport {
   setBackground(feed: BackgroundFeed): void {
     this.background = feed;
   }
+  shown: (string | null)[] = [];
+  showOnScreen(sessionId: string | null): void {
+    this.shown.push(sessionId);
+  }
   refreshes = 0;
   refreshRouting(): void {
     this.refreshes += 1;
@@ -330,6 +334,8 @@ describe("SharedSessionUpdates", () => {
     await settle();
     first.updates.setBackground("quiet");
     expect(first.transport.background).toBe("quiet");
+    first.updates.showOnScreen("a");
+    expect(first.transport.shown).toEqual(["a"]);
 
     const second = openTab(["b"]);
     await settle();

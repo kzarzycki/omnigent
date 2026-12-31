@@ -290,6 +290,12 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     else this.sendWatch();
   }
 
+  /** Tell the server which session this phone shows; one it can't hear now is told later. */
+  showOnScreen(sessionId: string | null): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: "on_screen", session_id: sessionId }));
+  }
+
   private disconnect(): void {
     this.clearWatchdog();
     this.clearReconnect();
