@@ -10,7 +10,11 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-from omnigent.host.osudo.constants import DEFAULT_GATE_PATH
+from omnigent.host.osudo.constants import (
+    DEFAULT_CONFIG_D_DIR,
+    DEFAULT_GATE_PATH,
+    DEFAULT_SUDOERS_DIR,
+)
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.\-]{0,63}$")
 _FORBIDDEN_RULE_CHARS = ("\n", "\r", "\x00", ",", ":", ";", "\\", "=", "(", ")")
@@ -24,13 +28,64 @@ class SudoersValidationError(ValueError):
 
 
 def validate_username(username: str) -> str:
-    """Validate a POSIX username safe to emit in a sudoers rule."""
+    """Validate a POSIX username safe for sudoers rules and per-user config filenames."""
+    if not isinstance(username, str) or any(
+        ch in username for ch in ("/", "\\", "\x00", "\n", "\r")
+    ):
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
     cleaned = username.strip()
-    if not cleaned or not _USERNAME_RE.fullmatch(cleaned):
+    if not cleaned or ".." in cleaned or not _USERNAME_RE.fullmatch(cleaned):
         raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
     if cleaned == "root":
         raise SudoersValidationError("Refusing to generate sudoers allowlist rules for root")
     return cleaned
+
+
+_SUDOERS_PASSTHROUGH_RE = re.compile(r"^[a-zA-Z0-9\-]$")
+
+
+def sanitize_sudoers_username(username: str) -> str:
+    """Return a collision-free sudoers drop-in safe username in ``[A-Za-z0-9_-]+``.
+
+    Escapes ``_`` (``_5f``), ``.`` (``_2e``), and any other non-``[A-Za-z0-9-]`` byte
+    as ``_<hex>`` so ``sudo`` never skips dots and distinct usernames such as ``a.b``
+    and ``a_b`` never map to the same drop-in filename.
+    """
+    valid = validate_username(username)
+    out: list[str] = []
+    for ch in valid:
+        if _SUDOERS_PASSTHROUGH_RE.match(ch):
+            out.append(ch)
+        else:
+            for byte in ch.encode("utf-8"):
+                out.append(f"_{byte:02x}")
+    return "".join(out)
+
+
+def sudoers_path_for_user(
+    username: str,
+    *,
+    sudoers_dir: Path = DEFAULT_SUDOERS_DIR,
+) -> Path:
+    """Return ``<sudoers_dir>/omnigent-<sanitized_user>`` for a validated username."""
+    safe_name = f"omnigent-{sanitize_sudoers_username(username)}"
+    candidate = sudoers_dir / safe_name
+    if candidate.parent != sudoers_dir:
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
+    return candidate
+
+
+def config_path_for_user(
+    username: str,
+    *,
+    config_d_dir: Path = DEFAULT_CONFIG_D_DIR,
+) -> Path:
+    """Return ``<config_d_dir>/<username>.yaml`` for a validated username."""
+    valid_user = validate_username(username)
+    candidate = config_d_dir / f"{valid_user}.yaml"
+    if candidate.parent != config_d_dir:
+        raise SudoersValidationError(f"Invalid sudoers username: {username!r}")
+    return candidate
 
 
 def validate_allowed_command(rule: str) -> str:
@@ -169,3 +224,23 @@ def parse_sudoers_allowed_commands(
             if rule:
                 rules.append(rule)
     return rules
+
+
+def parse_sudoers_users(
+    content: str,
+    *,
+    gate_path: Path = DEFAULT_GATE_PATH,
+) -> set[str]:
+    """Extract the set of Unix usernames granted rules in a managed sudoers file."""
+    marker = f"ALL=(root) NOPASSWD: {gate_path} -- "
+    users: set[str] = set()
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "Defaults")):
+            continue
+        if marker in line:
+            prefix, _ = line.split(marker, 1)
+            user = prefix.strip()
+            if user:
+                users.add(user)
+    return users
