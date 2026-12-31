@@ -82,10 +82,14 @@
         <!--
           Opens `omnigent://<host>/c/<id>` links, the links the iOS and desktop apps open. Any
           app can claim a custom scheme, so the link is treated as untrusted: see DeepLinkActivity.
+          Empty taskAffinity: if a link started the app's task, Android would drop its repeats.
+          excludeFromRecents keeps the link's own task from showing as a second app card.
         -->
         <activity
             android:name=".DeepLinkActivity"
             android:exported="true"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
             android:theme="@style/Theme.Omnigent.Transparent">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
