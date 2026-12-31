@@ -5569,13 +5569,14 @@ def server(
 
         account_store = SqlAlchemyAccountStore(db_uri, **schema_kwargs)
 
-    from omnigent.process_logging import configure_process_logging
+    from omnigent.process_logging import configure_process_logging, quiet_http_client_loggers
 
     _server_logger_names = ("omnigent", "uvicorn", "uvicorn.error", "uvicorn.access")
     server_log_path = configure_process_logging(
         "server",
         logger_names=_server_logger_names,
     )
+    quiet_http_client_loggers()
 
     app = create_app(
         plane=plane,

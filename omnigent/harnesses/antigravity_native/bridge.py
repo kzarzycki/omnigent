@@ -375,11 +375,8 @@ def _agy_orphan_retention_expired(bridge_dir: Path) -> bool:
 # every turn at the interactive OAuth prompt. The alternative of dropping HOME
 # isolation entirely on macOS (#1493) restored auth but reintroduced the
 # HOME-global ``mcp_config.json`` footgun (#1194) there — concurrent sessions
-# would clobber one another's relay config. ``--gemini_dir`` resolves both at
-# once: real HOME ⇒ keyring auth works on every platform; isolated gemini dir ⇒
-# per-session MCP config. Verified live (agy 1.0.12): ``agy --gemini_dir=<dir>``
-# materializes its ``antigravity-cli`` + ``config`` state under ``<dir>`` while
-# authenticating from the real-HOME keyring.
+# would clobber one another's relay config. Keep HOME for Keychain access and
+# probe the macOS keyring login under a seeded ``--gemini_dir`` at readiness.
 _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
@@ -431,6 +428,8 @@ _AGY_STATUS_LINE_SETTING = "statusLine"
 # in that session — never corruption of the real tree).
 _AGY_SEED_FILES = (
     Path("oauth_creds.json"),
+    # macOS agy can store this empty session marker beside its Keychain-backed login.
+    Path("antigravity-unified-session"),
     # Account identity agy writes beside the credential. Without it agy can hold a
     # valid token yet still prompt for account selection in a fresh Gemini dir,
     # which reads as "not signed in" on a headless launch (#1477).
@@ -441,7 +440,6 @@ _AGY_SEED_FILES = (
     # ignores the token without the session flag.
     Path("antigravity-cli") / "antigravity-oauth-token-unified",
     Path("antigravity-cli") / "antigravity-oauth-token-unified-session",
-    Path("antigravity-unified-session"),
     Path("installation_id"),
     Path("antigravity-cli") / "installation_id",
 )
@@ -697,6 +695,19 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
     return servers
 
 
+def seed_agy_login(real_home: Path, iso_gemini: Path) -> None:
+    """Copy the same login and installation files for readiness and session launches."""
+    for rel in _AGY_SEED_FILES:
+        src = real_home / ".gemini" / rel
+        if not src.is_file():
+            continue
+        dst = iso_gemini / rel
+        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            dst.write_bytes(src.read_bytes())
+            os.chmod(dst, 0o600)
+
+
 def seed_isolated_agy_home(
     bridge_dir: Path,
     *,
@@ -731,18 +742,7 @@ def seed_isolated_agy_home(
     (iso_gemini / "antigravity-cli" / "cache").mkdir(mode=0o700, parents=True, exist_ok=True)
     (iso_gemini / _MCP_CONFIG_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    # Copy the auth token + installation id (best-effort: a missing token only
-    # means agy re-auths this session; the real files are never touched).
-    for rel in _AGY_SEED_FILES:
-        src = real_home / ".gemini" / rel
-        if not src.is_file():
-            continue
-        dst = iso_gemini / rel
-        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            dst.write_bytes(src.read_bytes())
-            os.chmod(dst, 0o600)
-
+    seed_agy_login(real_home, iso_gemini)
     _seed_isolated_agy_settings(real_home, iso_gemini)
     _strip_isolated_agy_status_line(bridge_dir)
     _seed_isolated_agy_mcp_permissions(bridge_dir)
@@ -2204,14 +2204,10 @@ _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long agy's input box is re-read while agy may still be redrawing it: a draft it is
-# clearing before a paste, or a box a redraw hid after one.
+# clearing before a paste, a box a redraw hid after one, or a stale screen it was resized.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
 # How long readiness waits for the input box before nudging agy to redraw its screen.
 _REDRAW_AFTER_S = 3.0
-# How long the pane stays one column narrower, so agy handles that size before the restore.
-_REDRAW_BOUNCE_S = 0.2
-# How long a nudged screen is re-read for agy's input box.
-_REDRAW_WAIT_S = 2.0
 # Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
@@ -2267,8 +2263,9 @@ _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
 # agy 1.6 draws its mode hint on the prompt row of a fresh composer that has no draft, e.g.
-# ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these exact
-# texts are the empty composer; any other text after the ``>`` is a draft.
+# ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these
+# texts, whole or cut with ``...`` by a narrow pane, are the empty composer; any other text
+# after the ``>`` is a draft. agy wraps a long draft instead of cutting it.
 _AGY_MODE_PLACEHOLDERS = frozenset(
     {
         "Plan mode: research & plan only (shift+tab to cycle)",
@@ -2738,6 +2735,7 @@ def _pane_before_typing(
     no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
     interaction: bool = False,
     pasted: str = "",
+    redraw: bool = True,
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
@@ -2754,6 +2752,8 @@ def _pane_before_typing(
         e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
     :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    :param redraw: Whether a stale screen before typing is first resized so agy redraws it,
+        see :func:`_pane_after_redraw`.
     :returns: The pane text, which does not show agy's trust menu.
     :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
         screen or a menu is drawn in or under it.
@@ -2768,6 +2768,8 @@ def _pane_before_typing(
         if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
             pane
         ):
+            if redraw:
+                return _pane_after_redraw(bridge_dir, socket_path, tmux_target, pasted=pasted)
             no_input_box = _NO_INPUT_BOX_STALE_SCREEN
         raise _AgyInputBoxHiddenError(
             f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
@@ -2805,80 +2807,104 @@ def _agy_redraw_may_reveal_input_box(pane: str) -> bool:
     )
 
 
-def _nudge_agy_redraw(socket_path: str, tmux_target: str) -> bool:
+def _window_restores(socket_path: str, tmux_target: str) -> tuple[tuple[str, ...], ...] | None:
     """
-    Make agy redraw its screen by narrowing its window one column and restoring it.
-
-    The size change reaches agy as ``SIGWINCH``; no key is typed, so no menu can be
-    answered and no draft changed. The window's size and ``window-size`` policy are
-    restored, so an attached Terminal keeps sizing it.
+    Return the tmux commands that put back the window's width and own ``window-size`` option.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :returns: ``True`` when the window was resized.
+    :returns: ``resize-window`` arguments for the current width, then ``set-option`` arguments
+        that set the window's current value, or unset it when the window inherits one, or
+        ``None`` when tmux cannot report them.
     """
+    show_width = ("display-message", "-p", "-t", tmux_target, "#{window_width}")
+    show_own_option = ("show-options", "-wv", "-t", tmux_target, "window-size")
     try:
         proc = subprocess.run(
-            [
-                "tmux",
-                "-S",
-                socket_path,
-                "display-message",
-                "-p",
-                "-t",
-                tmux_target,
-                "#{window_width} #{window_height} #{window-size}",
-                ";",
-                "show-options",
-                "-w",
-                "-v",
-                "-t",
-                tmux_target,
-                "window-size",
-            ],
+            ["tmux", "-S", socket_path, *show_width, ";", *show_own_option],
             check=False,
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
         )
-        lines = proc.stdout.splitlines()
-        width, height, policy = lines[0].split()
-        columns = int(width)
-    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
-        return False
-    if proc.returncode != 0 or columns < 2:
-        return False
-    # A second line is the window's own ``window-size``; without one it is inherited.
-    restore_policy = (
-        ("set-option", "-w", "-t", tmux_target, "window-size", policy)
-        if len(lines) > 1
-        else ("set-option", "-wu", "-t", tmux_target, "window-size")
-    )
-    _logger.info("antigravity-native: agy's input box is off screen; nudging a redraw")
-    resized = False
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    width, _, policy = proc.stdout.strip().partition("\n")
+    if proc.returncode != 0 or not width.isdigit():
+        return None
+    resize = ("resize-window", "-t", tmux_target, "-x", width)
+    if policy:
+        return resize, ("set-option", "-w", "-t", tmux_target, "window-size", policy)
+    return resize, ("set-option", "-wu", "-t", tmux_target, "window-size")
+
+
+def _resize_agy_to_redraw(socket_path: str, tmux_target: str) -> None:
+    """
+    Make agy redraw, as resizing the Terminal would, by narrowing its window a column and back.
+
+    Nothing is typed. ``resize-window`` pins the size through the window's ``window-size``
+    option, so the width and that option are each put back even when narrowing fails, as tmux
+    may have applied it, and an attached Terminal sizes the window again.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    """
+    restores = _window_restores(socket_path, tmux_target)
+    if restores is None:
+        _logger.warning("antigravity-native: could not read agy's window size to redraw it")
+        return
     try:
-        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-x", str(columns - 1))
-        resized = True
-        time.sleep(_REDRAW_BOUNCE_S)
+        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-L", "1")
+        time.sleep(_TMUX_POLL_INTERVAL_S)  # agy must read the narrower width to see a change
     except RuntimeError:
-        _logger.warning("antigravity-native: could not resize the agy pane", exc_info=True)
+        _logger.warning("antigravity-native: could not resize agy to redraw it", exc_info=True)
     finally:
+        # Separate calls, so a failed width restore still lets an attached Terminal size it.
+        for restore in restores:
+            try:
+                _run_tmux(socket_path, *restore)
+            except RuntimeError:
+                _logger.warning("antigravity-native: could not undo agy's resize", exc_info=True)
+
+
+def _pane_after_redraw(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    pasted: str,
+    stop: threading.Event | None = None,
+) -> str:
+    """
+    Resize a stale agy screen so agy redraws it, then re-read it until its input box shows.
+
+    Every read keeps :func:`_pane_before_typing`'s checks, so agy's trust menu or an
+    unreadable pane fails at once. A box still hidden after :data:`_DRAFT_RECHECK_TIMEOUT_S`
+    and :data:`_MIN_HIDDEN_BOX_REREADS` re-reads is refused, as stale if the screen still is.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param pasted: See :func:`_pane_before_typing`.
+    :param stop: Set when the turn is interrupted; checked between reads.
+    :returns: A pane that shows agy's input box with no menu in or under it.
+    :raises _AgyInputBoxHiddenError: When agy's input box is still not showing at the deadline.
+    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    """
+    _resize_agy_to_redraw(socket_path, tmux_target)
+    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+    rereads = 0
+    while True:
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        _raise_if_stopped(stop)
+        rereads += 1
         try:
-            _run_tmux(
-                socket_path,
-                "resize-window",
-                "-t",
-                tmux_target,
-                "-x",
-                width,
-                "-y",
-                height,
-                ";",
-                *restore_policy,
+            return _pane_before_typing(
+                bridge_dir, socket_path, tmux_target, pasted=pasted, redraw=False
             )
-        except RuntimeError:
-            _logger.warning("antigravity-native: could not restore the pane size", exc_info=True)
-    return resized
+        except _AgyInputBoxHiddenError:
+            if rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
+                raise
 
 
 def _pane_with_input_box(
@@ -2889,14 +2915,17 @@ def _pane_with_input_box(
     stop: threading.Event | None = None,
 ) -> str:
     """
-    Capture agy's pane before a paste, nudging one redraw when its input box is missing.
+    Capture agy's pane before a paste, resizing it once when nothing explains a missing input box.
+
+    :func:`_pane_before_typing` already redraws a stale screen that still draws agy's idle
+    footer; this covers a screen that lost the footer too.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :param stop: Set when the turn is interrupted; checked between reads.
+    :param stop: Set when the turn is interrupted; checked before the resize.
     :returns: A pane :func:`_pane_before_typing` accepted.
-    :raises _AgyInputBoxHiddenError: When the box is still missing after the nudge.
+    :raises _AgyInputBoxHiddenError: When the box is still missing after the resize.
     :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
     """
     try:
@@ -2906,19 +2935,11 @@ def _pane_with_input_box(
         pane = _capture_pane(socket_path, tmux_target)
         if (
             pane is None
+            or _agy_idle_footer_without_input_box(pane)
             or not _agy_redraw_may_reveal_input_box(pane)
-            or not _nudge_agy_redraw(socket_path, tmux_target)
         ):
             raise
-    deadline = time.monotonic() + _REDRAW_WAIT_S
-    while True:
-        _raise_if_stopped(stop)
-        try:
-            return _pane_before_typing(bridge_dir, socket_path, tmux_target)
-        except _AgyInputBoxHiddenError:
-            if time.monotonic() >= deadline:
-                raise
-        time.sleep(_TMUX_POLL_INTERVAL_S)
+    return _pane_after_redraw(bridge_dir, socket_path, tmux_target, pasted="", stop=stop)
 
 
 def _pane_after_paste(
@@ -3544,6 +3565,14 @@ def _draft_in_input_region(
     return any(_needle_matches_candidates(n, candidates) for n in needles)
 
 
+def _is_agy_mode_placeholder(text: str) -> bool:
+    """Whether *text* is one of agy's mode hints, whole or cut to fit a narrow pane."""
+    shown = text.removesuffix("...")
+    if shown == text:
+        return text in _AGY_MODE_PLACEHOLDERS
+    return " mode:" in shown and any(hint.startswith(shown) for hint in _AGY_MODE_PLACEHOLDERS)
+
+
 def _agy_draft_candidate_lines(region: str) -> list[str]:
     """Return composer lines that can represent editable draft text.
 
@@ -3562,7 +3591,7 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if line.startswith(">"):
             draft = line[1:].strip()
-            if draft and draft not in _AGY_MODE_PLACEHOLDERS:
+            if draft and not _is_agy_mode_placeholder(draft):
                 candidates.append(draft)
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
@@ -3811,7 +3840,7 @@ def _wait_for_agy_prompt_ready(
             and _agy_redraw_may_reveal_input_box(pane)
         ):
             nudge_at = None
-            _nudge_agy_redraw(socket_path, tmux_target)
+            _resize_agy_to_redraw(socket_path, tmux_target)
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
 

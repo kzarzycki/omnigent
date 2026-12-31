@@ -14,6 +14,7 @@ from fastapi import (
     Request,
 )
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.responses import JSONResponse
 
 from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import add_audit_attrs
@@ -67,10 +68,12 @@ from omnigent.server.routes._sessions.helpers import (
     _structured_ask_user_question,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _resolve_elicitation,
+)
+from omnigent.server.routes._sessions.question_cards import (
     _answer_question,
     _own_pending_question,
     _post_question_card,
-    _resolve_elicitation,
 )
 from omnigent.server.schemas import (
     ElicitationRequestEvent,
@@ -204,7 +207,7 @@ def register_elicitations_routes(
         session_id: str,
         elicitation_id: str,
         body: _ElicitationResolveRequest,
-    ) -> dict[str, bool]:
+    ) -> dict[str, bool] | JSONResponse:
         """
         Resolve an outstanding elicitation by its URL (URL-based elicitation)
         or on another owned session via orchestrated ``sys_session_resolve_elicitation``.
@@ -285,7 +288,7 @@ def register_elicitations_routes(
                 action=body.action,
             )
             _resolve_data = {"elicitation_id": elicitation_id, **verdict_fields}
-            await _resolve_elicitation(
+            resolution = await _resolve_elicitation(
                 target_conv.id,
                 _resolve_data,
                 runner_router,
@@ -296,6 +299,8 @@ def register_elicitations_routes(
                     else None
                 ),
             )
+            if resolution in ("stale", "expired"):
+                return {"queued": False}
             await _apply_pending_policy_ask_writes(
                 target_conv.id, target_conv, conversation_store, agent_store, _resolve_data
             )
@@ -311,7 +316,7 @@ def register_elicitations_routes(
                 raise _session_not_found()
         _resolve_data = {"elicitation_id": elicitation_id, **verdict_fields}
         # Wired by the app; absent, a question answer refuses and keeps its card.
-        await _resolve_elicitation(
+        resolution = await _resolve_elicitation(
             session_id,
             _resolve_data,
             runner_router,
@@ -326,6 +331,10 @@ def register_elicitations_routes(
             request=request,
             resolved_by=_attribution_user(user_id),
         )
+        if resolution == "in_flight":
+            return {"queued": False, "already_answered": True}
+        if resolution in ("stale", "expired"):
+            return {"queued": False}
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.

@@ -657,7 +657,7 @@ def test_ask_user_question_guidance_names_tool_and_answer_prefix() -> None:
     code still uses those literals. Renaming either fails here until the wording
     the agent is shown is updated on purpose.
     """
-    from omnigent.server.routes._sessions.orchestration import _question_answer_text
+    from omnigent.server.routes._sessions.question_cards import _question_answer_text
     from omnigent.tools.builtins.ask_user_question import SysAskUserQuestionTool
 
     assert "call sys_ask_user_question " in ASK_USER_QUESTION_INSTRUCTION
