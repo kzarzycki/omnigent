@@ -15,7 +15,8 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 import zstandard
 from sqlalchemy import LargeBinary, delete, select, type_coerce
@@ -53,6 +54,7 @@ SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 THINKING_SUMMARIES_PREFERENCE_KEY = "thinking_summaries"
 CIRCUIT_BREAKER_PREFERENCE_KEY = "circuit_breaker"
 INBOX_BADGE_PREFERENCE_KEY = "inbox_badge"
+PHONE_NOTICES_PREFERENCE_KEY = "phone_notices"
 # The admin's workspace-wide breaker override, under the reserved workspace owner.
 CIRCUIT_BREAKER_ADMIN_KEY = "circuit_breaker.v1.admin_override"
 # Same reserved owner as :mod:`omnigent.stores.proactive_agent_settings_store`.
@@ -79,6 +81,15 @@ def _decode_main_session_id(raw: bytes | str | memoryview | None) -> str | None:
     except (ValueError, TypeError, zstandard.ZstdError):
         return None
     return value if isinstance(value, str) and value else None
+
+
+@dataclass(frozen=True)
+class PhoneNotices:
+    """What a user wants to hear on their phone, and the address its app uses."""
+
+    filter: Literal["all", "questions", "off"]
+    hold_for_background_work: bool
+    app_origin: str
 
 
 class UserSettingsStore:
@@ -391,6 +402,28 @@ class UserSettingsStore:
             INBOX_BADGE_PREFERENCE_KEY, mode, user_id=user_id, operation="save_inbox_badge"
         )
         return mode
+
+    def get_phone_notices(self, *, user_id: str | None) -> PhoneNotices | None:
+        """Return the user's phone notice settings, or ``None`` when off or unreadable."""
+        value = self._read_value(
+            PHONE_NOTICES_PREFERENCE_KEY, user_id=user_id, operation="read_phone_notices"
+        )
+        if value is None:
+            return None
+        try:
+            return PhoneNotices(**json.loads(value))
+        except (ValueError, TypeError):
+            _logger.warning("stored %s setting is unreadable", PHONE_NOTICES_PREFERENCE_KEY)
+            return None
+
+    def save_phone_notices(self, notices: PhoneNotices | None, *, user_id: str | None) -> None:
+        """Save the user's phone notice settings; ``None`` turns them off."""
+        self._write_value(
+            PHONE_NOTICES_PREFERENCE_KEY,
+            None if notices is None else json.dumps(asdict(notices)),
+            user_id=user_id,
+            operation="save_phone_notices",
+        )
 
     def get_circuit_breaker_admin_override(self) -> str | None:
         """Return the admin's saved workspace-wide breaker override as JSON, or ``None``."""

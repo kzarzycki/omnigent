@@ -34,6 +34,7 @@ import omnigent.server.routes.sessions as sessions_routes
 import omnigent.server.session_pull_requests as server_prs
 from omnigent.db.db_models import SqlUser, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server import phone_push
 from omnigent.server.auth import (
     LEVEL_COMMENT,
     LEVEL_EDIT,
@@ -268,6 +269,29 @@ def test_watch_returns_snapshot_of_accessible_sessions(
         if row["event_name"] == "session_updates" and row["attributes"].get("phase") == "connected"
     ]
     assert [row["user_id"] for row in connected] == [ALICE]
+
+
+def test_a_phone_names_the_session_on_its_screen_until_it_closes(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shown: list[tuple[str | None, str | None, str | None]] = []
+    monkeypatch.setattr(phone_push, "on_screen", lambda *args: shown.append(args))
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": "alice@example.com"}
+    ) as ws:
+        for session_id in ("a", "a", None, 7, "b"):
+            ws.send_text(json.dumps({"type": "on_screen", "session_id": session_id}))
+        ws.send_text(json.dumps({"type": "watch", "session_ids": []}))
+        assert json.loads(ws.receive_text())["type"] == "snapshot"
+    alice = "alice@example.com"
+    assert shown == [
+        ("a", None, alice),
+        ("a", "a", alice),
+        (None, "a", alice),
+        (None, None, alice),
+        ("b", None, alice),
+        (None, "b", alice),
+    ]
 
 
 def test_watched_row_reads_share_one_scope(

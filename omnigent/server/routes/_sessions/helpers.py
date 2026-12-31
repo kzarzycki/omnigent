@@ -149,6 +149,7 @@ from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
     background_session_titles,
     open_questions,
+    phone_push,
     presence,
     session_live_state,
     session_pull_requests,
@@ -1866,6 +1867,8 @@ def _set_background_work_running(
         nanoseconds; a report older than the stored one is not written.
     :returns: Future of ``True`` once the write ran, or ``None`` without a store.
     """
+    if not running:
+        phone_push.background_work_ended(session_id)
     return session_live_state.persist_background_work_running(
         session_id, running, runner_id=runner_id, handoffs=handoffs, reported_at=reported_at
     )
@@ -6415,7 +6418,14 @@ def _require_permission_mode_forward(
     return settled if isinstance(settled, str) and settled else mode
 
 
-def _publish_child_status_to_parent(session_id: str, status: str) -> None:
+def _publish_child_status_to_parent(
+    session_id: str,
+    status: str,
+    *,
+    ended_turn: bool = False,
+    live: bool = True,
+    failure_origin: str | None = None,
+) -> None:
     """
     Mirror a status transition onto the session's parent stream.
 
@@ -6436,6 +6446,9 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
         e.g. ``"conv_child123"``.
     :param status: The new status, e.g. ``"running"``. Captured here rather
         than re-read on the worker so each edge fans out its own value.
+    :param ended_turn: Whether the session was running or waiting until now.
+    :param live: Whether the session reported the status, not a stop or a cleanup.
+    :param failure_origin: What published a ``"failed"`` status.
     """
     store = session_live_state.conversation_store()
     if store is None:
@@ -6456,6 +6469,8 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
         if conv is None or conv.parent_conversation_id is None:
             return
         parent_id = conv.parent_conversation_id
+        if ended_turn and status in ("idle", "failed"):
+            phone_push.child_ended(parent_id, live=live, failure_origin=failure_origin)
         items_by_child = store.list_latest_message_items_for_conversations([conv.id], 10)
         summary = _child_session_summary_from_conversation(
             conv,
@@ -6769,8 +6784,21 @@ def _publish_status(
         _session_background_agents_cache[session_id] = background_agents
     else:
         _session_background_agents_cache.pop(session_id, None)
+    phone_push.status_changed(
+        session_id,
+        status,
+        previous=previous_status,
+        live=persist_live_status,
+        failure_origin=failure_origin,
+    )
     if previous_status != status:
-        _publish_child_status_to_parent(session_id, status)
+        _publish_child_status_to_parent(
+            session_id,
+            status,
+            ended_turn=previous_status in ("running", "waiting"),
+            live=persist_live_status,
+            failure_origin=failure_origin,
+        )
     if (
         status in ("idle", "failed")
         and previous_status in ("running", "waiting")
