@@ -25,6 +25,7 @@ export function readInboxFilter(): InboxFilter {
   if (typeof window === "undefined") return DEFAULT_INBOX_FILTER;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw === "unread") return "all";
     return raw !== null && isInboxFilter(raw) ? raw : DEFAULT_INBOX_FILTER;
   } catch {
     return DEFAULT_INBOX_FILTER;

@@ -84,9 +84,14 @@ def _opt_in_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     :param monkeypatch: Pytest monkeypatch fixture.
     """
     monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    provider = otel_trace._TRACER_PROVIDER  # type: ignore[attr-defined]
+    provider_done = otel_trace._TRACER_PROVIDER_SET_ONCE._done  # type: ignore[attr-defined]
     try:
         yield
     finally:
+        # A provider left installed would put a trace context into other suites' frames.
+        otel_trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = provider_done  # type: ignore[attr-defined]
         from omnigent.inner.tracing import disable_tracing
 
         disable_tracing()
@@ -237,7 +242,7 @@ def test_init_otel_logs_idempotent_via_init(
     monkeypatch.delenv("OTEL_LOGS_EXPORTER", raising=False)
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
     # Trace export is independent of the log bridge under test.
-    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda _endpoint: None)
+    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda *_args: None)
     monkeypatch.setattr(telemetry, "_initialized", False)
     monkeypatch.setattr(telemetry, "_metrics_initialized", False)
 

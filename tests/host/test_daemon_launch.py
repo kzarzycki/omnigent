@@ -234,7 +234,7 @@ def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         daemon_launch,
         "asyncio",
-        SimpleNamespace(get_event_loop=lambda: loop, sleep=sleep),
+        SimpleNamespace(get_event_loop=lambda: loop, get_running_loop=lambda: loop, sleep=sleep),
     )
     monkeypatch.setattr(daemon_launch, "DAEMON_POLL_INITIAL_INTERVAL_S", 0.01)
     monkeypatch.setattr(daemon_launch, "DAEMON_POLL_INTERVAL_S", 0.01)

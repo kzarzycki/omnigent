@@ -311,10 +311,11 @@ async def test_no_rest_view_shows_the_chrome_browsers_labels(
 @pytest.mark.parametrize(
     ("change", "route", "accepted"),
     [
-        # The route's authorization decides, as on main; only the mark now follows it.
-        ("upgraded", "comments", True),
+        # The route's authorization decides; only the mark follows it. Both routes go by
+        # the cached standing until it expires.
+        ("upgraded", "comments", False),
         ("upgraded", "events", False),
-        ("revoked", "comments", False),
+        ("revoked", "comments", True),
         ("revoked", "events", True),
     ],
 )
@@ -333,8 +334,10 @@ async def test_a_write_accepted_from_someone_else_is_marked_whatever_the_replica
     from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
     from tests.server.integration.test_sessions_harness_override import _stub_late_runner_bind
 
-    # Another replica: its own store and cache, so its writes don't evict this one's.
-    other_replica = SqlAlchemyPermissionStore(db_uri)
+    # Another replica: its own store, engine and cache, so its writes don't evict this one's.
+    # Stores that share an engine drop each other's cached access.
+    other_replica = SqlAlchemyPermissionStore(f"{db_uri}?timeout=30")
+    assert other_replica._engine is not get_or_create_engine(db_uri)
     editor = _EDITOR["X-Forwarded-Email"]
     other_replica.ensure_user(editor)
     other_replica.grant(editor, session_id, LEVEL_READ if change == "upgraded" else LEVEL_EDIT)
@@ -620,6 +623,7 @@ def _session_reads(statements: list[str]) -> int:
     return sum(1 for statement in statements if re.search(r"\bFROM conversations\b", statement))
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_an_eligible_request_reads_its_session_no_more_than_any_other(
     auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:
@@ -665,6 +669,7 @@ async def test_publishing_and_claiming_read_the_owners_grant_once_each(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_a_sub_agents_eligible_request_reads_its_sessions_no_more_than_any_other(
     auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:

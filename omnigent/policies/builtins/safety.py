@@ -700,6 +700,10 @@ PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
 
 # Name the builder gives ``ask_on_scheduled_task_change``; the approval timeout keys on it.
 SCHEDULED_TASK_GUARD_POLICY_NAME = "__ask_on_scheduled_task_change"
+# Every built-in guard that can ask about a scheduled-task change.
+SCHEDULED_TASK_GUARD_POLICY_NAMES = frozenset(
+    {SCHEDULED_TASK_GUARD_POLICY_NAME, "__check_scheduled_task_change"}
+)
 
 # Dotted path of the opt-in factory that exempts named scheduled-task tools from ASK.
 ALLOW_SCHEDULED_TASK_TOOLS_POLICY_PATH = (

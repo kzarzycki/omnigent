@@ -96,7 +96,7 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
     monkeypatch.setattr(
         "omnigent.cli._default_artifact_location", lambda: str(tmp_path / "artifacts")
     )
-    monkeypatch.setattr(local_server, "pick_local_port", lambda port: port)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda port=6767: port)
     lookup = Mock(return_value=None)
     register = Mock()
     clear = Mock()

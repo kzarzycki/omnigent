@@ -865,6 +865,7 @@ def test_create_persists_initial_labels_and_overrides(
     assert fetched.harness_override == "codex-native"
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 def test_bounded_fetch_labels_pages_keyset_and_chunks_keys(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -5983,6 +5984,7 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     ]
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 def test_bounded_list_child_conversation_ids_by_parent_pages_and_chunks(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -13822,14 +13824,15 @@ def test_session_list_pages_preserve_entities_without_orm_hydration(
     assert loaded == []
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     ("read", "statements", "checkouts"),
     [
         ("get_conversation", 3, 1),
         ("get_conversation_without_labels", 2, 1),
         ("get_conversation_missing", 1, 1),
-        ("get_conversations", 3, 2),
-        ("get_conversations_without_labels", 2, 2),
+        ("get_conversations", 3, 1),
+        ("get_conversations_without_labels", 2, 1),
         ("get_conversations_missing", 1, 1),
         ("get_conversations_empty", 0, 0),
     ],
@@ -13842,8 +13845,7 @@ def test_session_reads_statement_and_checkout_counts(
 ) -> None:
     """Pin each session read's statements and pool checkouts on a single database.
 
-    SQLite adds its two per-checkout PRAGMAs on top (5 and 7 statements for one and
-    two checkouts). No read selects the deferred pull-request list.
+    No read selects the deferred pull-request list.
     """
     store = conversation_store
     first, _child, second = _seed_session_read_variants(store)
@@ -14638,6 +14640,7 @@ def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_sto
     assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-databases"])
 def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members(
     db_uri, tmp_path, split

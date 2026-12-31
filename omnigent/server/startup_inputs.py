@@ -2427,7 +2427,7 @@ class ManagedStartupInputs:
         return PendingInputRetryResult(changed=changed, waiting=waiting or changed)
 
     async def cancel(self, session_id: str) -> None:
-        items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
+        items = await _list_startup(self.conversations, session_id)
         # Skip an idle queue. Settlement rechecks the state under lock before
         # changing any inputs, even if a failure committed after this read.
         if not items or all(item.status == "failed" for item in items):

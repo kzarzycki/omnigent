@@ -3732,6 +3732,13 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
                         return datetime.now(tz) + timedelta(days=2)
 
                 monkeypatch.setattr(jwt.api_jwt, "datetime", Later)
+                # A decoded token is remembered until it expires, by this clock.
+                monkeypatch.setattr(
+                    "omnigent.server.auth.time",
+                    SimpleNamespace(
+                        time=time.time, monotonic=lambda: time.monotonic() + 2 * 86400
+                    ),
+                )
             sql_threads.clear()
             changed = client.post(
                 f"/v1/spaces/{space['id']}/rpc",

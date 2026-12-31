@@ -7672,8 +7672,12 @@ def _sdk_result(usage: dict[str, int], num_turns: int):
 
 
 async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
-    """Drive the real executor through each scripted turn; return each turn's usage."""
+    """Drive the real executor through each scripted turn; return each turn's whole usage.
+
+    A streamed turn reports finished calls as it goes, and only the rest when it completes.
+    """
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import UsageDelta
 
     executor = ClaudeSDKExecutor()
     usages = []
@@ -7688,7 +7692,13 @@ async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
             ]
             turn = next(event for event in events if isinstance(event, TurnComplete))
             assert turn.usage is not None
-            usages.append(turn.usage)
+            usage = dict(turn.usage)
+            for event in events:
+                if isinstance(event, UsageDelta):
+                    for key in usage.keys() & event.usage.keys() - {"context_tokens"}:
+                        if isinstance(usage[key], int):
+                            usage[key] += event.usage[key]
+            usages.append(usage)
     await executor.close()
     return usages
 
@@ -9926,7 +9936,7 @@ async def test_mid_turn_usage_streaming_reconciles_without_double_count(tmp_path
     assert turn.usage["output_tokens"] == 50
     assert turn.usage["cache_read_input_tokens"] == 0
     assert turn.usage["cache_creation_input_tokens"] == 0
-    assert turn.usage["context_tokens"] == 4900  # call 3 prompt: 800 + 4000 + 100
+    assert turn.usage["context_tokens"] == 5050  # call 3: 800 + 4000 + 100, and its reply, 150
 
     # Feed every mid-turn UsageDelta and the final TurnComplete.usage into the real
     # server accumulation chokepoint and verify zero double-counting.

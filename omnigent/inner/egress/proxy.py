@@ -633,11 +633,11 @@ class EgressProxy:
             return
 
         if (
-            self._host_policy_check is not None
-            and not host_policy_allows(self._host_policy_check, host, port)
-        ) or (
             not check_host(self._rules, host, port=port)
             and not self._may_ask_owner_about(host, port=port)
+        ) or (
+            self._host_policy_check is not None
+            and not host_policy_allows(self._host_policy_check, host, port)
         ):
             await self._send_forbidden(writer, f"Host {host!r} not allowed")
             return
@@ -772,15 +772,19 @@ class EgressProxy:
                     await self._send_forbidden(tls_writer, "malformed inner request")
                     return
 
-                if self._host_policy_check is not None and not host_policy_allows(
-                    self._host_policy_check, host, port
+                allowed = check_request(self._rules, inner_method, host, inner_path, port=port)
+                # Before the owner is asked: their answer cannot admit a host the policy refuses.
+                if (
+                    self._host_policy_check is not None
+                    and (allowed or self._ask_owner is not None)
+                    and not host_policy_allows(self._host_policy_check, host, port)
                 ):
                     logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
                     msg = f"{inner_method} https://{host}{inner_path} denied by policy"
                     await self._send_forbidden(tls_writer, msg)
                     return
 
-                if not check_request(self._rules, inner_method, host, inner_path, port=port):
+                if not allowed:
                     denial = await self._ask_owner_or_denial(
                         inner_method, host, inner_path, port=port
                     )
@@ -1238,14 +1242,18 @@ class EgressProxy:
             await self._send_forbidden(writer, "mTLS-bound targets require HTTPS")
             return
 
-        if self._host_policy_check is not None and not host_policy_allows(
-            self._host_policy_check, host, port
+        allowed = check_request(self._rules, method, host, path, port=port)
+        # Before the owner is asked: their answer cannot admit a host the policy refuses.
+        if (
+            self._host_policy_check is not None
+            and (allowed or self._ask_owner is not None)
+            and not host_policy_allows(self._host_policy_check, host, port)
         ):
             logger.warning("BLOCKED %s http://%s%s", method, host, path)
             await self._send_forbidden(writer, f"{method} http://{host}{path} denied by policy")
             return
 
-        if not check_request(self._rules, method, host, path, port=port):
+        if not allowed:
             denial = await self._ask_owner_or_denial(method, host, path, port=port, scheme="http")
             if denial is not None:
                 logger.warning("BLOCKED %s http://%s%s", method, host, path)

@@ -293,6 +293,7 @@ def _record_precheck_scope(monkeypatch: pytest.MonkeyPatch):
     return executed, in_check
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_sibling_create_precheck_adds_only_its_own_reads(
     project_create_app: FastAPI,
     project_create_client: httpx.AsyncClient,

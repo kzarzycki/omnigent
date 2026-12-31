@@ -392,6 +392,7 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_archive_outside_source_lineage,
     require_orchestration_source,
+    require_private_orchestration,
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
@@ -2502,8 +2503,11 @@ def register_events_routes(
             unarchive_target = body.data.get("unarchive", False)
             if not isinstance(unarchive_target, bool):
                 raise OmnigentError("unarchive must be a boolean", code=ErrorCode.INVALID_INPUT)
+            check_source: Callable[..., Conversation] = (
+                require_private_orchestration if unarchive_target else require_orchestration_source
+            )
             source = await asyncio.to_thread(
-                require_orchestration_source,
+                check_source,
                 request,
                 user_id,
                 conversation_store,
@@ -3533,7 +3537,7 @@ def register_events_routes(
         )
         if orchestrated_control:
             await asyncio.to_thread(
-                require_orchestration_source,
+                require_private_orchestration,
                 cast("Request", request),
                 user_id,
                 conversation_store,

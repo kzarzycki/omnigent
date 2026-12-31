@@ -34,7 +34,8 @@ async def _negotiate(
     path: str, *, deflate: bool = True
 ) -> tuple[str | None, list[PerMessageDeflate]]:
     """Negotiate a browser's offer on *path* with the launchers' uvicorn settings."""
-    config = uvicorn.Config(_app, ws_per_message_deflate=deflate, **uvicorn_tunnel_kwargs())
+    settings = {**uvicorn_tunnel_kwargs(), "ws_per_message_deflate": deflate}
+    config = uvicorn.Config(_app, **settings)
     config.load()
     assert config.ws_protocol_class is OmnigentWebSocketProtocol
     protocol = config.ws_protocol_class(config=config, server_state=ServerState(), app_state={})

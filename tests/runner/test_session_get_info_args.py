@@ -30,6 +30,7 @@ class _SnapshotClient:
         url: str,
         params: dict[str, str] | None = None,
         timeout: float | None = None,
+        headers: dict[str, str] | None = None,
     ) -> Any:
         self.get_urls.append(url)
         if url.startswith("/v1/sessions/"):

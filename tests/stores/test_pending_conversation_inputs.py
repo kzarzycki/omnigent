@@ -186,6 +186,7 @@ async def _measure_disabled_reader(store, operation, statuses, *, delivery_enabl
         pending_inputs.reset_for_tests()
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("state", _READER_STATES)
 @pytest.mark.parametrize(
     "operation",
@@ -504,6 +505,7 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri, conver
         ) == [committed.id, second.id]
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("status", ["in_progress", "failed"])
 def test_factory_receipt_queries_are_absent_from_ordinary_inputs(db_uri, status, monkeypatch):
     # Keep updated_at unchanged so a second boundary cannot add an ORM flush.
@@ -532,7 +534,7 @@ def test_factory_receipt_queries_are_absent_from_ordinary_inputs(db_uri, status,
             assert store.list_pending_inputs(conversation.id) == []
     ordinary, factory = query_counts
     if db_uri.startswith("sqlite"):
-        assert ordinary == (10, 5 if status == "in_progress" else 10)
+        assert ordinary == (8, 3 if status == "in_progress" else 6)
     assert factory == (ordinary[0] + 2, ordinary[1])
     assert not any("conversation_labels" in statement for statement in delete_queries)
 
@@ -679,6 +681,8 @@ def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_u
         "id",
         "created_at",
         "status",
+        # Names the messages held until the session goes idle, which stay queued.
+        "data",
     }
     assert [item.id for item in store.list_pending_inputs(session.id)] == (
         [submitted.id] if cancel else [submitted.id, queued.id]
