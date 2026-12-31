@@ -1443,7 +1443,8 @@ and this in the server config:
 
 ```yaml
 phone_push:
-  ntfy_topic_url: https://ntfy.example/omnigent  # the address the phone uses too
+  ntfy_topic_url: https://ntfy.example/omnigent  # the address the phone uses
+  ntfy_publish_url: http://127.0.0.1:2586        # optional: where the server posts (defaults to ntfy_topic_url's host)
   ntfy_token_file: /path/to/ntfy-token           # mode 0600; may write to the topic
   user: alice@example.com                        # only on a server with accounts
 ```

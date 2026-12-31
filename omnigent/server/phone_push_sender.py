@@ -34,6 +34,12 @@ class NtfyTopic:
     server: str = field(repr=False)
     name: str = field(repr=False)
     token: str = field(repr=False)
+    publish_server: str | None = field(default=None, repr=False)
+
+    @property
+    def publish_url(self) -> str:
+        """Base URL the server posts to; defaults to :attr:`server`."""
+        return self.publish_server or self.server
 
     @property
     def app_link(self) -> str | None:
@@ -42,12 +48,28 @@ class NtfyTopic:
         return None if parts.hostname in _LOOPBACK else f"ntfy://{parts.netloc}/{self.name}"
 
 
-def load_topic(url: str, token_file: Path) -> NtfyTopic:
+def _parse_publish_url(publish_url: str) -> str:
+    parts = urlsplit(publish_url)
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or "@" in parts.netloc
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("phone_push.ntfy_publish_url must be http(s)://host[:port]")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def load_topic(url: str, token_file: Path, *, publish_url: str | None = None) -> NtfyTopic:
     """
     Read the topic from the server config.
 
     :param url: The topic's address, e.g. ``"https://ntfy.example/omnigent"``.
     :param token_file: Holds an ntfy access token, readable by its owner only.
+    :param publish_url: Optional base URL the server posts to instead of *url*'s host,
+        e.g. ``"http://127.0.0.1:2586"`` when the server cannot reach the public address.
     :raises PermissionError: When others may read the token.
     :raises ValueError: When the address or the token is unusable.
     """
@@ -58,12 +80,18 @@ def load_topic(url: str, token_file: Path) -> NtfyTopic:
         raise ValueError("phone_push.ntfy_topic_url must use https, except on this machine")
     if not _TOPIC.fullmatch(parts.path):
         raise ValueError("phone_push.ntfy_topic_url must end in one topic name")
+    publish_server = _parse_publish_url(publish_url) if publish_url else None
     if stat.S_IMODE(token_file.stat().st_mode) & 0o077:
         raise PermissionError("the ntfy token file must have mode 0600")
     token = token_file.read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"[!-~]+", token):
         raise ValueError("the ntfy token file must hold one token")
-    return NtfyTopic(f"{parts.scheme}://{parts.netloc}", parts.path[1:], token)
+    return NtfyTopic(
+        f"{parts.scheme}://{parts.netloc}",
+        parts.path[1:],
+        token,
+        publish_server=publish_server,
+    )
 
 
 def _retry_wait(response: httpx.Response, attempt: int) -> float:
@@ -119,7 +147,7 @@ class PhonePushSender:
                 try:
                     response = await client.request(
                         method,
-                        self.topic.server + path,
+                        self.topic.publish_url + path,
                         json=body,
                         headers={"Authorization": f"Bearer {self.topic.token}"},
                     )

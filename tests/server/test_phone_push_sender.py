@@ -197,3 +197,56 @@ def test_a_token_file_must_hold_one_token(token_file: Path, token: str) -> None:
 )
 def test_a_missing_or_broken_section_leaves_push_off(section: object) -> None:
     assert sender_from_config({"phone_push": section}, single_user=True) is None
+
+
+@pytest.mark.asyncio
+async def test_publish_url_overrides_where_notices_are_posted_while_keeping_topic_link(
+    token_file: Path,
+) -> None:
+    ntfy = _Ntfy()
+    built = sender_from_config(
+        {
+            "phone_push": {
+                "ntfy_topic_url": _URL,
+                "ntfy_publish_url": "http://127.0.0.1:2586/",
+                "ntfy_token_file": str(token_file),
+            }
+        },
+        single_user=True,
+    )
+    assert built is not None
+    topic = built[0].topic
+    assert topic.app_link == "ntfy://ntfy.example/omnigent"
+    assert "127.0.0.1" not in repr(topic)
+
+    sender = PhonePushSender(topic, transport=httpx.MockTransport(ntfy.handle), sleep=ntfy.sleep)
+    assert await _send(sender) is None
+    assert await sender.clear(_SESSION) is None
+    assert [(r.method, str(r.url)) for r in ntfy.requests] == [
+        ("POST", "http://127.0.0.1:2586/"),
+        ("PUT", f"http://127.0.0.1:2586/omnigent/{_SESSION}/clear"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "publish_url",
+    [
+        "ftp://127.0.0.1:2586",
+        "http://127.0.0.1:2586/omnigent",
+        f"http://user:{_TOKEN}@127.0.0.1:2586",
+        f"http://127.0.0.1:2586?auth={_TOKEN}",
+        "127.0.0.1:2586",
+    ],
+)
+def test_an_unusable_publish_url_leaves_push_off_and_stays_out_of_the_log(
+    token_file: Path, caplog: pytest.LogCaptureFixture, publish_url: str
+) -> None:
+    section = {
+        "ntfy_topic_url": _URL,
+        "ntfy_publish_url": publish_url,
+        "ntfy_token_file": str(token_file),
+    }
+    assert sender_from_config({"phone_push": section}, single_user=True) is None
+    assert "phone push is off: phone_push.ntfy_publish_url" in caplog.text
+    assert _TOKEN not in caplog.text
+    assert "127.0.0.1" not in caplog.text

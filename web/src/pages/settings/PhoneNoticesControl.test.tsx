@@ -46,7 +46,7 @@ describe("PhoneNoticesControl", () => {
       "ntfy://ntfy.example/omnigent",
     );
     expect(screen.queryByRole("button", { name: "It arrived" })).toBeNull();
-    expect(document.body).toHaveTextContent(/Instant delivery.*battery use to Unrestricted/);
+    expect(document.body).toHaveTextContent(/subscribe to the topic.*battery use to Unrestricted/);
 
     fireEvent.click(button("Send test notice"));
     await screen.findByRole("button", { name: "It arrived" });

@@ -80,9 +80,9 @@ export function PhoneNoticesControl() {
       )}
       {settingUp && (
         <p className="text-sm text-muted-foreground">
-          In the ntfy app, sign in, open the topic and turn on Instant delivery. In Android's
-          settings, set the ntfy app's battery use to Unrestricted, or notices may wait until you
-          open it. Then send a test notice. Notices turn on once you say it arrived.
+          In the ntfy app, sign in and subscribe to the topic. In Android's settings, allow
+          notifications for ntfy and set its battery use to Unrestricted, or notices may wait until
+          you open it. Then send a test notice. Notices turn on once you say it arrived.
         </p>
       )}
       {(settingUp || relied) && (
@@ -132,9 +132,8 @@ export function PhoneNoticesControl() {
       )}
       {test === "missing" && (
         <p role="status" className="text-sm">
-          Check in the ntfy app that you're signed in, subscribed to the topic and have Instant
-          delivery on, and that Android lets ntfy show notifications and use the battery
-          unrestricted.
+          Check in the ntfy app that you're signed in and subscribed to the topic, and that Android
+          lets ntfy show notifications and use the battery unrestricted.
           {relied && appStandsIn
             ? " Until it works, turn this off so Omnigent notifies you itself."
             : ""}
