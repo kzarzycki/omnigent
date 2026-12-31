@@ -287,7 +287,7 @@ def test_refresh_against_a_real_server_keeps_the_installed_token_accepted(
 
         refresh = _root_install()
         assert refresh.exit_code == 0, refresh.output
-        config = yaml.safe_load(paths.config_path.read_text(encoding="utf-8"))
+        config = yaml.safe_load(paths.user_config_path("alice").read_text(encoding="utf-8"))
         assert config["token"] == token
         assert host_store.resolve_osudo_token(host_id, token) is not None
 

@@ -680,10 +680,13 @@ def record_consumed_jti(
 ) -> None:
     """Atomically record a consumed one-shot grant ``jti`` in SQLite to prevent replay."""
     db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
     try:
         with contextlib.suppress(OSError):
             os.chmod(db_path, 0o600)
+        conn.execute("PRAGMA busy_timeout = 10000")
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS consumed_grants ("
             "jti TEXT PRIMARY KEY, "
