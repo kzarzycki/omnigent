@@ -2,9 +2,11 @@ package ai.omnigent.android
 
 import android.app.AlertDialog
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.RestrictionsManager
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
@@ -51,6 +53,17 @@ class DeepLinkActivityTest {
             receivers("omnigent://localhost:8000/c/abc?file=a.kt"),
         )
         assertEquals(emptyList<String>(), receivers("https://example.test/c/abc"))
+    }
+
+    @Test
+    fun `a link stays out of the app's task and out of recents`() {
+        val activity = ComponentName(context, DeepLinkActivity::class.java)
+
+        val info = context.packageManager.getActivityInfo(activity, 0)
+
+        // A link that started the app's task would make Android drop its repeats.
+        assertNull(info.taskAffinity)
+        assertTrue(info.flags and ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS != 0)
     }
 
     @Test
