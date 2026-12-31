@@ -149,6 +149,9 @@ def test_the_topic_can_be_opened_in_the_ntfy_app(
         f"https://user:{_TOKEN}@ntfy.example/omnigent",
         f"https://ntfy.example/omnigent?auth={_TOKEN}",
         "ntfy.example/omnigent",
+        "https://ntfy.example:abc/omnigent",
+        "https://ntfy.example:99999/omnigent",
+        "https://ntfy.example:0/omnigent",
     ],
 )
 def test_an_unusable_address_leaves_push_off_and_stays_out_of_the_log(
@@ -197,3 +200,96 @@ def test_a_token_file_must_hold_one_token(token_file: Path, token: str) -> None:
 )
 def test_a_missing_or_broken_section_leaves_push_off(section: object) -> None:
     assert sender_from_config({"phone_push": section}, single_user=True) is None
+
+
+@pytest.mark.asyncio
+async def test_publish_url_overrides_where_notices_are_posted_while_keeping_topic_link(
+    token_file: Path,
+) -> None:
+    ntfy = _Ntfy()
+    built = sender_from_config(
+        {
+            "phone_push": {
+                "ntfy_topic_url": _URL,
+                "ntfy_publish_url": "http://127.0.0.1:2586/",
+                "ntfy_token_file": str(token_file),
+            }
+        },
+        single_user=True,
+    )
+    assert built is not None
+    topic = built[0].topic
+    assert topic.app_link == "ntfy://ntfy.example/omnigent"
+    assert "127.0.0.1" not in repr(topic)
+
+    sender = PhonePushSender(topic, transport=httpx.MockTransport(ntfy.handle), sleep=ntfy.sleep)
+    assert await _send(sender) is None
+    assert await sender.clear(_SESSION) is None
+    assert [(r.method, str(r.url)) for r in ntfy.requests] == [
+        ("POST", "http://127.0.0.1:2586/"),
+        ("PUT", f"http://127.0.0.1:2586/omnigent/{_SESSION}/clear"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("publish_url", "expected"),
+    [
+        ("http://127.0.0.1:2586", "http://127.0.0.1:2586"),
+        ("http://localhost:2586/", "http://localhost:2586"),
+        ("http://[::1]:2586", "http://[::1]:2586"),
+        ("http://10.0.0.5:2586", "http://10.0.0.5:2586"),
+        ("http://172.20.0.1:2586", "http://172.20.0.1:2586"),
+        ("http://192.168.1.10:2586", "http://192.168.1.10:2586"),
+        ("http://169.254.1.1:2586", "http://169.254.1.1:2586"),
+        ("http://ntfy:80", "http://ntfy:80"),
+        ("http://host.docker.internal:2586", "http://host.docker.internal:2586"),
+        ("https://ntfy-internal.example.com:8443", "https://ntfy-internal.example.com:8443"),
+    ],
+)
+def test_publish_url_accepts_local_private_http_and_https(
+    token_file: Path, publish_url: str, expected: str
+) -> None:
+    built = sender_from_config(
+        {
+            "phone_push": {
+                "ntfy_topic_url": _URL,
+                "ntfy_publish_url": publish_url,
+                "ntfy_token_file": str(token_file),
+            }
+        },
+        single_user=True,
+    )
+    assert built is not None
+    assert built[0].topic.publish_url == expected
+    assert built[0].topic.app_link == "ntfy://ntfy.example/omnigent"
+
+
+@pytest.mark.parametrize(
+    ("publish_url", "leaked"),
+    [
+        ("ftp://127.0.0.1:2586", "127.0.0.1"),
+        ("http://127.0.0.1:2586/omnigent", "127.0.0.1"),
+        (f"http://user:{_TOKEN}@127.0.0.1:2586", "127.0.0.1"),
+        (f"http://127.0.0.1:2586?auth={_TOKEN}", "127.0.0.1"),
+        ("127.0.0.1:2586", "127.0.0.1"),
+        ("http://127.0.0.1:abc", "127.0.0.1"),
+        ("http://127.0.0.1:99999", "127.0.0.1"),
+        ("http://127.0.0.1:0", "127.0.0.1"),
+        ("http://ntfy.example.com", "ntfy.example.com"),
+        ("http://ntfy.example.com:8080", "ntfy.example.com"),
+        ("http://8.8.8.8:2586", "8.8.8.8"),
+        ("http://[2001:4860:4860::8888]:2586", "2001:4860"),
+    ],
+)
+def test_an_unusable_publish_url_leaves_push_off_and_stays_out_of_the_log(
+    token_file: Path, caplog: pytest.LogCaptureFixture, publish_url: str, leaked: str
+) -> None:
+    section = {
+        "ntfy_topic_url": _URL,
+        "ntfy_publish_url": publish_url,
+        "ntfy_token_file": str(token_file),
+    }
+    assert sender_from_config({"phone_push": section}, single_user=True) is None
+    assert "phone push is off: phone_push.ntfy_publish_url" in caplog.text
+    assert _TOKEN not in caplog.text
+    assert leaked not in caplog.text

@@ -5,8 +5,9 @@ server config names a topic on a self-hosted ntfy server::
 
     phone_push:
       ntfy_topic_url: https://ntfy.example/omnigent
-      ntfy_token_file: /path/to/ntfy-token   # mode 0600
-      user: alice@example.com                # only on a server with accounts
+      ntfy_publish_url: http://127.0.0.1:2586  # optional: local address the server posts to
+      ntfy_token_file: /path/to/ntfy-token     # mode 0600
+      user: alice@example.com                  # only on a server with accounts
 
 The server feeds this module status changes and questions. Which of them become a
 notice is decided in :mod:`omnigent.server.phone_push_decisions`; waiting notices
@@ -379,15 +380,15 @@ def sender_from_config(
     try:
         if not isinstance(section, Mapping):
             raise ValueError("phone_push must be a mapping")
-        url, token_file, user = (
+        url, publish_url, token_file, user = (
             str(section.get(name) or "").strip()
-            for name in ("ntfy_topic_url", "ntfy_token_file", "user")
+            for name in ("ntfy_topic_url", "ntfy_publish_url", "ntfy_token_file", "user")
         )
         if not url or not token_file:
             raise ValueError("phone_push needs ntfy_topic_url and ntfy_token_file")
         if not single_user and not user:
             raise ValueError("phone_push.user must name whom to notify on a server with accounts")
-        topic = load_topic(url, Path(token_file).expanduser())
+        topic = load_topic(url, Path(token_file).expanduser(), publish_url=publish_url or None)
         return PhonePushSender(topic), None if single_user else user
     except OSError as exc:
         # A PermissionError's own text; other OS errors name the path.

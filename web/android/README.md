@@ -456,11 +456,11 @@ Android stops the app sooner or later, and its own notifications with it. A serv
 for [ntfy](https://docs.ntfy.sh) (see `omnigent/server/API.md`, Phone Notices) can reach
 the phone then, through the ntfy app:
 
-1. Install the ntfy app and sign in to your ntfy server there. In Android's settings, set
-   its battery use to Unrestricted.
+1. Install the ntfy app and sign in to your ntfy server there. In Android's settings, allow
+   notifications for ntfy and set its battery use to Unrestricted.
 2. In Omnigent, open Settings → General → Notifications and turn on **Get notices through
-   ntfy on this phone**. It opens the topic, where you turn on **Instant delivery**, sends a
-   test notice and turns on once you say it arrived.
+   ntfy on this phone**. It opens the topic so you can subscribe, sends a test notice and
+   turns on once you say it arrived.
 
 Omnigent then posts no notifications of its own and closes its connection 30 seconds after
 you leave it. A tap on a notice opens the session through an `omnigent://` link. This app
