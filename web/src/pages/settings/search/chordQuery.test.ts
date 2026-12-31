@@ -340,6 +340,7 @@ const PAGE_CONTEXT: ShortcutPageContext = {
 
 const SHOWN: SettingsAvailability = {
   notificationSettings: true,
+  phoneNotices: true,
   globalShortcut: true,
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,

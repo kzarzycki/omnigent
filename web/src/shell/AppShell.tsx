@@ -88,6 +88,8 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
+import { followPhonePush, followScreen, usePhonePush } from "@/lib/phonePush";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import {
   canReadLevel,
   derivePermissionLevel,
@@ -4374,6 +4376,23 @@ function AppShellImpl() {
  * re-renders it instead of the whole shell.
  */
 function AppShellListObservers({ conversationId }: { conversationId: string | undefined }) {
+  const navigate = useNavigate();
+  const phonePushActive = usePhonePush().state === "on";
+  useEffect(
+    () =>
+      followPhonePush(() => {
+        toast.warning("Notices through ntfy aren't getting through", {
+          description: "Omnigent notifies you itself for now, while its app is running.",
+          action: { label: "Settings", onClick: () => navigate("/settings/general#phone-notices") },
+          duration: Number.POSITIVE_INFINITY,
+        });
+      }),
+    [navigate],
+  );
+  useEffect(
+    () => (phonePushActive ? followScreen(conversationId, sessionUpdatesSocket) : undefined),
+    [conversationId, phonePushActive],
+  );
   const { data: conversationsData } = useLoadedConversations();
   // Mirror muted projects into the store that notifications and rows read.
   useSyncMutedProjects();

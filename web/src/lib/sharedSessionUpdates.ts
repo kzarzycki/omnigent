@@ -80,6 +80,8 @@ export interface UpdatesTransport {
   subscribe: (listener: FrameListener) => () => void;
   /** Change what the socket carries while its page is in the background. */
   setBackground: (feed: BackgroundFeed) => void;
+  /** Tell the server which session this phone shows. */
+  showOnScreen: (sessionId: string | null) => void;
 }
 
 /** The part of BroadcastChannel this module uses. */
@@ -504,6 +506,10 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   setBackground(feed: BackgroundFeed): void {
     this.background = feed;
     this.syncBackground();
+  }
+
+  showOnScreen(sessionId: string | null): void {
+    this.transport.showOnScreen(sessionId);
   }
 
   /** Other tabs may be on screen and rely on the leader's frames, so a shared socket stays full. */

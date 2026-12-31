@@ -410,6 +410,17 @@ describe("SessionUpdatesSocket in the background", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it("names the session on screen, but only over an open connection", () => {
+    socket.showOnScreen("a");
+    socket.showOnScreen(null);
+    expect(latestWs().sent.slice(1)).toEqual([
+      { type: "on_screen", session_id: "a" },
+      { type: "on_screen", session_id: null },
+    ]);
+    socket.setBackground("closed");
+    expect(() => socket.showOnScreen("a")).not.toThrow();
+  });
+
   it("allows the silence the server confirmed, and expects normal heartbeats again on return", () => {
     socket.setBackground("quiet");
     const received: string[] = [];
