@@ -6,13 +6,14 @@ The topic's address, its token and ntfy's replies are never logged.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import re
 import stat
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import httpx
 
@@ -48,17 +49,43 @@ class NtfyTopic:
         return None if parts.hostname in _LOOPBACK else f"ntfy://{parts.netloc}/{self.name}"
 
 
+def _has_valid_port(parts: SplitResult) -> bool:
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    return port is None or 1 <= port <= 65535
+
+
+def _is_local_or_private_host(host: str) -> bool:
+    normalized = host.rstrip(".").lower()
+    if not normalized:
+        return False
+    if normalized in _LOOPBACK or normalized == "host.docker.internal":
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return "." not in normalized
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
 def _parse_publish_url(publish_url: str) -> str:
     parts = urlsplit(publish_url)
     if (
         parts.scheme not in ("http", "https")
         or not parts.hostname
+        or not _has_valid_port(parts)
         or "@" in parts.netloc
         or parts.path not in ("", "/")
         or parts.query
         or parts.fragment
     ):
         raise ValueError("phone_push.ntfy_publish_url must be http(s)://host[:port]")
+    if parts.scheme == "http" and not _is_local_or_private_host(parts.hostname):
+        raise ValueError(
+            "phone_push.ntfy_publish_url must use https, except for local or private hosts"
+        )
     return f"{parts.scheme}://{parts.netloc}"
 
 
@@ -74,7 +101,13 @@ def load_topic(url: str, token_file: Path, *, publish_url: str | None = None) ->
     :raises ValueError: When the address or the token is unusable.
     """
     parts = urlsplit(url)
-    if not parts.hostname or "@" in parts.netloc or parts.query or parts.fragment:
+    if (
+        not parts.hostname
+        or not _has_valid_port(parts)
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+    ):
         raise ValueError("phone_push.ntfy_topic_url must be https://host/topic")
     if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in _LOOPBACK):
         raise ValueError("phone_push.ntfy_topic_url must use https, except on this machine")
