@@ -443,9 +443,17 @@ def test_osudo_sudo_argv_passes_dash_b_for_python_module_fallback() -> None:
 
 
 def test_401_error_includes_secondary_host_mint_guidance_without_tunnel_hint(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        installer_mod,
+        "DEFAULT_OSUDO_PATHS",
+        installer_mod.OsudoPaths(
+            sudoers_path=tmp_path / "sudoers.d" / "omnigent",
+            config_path=tmp_path / "sudo-gate.yaml",
+        ),
+    )
     monkeypatch.setattr(
         cli_mod,
         "_resolve_token_command_target",
@@ -600,7 +608,10 @@ def _installed(
 ) -> Path:
     """Point the installer at a per-user ``sudo-gate.d/<user>.yaml`` holding a token."""
     config = {"server_url": "https://srv.example", "host_id": "host_1", "token": "tok_old"}
-    paths = installer_mod.OsudoPaths(config_path=tmp_path / "sudo-gate.yaml")
+    paths = installer_mod.OsudoPaths(
+        sudoers_path=tmp_path / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "sudo-gate.yaml",
+    )
     path = paths.user_config_path(username)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(config | overrides), encoding="utf-8")

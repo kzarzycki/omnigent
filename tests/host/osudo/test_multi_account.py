@@ -1012,3 +1012,120 @@ def test_audit_append_uses_flock_and_installer_hardens_config_d_and_rolls_back_r
     assert alice_cfg.exists()
     assert alice_cfg.read_bytes() == old_cfg_bytes
     assert alice_sudoers.read_bytes() == old_sudoers_bytes
+
+
+def test_non_root_unreadable_legacy_files_and_untraversable_sudoers_dir(
+    tmp_path: Path,
+) -> None:
+    """Non-root refresh/status must fail-safe on 0440/0600 legacy files and 0750 sudoers.d."""
+    import omnigent.host.osudo.installer as installer_mod
+
+    # 1. Legacy install with unreadable sudoers (0440 root:root simulated via 0000) and config.
+    legacy_paths = _make_legacy_install(tmp_path / "legacy", user="alice", uid=1000)
+    os.chmod(legacy_paths.sudoers_path, 0)
+    os.chmod(legacy_paths.config_path, 0)
+    try:
+        assert has_installed_config("alice", legacy_paths) is True
+        st = status_osudo(username="alice", paths=legacy_paths)
+        assert st["installed"] is True
+        assert st["is_legacy"] is True
+    finally:
+        os.chmod(legacy_paths.sudoers_path, 0o440)
+        os.chmod(legacy_paths.config_path, 0o600)
+
+    # Root-side read_installed_token for a different user gives a clear --new-token error.
+    with pytest.raises(installer_mod.OsudoInstallError, match=r"different user.*--new-token"):
+        read_installed_token(
+            server_url="https://legacy.example.com",
+            host_id="1" * 32,
+            username="bob",
+            paths=legacy_paths,
+        )
+
+    # 2. Untraversable sudoers.d (0750 root:root simulated via 0000) on a fresh host.
+    fresh_paths = _make_paths(tmp_path / "fresh")
+    fresh_paths.sudoers_path.parent.mkdir(parents=True)
+    os.chmod(fresh_paths.sudoers_path.parent, 0)
+    try:
+        assert has_installed_config("alice", fresh_paths) is False
+        st_fresh = status_osudo(username="alice", paths=fresh_paths)
+        assert st_fresh["installed"] is False
+    finally:
+        os.chmod(fresh_paths.sudoers_path.parent, 0o755)
+
+    # 3. Untraversable sudoers.d on a legacy host where sudo-gate.yaml exists (0000 unreadable).
+    legacy_untrav = _make_legacy_install(tmp_path / "legacy_untrav", user="alice", uid=1000)
+    os.chmod(legacy_untrav.config_path, 0)
+    os.chmod(legacy_untrav.sudoers_path.parent, 0)
+    try:
+        assert has_installed_config("alice", legacy_untrav) is True
+        st_untrav = status_osudo(username="alice", paths=legacy_untrav)
+        assert st_untrav["installed"] is True
+        assert st_untrav["is_legacy"] is True
+    finally:
+        os.chmod(legacy_untrav.sudoers_path.parent, 0o755)
+        os.chmod(legacy_untrav.config_path, 0o600)
+
+
+def test_exclusive_legacy_ownership_guard_blocks_multi_user_and_multi_uid_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reinstalling one user must never delete a shared/multi-user legacy file."""
+    import pwd
+    from types import SimpleNamespace
+
+    import omnigent.host.osudo.installer as installer_mod
+
+    # 1. Legacy sudoers mentions both alice and bob -> users != {"alice"}.
+    paths_multi = _make_legacy_install(tmp_path / "multi_sudoers", user="alice", uid=1000)
+    extra_rule = f"bob ALL=(root) NOPASSWD: {paths_multi.gate_path} -- /usr/bin/true\n"
+    os.chmod(paths_multi.sudoers_path, 0o640)
+    paths_multi.sudoers_path.write_text(
+        paths_multi.sudoers_path.read_text(encoding="utf-8") + extra_rule,
+        encoding="utf-8",
+    )
+    os.chmod(paths_multi.sudoers_path, 0o440)
+    assert installer_mod._legacy_belongs_to_user("alice", paths_multi) is False
+
+    before_sudoers = paths_multi.sudoers_path.read_bytes()
+    before_cfg = paths_multi.config_path.read_bytes()
+    install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/true"],
+        server_url="https://legacy.example.com",
+        host_id="1" * 32,
+        token="tok-alice-new",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths_multi,
+        require_root=False,
+        validate_sudoers=False,
+    )
+    assert paths_multi.sudoers_path.read_bytes() == before_sudoers
+    assert paths_multi.config_path.read_bytes() == before_cfg
+
+    # 2. Legacy config without legacy sudoers whose allowed_uids has 0 or 2 UIDs -> False.
+    paths_uids = _make_legacy_install(tmp_path / "multi_uids", user="alice", uid=1000)
+    paths_uids.sudoers_path.unlink()
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=1000))
+    for bad_uids in ([], [1000, 1001]):
+        raw = yaml.safe_load(paths_uids.config_path.read_text(encoding="utf-8"))
+        raw["allowed_uids"] = bad_uids
+        paths_uids.config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        assert installer_mod._legacy_belongs_to_user("alice", paths_uids) is False
+
+    # Reinstalling alice must not delete the multi-uid legacy config.
+    before_multi_uid_cfg = paths_uids.config_path.read_bytes()
+    install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/true"],
+        server_url="https://legacy.example.com",
+        host_id="1" * 32,
+        token="tok-new",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths_uids,
+        require_root=False,
+        validate_sudoers=False,
+    )
+    assert paths_uids.config_path.read_bytes() == before_multi_uid_cfg
