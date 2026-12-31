@@ -319,7 +319,9 @@ async def _forward_requests_to_runner(
                 continue
 
             frame = decode_frame(text)
-            dispatcher = getattr(runner_app.state, "runner_event_dispatcher", None)
+            dispatcher = getattr(
+                getattr(runner_app, "state", None), "runner_event_dispatcher", None
+            )
             if isinstance(frame, EventReadyFrame) and dispatcher is not None:
                 dispatcher.ready(_send_text, frame.capabilities)
             if not isinstance(frame, RequestFrame):
@@ -343,7 +345,7 @@ async def _open_tunnel(
     ap_app: FastAPI, runner_app: FastAPI
 ) -> tuple[ApplicationCommunicator, asyncio.Task[None]]:
     """Connect the runner's tunnel, send hello and start forwarding requests."""
-    if getattr(runner_app.state, "runner_event_dispatcher", None) is None:
+    if getattr(getattr(runner_app, "state", None), "runner_event_dispatcher", None) is None:
         runner_app.state.runner_event_dispatcher = RunnerEventDispatcher()
     communicator = await _connect_runner_tunnel(ap_app, _RUNNER_ID)
     await _send_hello_and_wait(

@@ -173,7 +173,7 @@ async def test_a_join_stops_the_runner_the_session_had_before(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stopped: list[str] = []
-    monkeypatch.setattr(host, "_spawn_superseded_stop", lambda rid, *_: stopped.append(rid))
+    monkeypatch.setattr(host, "_spawn_superseded_stop", lambda rid, *_, **__: stopped.append(rid))
     for name in ("shared", "before", "other"):
         host._runners[name] = _RunnerHandle(proc=_Proc(), log_path=tmp_path / f"{name}.log")
     frame = _frame(

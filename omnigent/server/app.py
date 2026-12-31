@@ -193,6 +193,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.health_liveness_cache import HealthLivenessReads
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
@@ -3185,6 +3186,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    runner_inputs_recovery: bool = True,
     host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -3332,6 +3334,9 @@ def create_app(
         ``inbox_items_available`` false.
     :param host_session_recovery: Live permission for explicitly opted-in hosts
         to continue interrupted tasks. Embedded deployments default to disabled.
+    :param runner_inputs_recovery: Whether a runner that connects starts a paged
+        scan of its sessions for saved inputs to deliver. ``False`` skips the scan,
+        and its store reads, on every runner connection. Defaults to on.
     :param proactive_agent: Whether the deployment offers the proactive agent to
         this request's caller. A static bool or a zero-arg callable resolved per
         request; ``None`` follows the ``proactive_agent`` release feature (off by
@@ -4593,7 +4598,9 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )
@@ -4603,7 +4610,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
     )
 
     app.state.session_inputs = factory_inputs
@@ -6064,23 +6073,39 @@ def create_app(
         host_versions = _bulk_host_versions(host_ids_to_check)
         return _assemble_session_liveness(ids, connectivity, online_hosts, host_versions)
 
-    def _bulk_session_liveness_reads(ids: list[str]) -> dict[str, SessionLiveness]:
-        """Bulk strict-liveness check with a fixed, small number of SQL queries."""
-        connectivity = conversation_store.get_session_connectivity(ids)
+    def _bulk_session_liveness_reads(
+        ids: list[str],
+        *,
+        read_connectivity: Callable[[list[str]], dict[str, SessionConnectivity]] | None = None,
+        read_hosts_online: Callable[[list[str]], set[str]] | None = None,
+    ) -> dict[str, SessionLiveness]:
+        """Bulk strict-liveness check with a fixed, small number of SQL queries.
+
+        :param read_connectivity: Optional connectivity read for the polled health route.
+        :param read_hosts_online: Optional host status read for the polled health route.
+        """
+        connectivity = (read_connectivity or conversation_store.get_session_connectivity)(ids)
         host_ids_to_check = list(
             {conn.host_id for conn in connectivity.values() if conn.host_id is not None}
         )
-        online_hosts = _bulk_hosts_online(host_ids_to_check)
+        online_hosts = (read_hosts_online or _bulk_hosts_online)(host_ids_to_check)
         host_versions = _bulk_host_versions(host_ids_to_check)
         return _assemble_session_liveness(ids, connectivity, online_hosts, host_versions)
 
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    def _bulk_session_liveness(
+        ids: list[str],
+        *,
+        read_connectivity: Callable[[list[str]], dict[str, SessionConnectivity]] | None = None,
+        read_hosts_online: Callable[[list[str]], set[str]] | None = None,
+    ) -> dict[str, SessionLiveness]:
         """Run :func:`_bulk_session_liveness_reads` over one pool checkout."""
         cached = _try_bulk_session_liveness_cached(ids)
         if cached is not None:
             return cached
         with shared_read_scope():
-            return _bulk_session_liveness_reads(ids)
+            return _bulk_session_liveness_reads(
+                ids, read_connectivity=read_connectivity, read_hosts_online=read_hosts_online
+            )
 
     _bulk_session_liveness.try_cached = _try_bulk_session_liveness_cached  # type: ignore[attr-defined]
 
@@ -6121,6 +6146,8 @@ def create_app(
         task = asyncio.create_task(_refresh())
         _health_refresh_inflight[refresh_key] = task
 
+    health_liveness_reads = HealthLivenessReads()
+
     @app.get("/health", response_model=None)
     async def health(request: Request) -> Response:
         """
@@ -6156,7 +6183,24 @@ def create_app(
                 liveness = cached_liveness
                 _maybe_schedule_health_refresh(all_ids)
             else:
-                liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids)
+                from omnigent.server.hot_read_cache import hot_read_cache_ttl_s
+
+                # The stores' own cache already shares these reads, and a rebind clears it
+                # at once; polls share them for a fixed time only when it is off.
+                shared_reads: dict[str, Any] = (
+                    {}
+                    if hot_read_cache_ttl_s() > 0
+                    else {
+                        "read_connectivity": partial(
+                            health_liveness_reads.connectivity,
+                            read=conversation_store.get_session_connectivity,
+                        ),
+                        "read_hosts_online": partial(
+                            health_liveness_reads.hosts_online, read=_bulk_hosts_online
+                        ),
+                    }
+                )
+                liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids, **shared_reads)
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)
