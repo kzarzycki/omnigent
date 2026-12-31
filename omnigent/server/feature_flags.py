@@ -137,6 +137,7 @@ class Feature(StrEnum):
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     SLIDING_BROWSER_SESSIONS = "sliding_browser_sessions"
+    PHONE_PUSH = "phone_push"
 
 
 class FeatureIntent(StrEnum):
@@ -1061,6 +1062,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PHONE_PUSH,
+        description=(
+            "Notify one user on their phone through a self-hosted ntfy server when an agent "
+            "finishes or needs input; also needs the phone_push section in the server config"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        # Clients read GET /v1/settings/phone-notices.
+        frontend_visible=False,
     ),
     # The web app reads it too: a visible page re-asks GET /v1/me while it is on.
     FeatureDefinition(
