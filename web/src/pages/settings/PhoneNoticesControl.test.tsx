@@ -38,31 +38,41 @@ describe("PhoneNoticesControl", () => {
     expect(document.body).toHaveTextContent("");
   });
 
-  it("turns on only after a test notice was accepted and the user says it arrived", async () => {
-    show("off");
-    fireEvent.click(screen.getByRole("switch"));
-    expect(screen.getByRole("link", { name: "Open the topic in ntfy" })).toHaveAttribute(
-      "href",
-      "ntfy://ntfy.example/omnigent",
-    );
-    expect(screen.queryByRole("button", { name: "It arrived" })).toBeNull();
-    expect(document.body).toHaveTextContent(/Instant delivery.*battery use to Unrestricted/);
+  it.each(["app", "web"] as const)(
+    "turns on only after a test notice was accepted and the user says it arrived (%s)",
+    async (link) => {
+      show("off", link);
+      fireEvent.click(screen.getByRole("switch"));
+      expect(screen.getByRole("link", { name: "Open the topic in ntfy" })).toHaveAttribute(
+        "href",
+        "ntfy://ntfy.example/omnigent",
+      );
+      expect(screen.queryByRole("button", { name: "It arrived" })).toBeNull();
+      expect(document.body).toHaveTextContent(
+        /subscribe to the topic.*battery use to Unrestricted/,
+      );
+      expect(document.body).not.toHaveTextContent(/instant delivery/i);
 
-    fireEvent.click(button("Send test notice"));
-    await screen.findByRole("button", { name: "It arrived" });
-    expect(turnOn).not.toHaveBeenCalled();
-    fireEvent.click(button("It arrived"));
-    await waitFor(() => expect(turnOn).toHaveBeenCalledOnce());
-  });
+      fireEvent.click(button("Send test notice"));
+      await screen.findByRole("button", { name: "It arrived" });
+      expect(turnOn).not.toHaveBeenCalled();
+      fireEvent.click(button("It arrived"));
+      await waitFor(() => expect(turnOn).toHaveBeenCalledOnce());
+    },
+  );
 
-  it("stays off, with what to check, when the test didn't arrive", async () => {
-    show("off");
-    fireEvent.click(screen.getByRole("switch"));
-    fireEvent.click(button("Send test notice"));
-    fireEvent.click(await screen.findByRole("button", { name: "It didn't arrive" }));
-    expect(screen.getByRole("status")).toHaveTextContent("subscribed to the topic");
-    expect(turnOn).not.toHaveBeenCalled();
-  });
+  it.each(["app", "web"] as const)(
+    "stays off, with what to check, when the test didn't arrive (%s)",
+    async (link) => {
+      show("off", link);
+      fireEvent.click(screen.getByRole("switch"));
+      fireEvent.click(button("Send test notice"));
+      fireEvent.click(await screen.findByRole("button", { name: "It didn't arrive" }));
+      expect(screen.getByRole("status")).toHaveTextContent("subscribed to the topic");
+      expect(screen.getByRole("status")).not.toHaveTextContent(/instant delivery/i);
+      expect(turnOn).not.toHaveBeenCalled();
+    },
+  );
 
   it("doesn't ask whether a refused test arrived", async () => {
     sendTest.mockResolvedValue("refused");
