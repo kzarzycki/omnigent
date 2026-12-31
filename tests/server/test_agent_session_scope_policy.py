@@ -187,7 +187,7 @@ def test_operation_table(policy, actor, target, expected, operation, index):
     assert status == expected[index]
 
 
-def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypatch):
+def test_permission_parent_reads_load_no_labels(policy, monkeypatch):
     scope, sessions, store, connection, create = policy
     child = create("child", "P", parent=sessions["peer"].id)
     permissions = Mock()
@@ -197,8 +197,13 @@ def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypat
     monkeypatch.setattr(
         scope, "_calling_sessions", lambda connection, cache, **_: [sessions["source"]]
     )
+    store.get_conversation_parent_id.side_effect = lambda session_id: (
+        True,
+        next(row.parent_conversation_id for row in sessions.values() if row.id == session_id),
+    )
     scope.require(connection("named"), child.id)
-    store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=())
+    # Above the loaded rows, the walk reads parent ids alone.
+    store.get_conversation_parent_id.assert_any_call(sessions["peer"].id)
     assert all(
         call.kwargs.get("label_keys") is not None for call in store.get_conversation.call_args_list
     )

@@ -978,6 +978,7 @@ async def test_a_space_is_shown_only_beside_a_session_its_viewer_can_read(
     assert current.json()["session_id"] is None
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
@@ -1025,7 +1026,7 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         assert not [s for s in statements if is_write_statement(s)]
         for table in ("projects", "project_shares", "project_identities"):
             assert len([s for s in reads if re.search(rf"\bFROM\s+{table}\b", s)]) == 1
-        assert len(reads) == 17, len(reads)
+        assert len(reads) == 16, len(reads)
         assert files_by_content(tmp_path / "spaces") == before
         # Reusing the project check never bypasses the session's own editor grants.
         share_session(db_uri, other, BOB, LEVEL_EDIT)

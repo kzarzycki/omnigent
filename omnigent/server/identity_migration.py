@@ -80,6 +80,8 @@ from omnigent.db.enum_codecs import encode_memory_actor_type
 from omnigent.db.query_context import query_name_scope
 from omnigent.server.auth import _RESERVED_USERS, level_rank
 from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     TURN_ACTOR_LABEL_KEY,
     family_pinned_label_key,
     muted_label_key,
@@ -96,10 +98,16 @@ _MEMORY_ACTOR_ID_COLUMN = cast(Column, SqlMemory.__table__.c.actor_id)
 
 # ``conversation_labels`` holds user ids too: in the key of the per-user labels
 # (built by these helpers, so a hashed long id maps as the server maps it) and in
-# the value of ``TURN_ACTOR_LABEL_KEY``.
+# the value of ``_USER_ID_VALUE_LABEL_KEYS``.
 _USER_SCOPED_LABEL_KEYS = (pinned_label_key, muted_label_key, family_pinned_label_key)
-# Label keys whose value is a user id: the turn actor and a sandbox profile's owner.
-_USER_ID_VALUE_LABEL_KEYS = (TURN_ACTOR_LABEL_KEY, PROFILE_LABEL_PREFIX + "user_id")
+# Label keys whose value is a user id: the turn actor, who started and stopped a
+# Factory session, and a sandbox profile's owner.
+_USER_ID_VALUE_LABEL_KEYS = (
+    TURN_ACTOR_LABEL_KEY,
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
+    PROFILE_LABEL_PREFIX + "user_id",
+)
 _LABEL_DELETE_CHUNK = 500
 
 

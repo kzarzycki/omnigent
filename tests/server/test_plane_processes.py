@@ -393,6 +393,8 @@ if "--plane" in sys.argv:
 
 
 @pytest.mark.posix_only
+# Several real server starts take about 90 s on an idle machine, the merge queue's own limit.
+@pytest.mark.timeout(300)
 def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
     # Only a real process journey exposes daemon reuse, stale sockets and parent death together.
     import signal

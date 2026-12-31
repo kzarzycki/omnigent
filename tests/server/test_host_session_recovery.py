@@ -50,7 +50,8 @@ def recovery(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     connection = SimpleNamespace(
         host_id=host_id,
         owner="owner",
-        hello=SimpleNamespace(recover_interrupted_sessions=True),
+        hello=SimpleNamespace(recover_interrupted_sessions=True, capabilities=[]),
+        pending_stops={},
         registered_with_managed_token=False,
     )
     hosts = Mock(get=lambda _: connection)
@@ -1104,6 +1105,11 @@ def restart_after_outage(recovery: Any, refusal: tuple[str, str] | None = None) 
 
     hosts.send_text = answer_launch
     hosts.admit_launch = AsyncMock()
+    # No launch restrictions here.
+    hosts.machine_launch_guard = None
+    hosts.orchestration_launch_guard = None
+    hosts.thinking_summaries = Mock(return_value=None)
+    hosts.autocompact_tokens = None
     hosts.mcp_disabled_servers_active_harnesses = Mock(return_value=[])
     inputs = ManagedStartupInputs(recovery.store, hosts)
     inputs.dispatch = send_path

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -302,7 +303,9 @@ async def test_a_named_sub_agent_stays_in_its_parent_s_workspace_when_its_agent_
     )
 
     async def spec(agent_id: str, session_id: str | None = None) -> Any:
-        return sandbox_gate._spec_with_enforce_sandbox(write_paths=["."])
+        parent = sandbox_gate._spec_with_enforce_sandbox(write_paths=["."])
+        parent.sub_agents = [dataclasses.replace(parent, name="helper")]
+        return parent
 
     directories: list[Path] = []
     build_env = app_module._build_spawn_env_from_spec

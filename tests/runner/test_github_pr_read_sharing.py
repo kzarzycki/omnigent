@@ -321,6 +321,7 @@ def test_enterprise_reads_with_one_shared_public_token_are_keyed_by_the_enterpri
         *_accounts("reader"),
         {"login": "reader", "active": True, "state": "success", "host": ENTERPRISE_HOST},
     ]
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", ENTERPRISE_HOST)
     monkeypatch.setenv("GH_TOKEN", "shared-public-token")
     reference = PullRequestRef.from_url(f"https://{ENTERPRISE_HOST}/acme/widgets/pull/1")
 
@@ -1079,6 +1080,7 @@ def test_titles_of_each_host_and_identity_get_their_own_query(
     fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_gh.accounts = _accounts("carol", "alice")
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", ENTERPRISE_HOST)
     fake_gh.tokens = {"alice": "alice-token"}
     other_repo = "https://github.com/acme/gadgets"
     monkeypatch.setattr(

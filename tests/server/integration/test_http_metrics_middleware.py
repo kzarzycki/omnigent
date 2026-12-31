@@ -352,10 +352,10 @@ async def test_a_contextvar_set_by_the_handler_is_visible_to_the_end_event(
     assert end["ambient_session_id"] == "conv_set_by_handler"
 
 
-async def test_a_streamed_response_duration_covers_the_whole_body(
+async def test_a_streamed_response_duration_ends_at_its_start(
     runtime_init: None, db_uri: str, tmp_path: Path, recorded: dict[str, list[dict[str, Any]]]
 ) -> None:
-    """Changed on purpose: the duration ends when the body ends, not at response start."""
+    """An open stream isn't a slow request: its duration is the time to response start."""
     transport = httpx.ASGITransport(app=_make_app(db_uri, tmp_path))
     async with (
         httpx.AsyncClient(transport=transport, base_url="http://test") as client,
@@ -365,7 +365,7 @@ async def test_a_streamed_response_duration_covers_the_whole_body(
             pass
 
     [duration] = _for(recorded["durations"], _STREAM)
-    assert duration["duration_seconds"] >= _CHUNK_GAP_S * len(_CHUNKS) * 0.9, duration
+    assert duration["duration_seconds"] < _CHUNK_GAP_S * len(_CHUNKS) * 0.9, duration
 
 
 async def test_included_router_metrics_label_carries_full_prefix(

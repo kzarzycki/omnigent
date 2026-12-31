@@ -32,7 +32,6 @@ from omnigent.host.smoke_launch import (
     run_smoke_launch,
     synthetic_startup_prompt,
 )
-from omnigent.inner import terminal as terminal_mod
 from omnigent.onboarding import harness_install
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
@@ -81,6 +80,9 @@ if "--mcp-config" not in args:  # neither a probe the fake knows nor the pane la
     sys.exit(2)
 pathlib.Path(os.environ["FAKE_HARNESS_PID_FILE"]).write_text(str(os.getpid()))
 pathlib.Path(os.environ["FAKE_HARNESS_ARGV_FILE"]).write_text(json.dumps(args))
+if "--append-system-prompt-file" in args:  # the run removes the file when it ends
+    prompt = pathlib.Path(args[args.index("--append-system-prompt-file") + 1])
+    (record / "harness.prompt").write_bytes(prompt.read_bytes())
 if mode == "exit":
     print("fatal: unknown option --bogus", file=sys.stderr)
     sys.exit(2)
@@ -291,7 +293,7 @@ def test_launch_uses_the_runner_builder_and_config_wrapper(
     assert result.status == "ok", result.line()
     argv = json.loads((tmp_path / "harness.argv").read_text())
     assert "--smoke-config-flag" in argv, "host config's launch args did not reach the launch"
-    for runner_flag in ("--mcp-config", "--settings", "--append-system-prompt"):
+    for runner_flag in ("--mcp-config", "--settings", "--append-system-prompt-file"):
         assert runner_flag in argv, f"{runner_flag} missing: not the runner's launch code"
 
 
@@ -482,94 +484,15 @@ def test_sigterm_during_the_run_cleans_up_and_exits(fake_claude: Path, smoke_par
     _assert_nothing_left_behind(fake_claude, smoke_parent)
 
 
-def _run_child_with_launch_script(
-    tmp_path: Path, smoke_parent: Path, *, launch_script_enabled: bool
-) -> tuple[SmokeResult, bool]:
-    """Run one claude-native child with the default 64 KB prompt, the launch-script path on or off.
-
-    The child is the command's own (``_child_main``), started as the parent starts it, with the
-    path switched off by raising its size threshold past any command. A spy records whether the
-    terminal code wrote a launch script.
-
-    :returns: The result and whether a launch script was written.
-    """
-    work_dir = Path(tempfile.mkdtemp(dir=smoke_parent))
-    marker = tmp_path / "launch-script.written"
-    code = f"""
-import pathlib
-from omnigent.host import smoke_launch
-from omnigent.inner import terminal
-
-if not {launch_script_enabled!r}:
-    terminal._TMUX_INLINE_COMMAND_MAX_BYTES = 10**9
-real_write = terminal._write_private_launch_file
-
-def spy(path, content):
-    if path.name == terminal._LAUNCH_SCRIPT_FILENAME:
-        pathlib.Path({str(marker)!r}).write_text("written")
-    return real_write(path, content)
-
-terminal._write_private_launch_file = spy
-prompt_bytes = str(smoke_launch.MIN_PROMPT_BYTES)
-raise SystemExit(smoke_launch._child_main(["claude-native", "1", prompt_bytes]))
-"""
-    env = {
-        **os.environ,
-        "TMPDIR": str(work_dir),
-        "OMNIGENT_DATA_DIR": str(work_dir / "data"),
-        "CLAUDE_CONFIG_DIR": str(work_dir / "claude-config"),
-        "RUNNER_SERVER_URL": "http://127.0.0.1:9",
-    }
-    try:
-        finished = subprocess.run(
-            [sys.executable, "-I", "-c", code],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    finally:
-        smoke_launch._reap_run_leftovers(work_dir)
-        shutil.rmtree(work_dir, ignore_errors=True)
-    result = smoke_launch._parse_child_output(
-        "claude-native", finished.stdout, finished.returncode
-    )
-    return result, marker.exists()
-
-
-needs_launch_script_path = pytest.mark.skipif(
-    not hasattr(terminal_mod, "_TMUX_INLINE_COMMAND_MAX_BYTES"),
-    reason="this build has no launch-script path (#3104): a long pane command cannot be shortened",
-)
-
-
-@needs_launch_script_path
-def test_over_cap_prompt_fails_with_command_too_long_when_launch_script_is_disabled(
-    fake_claude: Path, tmp_path: Path, smoke_parent: Path
+def test_over_cap_prompt_reaches_the_harness_intact_through_its_private_file(
+    fake_claude: Path, tmp_path: Path
 ) -> None:
-    """Reference failure: a launch command past tmux's 16 KB cap with no script to shorten it."""
-    result, script_written = _run_child_with_launch_script(
-        tmp_path, smoke_parent, launch_script_enabled=False
+    """The default prompt is past tmux's 16 KB command cap, so it can't travel in the command."""
+    assert _smoke_claude(prompt_bytes=smoke_launch.MIN_PROMPT_BYTES) == SmokeResult(
+        "claude-native", "ok"
     )
 
-    assert not script_written, "the launch-script path was not disabled"
-    assert result == SmokeResult("claude-native", "failed", "tmux launch failed: command too long")
-
-
-@needs_launch_script_path
-def test_over_cap_prompt_reaches_the_harness_intact_through_the_launch_script(
-    fake_claude: Path, tmp_path: Path, smoke_parent: Path
-) -> None:
-    result, script_written = _run_child_with_launch_script(
-        tmp_path, smoke_parent, launch_script_enabled=True
-    )
-
-    assert script_written, "the over-cap prompt did not go through a launch script"
-    assert result == SmokeResult("claude-native", "ok")
-    argv = json.loads((tmp_path / "harness.argv").read_text())
-    delivered = argv[argv.index("--append-system-prompt") + 1]
+    delivered = (tmp_path / "harness.prompt").read_text()
     assert delivered.startswith(synthetic_startup_prompt()), "prompt arrived altered"
     assert len(delivered.encode()) > 16 * 1024
 
@@ -585,9 +508,6 @@ def test_cli_with_default_prompt_and_settle_is_ok_for_a_staying_harness(
             ("ready", "") if harness == "claude-native" else ("absent", "")
         ),
     )
-    if not hasattr(terminal_mod, "_TMUX_INLINE_COMMAND_MAX_BYTES"):
-        pytest.skip("this build has no launch-script path (#3104): the 64 KB prompt cannot start")
-
     outcome = CliRunner().invoke(cli, ["host", "smoke-launch"])
 
     assert outcome.exit_code == 0, outcome.output

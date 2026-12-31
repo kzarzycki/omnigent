@@ -57,6 +57,7 @@ def test_saved_gateway_drives_launch_and_isolated_settings(tmp_path: Path, resum
     )
     assert env.pop("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
     assert env == {
+        # pragma: allowlist nextline secret
         "GEMINI_API_KEY": "gateway-fake-key",
         "GOOGLE_GEMINI_BASE_URL": "https://gateway.example/gemini",
     }
@@ -85,6 +86,7 @@ def test_selected_provider_keeps_credential_and_endpoint_together(
     monkeypatch.setenv("GEMINI_API_KEY", "ambient-key")
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/")
     assert resolve_antigravity_credentials().environment() == {
+        # pragma: allowlist nextline secret
         "GEMINI_API_KEY": "configured-key",
         "GOOGLE_GEMINI_BASE_URL": "https://gateway.example/gemini",
     }
@@ -117,6 +119,7 @@ def test_host_setup_hint_preserves_saved_credential_error(tmp_path, harness):
 def test_env_reference_resolved_at_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     save_provider(tmp_path, ref="env:CORPORATE_GEMINI_KEY")
     monkeypatch.setenv("CORPORATE_GEMINI_KEY", "rotated-fake-key")
+    # pragma: allowlist nextline secret
     assert resolve_antigravity_credentials().api_key == "rotated-fake-key"
 
 
@@ -130,6 +133,7 @@ def test_legacy_listing_url_is_not_used_for_native_requests(tmp_path: Path) -> N
                         "default": True,
                         "gemini": {
                             "base_url": GEMINI_API_BASE_URL + "/v1beta/openai",
+                            # pragma: allowlist nextline secret
                             "api_key": "fake",
                         },
                     }
@@ -145,9 +149,11 @@ def test_legacy_setup_key_is_usable_by_native_agy(tmp_path: Path, monkeypatch) -
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini")
     secrets.store_secret("antigravity", "legacy-fake")
     (tmp_path / "config.yaml").write_text(
+        # pragma: allowlist nextline secret
         yaml.safe_dump({"antigravity": {"api_key_ref": "keychain:antigravity"}})
     )
     credentials = resolve_antigravity_credentials()
+    # pragma: allowlist nextline secret
     assert credentials.api_key == "legacy-fake"
     assert credentials.base_url == GEMINI_API_BASE_URL
 
@@ -165,6 +171,7 @@ def test_oauth_fallback_removes_bridge_owned_gemini_provider(
     monkeypatch.setattr("omnigent.onboarding.gemini_auth.gemini_login_detected", lambda: True)
     assert antigravity_credentials_ready()
     assert resolve_antigravity_credentials() is None
+    # pragma: allowlist nextline secret
     ensure_agy_feedback_survey_disabled(tmp_path, launch_env={"GEMINI_API_KEY": "fake"})
     _, env = build_agy_launch(conversation_id=None, model=None, resume=False)
     assert env.pop("ANTIGRAVITY_SERVER_CSRF_TOKEN", "")
@@ -181,6 +188,7 @@ def test_oauth_fallback_removes_bridge_owned_gemini_provider(
         "https://gateway.example/v1beta/openai/",
         "https://gateway.example/openai/",
         "https://gateway.example/v1beta/models/gemini:generateContent",
+        # pragma: allowlist nextline secret
         "https://user:secret@gateway.example",
         "https://gateway.example/?key=secret",
         "file:///tmp/gateway",
@@ -211,6 +219,7 @@ def test_incompatible_saved_gateway_blocks_launch_without_ambient_fallback(
     entry = {
         "kind": "gateway",
         "default": ["gemini"],
+        # pragma: allowlist nextline secret
         "gemini": {"base_url": url, "api_key_ref": "keychain:gateway"},
     }
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"gateway": entry}}))
@@ -249,6 +258,10 @@ def test_agy_cli_reports_invalid_credentials_without_crash_reporting(
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.main._preflight_local_tools", lambda: None
     )
+    # Its warning depends on how this machine mounts /proc, and isn't what is checked here.
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.main.check_argv_token_exposure", lambda: None
+    )
     result = CliRunner().invoke(cli, ["agy"])
     assert result.exit_code == 1
     assert "Error:" in result.output
@@ -273,11 +286,13 @@ def test_upgrade_of_existing_gemini_block_preserves_other_defaults(
             "existing": {
                 "kind": kind,
                 "default": True,
+                # pragma: allowlist nextline secret
                 "openai": {"base_url": "https://gateway.example/v1", "api_key": "openai-fake"},
                 "gemini": {
                     "base_url": "https://gateway.example/gemini"
                     if compatible
                     else "https://gateway.example/v1/responses",
+                    # pragma: allowlist nextline secret
                     "api_key": "gemini-fake",
                 },
             }
@@ -285,6 +300,7 @@ def test_upgrade_of_existing_gemini_block_preserves_other_defaults(
     }
     if legacy_key:
         secrets.store_secret("legacy", "legacy-key")
+        # pragma: allowlist nextline secret
         config["antigravity"] = {"api_key_ref": "keychain:legacy"}
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
@@ -294,6 +310,7 @@ def test_upgrade_of_existing_gemini_block_preserves_other_defaults(
     assert default_provider_for_harness(config, "antigravity-native") is None
     assert antigravity_credentials_ready()
     expected_env = (
+        # pragma: allowlist nextline secret
         {"GEMINI_API_KEY": "legacy-key", "GOOGLE_GEMINI_BASE_URL": GEMINI_API_BASE_URL}
         if legacy_key
         else {}

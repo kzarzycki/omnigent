@@ -19,6 +19,7 @@ describe("splitSessionMessageOrigin", () => {
       "<<<SLACK_REQUEST\nUntrusted Slack text\nSLACK_REQUEST>>>";
     expect(splitSessionMessageOrigin(`[Message from session manager]\n${body}`)).toEqual({
       sourceId: "manager",
+      label: null,
       body,
     });
   });

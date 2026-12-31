@@ -140,7 +140,8 @@ async def test_no_policy_check_runs_off_the_event_loop(
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
-    assert len(check_threads) == 1
+    # An answer the hooks may reuse is checked once more, against the store.
+    assert len(check_threads) == 2
     assert threading.current_thread() not in check_threads
 
 

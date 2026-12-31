@@ -18,8 +18,11 @@ def test_workspace_scoped_cache_is_the_first_registered_rule() -> None:
     assert custom_lint.RULES[0].name == "workspace-scoped-cache"
 
 
-def test_clean_tree_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+# One test per rule: each reads the whole tree, and together they can pass the time limit.
+@pytest.mark.parametrize("rule", custom_lint.RULES, ids=lambda rule: rule.name)
+def test_clean_tree_passes(monkeypatch: pytest.MonkeyPatch, rule: custom_lint.Rule) -> None:
     """Check Python sources without requiring frontend dependencies in Python CI."""
+    monkeypatch.setattr(custom_lint, "RULES", [rule])
     monkeypatch.setattr(lint_session_list_visibility, "_check_typescript", lambda paths: [])
     monkeypatch.setattr(lint_web_transient_retry, "_check_typescript", lambda names: [])
     assert custom_lint.main() == 0

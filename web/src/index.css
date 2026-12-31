@@ -2862,7 +2862,9 @@ body {
 }
 
 /* Find-in-chat matches on screen (painted by useChatFindHighlight). */
-::highlight(chat-find) {
+:root::highlight(chat-find),
+.dark::highlight(chat-find),
+:root:where([data-no-highlight-inheritance]) ::highlight(chat-find) {
   background-color: color-mix(in oklch, var(--warning) 45%, transparent);
 }
 

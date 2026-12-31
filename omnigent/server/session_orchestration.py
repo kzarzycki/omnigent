@@ -527,6 +527,41 @@ def require_orchestration_source(
     return source
 
 
+def require_private_orchestration(
+    request: Request,
+    user_id: str | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    *,
+    target_id: str,
+    allow_archived_target: bool = False,
+    manager_alias: bool = False,
+) -> Conversation:
+    """Check an agent that acts on another session rather than only messaging it.
+
+    Stopping or unarchiving a session and answering its prompts are its owner's to do:
+    unlike a message, they need the caller to own the destination, and a sender nobody
+    else can add input to.
+    """
+    source = require_orchestration_source(
+        request,
+        user_id,
+        conversations,
+        permissions,
+        target_id=target_id,
+        allow_archived_target=allow_archived_target,
+        manager_alias=manager_alias,
+    )
+    assert user_id is not None and permissions is not None
+    require_owned_session(
+        source.id, user_id, conversations, permissions, private=True, owner_private=True
+    )
+    require_owned_session(
+        target_id, user_id, conversations, permissions, allow_archived=allow_archived_target
+    )
+    return source
+
+
 def declared_message_sender(
     event: SessionEventInput,
     user_id: str | None,

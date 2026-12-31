@@ -566,6 +566,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
                 ),
             }
         ],
+        "sender_session_id": env.source,
     }
     expected_calls = [] if hook == "unset" else [(lead.id, "C0FORWARD", reply_as_bot is not False)]
     assert received == expected_calls

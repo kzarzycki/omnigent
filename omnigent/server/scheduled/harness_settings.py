@@ -263,7 +263,7 @@ def _codex_permission_settings(
 
     try:
         settings = dict(_codex_resume_permission_params(launch_args))
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if "config" in settings:
         return None

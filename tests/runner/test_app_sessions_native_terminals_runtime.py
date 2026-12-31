@@ -3381,13 +3381,15 @@ async def test_auto_create_antigravity_records_trust_answered_during_cold_start(
     A trust answer given in the Terminal while agy cold-starts carries to later sessions.
 
     The terminal is attachable, and its watcher probing, seconds before the cold start
-    ends and the pane is advertised.
+    ends and the pane is advertised. The session's own folder is trusted beforehand, so
+    agy asks about another one.
     """
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
     from omnigent.inner.terminal import TerminalInstance
 
     session_id = "5d0b6f1e2a3c4b5d8e9f0a1b2c3d4e5f"
-    workspace = tmp_path / "workspace"
+    workspace = tmp_path / "another-folder"
+    workspace.mkdir()
     real_home = tmp_path / "real-home"
     real_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: real_home))
@@ -4140,14 +4142,13 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert "HOME" not in captured_spec["env"]
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
-    # 4) Existing trust is preserved without trusting this workspace. The relay
+    # 4) Existing trust is preserved and only this session's folder joins it. The relay
     #    is allowed and the survey disabled in the same isolated settings.
     settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
-    assert settings_data["trustedWorkspaces"] == ["/already-trusted"]
-    assert workspace_key not in settings_data["trustedWorkspaces"]
+    assert settings_data["trustedWorkspaces"] == ["/already-trusted", workspace_key]
     allowed = settings_data.get("permissions", {}).get("allow", [])
     assert "mcp(omnigent/sys_session_list)" in allowed
     assert "mcp(omnigent/*)" not in allowed

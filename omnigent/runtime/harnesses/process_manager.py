@@ -1923,6 +1923,7 @@ async def stream_event(
     *,
     json: dict[str, Any],
     env: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> AsyncIterator[httpx.Response]:
     """Open a streaming POST like :func:`post_event`, resending once if undelivered.
 
@@ -1930,11 +1931,13 @@ async def stream_event(
     (>= 400) from a worker that left); any status below 400 (a 200 stream, or a 204 for an
     event the worker took) is accepted and nothing is resent.
     """
+    # Omit headers when unset so clients without that keyword keep working.
+    extra: dict[str, Any] = {"headers": headers} if headers else {}
     for attempt in range(2):
         async with contextlib.AsyncExitStack() as stack:
             try:
                 resp = await stack.enter_async_context(
-                    client.stream("POST", url, json=json, timeout=None)
+                    client.stream("POST", url, json=json, timeout=None, **extra)
                 )
             except httpx.ConnectError:
                 if attempt or not _worker_left(manager, conversation_id, client):

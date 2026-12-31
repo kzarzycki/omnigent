@@ -1260,7 +1260,13 @@ def approve(s: Session, tool: str, tool_input: dict, call_id: str) -> bool:
     """Ask Omnigent whether a built-in tool may run: TOOL_CALL policy, then an approval card."""
     params = {
         "sessionId": s.acp_id,
-        "toolCall": {"toolCallId": call_id, "title": tool, "rawInput": tool_input},
+        "toolCall": {
+            "toolCallId": call_id,
+            "title": tool,
+            "rawInput": tool_input,
+            # Policies match this name; Omnigent denies a call that has none.
+            "_meta": {TOOL_NAME_META: tool},
+        },
         "options": [
             {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
             {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
@@ -1324,6 +1330,8 @@ def _text_of(content: object) -> str:
 
 # The cloud CLI's tool that starts a sub-agent ("Task" before it was renamed).
 SUBAGENT_TOOLS = frozenset({"Agent", "Task"})
+# Names a permission request's tool for Omnigent (omnigent/inner/acp_executor.py).
+TOOL_NAME_META = "omnigent/toolName"
 # Omnigent's ACP sub-agent dialect (omnigent/inner/acp_bridge_subagents.py).
 SUBAGENT_META = "omnigent/subagent"
 
