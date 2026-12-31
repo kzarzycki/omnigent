@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from unittest.mock import AsyncMock
 
 import httpx
@@ -139,12 +139,30 @@ async def test_held_peer_messages_drain_in_order_when_the_fence_expires(
     runner: _Runner,  # noqa: F811
     breaker: CircuitBreaker,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     worker, parent = await _worker(client, db_uri), await _session(client)
-    _fence(breaker, db_uri, parent, seconds=1.0)
+    # The fence expires when the test says so: a short real one can end during the sends.
+    wakes: list[tuple[float, Callable[[], None]]] = []
+    real_later = idle_queue._later
+
+    def later(delay: float, callback: Callable[[], None]) -> None:
+        if delay > 3000:
+            wakes.append((delay, callback))
+        else:
+            real_later(delay, callback)
+
+    monkeypatch.setattr(idle_queue, "_later", later)
+    expires_at = time.time() + 3600
+    _fence(breaker, db_uri, parent)
     await _peer_send(client, worker, parent, "one")
     await _peer_send(client, worker, parent, "two")
     assert runner.texts(parent) == []
+
+    [(delay, wake)] = wakes
+    assert time.time() + delay > expires_at
+    monkeypatch.setattr(breaker, "_clock", lambda: time.time() + 3601)
+    wake()
 
     def delivered() -> bool:
         return runner.texts(parent) != []

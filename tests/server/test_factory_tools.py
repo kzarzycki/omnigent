@@ -693,6 +693,7 @@ async def test_stage_tool_requires_a_manager_or_owner_to_ask(
         assert (await client.get(url, headers=HEADERS)).json()["stages"] == saved
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_stage_tool_uses_the_routes_move_limit_and_committed_edit(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -1843,6 +1844,7 @@ async def test_restart_rechecks_launch_after_claim(restart_case, change: str) ->
             assert successor.model_override == "example-model-c"
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 async def test_restart_preserves_source_on_named_acp_agent_reassignment(
     restart_case, monkeypatch: pytest.MonkeyPatch, tmp_path, db_uri: str
 ) -> None:

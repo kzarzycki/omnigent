@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import delete, insert, or_, select, text, update
+from sqlalchemy import delete, event, insert, or_, select, text, update
+from sqlalchemy.engine import ExceptionContext
+from sqlalchemy.exc import DBAPIError
 
 from omnigent.db import change_tracking
 from omnigent.db.db_models import (
@@ -166,3 +168,17 @@ def test_forgetting_session_sequences_marks_every_session(
     # The table is full: this write drops the sequences of the two above.
     _run(db_uri, insert(SqlConversationLabel).values(_label(_THREE)))
     assert _changed(before) == [_ONE, _TWO, _THREE]
+
+
+def test_a_lost_connection_reports_what_it_was_lost_to(db_uri: str) -> None:
+    engine = get_or_create_engine(db_uri)
+
+    def lose_the_connection(context: ExceptionContext) -> None:
+        context.is_disconnect = True
+
+    event.listen(engine, "handle_error", lose_the_connection)
+    try:
+        with pytest.raises(DBAPIError, match="missing_table"), engine.begin() as connection:
+            connection.execute(text("SELECT id FROM missing_table"))
+    finally:
+        event.remove(engine, "handle_error", lose_the_connection)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,7 +27,7 @@ from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.planes.listeners import serve, wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
-from omnigent.server import shutdown_state
+from omnigent.server import session_live_state, shutdown_state
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.polling import poll_until
 from tests.server.routes.test_factory_ticket_updates_ws import _next_ticket, _watching
@@ -44,6 +45,13 @@ PLANE_TOKEN = "test-plane-token"
 def _no_inherited_zygote_fd(monkeypatch: pytest.MonkeyPatch) -> None:
     # An inherited fd number would wrap an unrelated socket and block an event loop.
     monkeypatch.delenv(ZYGOTE_HARNESS_FD_ENV_VAR, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_live_state() -> Iterator[None]:
+    # Building a project plane leaves its read-only store as this process's live-state store.
+    yield
+    session_live_state.configure(None)
 
 
 def _comment(client: TestClient, project: str, ticket: str, text: str) -> httpx.Response:

@@ -14,9 +14,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from omnigent.harnesses.claude_native import bridge
+from omnigent.harnesses import native_mcp_server as bridge
 from omnigent.harnesses.codex_native import mcp_bridge
 from omnigent.harnesses.codex_native.bridge import codex_mcp_config_overrides
+from omnigent.native import mcp_startup_trace
 from omnigent.native.mcp_startup_trace import McpStartupTrace
 from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
 
@@ -26,7 +27,7 @@ def startup_trace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> McpStartup
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     tracer = McpStartupTrace()
     monkeypatch.setattr(mcp_bridge, "trace", tracer)
-    monkeypatch.setattr(bridge, "_startup_trace", tracer)
+    monkeypatch.setattr(mcp_startup_trace, "trace", tracer)
     return tracer
 
 
@@ -91,6 +92,9 @@ def test_entry_point_traces_only_enabled_phases_without_payloads(
     )
     enabled = setting in {"1", "true"}
     assert json.loads(configured) == str(int(enabled))
+    # The entry point that records them is the one Codex starts.
+    traced = any(mcp_bridge.__name__ in value for value in codex_mcp_config_overrides(bridge_dir))
+    assert traced is enabled
     captured = capsys.readouterr()
     assert captured.out == ""
     stderr = captured.err
@@ -127,7 +131,7 @@ def test_entry_point_records_import_failure_without_error_text(
     original_import = builtins.__import__
 
     def fail_bridge_import(name: str, *args: object, **kwargs: object) -> object:
-        if name == "omnigent.harnesses.claude_native.bridge":
+        if name == "omnigent.harnesses.native_mcp_server":
             raise ImportError("private-import-error")
         return original_import(name, *args, **kwargs)
 
@@ -164,7 +168,7 @@ def test_first_relay_connection_records_only_attempt_and_result(
     opener.return_value.__exit__ = Mock(return_value=False)
     if failure:
         opener.side_effect = OSError("private-error-with-token")
-    monkeypatch.setattr(bridge.request, "urlopen", opener)
+    monkeypatch.setattr(bridge, "_open_relay", opener)
     startup_trace.start()
     for _ in range(2):
         bridge._call_relay_tool(tmp_path, "private-tool", {"private-argument": "private-value"})

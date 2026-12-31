@@ -16,7 +16,7 @@ from omnigent.server.routes._sessions.orchestration import HOST_OFFLINE_HOLD_S
 from omnigent.server.routes.scheduled_tasks import _next_run_at
 from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
 from omnigent.server.scheduled.fire import ClaimedRunExecutor, build_offline_until
-from omnigent.server.scheduled.schedule import _TRIGGER_PROMPT_OPENINGS
+from omnigent.server.scheduled.schedule import TRIGGER_SERVICE_NAMES
 from omnigent.stores.scheduled_task_store import sqlalchemy_store
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.scheduled.test_claimed_fire import (
@@ -36,6 +36,7 @@ from tests.server.scheduled.test_fire import (
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _MINUTE = 60
+_CREATED_AT = 1_800_000_000  # 08:00 UTC
 
 
 class _Reminder:
@@ -142,6 +143,9 @@ async def _waiting_reminder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> _Reminder:
     """A reminder an hour past due, still waiting for its host."""
+    # Created in the morning: a reminder still waiting after midnight would find its
+    # new daily time already past.
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: _CREATED_AT)
     reminder = _Reminder(store)
     # The store stamps edits with its own clock; keep it on the test's.
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(reminder.clock.now()))
@@ -253,7 +257,8 @@ async def test_one_time_trigger_keeps_polling(store, monkeypatch) -> None:  # no
     monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(reminder.clock.now()))
     store.configure_trigger_polling(60)
     reminder.clock.advance(reminder.task.created_at - reminder.clock.now())
-    store.update(reminder.task.id, prompt=_TRIGGER_PROMPT_OPENINGS[0], rrule="FREQ=DAILY;COUNT=1")
+    prompt = f"This automation watches {TRIGGER_SERVICE_NAMES[0]} and starts one Omnigent session"
+    store.update(reminder.task.id, prompt=prompt, rrule="FREQ=DAILY;COUNT=1")
 
     async def never_busy(task: ScheduledTask, now: int) -> int | None:
         return None

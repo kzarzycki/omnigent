@@ -399,7 +399,7 @@ test = [
     "webrouter>=0.17,<1",
     "connectrpc>=0.13,<0.14",
     "pytest-asyncio>=0.21",
-    "pytest-xdist>=3.6",
+    "pytest-xdist>=3.9",
     # Line coverage during the unit-test matrix. Each CI shard writes its
     # own data file; the code-coverage workflow combines them. See
     # `[tool.coverage.run]` below for the relative-files setting that makes
@@ -633,6 +633,10 @@ force-exclude = true
 extend-exclude = [
     # Template-owned (project-templates); updated by copier, not restyled here.
     "scripts/affected_tests.py",
+    "scripts/agent_intake.py",
+    "scripts/diff_coverage.py",
+    "scripts/pack_lock.py",
+    "scripts/testmon_data.py",
     "omnigent/inner/databricks_mcps/google",
     "assistant-ui",
     # Protobuf-generated code (DO NOT EDIT); not ours to restyle.

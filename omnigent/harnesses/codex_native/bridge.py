@@ -65,6 +65,8 @@ _CODEX_DISABLED_COMPOSER_TEXT = frozenset(
     }
 )
 
+# Serves the same tools as SERVE_MCP_MODULE after tracing its own start-up.
+_TRACED_SERVE_MCP_MODULE = "omnigent.harnesses.codex_native.mcp_bridge"
 _STATE_FILE = "state.json"
 _STATE_LOCK_FILE = "state.lock"
 _STARTUP_ERROR_FILE = "startup_error.json"
@@ -458,7 +460,8 @@ def codex_mcp_config_overrides(
     Return ``-c`` config overrides that register the Omnigent MCP server.
 
     The overrides configure codex to launch ``serve-mcp`` from
-    :mod:`omnigent.harnesses.codex_native.mcp_bridge` as a stdio MCP server.
+    :mod:`omnigent.harnesses.native_mcp_server` as a stdio MCP server, through
+    :mod:`omnigent.harnesses.codex_native.mcp_bridge` when diagnostics are on.
     ``serve-mcp`` reads ``tool_relay.json`` from *bridge_dir*
     dynamically on every ``tools/list`` call, so relay tools appear
     as soon as the runner writes the file.
@@ -478,7 +481,8 @@ def codex_mcp_config_overrides(
         [
             "-I",
             "-m",
-            SERVE_MCP_MODULE,
+            # Only the traced entry point records the startup phases the diagnostics ask for.
+            _TRACED_SERVE_MCP_MODULE if harness_stderr_capture_enabled() else SERVE_MCP_MODULE,
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),

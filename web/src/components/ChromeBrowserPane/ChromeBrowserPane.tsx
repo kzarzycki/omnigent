@@ -44,7 +44,7 @@ import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { openLinkOutsideChromeBrowser } from "@/lib/openLinkInApp";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
-import { nextReconnectDelay } from "@/lib/reconnectBackoff";
+import { isPageOffline, nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
 import {
@@ -849,6 +849,8 @@ export function ChromeBrowserPane({
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let failedAttempts = 0;
+    // Set while the pending retry waits out the device being offline.
+    let offlineRetry = false;
     // Set once a keyed dial reached the wrong replica; the retry goes keyless, once.
     let keyless = false;
     // Whether this run asked if the session has a Mac Chrome; the answer holds until the next run.
@@ -952,6 +954,7 @@ export function ChromeBrowserPane({
     };
 
     const connect = () => {
+      offlineRetry = false;
       if (transportRef.current === "mac" && macBridge !== null && !macChecked) {
         void chooseMacChrome({ sessionId: conversationId, bridge: macBridge, readOnly }).then(
           (choice) => {
@@ -1190,11 +1193,21 @@ export function ChromeBrowserPane({
       // A runner reconnecting after a host restart comes back on its own, so keep dialing, slowly.
       const offline = isRunnerOfflineClose(event.code);
       setStatus(offline ? "offline" : "reconnecting");
+      offlineRetry = !offline && isPageOffline();
       retryTimer = setTimeout(
         connect,
         offline ? offlineRedialDelay(failedAttempts) : nextReconnectDelay(failedAttempts),
       );
     };
+
+    // The network is back: retry soon instead of sitting out the offline wait.
+    const onOnline = () => {
+      if (retryTimer === null || !offlineRetry) return;
+      offlineRetry = false;
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(connect, nextReconnectDelay(1));
+    };
+    window.addEventListener("online", onOnline);
 
     setStatus("connecting");
     if (showsAgentsMac()) {
@@ -1215,6 +1228,7 @@ export function ChromeBrowserPane({
     }
     return () => {
       disposed = true;
+      window.removeEventListener("online", onOnline);
       unsubscribeAgentMac();
       stopMacTimers();
       liveRef.current = false;

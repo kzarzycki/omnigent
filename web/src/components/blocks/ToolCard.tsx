@@ -52,6 +52,7 @@ import {
 } from "@/lib/toolValue";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
+import { startVisibleClock } from "@/lib/visibleClock";
 import {
   useChatLinkWorkspacePaths,
   useFileViewer,
@@ -1061,8 +1062,7 @@ export function useElapsedDuration(startedAt: number | null | undefined): number
     }
 
     setNow(getNowSeconds());
-    const interval = window.setInterval(() => setNow(getNowSeconds()), 500);
-    return () => window.clearInterval(interval);
+    return startVisibleClock(() => setNow(getNowSeconds()), 500);
   }, [startedAt]);
 
   if (startedAt === null || startedAt === undefined) {

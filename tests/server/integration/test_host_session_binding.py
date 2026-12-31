@@ -4779,6 +4779,8 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
         tracker.finish(conv.id)
 
     monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
+    # Only a deployment sharded by host sends the caller to another replica.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
     registry = HostRegistry()
     conn = registry.register(
         host_id,

@@ -2,7 +2,8 @@ import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Reconnect backoff shared by the session-updates WebSocket and the chat SSE
 // pump. Visible retries jitter to 50–100% of the capped 250 ms → 5 s delay; a
-// hidden page has nothing to refresh, so every retry waits a stretched 45–60 s.
+// hidden page has nothing to refresh and an offline one can't reach the server,
+// so there every retry waits a stretched 45–60 s.
 
 export const RECONNECT_BASE_MS = 250;
 export const RECONNECT_MAX_MS = 5_000;
@@ -21,10 +22,21 @@ export function isPageHidden(): boolean {
   return typeof document !== "undefined" && document.hidden;
 }
 
+const LOOPBACK_HOST = /^(localhost|.+\.localhost|127(\.\d+){3}|\[::1\])$/;
+
+/**
+ * Whether retries are pointless until the network returns. A server on this machine needs
+ * no network. Callers slow down rather than stop, since a browser can wrongly say offline.
+ */
+export function isPageOffline(): boolean {
+  if (typeof navigator === "undefined" || navigator.onLine !== false) return false;
+  return typeof location === "undefined" || !LOOPBACK_HOST.test(location.hostname);
+}
+
 /**
  * Delay before the next reconnect. Visible pages back off from the base,
- * doubling per failure up to the cap; while `hidden`, every retry waits the
- * stretched cadence.
+ * doubling per failure up to the cap; while `hidden` or offline, every retry waits
+ * the stretched cadence, so a caller also retries soon after an `online` event.
  *
  * @param failedAttempts - Consecutive failed opens so far, starting at 1.
  * @param hidden - Whether the page is hidden; defaults to the live document state.
@@ -42,7 +54,8 @@ export function nextReconnectDelay(
 }
 
 function ownReconnectDelay(failedAttempts: number, hidden: boolean, stretch: boolean): number {
-  if (hidden) return HIDDEN_RECONNECT_MS - Math.random() * HIDDEN_RECONNECT_JITTER_MS;
+  if (hidden || isPageOffline())
+    return HIDDEN_RECONNECT_MS - Math.random() * HIDDEN_RECONNECT_JITTER_MS;
   const beyond = stretch ? Math.max(0, failedAttempts - RECONNECT_STRETCH_AFTER) : 0;
   const cap = Math.min(RECONNECT_MAX_MS * 2 ** beyond, RECONNECT_STRETCHED_MAX_MS);
   const base = Math.min(RECONNECT_BASE_MS * 2 ** (failedAttempts - 1), cap);
@@ -51,8 +64,8 @@ function ownReconnectDelay(failedAttempts: number, hidden: boolean, stretch: boo
 
 /**
  * Wait out the next reconnect delay. Ends early when `signal` aborts and, for
- * a wait scheduled while hidden, within the first visible-ramp delay after the
- * page becomes visible, instead of sitting out the stretch.
+ * a wait scheduled while hidden or offline, within the first visible-ramp delay
+ * after the page is visible and online, instead of sitting out the stretch.
  *
  * @param failedAttempts - Consecutive failed opens so far, starting at 1.
  * @param signal - Aborting it ends the wait immediately.
@@ -60,24 +73,33 @@ function ownReconnectDelay(failedAttempts: number, hidden: boolean, stretch: boo
  */
 export function awaitReconnectDelay(failedAttempts: number, signal: AbortSignal): Promise<void> {
   const hidden = isPageHidden();
+  const stretched = hidden || isPageOffline();
   return new Promise((resolve) => {
+    const stopListening = (): void => {
+      if (!stretched) return;
+      document.removeEventListener("visibilitychange", onReachable);
+      window.removeEventListener("online", onReachable);
+    };
     const finish = (): void => {
       clearTimeout(timer);
       signal.removeEventListener("abort", finish);
-      if (hidden) document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopListening();
       resolve();
     };
-    const onVisibilityChange = (): void => {
-      if (document.hidden) return;
+    const onReachable = (): void => {
+      if (document.hidden || isPageOffline()) return;
       // Every waiting pump wakes on this one event; a short jittered delay
       // keeps them from redialing a just-failing server in the same tick.
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopListening();
       clearTimeout(timer);
       timer = setTimeout(finish, nextReconnectDelay(1, false));
     };
     let timer = setTimeout(finish, nextReconnectDelay(failedAttempts, hidden));
     signal.addEventListener("abort", finish, { once: true });
-    if (hidden) document.addEventListener("visibilitychange", onVisibilityChange);
+    if (stretched) {
+      document.addEventListener("visibilitychange", onReachable);
+      window.addEventListener("online", onReachable);
+    }
     // Register first, then re-check: an abort that fired before the listener
     // was attached never dispatches to it.
     if (signal.aborted) finish();

@@ -191,6 +191,7 @@ async def test_deletion_scope_shares_number_readiness_across_worker_threads(db_u
     assert reads == [False, True]
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
     projects = SqlAlchemyProjectStore(db_uri)

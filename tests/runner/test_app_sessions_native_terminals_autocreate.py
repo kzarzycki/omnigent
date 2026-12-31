@@ -1256,6 +1256,20 @@ async def _launch_pi_terminal_args(
     model_override: str | None,
     agent_spec: AgentSpec | None = None,
 ) -> list[str]:
+    spec = await _launch_pi_terminal_spec(
+        tmp_path, monkeypatch, model_override=model_override, agent_spec=agent_spec
+    )
+    assert isinstance(spec.args, list)
+    return spec.args
+
+
+async def _launch_pi_terminal_spec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    model_override: str | None,
+    agent_spec: AgentSpec | None = None,
+) -> Any:
     import omnigent.harnesses.pi_native.bridge as pi_native_bridge
     import omnigent.harnesses.pi_native.credentials as pi_native_credentials
     import omnigent.harnesses.pi_native.main as pi_native
@@ -1322,9 +1336,7 @@ async def _launch_pi_terminal_args(
         server_client=NullServerClient(),  # type: ignore[arg-type]
         agent_spec=agent_spec,
     )
-    args = captured["spec"].args
-    assert isinstance(args, list)
-    return args
+    return captured["spec"]
 
 
 @pytest.mark.asyncio

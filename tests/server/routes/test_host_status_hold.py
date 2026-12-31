@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.host.frames import HostHelloFrame
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.routes.hosts import create_hosts_router
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -25,6 +26,9 @@ async def test_host_status_hold_ends_when_the_host_connects(
 ) -> None:
     """A held ``GET /v1/hosts/{id}`` waits out "not found" and answers once the
     host is online, also when only the shared database shows the connection."""
+    # The host's running sessions come from this process-wide cache; start without
+    # the ones earlier tests left in it.
+    _session_status_cache.clear()
     registry, host_store = HostRegistry(), HostStore(db_uri)
     app = FastAPI()
     app.include_router(

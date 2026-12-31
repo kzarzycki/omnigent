@@ -2070,7 +2070,7 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
         return await real_wait_for_host_online(*args, **kwargs)
 
     async def wait_until_waiting_for_online(
-        deps: FireDeps, session_id: str, launch_task: asyncio.Task[None]
+        deps: FireDeps, session_id: str, launch_task: asyncio.Task[None], *args: Any
     ) -> str | None:
         # Fire the registration timeout only after provisioning installs the hint
         # and starts the host, so slow worker threads cannot race the assertion.
@@ -2080,7 +2080,7 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
                 {online_wait, launch_task}, return_when=asyncio.FIRST_COMPLETED
             )
             if launch_task in done:
-                return await real_wait(deps, session_id, launch_task)
+                return await real_wait(deps, session_id, launch_task, *args)
         finally:
             online_wait.cancel()
             with contextlib.suppress(asyncio.CancelledError):

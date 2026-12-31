@@ -79,6 +79,7 @@ import { Link, useLocation, useNavigate } from "@/lib/routing";
 import { readTaskActivity, taskMarkerId, taskMarkerTarget } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
 import type { TaskAction } from "@/lib/workflow";
+import { useVisibleNow } from "@/lib/visibleClock";
 import { PlanRunButton } from "@/shell/PlanRunButton";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 
@@ -133,13 +134,9 @@ function Ago({ seconds }: { seconds: number }) {
 }
 
 /** A running step's time so far, counting up every second. */
-function Elapsed({ since }: { since: number }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    // Twice a second, so the count turns over close to each whole second.
-    const timer = window.setInterval(() => setNow(Date.now()), 500);
-    return () => window.clearInterval(timer);
-  }, []);
+export function Elapsed({ since }: { since: number }) {
+  // Twice a second, so the count turns over close to each whole second.
+  const now = useVisibleNow(500);
   return <>{formatDuration(now / 1000 - since)}</>;
 }
 

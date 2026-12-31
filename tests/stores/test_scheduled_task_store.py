@@ -3265,7 +3265,7 @@ def test_a_retry_that_never_started_leaves_its_failure_as_the_latest_run(
         )
         _, claimed = store.claim_pending_run(manual, now=at, lease_seconds=120)
         failed = store.transition_starting_run(
-            claimed, now=lambda: at, status="failed", error_code="host_offline", retryable=True
+            claimed, now=lambda: at, status="failed", error_code="runner_start", retryable=True
         )
         failures.append(failed.id)
         # Runs dated the same second sort by ID.

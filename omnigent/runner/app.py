@@ -9950,28 +9950,22 @@ def create_runner_app(
             ] == stream_turn_epoch:
                 _turn_handoff_state[conv_id] = (stream_turn_epoch, True)
             try:
-                if _factory_role_automation(conv_id):
-                    # Omit headers when unset so clients without that keyword keep working.
-                    _stream_cm: Any = client.stream(
-                        "POST",
-                        f"/v1/sessions/{conv_id}/events",
-                        json=event_body,
-                        timeout=None,
-                        headers={FACTORY_ROLE_AUTOMATION_HEADER: "true"},
-                    )
-                else:
-                    _stream_cm = turn_pickups.stream(
-                        conv_id,
-                        harness_name,
-                        client,
-                        f"/v1/sessions/{conv_id}/events",
-                        json=event_body,
-                        env=spawn_env,
-                        owned=_owns_live_turn,
-                        interrupted=lambda: conv_id in _interrupted_sessions,
-                        on_lost=_drop_worker_tasks,
-                    )
-                async with _stream_cm as harness_resp:
+                async with turn_pickups.stream(
+                    conv_id,
+                    harness_name,
+                    client,
+                    f"/v1/sessions/{conv_id}/events",
+                    json=event_body,
+                    env=spawn_env,
+                    headers=(
+                        {FACTORY_ROLE_AUTOMATION_HEADER: "true"}
+                        if _factory_role_automation(conv_id)
+                        else None
+                    ),
+                    owned=_owns_live_turn,
+                    interrupted=lambda: conv_id in _interrupted_sessions,
+                    on_lost=_drop_worker_tasks,
+                ) as harness_resp:
                     if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
                         0
                     ] == stream_turn_epoch:
@@ -11937,6 +11931,10 @@ def create_runner_app(
                         had_live_turn=_had_live_turn,
                         epoch=_interrupt_epoch,
                     )
+                    if _stop_resp.status_code in (200, 204):
+                        await resource_registry.close_terminal(
+                            conversation_id, terminal_resource_id("antigravity", "main")
+                        )
                 return _stop_resp
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch

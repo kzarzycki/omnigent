@@ -805,6 +805,39 @@ def public_key_fingerprint(jwk: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def has_installed_config(paths: OsudoPaths | None = None) -> bool:
+    """Whether this host already has a ``sudo-gate.yaml``; works without root."""
+    try:
+        return (paths or DEFAULT_OSUDO_PATHS).config_path.exists()
+    except PermissionError:
+        # Only an existing, restricted config directory refuses the stat.
+        return True
+
+
+def read_installed_token(*, server_url: str, host_id: str, paths: OsudoPaths | None = None) -> str:
+    """Return the installed ``osudo`` token, for a refresh that must not rotate it.
+
+    Refuses unless the config is for this same server and host, so a token is
+    never sent anywhere it was not minted for.
+    """
+    config_path = (paths or DEFAULT_OSUDO_PATHS).config_path
+    hint = "Rerun with --new-token to mint a fresh one."
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise OsudoInstallError(f"Cannot read {config_path}: {exc}. {hint}") from exc
+    config = raw if isinstance(raw, dict) else {}
+    installed_server = str(config.get("server_url") or "").rstrip("/")
+    if installed_server != server_url.rstrip("/") or config.get("host_id") != host_id:
+        raise OsudoInstallError(
+            f"{config_path} is for a different server or host, so its token was not reused. {hint}"
+        )
+    token = str(config.get("token") or "").strip()
+    if not token:
+        raise OsudoInstallError(f"{config_path} holds no token. {hint}")
+    return token
+
+
 def install_osudo(
     *,
     username: str,

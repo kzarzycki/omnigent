@@ -623,17 +623,21 @@ async def test_session_snapshot_skips_other_trees_pending_sessions_unread(
     park(unrecorded.id)
 
     read_ids: list[str] = []
-    get_conversations = SqlAlchemyConversationStore.get_conversations
 
-    def recording_get_conversations(
-        store: SqlAlchemyConversationStore, conversation_ids: list[str], **kwargs: Any
-    ) -> dict[str, Conversation]:
-        read_ids.extend(conversation_ids)
-        return get_conversations(store, conversation_ids, **kwargs)
+    # The walk reads only ancestry fields; a full read of a session counts too.
+    def record_reads_of(method: str) -> None:
+        read = getattr(SqlAlchemyConversationStore, method)
 
-    monkeypatch.setattr(
-        SqlAlchemyConversationStore, "get_conversations", recording_get_conversations
-    )
+        def recording(
+            store: SqlAlchemyConversationStore, conversation_ids: list[str], **kwargs: Any
+        ) -> Any:
+            read_ids.extend(conversation_ids)
+            return read(store, conversation_ids, **kwargs)
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, method, recording)
+
+    record_reads_of("get_conversations")
+    record_reads_of("get_conversation_lineage")
 
     async def replayed(session_id: str) -> set[str]:
         read_ids.clear()
@@ -3280,6 +3284,7 @@ async def test_fork_of_child_promotes_it_into_the_sidebar(
     )
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize("runner_state", ["current", "old", "offline"])
 async def test_side_chat_settings_support_follows_parent_runner_handshake(
     client: httpx.AsyncClient,

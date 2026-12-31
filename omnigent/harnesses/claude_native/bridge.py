@@ -84,6 +84,7 @@ from omnigent.harnesses.claude_native import (
     PEER_MESSAGE_WAKE_TEXT,
     delivery_diagnostics,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import is_compaction_rewrite
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import CONTEXT_RAW_FILE
@@ -410,10 +411,6 @@ MANAGED_MCP_RELAY_MISSING_WARNING = (
 # If that timeout changes, use this same constant for it and the deadline.
 _CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
-# A new session's relay is advertised only after its MCP tools are listed, which the
-# runner bounds by TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting at that bound.
-_RELAY_SESSION_SETTLE_TIMEOUT_S = TOOLS_CHANGED_READY_TIMEOUT_S
-_RELAY_SESSION_SETTLE_POLL_S = 0.1
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # A tool's own longer timeout raises its budget, plus time for the result to
 # return, up to the runner's 7200 s execution ceiling.
@@ -6233,6 +6230,11 @@ def read_transcript_items_since_with_position(
                 TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
             )
             continue
+        if is_compaction_rewrite(entry, transcript_path, record.byte_offset):
+            record_items.append(
+                TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
+            )
+            continue
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
             line_number=record.line_number,
@@ -6488,6 +6490,11 @@ def read_transcript_items_from_offset(
             message = entry.get("message")
             if not (isinstance(message, dict) and isinstance(message.get("role"), str)):
                 undecodable_records += 1
+        if is_compaction_rewrite(entry, transcript_path, record.byte_offset):
+            record_items.append(
+                TranscriptRecordItems(next_byte_offset=record.next_byte_offset, items=())
+            )
+            continue
         previous_response_id = active_response_id
         active_response_id, parsed = _transcript_items_from_entry(
             entry,
@@ -7600,6 +7607,7 @@ def _iter_complete_jsonl_records(
     max_bytes: int | None = None,
     byte_limit: int | None = None,
     resume_check: bytes | None = None,
+    decode_errors: str = "strict",
 ) -> Iterator[_JsonlRecord]:
     """
     Yield what :func:`_read_complete_jsonl_records` reads, holding one record at a time.
@@ -7613,6 +7621,8 @@ def _iter_complete_jsonl_records(
     :param byte_limit: Stop before a record that would pass this many bytes
         past where the read began, e.g. ``1048576``. ``None`` reads to the end.
     :param resume_check: See :func:`_read_complete_jsonl_records`.
+    :param decode_errors: How to treat a record that is not valid UTF-8:
+        ``"strict"`` yields it without text, ``"replace"`` reads what it can.
     :returns: Complete records in file order.
     """
     if cursor.byte_offset < 0:
@@ -7661,7 +7671,7 @@ def _iter_complete_jsonl_records(
                 if emit_after_line is not None and cursor.line <= emit_after_line:
                     continue
                 try:
-                    text = raw.decode("utf-8")
+                    text = raw.decode("utf-8", errors=decode_errors)
                 except UnicodeDecodeError:
                     text = None
                 yielded_bytes += len(raw)

@@ -835,14 +835,15 @@ async def test_session_snapshot_reads_overlays_in_one_executor_job(
 
 
 @pytest.mark.asyncio
-async def test_session_snapshot_makes_one_hop_per_read_phase(
+async def test_cold_session_snapshot_makes_one_hop_per_read_in_phase_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The snapshot's reads take three executor hops, one per phase.
+    """A cold snapshot's reads take one executor hop each, in phase order.
 
-    The items page and the runner routing share the hop before the live-status
-    probe; the agent row, its spec, the model and context window and the harness
-    share the hop after it; the overlays take the last one.
+    The items page and the runner routing come before the live-status probe, then the
+    agent row, its spec, the model and context window and the harness; the overlays
+    share the last one. A read that is warm in memory skips its hop, so they aren't
+    grouped.
     """
     from omnigent.server.routes._sessions import orchestration
 
@@ -927,10 +928,16 @@ async def test_session_snapshot_makes_one_hop_per_read_phase(
         loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
         executor.shutdown(wait=True)
 
-    assert jobs["items"] == jobs["routing"]
-    assert jobs["agent"] == jobs["spec"] == jobs["model"] == jobs["harness"]
-    assert jobs["items"] < jobs["agent"] < jobs["overlays"]
-    assert hops == 3
+    assert sorted(jobs, key=jobs.__getitem__) == [
+        "items",
+        "routing",
+        "agent",
+        "spec",
+        "model",
+        "harness",
+        "overlays",
+    ]
+    assert hops == 7
     assert [item.id for item in snapshot.items] == ["item_1"]
     assert snapshot.agent_name == "assistant"
     assert snapshot.llm_model == "gpt-4o"
@@ -4599,13 +4606,15 @@ def test_pending_elicitation_snapshot_uses_lightweight_lineage_without_decompres
         pending_elicitations.record_publish(other_child.id, _elicitation("elicit_other"))
 
         decode_calls: list[Any] = []
-        real_decode = compression.decode
+        # SQLAlchemy keeps the column decoder it was handed, so watch the call that
+        # decoder makes for every compressed value instead of replacing the decoder.
+        real_frame_size = compression.zstandard.frame_content_size
 
-        def spy_decode(*args: Any, **kwargs: Any) -> Any:
+        def spy_frame_size(*args: Any, **kwargs: Any) -> Any:
             decode_calls.append(args)
-            return real_decode(*args, **kwargs)
+            return real_frame_size(*args, **kwargs)
 
-        monkeypatch.setattr(compression, "decode", spy_decode)
+        monkeypatch.setattr(compression.zstandard, "frame_content_size", spy_frame_size)
 
         statements: list[str] = []
 

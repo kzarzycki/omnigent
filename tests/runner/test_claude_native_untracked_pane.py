@@ -116,8 +116,9 @@ class _LaunchRecordingRegistry(SessionResourceRegistry):
         spec: Any,
         resource_role: str | None = None,
         parent_os_env: Any = None,
+        prepare_terminal: Any = None,
     ) -> SessionResourceView:
-        del terminal_name, session_key, resource_role, parent_os_env
+        del terminal_name, session_key, resource_role, parent_os_env, prepare_terminal
         old_alive = (
             self.old_pane is not None
             and self.old_pane.is_running()

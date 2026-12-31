@@ -89,7 +89,7 @@ import {
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
-import type { ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
+import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
   answeredElicitationItemId,
   attachmentLabel,
@@ -158,6 +158,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { usePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import type { BackgroundTaskInfo, PendingInput, SessionStatus } from "@/lib/types";
+import { useVisibleNow } from "@/lib/visibleClock";
 import {
   TRANSCRIPT_SCROLLBAR_DRAG_EVENT,
   type TranscriptScrollbarDragDetail,
@@ -412,14 +413,9 @@ export function buildRateLimitedBubbles(
 }
 
 /** Under a rate-limited send: when it goes again, or that it waits for the user's Retry. */
-function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
-  const [now, setNow] = useState(() => Date.now());
+export function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
   const counting = send.resendAt !== null && !send.waitsForRetry;
-  useEffect(() => {
-    if (!counting) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, [counting]);
+  const now = useVisibleNow(1_000, counting);
   const seconds = send.resendAt === null ? 0 : Math.ceil((send.resendAt - now) / 1_000);
   const action = "h-auto px-1 text-[11px] underline underline-offset-2";
   return (
@@ -866,6 +862,18 @@ export function useAgentTurnActive(): boolean {
   return computeIsTurnActive(sessionStatus, localSending);
 }
 
+const pendingElicitationByBlocks = new WeakMap<readonly AnyBlock[], boolean>();
+
+/** Whether any elicitation card still parks the turn on the user's answer. */
+function hasPendingElicitationBlock(blocks: readonly AnyBlock[]): boolean {
+  const cached = pendingElicitationByBlocks.get(blocks);
+  if (cached !== undefined) return cached;
+  // Every bubble subscribes to this value; immutable snapshots share one scan.
+  const pending = blocks.some(isParkingElicitation);
+  pendingElicitationByBlocks.set(blocks, pending);
+  return pending;
+}
+
 /**
  * The label shown next to the working shimmer. When the agent is parked on a
  * dialog (`blockedOn`) it says so; otherwise it rotates through
@@ -1079,24 +1087,15 @@ export function isSystemBubble(bubble: Bubble): boolean {
   return isSystemUserContent(bubble.content);
 }
 
-function CompactionLoadingIndicator({ createdAtS }: { createdAtS?: number }) {
-  const [elapsed, setElapsed] = useState(0);
-
-  useEffect(() => {
-    // Calculate elapsed time from the actual compaction start time (if available)
-    // rather than component mount time, so the timer persists across session switches.
-    const startTimeMs = createdAtS != null ? createdAtS * 1000 : Date.now();
-
-    const updateElapsed = () => {
-      // Clamp: a server-provided start marginally ahead of this client's
-      // clock must read as "just started", not a negative count.
-      setElapsed(Math.max(0, Math.round((Date.now() - startTimeMs) / 1000)));
-    };
-
-    updateElapsed();
-    const id = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(id);
-  }, [createdAtS]);
+export function CompactionLoadingIndicator({ createdAtS }: { createdAtS?: number }) {
+  const now = useVisibleNow(1000);
+  const [mountedAtMs] = useState(now);
+  // Counted from the actual compaction start when known, not from mount, so the
+  // time persists across session switches.
+  const startTimeMs = createdAtS != null ? createdAtS * 1000 : mountedAtMs;
+  // Clamp: a server-provided start marginally ahead of this client's clock must
+  // read as "just started", not a negative count.
+  const elapsed = Math.max(0, Math.round((now - startTimeMs) / 1000));
 
   return (
     <Message from="assistant" data-testid="compacting-indicator">
@@ -1841,12 +1840,12 @@ function AssistantBubble({
   const activeConversationId = useChatStore((s) => s.conversationId);
   const conversationId = scopedConversationId ?? activeConversationId;
   const rootSessionStatus = useChatStore((s) => s.sessionStatus);
-  const rootHasPendingElicitation = useChatStore((s) => s.blocks.some(isParkingElicitation));
+  const rootHasPendingElicitation = useChatStore((s) => hasPendingElicitationBlock(s.blocks));
   const sessionStatus = scopedConversationId ? scopedState.sessionStatus : rootSessionStatus;
   // A pending blocking elicitation means the turn is parked awaiting the user — still in
   // flight even when its lifecycle or the session status reads settled.
   const hasPendingElicitation = scopedConversationId
-    ? scopedState.blocks.some(isParkingElicitation)
+    ? hasPendingElicitationBlock(scopedState.blocks)
     : rootHasPendingElicitation;
   // Getter computes the markdown lazily at click time.
   const { isCopied, handleCopy } = useCopyMessage(

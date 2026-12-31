@@ -5081,6 +5081,8 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     if not single_flight:
         resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
     monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    # Only a host-sharded deployment sends a caller to another replica.
+    monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
     host_store = HostStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
     host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)

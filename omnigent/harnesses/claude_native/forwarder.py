@@ -65,6 +65,7 @@ from omnigent.harnesses.claude_native.bridge import (
     write_resume_cost_baseline,
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import (
+    compaction_kept_history,
     compaction_snapshot_message,
     compaction_summary_boundary,
     preserved_compaction_snapshot,
@@ -3377,6 +3378,8 @@ def _tool_use_ids_in_transcript(
             transcript_path,
             cursor,
             resume_check=previous.tail if previous is not None else b"",
+            # Broken text elsewhere in the record must not hide a spawn.
+            decode_errors="replace",
         ):
             tool_use_ids |= _spawn_tool_use_ids(
                 jsonl_record.text, include_sidechains=include_sidechains
@@ -3453,7 +3456,8 @@ def _spawn_tool_use_ids_cached(
     :func:`_tool_use_ids_in_transcript`, rescanning only when the file changed.
 
     A file that grew with the bytes before the previous scan's end unchanged
-    is scanned from there; any other change rescans it from the start.
+    is scanned from there; any other change, or a new file in its place,
+    rescans it from the start.
 
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Forwarded to :func:`_tool_use_ids_in_transcript`.
@@ -3474,8 +3478,8 @@ def _spawn_tool_use_ids_cached(
                 # Re-insert so the entry is the most recently used.
                 _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
                 return cached.tool_use_ids
-            if cached.byte_offset < stat.st_size:
-                # Kept so the scan resumes after it.
+            if cached.version[:2] == version[:2] and cached.byte_offset < stat.st_size:
+                # The same file grew: kept so the scan resumes after it.
                 _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
     # Stat before read: a write landing in between is filed under the older
     # stat, so the next poll sees a changed file and scans it.
@@ -9469,6 +9473,18 @@ async def _persist_native_compaction_item(
         The caller must not advance its cursor or mark the boundary
         persisted when this raises.
     """
+    # A compaction that rewrote the conversation (``/compact shake``) writes no
+    # summary, and the stored history already holds everything it kept.
+    transcript = read_transcript_path(bridge_dir) if summary_source_id is None else None
+    if transcript is not None:
+        try:
+            kept = await asyncio.to_thread(
+                compaction_kept_history, transcript, not_before=summary_not_before
+            )
+        except (OSError, ValueError):
+            kept = False  # Unreadable: the snapshot read below reports and retries it.
+        if kept:
+            return
     # Find the last persisted item to use as the compaction boundary.
     try:
         resp = await client.get(

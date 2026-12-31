@@ -22,6 +22,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.harnesses import native_mcp_server
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native import hook as claude_hook
 from omnigent.harnesses.codex_native import bridge as codex_bridge
@@ -62,6 +63,7 @@ def _run(
     config: dict[str, object] = {} if ap_server_url is None else {"ap_server_url": ap_server_url}
     monkeypatch.setattr(native_policy_hook, "read_relay_policy_config", lambda bridge_dir: relay)
     monkeypatch.setattr(native_policy_hook, "post_evaluate_with_retry", fake_post)
+    monkeypatch.setattr(native_policy_hook, "post_relay_evaluate", fake_post)
     monkeypatch.setattr(native_policy_hook, "policy_hook_reauth", lambda url, headers: None)
     monkeypatch.setattr(
         native_policy_hook, "evaluation_response_to_hook_output", lambda event, resp: None
@@ -114,16 +116,29 @@ def test_trailing_relay_is_bypassed_for_the_direct_route(monkeypatch, tmp_path, 
     assert posted == [f"{AP_SERVER}/v1/sessions/{CURRENT}/policies/evaluate"]
 
 
-@pytest.mark.parametrize("harness", HARNESSES)
-def test_trailing_relay_without_a_direct_route_fails_closed(
-    monkeypatch, tmp_path, harness
+@pytest.mark.parametrize(
+    ("harness", "fallback", "decision"),
+    [
+        ("codex", "ask", "ask"),
+        ("codex", "deny", "deny"),
+        # Claude's own permission rules decide under the default (docs/POLICIES.md).
+        ("claude", "ask", None),
+        ("claude", "strict", "ask"),
+        ("claude", "deny", "deny"),
+    ],
+)
+def test_trailing_relay_without_a_direct_route_uses_the_unavailable_fallback(
+    monkeypatch, tmp_path, harness, fallback, decision
 ) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(native_policy_hook, "_unavailable_fallback", lambda: fallback)
     posted, output = _run(
         monkeypatch, tmp_path, harness, relay_session=PREVIOUS, ap_server_url=None
     )
     assert posted == []
-    decision = json.loads(output)["hookSpecificOutput"]["permissionDecision"]
-    assert decision == "ask"
+    if decision is None:
+        assert output == ""
+    else:
+        assert json.loads(output)["hookSpecificOutput"]["permissionDecision"] == decision
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -497,7 +512,7 @@ def test_helper_waits_for_the_relay_serving_the_bridge_session(tmp_path: Path) -
         asyncio.get_running_loop().call_later(0.3, _advertise, tmp_path, current_url, CURRENT)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, tmp_path, "sys_session_list", {}
             )
         finally:
             await _close_relay(previous)
@@ -511,7 +526,7 @@ def test_helper_waits_for_the_relay_serving_the_bridge_session(tmp_path: Path) -
 def test_helper_gives_up_with_the_mcp_error_when_the_relay_never_catches_up(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
     executed: list[tuple[str | None, str]] = []
     _set_active(tmp_path, CURRENT)
 
@@ -520,7 +535,7 @@ def test_helper_gives_up_with_the_mcp_error_when_the_relay_never_catches_up(
         _advertise(tmp_path, previous_url, PREVIOUS)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, tmp_path, "sys_session_list", {}
             )
         finally:
             await _close_relay(previous)
@@ -543,7 +558,7 @@ def test_helper_waits_for_bridge_json_to_catch_up_with_the_advertised_relay(
         asyncio.get_running_loop().call_later(0.3, _set_active, tmp_path, CURRENT)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, tmp_path, "sys_session_list", {}
             )
         finally:
             await _close_relay(current)
@@ -564,7 +579,7 @@ def test_relay_without_a_session_id_serves_calls(tmp_path: Path) -> None:
         _advertise(tmp_path, url, None)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, tmp_path, "sys_session_list", {}
             )
         finally:
             await _close_relay(relay)
@@ -625,7 +640,7 @@ def test_helper_calls_a_session_tagged_relay_over_a_token_only_bridge_at_once(
     # Codex and the other non-Claude harnesses start session-tagged relays, but their bridge.json
     # names no session. The helper calls the relay without waiting for the settle timeout.
     monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
-    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
     bridge_dir = tmp_path / "codex-native" / "bridge"
     bridge_dir.mkdir(parents=True)
     (bridge_dir / "bridge.json").write_text(json.dumps({"token": "t"}))
@@ -636,7 +651,7 @@ def test_helper_calls_a_session_tagged_relay_over_a_token_only_bridge_at_once(
         _advertise(bridge_dir, url, CURRENT)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, bridge_dir, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, bridge_dir, "sys_session_list", {}
             )
         finally:
             await _close_relay(relay)
@@ -655,7 +670,7 @@ def test_helper_still_waits_for_an_unreadable_claude_bridge(
     # helper keeps waiting and then reports the MCP error.
     claude_root = tmp_path / "claude-native"
     monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", claude_root)
-    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
     bridge_dir = claude_root / "bridge"
     bridge_dir.mkdir(parents=True)
     executed: list[tuple[str | None, str]] = []
@@ -665,7 +680,7 @@ def test_helper_still_waits_for_an_unreadable_claude_bridge(
         _advertise(bridge_dir, url, CURRENT)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, bridge_dir, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, bridge_dir, "sys_session_list", {}
             )
         finally:
             await _close_relay(relay)
@@ -679,7 +694,7 @@ def test_inbound_claude_transfer_starts_a_relay_the_helper_then_uses(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
-    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
     monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
     labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
     bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
@@ -711,7 +726,7 @@ def test_inbound_claude_transfer_starts_a_relay_the_helper_then_uses(
                 ensure_comment_relay=start_relay,
             )
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, bridge_dir, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, bridge_dir, "sys_session_list", {}
             )
         finally:
             for httpd in relays:
@@ -829,7 +844,7 @@ def test_helper_uses_the_advertisement_whose_session_it_checked(
 ) -> None:
     # The previous relay's advertisement is read, then replaced by the current one before
     # anything else reads it; the helper must not pair the old URL with the new session.
-    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(native_mcp_server, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
     _set_active(tmp_path, CURRENT)
     executed: list[tuple[str | None, str]] = []
 
@@ -837,7 +852,7 @@ def test_helper_uses_the_advertisement_whose_session_it_checked(
         old_httpd, old_url = await _serve_relay(tmp_path, PREVIOUS, executed, [])
         new_httpd, new_url = await _serve_relay(tmp_path, CURRENT, executed, [])
         _advertise(tmp_path, old_url, PREVIOUS)
-        read_json_file = claude_bridge._read_json_file
+        read_json_file = native_mcp_server._read_json_file
         replaced: list[bool] = []
 
         def read_then_replace(path: Path) -> dict[str, Any]:
@@ -847,10 +862,10 @@ def test_helper_uses_the_advertisement_whose_session_it_checked(
                 _advertise(tmp_path, new_url, CURRENT)
             return data
 
-        monkeypatch.setattr(claude_bridge, "_read_json_file", read_then_replace)
+        monkeypatch.setattr(native_mcp_server, "_read_json_file", read_then_replace)
         try:
             return await asyncio.to_thread(
-                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+                native_mcp_server._call_relay_tool, tmp_path, "sys_session_list", {}
             )
         finally:
             await _close_relay(old_httpd)
@@ -867,13 +882,13 @@ def test_cancelled_call_stops_waiting_for_a_lagging_relay(tmp_path: Path) -> Non
     _advertise(tmp_path, "http://127.0.0.1:9/relay", PREVIOUS)
     cancelled = threading.Event()
     cancelled.set()
-    token = claude_bridge._MCP_CALL_CANCEL_EVENT.set(cancelled)
+    token = native_mcp_server._MCP_CALL_CANCEL_EVENT.set(cancelled)
     try:
         started = time.monotonic()
-        answer = claude_bridge._call_relay_tool(tmp_path, "sys_session_list", {})
+        answer = native_mcp_server._call_relay_tool(tmp_path, "sys_session_list", {})
         elapsed = time.monotonic() - started
     finally:
-        claude_bridge._MCP_CALL_CANCEL_EVENT.reset(token)
+        native_mcp_server._MCP_CALL_CANCEL_EVENT.reset(token)
     assert answer["isError"] is True
     assert "cancelled before dispatch" in answer["content"][0]["text"]
     assert elapsed < 5.0
