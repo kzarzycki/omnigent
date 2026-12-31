@@ -672,8 +672,13 @@ def test_sudoers_generation_validation_and_install_uninstall_status(tmp_path: Pa
         validate_sudoers=bool(find_visudo()),
     )
     assert installed["installed"] is True
-    assert stat.S_IMODE(os.stat(paths.sudoers_path).st_mode) == 0o440
-    assert stat.S_IMODE(os.stat(paths.config_path).st_mode) == 0o600
+    alice_sudoers = paths.user_sudoers_path("alice")
+    alice_config = paths.user_config_path("alice")
+    assert installed["sudoers_path"] == str(alice_sudoers)
+    assert installed["config_path"] == str(alice_config)
+    assert stat.S_IMODE(os.stat(alice_sudoers).st_mode) == 0o440
+    assert stat.S_IMODE(os.stat(alice_config).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(paths.resolved_config_d_dir).st_mode) == 0o755
     assert stat.S_IMODE(os.stat(paths.gate_path).st_mode) == 0o755
     assert stat.S_IMODE(os.stat(paths.wrapper_path).st_mode) == 0o755
     assert "-I" in paths.gate_path.read_text(encoding="utf-8").splitlines()[0]
@@ -700,12 +705,13 @@ def test_sudoers_generation_validation_and_install_uninstall_status(tmp_path: Pa
             validate_sudoers=True,
         )
 
-    removed = uninstall_osudo(paths=paths, require_root=False)
+    removed = uninstall_osudo(username="alice", paths=paths, require_root=False)
     assert removed["uninstalled"] is True
-    assert not paths.sudoers_path.exists()
+    assert removed["shared_removed"] is True
+    assert not alice_sudoers.exists()
     assert not paths.gate_path.exists()
     assert not paths.wrapper_path.exists()
-    assert not paths.config_path.exists()
+    assert not alice_config.exists()
     assert not paths.runtime_dir.exists()
 
 
@@ -2014,7 +2020,7 @@ def _install_with_timeout(tmp_path: Path, **kwargs: Any) -> Path:
         validate_sudoers=False,
         **kwargs,
     )
-    return paths.config_path
+    return paths.user_config_path("alice")
 
 
 def test_install_writes_timeout_only_when_given(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import yaml
 
 from omnigent.host.osudo.constants import (
     DEFAULT_AUDIT_LOG_PATH,
+    DEFAULT_CONFIG_D_DIR,
     DEFAULT_CONFIG_PATH,
     DEFAULT_CONSUMED_DB_PATH,
     DEFAULT_GATE_PATH,
@@ -36,9 +38,13 @@ from omnigent.host.osudo.security import SudoGateSecurityError, verify_root_owne
 from omnigent.host.osudo.sudoers import (
     ALLOW_ALL_RULE,
     SudoersValidationError,
+    config_path_for_user,
     parse_sudoers_allowed_commands,
+    parse_sudoers_users,
     render_sudoers_content,
+    sudoers_path_for_user,
     validate_sudoers_content,
+    validate_username,
 )
 
 _SYSTEM_PYTHON_CANDIDATES: tuple[str, ...] = (
@@ -76,6 +82,29 @@ class OsudoPaths:
     wrapper_path: Path = DEFAULT_WRAPPER_PATH
     audit_log_path: Path = DEFAULT_AUDIT_LOG_PATH
     consumed_db_path: Path = DEFAULT_CONSUMED_DB_PATH
+    config_d_dir: Path | None = None
+
+    @property
+    def resolved_config_d_dir(self) -> Path:
+        """Per-user config directory (defaults to ``<config_path.parent>/sudo-gate.d``)."""
+        if self.config_d_dir is not None:
+            return self.config_d_dir
+        if self.config_path == DEFAULT_CONFIG_PATH:
+            return DEFAULT_CONFIG_D_DIR
+        return self.config_path.parent / "sudo-gate.d"
+
+    @property
+    def sudoers_dir(self) -> Path:
+        """Directory holding sudoers drop-in files (``/etc/sudoers.d``)."""
+        return self.sudoers_path.parent
+
+    def user_config_path(self, username: str) -> Path:
+        """Return ``<config_d_dir>/<username>.yaml`` after validating *username*."""
+        return config_path_for_user(username, config_d_dir=self.resolved_config_d_dir)
+
+    def user_sudoers_path(self, username: str) -> Path:
+        """Return ``<sudoers_dir>/omnigent-<sanitized_user>`` after validating *username*."""
+        return sudoers_path_for_user(username, sudoers_dir=self.sudoers_dir)
 
 
 DEFAULT_OSUDO_PATHS = OsudoPaths()
@@ -805,23 +834,140 @@ def public_key_fingerprint(jwk: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def has_installed_config(paths: OsudoPaths | None = None) -> bool:
-    """Whether this host already has a ``sudo-gate.yaml``; works without root."""
+def _path_exists_safe(path: Path) -> bool | None:
+    """Return True/False for existence, or None if a parent directory denies traversal."""
     try:
-        return (paths or DEFAULT_OSUDO_PATHS).config_path.exists()
+        return path.exists()
     except PermissionError:
-        # Only an existing, restricted config directory refuses the stat.
-        return True
+        return None
 
 
-def read_installed_token(*, server_url: str, host_id: str, paths: OsudoPaths | None = None) -> str:
+def _legacy_belongs_to_user(username: str, paths: OsudoPaths) -> bool | None:
+    """Return True if a legacy single-account install belongs exclusively to *username*.
+
+    Returns ``False`` when no legacy install exists or it belongs to another user (or
+    multiple users), and ``None`` when legacy files exist (or cannot be traversed) and
+    cannot be read without root.
+    """
+    has_legacy_config = _path_exists_safe(paths.config_path)
+    has_legacy_sudoers = _path_exists_safe(paths.sudoers_path)
+
+    # Fresh host: no legacy config and no readable/present legacy sudoers.
+    if has_legacy_config is False and has_legacy_sudoers is not True:
+        return False
+
+    if has_legacy_sudoers is True:
+        try:
+            content = paths.sudoers_path.read_text(encoding="utf-8")
+        except PermissionError:
+            return None
+        except OSError:
+            return False
+        users = parse_sudoers_users(content, gate_path=paths.gate_path)
+        if users:
+            return users == {username}
+        return False
+
+    if has_legacy_config is None:
+        return None
+
+    # Only legacy sudo-gate.yaml exists (or sudoers.d is untraversable): match allowed_uids.
+    try:
+        raw = yaml.safe_load(paths.config_path.read_text(encoding="utf-8"))
+    except PermissionError:
+        return None
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    uids = raw.get("allowed_uids")
+    if (
+        not isinstance(uids, list)
+        or len(uids) != 1
+        or isinstance(uids[0], bool)
+        or not isinstance(uids[0], int)
+    ):
+        return False
+    try:
+        return pwd.getpwnam(username).pw_uid == uids[0]
+    except KeyError:
+        return False
+
+
+def installed_config_state(
+    username: str | None = None,
+    paths: OsudoPaths | None = None,
+) -> str:
+    """Return ``'installed'``, ``'not_installed'``, or ``'legacy_owner_unknown'``."""
+    resolved_paths = paths or DEFAULT_OSUDO_PATHS
+    if username is None:
+        return (
+            "not_installed"
+            if _path_exists_safe(resolved_paths.config_path) is False
+            else "installed"
+        )
+    try:
+        valid_user = validate_username(username)
+        target = resolved_paths.user_config_path(valid_user)
+    except SudoersValidationError as exc:
+        raise OsudoInstallError(str(exc)) from exc
+    if _path_exists_safe(target) is not False:
+        return "installed"
+    legacy_config_exists = _path_exists_safe(resolved_paths.config_path)
+    if legacy_config_exists is False:
+        return "not_installed"
+    if legacy_config_exists is None:
+        return "legacy_owner_unknown"
+    legacy_owner = _legacy_belongs_to_user(valid_user, resolved_paths)
+    if legacy_owner is True:
+        return "installed"
+    if legacy_owner is None:
+        return "legacy_owner_unknown"
+    return "not_installed"
+
+
+def has_installed_config(
+    username: str | None = None,
+    paths: OsudoPaths | None = None,
+) -> bool:
+    """Whether an ``osudo`` config exists for *username* (or legacy); works without root."""
+    return installed_config_state(username=username, paths=paths) != "not_installed"
+
+
+def read_installed_token(
+    *,
+    server_url: str,
+    host_id: str,
+    username: str | None = None,
+    paths: OsudoPaths | None = None,
+) -> str:
     """Return the installed ``osudo`` token, for a refresh that must not rotate it.
 
     Refuses unless the config is for this same server and host, so a token is
     never sent anywhere it was not minted for.
     """
-    config_path = (paths or DEFAULT_OSUDO_PATHS).config_path
+    resolved_paths = paths or DEFAULT_OSUDO_PATHS
     hint = "Rerun with --new-token to mint a fresh one."
+    if username is None:
+        config_path = resolved_paths.config_path
+    else:
+        try:
+            valid_user = validate_username(username)
+            user_cfg = resolved_paths.user_config_path(valid_user)
+        except SudoersValidationError as exc:
+            raise OsudoInstallError(str(exc)) from exc
+        if user_cfg.exists():
+            config_path = user_cfg
+        elif resolved_paths.config_path.exists():
+            if _legacy_belongs_to_user(valid_user, resolved_paths) is True:
+                config_path = resolved_paths.config_path
+            else:
+                raise OsudoInstallError(
+                    f"{resolved_paths.config_path} belongs to a different user, so its token "
+                    f"was not reused for {valid_user!r}. {hint}"
+                )
+        else:
+            config_path = user_cfg
     try:
         raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -836,6 +982,43 @@ def read_installed_token(*, server_url: str, host_id: str, paths: OsudoPaths | N
     if not token:
         raise OsudoInstallError(f"{config_path} holds no token. {hint}")
     return token
+
+
+def read_uninstall_revoke_target(
+    *,
+    username: str | None = None,
+    paths: OsudoPaths | None = None,
+) -> tuple[str | None, str | None]:
+    """Read ``(server_url, host_id)`` from the config that ``uninstall_osudo`` targets."""
+    resolved_paths = paths or DEFAULT_OSUDO_PATHS
+    target_cfg: Path | None = None
+    if username is not None:
+        try:
+            valid_user = validate_username(username)
+        except SudoersValidationError as exc:
+            raise OsudoInstallError(str(exc)) from exc
+        user_cfg = resolved_paths.user_config_path(valid_user)
+        if user_cfg.exists():
+            target_cfg = user_cfg
+        elif (
+            resolved_paths.config_path.exists()
+            and _legacy_belongs_to_user(valid_user, resolved_paths) is True
+        ):
+            target_cfg = resolved_paths.config_path
+    elif resolved_paths.config_path.exists():
+        target_cfg = resolved_paths.config_path
+
+    if target_cfg is None:
+        return None, None
+    try:
+        raw = yaml.safe_load(target_cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    srv = str(raw.get("server_url") or "").strip().rstrip("/") or None
+    hid = str(raw.get("host_id") or "").strip() or None
+    return srv, hid
 
 
 def install_osudo(
@@ -859,7 +1042,7 @@ def install_osudo(
     verify_root_trust: bool | None = None,
     provision_venv: bool | None = None,
 ) -> dict[str, Any]:
-    """Install ``/etc/sudoers.d/omnigent``, ``omnigent-sudo-gate``, ``osudo``, and config."""
+    """Install per-user sudoers drop-in, ``omnigent-sudo-gate``, ``osudo``, and per-user config."""
     if timeout_seconds is not None and not 0 < timeout_seconds <= MAX_REQUEST_TIMEOUT_SECONDS:
         raise OsudoInstallError(
             f"Approval timeout must be > 0 and <= {MAX_REQUEST_TIMEOUT_SECONDS:.0f} seconds"
@@ -872,18 +1055,25 @@ def install_osudo(
     if require_root and os.geteuid() != 0:
         raise OsudoInstallError("omnigent host osudo install must be run as root (via sudo)")
 
+    try:
+        valid_user = validate_username(username)
+        target_config_path = paths.user_config_path(valid_user)
+        target_sudoers_path = paths.user_sudoers_path(valid_user)
+    except SudoersValidationError as exc:
+        raise OsudoInstallError(str(exc)) from exc
+
     resolved_uid = allowed_uid
     if resolved_uid is None:
         try:
-            resolved_uid = pwd.getpwnam(username).pw_uid
+            resolved_uid = pwd.getpwnam(valid_user).pw_uid
         except KeyError as exc:
-            raise OsudoInstallError(f"Unknown local user {username!r}") from exc
+            raise OsudoInstallError(f"Unknown local user {valid_user!r}") from exc
     if resolved_uid <= 0:
         raise OsudoInstallError("Allowed user must have a non-root UID (> 0)")
 
     try:
         sudoers_content = render_sudoers_content(
-            username,
+            valid_user,
             allowed_commands,
             gate_path=paths.gate_path,
             allow_all=allow_all,
@@ -911,8 +1101,8 @@ def install_osudo(
         for privileged_target in (
             paths.runtime_dir,
             paths.gate_path,
-            paths.config_path,
-            paths.sudoers_path,
+            target_config_path,
+            target_sudoers_path,
         ):
             ancestor = _deepest_existing_ancestor(privileged_target.parent)
             try:
@@ -942,7 +1132,22 @@ def install_osudo(
     config_bytes = yaml.safe_dump(config_payload, sort_keys=True).encode("utf-8")
 
     created_files: list[Path] = []
+    backups: list[tuple[Path, bytes, int]] = []
     chown_root = require_root and os.geteuid() == 0
+    gate_existed = paths.gate_path.exists()
+    wrapper_existed = paths.wrapper_path.exists()
+    config_existed = target_config_path.exists()
+    sudoers_existed = target_sudoers_path.exists()
+    legacy_is_only_this_user = _legacy_belongs_to_user(valid_user, paths) is True
+    if config_existed:
+        with contextlib.suppress(OSError):
+            backups.append(
+                (
+                    target_config_path,
+                    target_config_path.read_bytes(),
+                    stat.S_IMODE(os.stat(target_config_path).st_mode),
+                )
+            )
     try:
         _stage_runtime_package(paths.runtime_dir, chown_root=chown_root)
 
@@ -998,15 +1203,24 @@ def install_osudo(
             enforce_root_ownership=False,
         )
 
-        paths.config_path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        _atomic_write_file(paths.config_path, config_bytes, mode=0o600, chown_root=chown_root)
-        created_files.append(paths.config_path)
+        config_d_dir = target_config_path.parent
+        config_d_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        os.chmod(config_d_dir, 0o755)
+        if chown_root:
+            os.chown(config_d_dir.parent, 0, _root_group_id())
+            os.chown(config_d_dir, 0, _root_group_id())
+
+        _atomic_write_file(target_config_path, config_bytes, mode=0o600, chown_root=chown_root)
+        if not config_existed:
+            created_files.append(target_config_path)
 
         _atomic_write_file(paths.gate_path, gate_script, mode=0o755, chown_root=chown_root)
-        created_files.append(paths.gate_path)
+        if not gate_existed:
+            created_files.append(paths.gate_path)
 
         _atomic_write_file(paths.wrapper_path, wrapper_script, mode=0o755, chown_root=chown_root)
-        created_files.append(paths.wrapper_path)
+        if not wrapper_existed:
+            created_files.append(paths.wrapper_path)
 
         paths.audit_log_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         paths.consumed_db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1015,12 +1229,21 @@ def install_osudo(
             os.chown(paths.consumed_db_path.parent, 0, _root_group_id())
 
         _atomic_write_file(
-            paths.sudoers_path,
+            target_sudoers_path,
             sudoers_content.encode("utf-8"),
             mode=0o440,
             chown_root=chown_root,
         )
-        created_files.append(paths.sudoers_path)
+        if not sudoers_existed:
+            created_files.append(target_sudoers_path)
+
+        # If this user is migrating/reinstalling over their own exclusive legacy install,
+        # remove the legacy files once the new per-user config and sudoers are in place
+        # so narrowing rules never leaves an older broad legacy grant active.
+        if legacy_is_only_this_user:
+            for legacy_path in (paths.sudoers_path, paths.config_path):
+                if os.path.lexists(legacy_path):
+                    legacy_path.unlink()
     except Exception as exc:
         for path in reversed(created_files):
             try:
@@ -1028,20 +1251,23 @@ def install_osudo(
                     path.unlink()
             except OSError:
                 pass
+        for path, old_bytes, old_mode in reversed(backups):
+            with contextlib.suppress(OSError):
+                _atomic_write_file(path, old_bytes, mode=old_mode, chown_root=chown_root)
         if isinstance(exc, OsudoInstallError):
             raise
         raise OsudoInstallError(f"Installation failed and rolled back: {exc}") from exc
 
     return {
         "installed": True,
-        "username": username,
+        "username": valid_user,
         "allowed_uid": resolved_uid,
         "allowed_commands": parse_sudoers_allowed_commands(
             sudoers_content, gate_path=paths.gate_path
         ),
         "allow_all": allow_all,
-        "sudoers_path": str(paths.sudoers_path),
-        "config_path": str(paths.config_path),
+        "sudoers_path": str(target_sudoers_path),
+        "config_path": str(target_config_path),
         "gate_path": str(paths.gate_path),
         "wrapper_path": str(paths.wrapper_path),
         "runtime_dir": str(paths.runtime_dir),
@@ -1051,94 +1277,155 @@ def install_osudo(
     }
 
 
+def _list_per_user_config_files(paths: OsudoPaths) -> list[Path]:
+    """Return sorted ``*.yaml`` entries inside ``sudo-gate.d`` (including symlinks)."""
+    config_d = paths.resolved_config_d_dir
+    if not config_d.is_dir():
+        return []
+    try:
+        entries = [
+            Path(entry.path) for entry in os.scandir(config_d) if entry.name.endswith(".yaml")
+        ]
+    except OSError:
+        return []
+    return sorted(entries)
+
+
 def uninstall_osudo(
     *,
+    username: str | None = None,
     keep_audit_log: bool = False,
     paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
     require_root: bool = True,
 ) -> dict[str, Any]:
-    """Remove ``/etc/sudoers.d/omnigent``, ``omnigent-sudo-gate``, ``osudo``, and config."""
+    """Remove per-user (or legacy) osudo config and sudoers drop-in.
+
+    Shared binaries, runtime venv, and state are removed only when no other
+    per-user config and no legacy ``sudo-gate.yaml`` remain.
+    """
     if require_root and os.geteuid() != 0:
         raise OsudoInstallError("omnigent host osudo uninstall must be run as root (via sudo)")
 
     removed: list[str] = []
-    for file_path in (
-        paths.sudoers_path,
-        paths.gate_path,
-        paths.wrapper_path,
-        paths.config_path,
-        paths.consumed_db_path,
-    ):
-        if file_path.exists() or file_path.is_symlink():
-            file_path.unlink()
-            removed.append(str(file_path))
+    valid_user: str | None = None
+    if username is not None:
+        try:
+            valid_user = validate_username(username)
+            user_sudoers = paths.user_sudoers_path(valid_user)
+            user_config = paths.user_config_path(valid_user)
+        except SudoersValidationError as exc:
+            raise OsudoInstallError(str(exc)) from exc
+        for file_path in (user_sudoers, user_config):
+            if os.path.lexists(file_path):
+                file_path.unlink()
+                removed.append(str(file_path))
+        if _legacy_belongs_to_user(valid_user, paths) is True:
+            for legacy_path in (paths.sudoers_path, paths.config_path):
+                if os.path.lexists(legacy_path):
+                    legacy_path.unlink()
+                    removed.append(str(legacy_path))
+        any_remaining = bool(_list_per_user_config_files(paths)) or os.path.lexists(
+            paths.config_path
+        )
+    else:
+        for file_path in (paths.sudoers_path, paths.config_path):
+            if os.path.lexists(file_path):
+                file_path.unlink()
+                removed.append(str(file_path))
+        any_remaining = bool(_list_per_user_config_files(paths))
 
-    if paths.runtime_dir.exists():
-        shutil.rmtree(paths.runtime_dir)
-        removed.append(str(paths.runtime_dir))
+    shared_removed = not any_remaining
+    if shared_removed:
+        config_d = paths.resolved_config_d_dir
+        if config_d.is_dir():
+            try:
+                config_d.rmdir()
+                removed.append(str(config_d))
+            except OSError:
+                pass
 
-    if paths.consumed_db_path.parent.exists():
-        shutil.rmtree(paths.consumed_db_path.parent, ignore_errors=True)
+        for file_path in (
+            paths.gate_path,
+            paths.wrapper_path,
+            paths.consumed_db_path,
+        ):
+            if os.path.lexists(file_path):
+                file_path.unlink()
+                removed.append(str(file_path))
 
-    if not keep_audit_log and paths.audit_log_path.parent.exists():
-        shutil.rmtree(paths.audit_log_path.parent, ignore_errors=True)
-        removed.append(str(paths.audit_log_path.parent))
+        if paths.runtime_dir.exists():
+            shutil.rmtree(paths.runtime_dir)
+            removed.append(str(paths.runtime_dir))
 
-    return {
+        if paths.consumed_db_path.parent.exists():
+            shutil.rmtree(paths.consumed_db_path.parent, ignore_errors=True)
+
+        if not keep_audit_log and paths.audit_log_path.parent.exists():
+            shutil.rmtree(paths.audit_log_path.parent, ignore_errors=True)
+            removed.append(str(paths.audit_log_path.parent))
+
+    result: dict[str, Any] = {
         "uninstalled": True,
         "removed": removed,
+        "shared_removed": shared_removed,
         "kept_audit_log": keep_audit_log,
     }
+    if valid_user is not None:
+        result["username"] = valid_user
+    return result
 
 
-def status_osudo(
+def _stat_path_info(path: Path) -> dict[str, Any]:
+    exists = _path_exists_safe(path)
+    if exists is None:
+        return {
+            "path": str(path),
+            "exists": None,
+            "note": f"Run as root (sudo) to inspect {path}",
+        }
+    info: dict[str, Any] = {"path": str(path), "exists": exists}
+    if exists:
+        try:
+            st = os.stat(path)
+            info["uid"] = st.st_uid
+            info["mode"] = oct(stat.S_IMODE(st.st_mode))
+        except OSError as exc:
+            info["error"] = str(exc)
+    return info
+
+
+def _inspect_account_install(
     *,
-    paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
+    sudoers_path: Path,
+    config_path: Path,
+    gate_path: Path,
+    shared_installed: bool,
     visudo_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect ``omnigent-sudo-gate`` installation, permissions, sudoers rules, and config."""
-    files_status: dict[str, dict[str, Any]] = {}
-    for label, path in (
-        ("sudoers", paths.sudoers_path),
-        ("config", paths.config_path),
-        ("gate", paths.gate_path),
-        ("wrapper", paths.wrapper_path),
-        ("runtime", paths.runtime_dir),
-    ):
-        exists = path.exists()
-        info: dict[str, Any] = {"path": str(path), "exists": exists}
-        if exists:
-            try:
-                st = os.stat(path)
-                info["uid"] = st.st_uid
-                info["mode"] = oct(stat.S_IMODE(st.st_mode))
-            except OSError as exc:
-                info["error"] = str(exc)
-        files_status[label] = info
-
-    installed = all(
-        files_status[key]["exists"] for key in ("sudoers", "config", "gate", "wrapper")
-    )
+    sudoers_info = _stat_path_info(sudoers_path)
+    config_info = _stat_path_info(config_path)
 
     sudoers_valid: bool | None = None
     sudoers_detail = ""
     allowed_commands: list[str] = []
-    if paths.sudoers_path.exists():
+    if sudoers_info["exists"] is True:
         try:
-            content = paths.sudoers_path.read_text(encoding="utf-8")
-            allowed_commands = parse_sudoers_allowed_commands(content, gate_path=paths.gate_path)
+            content = sudoers_path.read_text(encoding="utf-8")
+            allowed_commands = parse_sudoers_allowed_commands(content, gate_path=gate_path)
             sudoers_valid, sudoers_detail = validate_sudoers_content(
                 content, visudo_bin=visudo_bin
             )
         except PermissionError:
-            sudoers_detail = "Run as root (sudo) to inspect /etc/sudoers.d/omnigent"
+            sudoers_detail = f"Run as root (sudo) to inspect {sudoers_path}"
         except OSError as exc:
             sudoers_detail = str(exc)
+    elif sudoers_info["exists"] is None:
+        sudoers_detail = f"Run as root (sudo) to inspect {sudoers_path}"
 
     config_summary: dict[str, Any] | None = None
-    if paths.config_path.exists():
+    if config_info["exists"] is True:
         try:
-            raw = yaml.safe_load(paths.config_path.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 config_summary = {
                     "server_url": raw.get("server_url"),
@@ -1152,14 +1439,183 @@ def status_osudo(
             config_summary = {"readable": False, "note": "Run as root (sudo) to inspect config"}
         except (OSError, yaml.YAMLError) as exc:
             config_summary = {"readable": False, "error": str(exc)}
+    elif config_info["exists"] is None:
+        config_summary = {"readable": False, "note": "Run as root (sudo) to inspect config"}
 
     return {
-        "installed": installed,
-        "platform": platform.system(),
-        "files": files_status,
+        "installed": (
+            shared_installed
+            and config_info["exists"] is not False
+            and sudoers_info["exists"] is not False
+        ),
+        "files": {
+            "sudoers": sudoers_info,
+            "config": config_info,
+        },
         "sudoers_valid": sudoers_valid,
         "sudoers_detail": sudoers_detail,
         "allowed_commands": allowed_commands,
         "allow_all": ALLOW_ALL_RULE in allowed_commands,
         "config": config_summary,
     }
+
+
+def status_osudo(
+    *,
+    username: str | None = None,
+    paths: OsudoPaths = DEFAULT_OSUDO_PATHS,
+    visudo_bin: str | None = None,
+) -> dict[str, Any]:
+    """Inspect ``omnigent-sudo-gate`` installation, permissions, sudoers rules, and config."""
+    shared_files: dict[str, dict[str, Any]] = {
+        label: _stat_path_info(path)
+        for label, path in (
+            ("gate", paths.gate_path),
+            ("wrapper", paths.wrapper_path),
+            ("runtime", paths.runtime_dir),
+        )
+    }
+    shared_installed = (
+        shared_files["gate"]["exists"] is True and shared_files["wrapper"]["exists"] is True
+    )
+
+    if username is not None:
+        try:
+            valid_user = validate_username(username)
+            user_sudoers = paths.user_sudoers_path(valid_user)
+            user_config = paths.user_config_path(valid_user)
+        except SudoersValidationError as exc:
+            raise OsudoInstallError(str(exc)) from exc
+        user_config_exists = _path_exists_safe(user_config)
+        user_sudoers_exists = _path_exists_safe(user_sudoers)
+        legacy_config_exists = _path_exists_safe(paths.config_path)
+        legacy_owner = _legacy_belongs_to_user(valid_user, paths)
+        if (
+            user_config_exists is False
+            and user_sudoers_exists is not True
+            and (
+                legacy_owner is True
+                or (legacy_owner is None and legacy_config_exists is not False)
+            )
+        ):
+            acct = _inspect_account_install(
+                sudoers_path=paths.sudoers_path,
+                config_path=paths.config_path,
+                gate_path=paths.gate_path,
+                shared_installed=shared_installed,
+                visudo_bin=visudo_bin,
+            )
+            owner_unknown = legacy_owner is None
+            return {
+                "installed": False if owner_unknown else acct["installed"],
+                "platform": platform.system(),
+                "username": valid_user,
+                "is_legacy": True,
+                "legacy_owner_unknown": owner_unknown,
+                "files": {
+                    "sudoers": acct["files"]["sudoers"],
+                    "config": acct["files"]["config"],
+                    **shared_files,
+                },
+                "sudoers_valid": acct["sudoers_valid"],
+                "sudoers_detail": acct["sudoers_detail"],
+                "allowed_commands": acct["allowed_commands"],
+                "allow_all": acct["allow_all"],
+                "config": acct["config"],
+                "users": {valid_user: acct},
+                "legacy_installed": False if owner_unknown else acct["installed"],
+            }
+        acct = _inspect_account_install(
+            sudoers_path=user_sudoers,
+            config_path=user_config,
+            gate_path=paths.gate_path,
+            shared_installed=shared_installed,
+            visudo_bin=visudo_bin,
+        )
+        return {
+            "installed": acct["installed"],
+            "platform": platform.system(),
+            "username": valid_user,
+            "files": {
+                "sudoers": acct["files"]["sudoers"],
+                "config": acct["files"]["config"],
+                **shared_files,
+            },
+            "sudoers_valid": acct["sudoers_valid"],
+            "sudoers_detail": acct["sudoers_detail"],
+            "allowed_commands": acct["allowed_commands"],
+            "allow_all": acct["allow_all"],
+            "config": acct["config"],
+            "users": {valid_user: acct},
+            "legacy_installed": legacy_config_exists is True,
+        }
+
+    users_status: dict[str, dict[str, Any]] = {}
+    for cfg_file in _list_per_user_config_files(paths):
+        stem = cfg_file.stem
+        try:
+            valid_user = validate_username(stem)
+        except SudoersValidationError:
+            continue
+        users_status[valid_user] = _inspect_account_install(
+            sudoers_path=paths.user_sudoers_path(valid_user),
+            config_path=cfg_file,
+            gate_path=paths.gate_path,
+            shared_installed=shared_installed,
+            visudo_bin=visudo_bin,
+        )
+
+    legacy_present = (
+        _path_exists_safe(paths.config_path) is True
+        or _path_exists_safe(paths.sudoers_path) is True
+    )
+    legacy_status = _inspect_account_install(
+        sudoers_path=paths.sudoers_path,
+        config_path=paths.config_path,
+        gate_path=paths.gate_path,
+        shared_installed=shared_installed,
+        visudo_bin=visudo_bin,
+    )
+
+    if len(users_status) == 1 and not legacy_present:
+        only_user, primary = next(iter(users_status.items()))
+        return {
+            "installed": primary["installed"],
+            "platform": platform.system(),
+            "username": only_user,
+            "files": {
+                "sudoers": primary["files"]["sudoers"],
+                "config": primary["files"]["config"],
+                **shared_files,
+            },
+            "sudoers_valid": primary["sudoers_valid"],
+            "sudoers_detail": primary["sudoers_detail"],
+            "allowed_commands": primary["allowed_commands"],
+            "allow_all": primary["allow_all"],
+            "config": primary["config"],
+            "users": users_status,
+            "legacy_installed": False,
+        }
+
+    any_installed = legacy_status["installed"] or any(
+        entry["installed"] for entry in users_status.values()
+    )
+    result: dict[str, Any] = {
+        "installed": any_installed,
+        "platform": platform.system(),
+        "files": {
+            "sudoers": legacy_status["files"]["sudoers"],
+            "config": legacy_status["files"]["config"],
+            **shared_files,
+        },
+        "sudoers_valid": legacy_status["sudoers_valid"],
+        "sudoers_detail": legacy_status["sudoers_detail"],
+        "allowed_commands": legacy_status["allowed_commands"],
+        "allow_all": legacy_status["allow_all"],
+        "config": legacy_status["config"],
+        "users": users_status,
+        "legacy_installed": legacy_status["installed"],
+    }
+    if legacy_present:
+        result["legacy"] = legacy_status
+    return result
