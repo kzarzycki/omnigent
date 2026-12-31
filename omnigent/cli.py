@@ -13815,7 +13815,7 @@ def _osudo_sudo_install_args(
     python_executable: str | None,
     ca_bundle: str | None,
     as_json: bool,
-    token_file: str,
+    token_file: str | None,
     delete_token_file: bool,
     allow_all: bool = False,
     timeout_seconds: float | None = None,
@@ -13836,9 +13836,11 @@ def _osudo_sudo_install_args(
         args += ["--timeout", str(timeout_seconds)]
     if as_json:
         args.append("--json")
-    args += ["--token-file", token_file]
-    if delete_token_file:
-        args.append("--delete-token-file")
+    # No token file: the root side reuses the installed token.
+    if token_file is not None:
+        args += ["--token-file", token_file]
+        if delete_token_file:
+            args.append("--delete-token-file")
     return args
 
 
@@ -14012,6 +14014,15 @@ def host_osudo_mint(
     default=None,
     help="Path to a 0600 file containing a pre-minted osudo host token.",
 )
+@click.option(
+    "--new-token",
+    is_flag=True,
+    default=False,
+    help=(
+        "Mint a new osudo token even if one is installed. The old one stops working at once. "
+        "Needed after a revoke, or to move the host to another server."
+    ),
+)
 @click.option("--ca-bundle", default=None, help="Optional CA bundle path for TLS verification.")
 @click.option(
     "--timeout",
@@ -14060,6 +14071,7 @@ def host_osudo_install(
     allow_all: bool,
     allow_unattributed: bool,
     token_file: Path | None,
+    new_token: bool,
     ca_bundle: str | None,
     timeout_seconds: float | None,
     python_executable: str | None,
@@ -14073,6 +14085,9 @@ def host_osudo_install(
     `sudo` using the absolute path of this executable (sudo's secure_path hides
     ~/.local/bin), and deletes the temp file afterwards. `--print-sudo` prints that
     command instead.
+
+    Refreshing an existing install mints nothing: the root side reuses the installed
+    token, so an install that never runs leaves `osudo` working.
     """
     import getpass
     import shlex
@@ -14083,6 +14098,13 @@ def host_osudo_install(
         raise click.UsageError("--allow-all cannot be combined with --allow")
     if not allow_all and not allowed_commands:
         raise click.UsageError("Provide at least one --allow rule, or --allow-all")
+    if new_token and token_file is not None:
+        raise click.UsageError("--new-token cannot be combined with --token-file")
+
+    from omnigent.host.osudo.installer import has_installed_config
+
+    # Minting revokes the previous token at once, so a refresh must not do it.
+    reuse_token = token_file is None and not new_token and has_installed_config()
 
     if os.geteuid() == 0 and delete_token_file and token_file is not None:
         # Runs when the command ends, even if resolving the target below fails.
@@ -14099,18 +14121,25 @@ def host_osudo_install(
         return str(data["token"])
 
     if os.geteuid() != 0:
-        token_value = (
-            token_file.read_text(encoding="utf-8").strip()
-            if token_file is not None
-            else _mint_osudo_token()
-        )
-        fd, tmp_name = tempfile.mkstemp(prefix="omnigent-osudo-token-")
+        tmp_name: str | None = None
         # The file stays only for a printed command, whose root side deletes it.
         keep_tmp = False
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(token_value + "\n")
+            if not reuse_token:
+                token_value = (
+                    token_file.read_text(encoding="utf-8").strip()
+                    if token_file is not None
+                    else _mint_osudo_token()
+                )
+                fd, tmp_name = tempfile.mkstemp(prefix="omnigent-osudo-token-")
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.write(token_value + "\n")
+            token_note = (
+                "Keeping the installed osudo token"
+                if tmp_name is None
+                else f"Minted osudo token to {tmp_name} (mode 0600)"
+            )
             wrapped = bool((os.environ.get(WRAPPER_COMMAND_ENV) or "").strip())
             run_sudo = not print_sudo and not wrapped and _stdin_is_interactive()
             exe = _osudo_executable_argv()
@@ -14130,9 +14159,7 @@ def host_osudo_install(
             )
             if run_sudo:
                 # stderr: stdout stays the root install's own output (valid with --json).
-                click.echo(
-                    f"Minted osudo token to {tmp_name} (mode 0600); running sudo ...", err=True
-                )
+                click.echo(f"{token_note}; running sudo ...", err=True)
                 try:
                     completed = subprocess.run(_osudo_sudo_argv(exe, install_args), check=False)
                 except FileNotFoundError as exc:
@@ -14154,24 +14181,27 @@ def host_osudo_install(
                     )
                 else:
                     sudo_cmd = shlex.join(_osudo_sudo_argv(exe, install_args))
-                click.echo(f"Minted osudo token to {tmp_name} (mode 0600).")
+                click.echo(f"{token_note}.")
                 click.echo(
-                    "Run as root to complete installation "
+                    "Run as root to complete installation:"
+                    if tmp_name is None
+                    else "Run as root to complete installation "
                     "(the temp token file is deleted when the install ends):"
                 )
                 click.echo(f"  {sudo_cmd}")
                 keep_tmp = True
         finally:
-            if not keep_tmp:
+            if tmp_name is not None and not keep_tmp:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name)
         return
 
-    token_value = (
-        token_file.read_text(encoding="utf-8").strip()
-        if token_file is not None
-        else _mint_osudo_token()
-    )
+    if reuse_token:
+        token_value = _reusable_osudo_token(base_url=base_url, host_id=target_host_id)
+    elif token_file is not None:
+        token_value = token_file.read_text(encoding="utf-8").strip()
+    else:
+        token_value = _mint_osudo_token()
     _host_osudo_install_as_root(
         token_value=token_value,
         base_url=base_url,
@@ -14185,6 +14215,41 @@ def host_osudo_install(
         python_executable=python_executable,
         as_json=as_json,
     )
+
+
+def _reusable_osudo_token(*, base_url: str, host_id: str) -> str:
+    """Return the installed osudo token once the server still accepts it."""
+    import httpx as _httpx
+
+    from omnigent.host.osudo.constants import OSUDO_HOST_ID_HEADER, OSUDO_TOKEN_HEADER
+    from omnigent.host.osudo.installer import OsudoInstallError, read_installed_token
+    from omnigent.server_rejection import send_waiting_out_rate_limits
+    from omnigent.util.tls import client_ssl_context
+
+    try:
+        token = read_installed_token(server_url=base_url, host_id=host_id)
+    except OsudoInstallError as exc:
+        raise click.ClickException(str(exc)) from exc
+    # A wait on a request that does not exist: 401 means the token, anything else passed auth.
+    try:
+        resp = send_waiting_out_rate_limits(
+            lambda: _httpx.get(
+                f"{base_url}/v1/approvals/requests/token-check/wait",
+                params={"timeout": 0.1},
+                headers={OSUDO_TOKEN_HEADER: token, OSUDO_HOST_ID_HEADER: host_id},
+                timeout=15.0,
+                verify=client_ssl_context(),
+            ),
+            method="GET",
+        )
+    except _httpx.HTTPError as exc:
+        raise click.ClickException(f"Request to {base_url} failed: {exc}") from exc
+    if resp.status_code == 401:
+        raise click.ClickException(
+            "The server no longer accepts the installed osudo token. "
+            "Rerun with --new-token to mint a fresh one."
+        )
+    return token
 
 
 def _host_osudo_install_as_root(

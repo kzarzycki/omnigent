@@ -178,6 +178,17 @@ Upgrade the server first, then re-run `omnigent host osudo install` on each host
    isolated venv with the gate's dependencies. Homebrew and `uv` Pythons are
    user-owned and are never trusted by the gate.
 
+### Refreshing an existing install
+
+Re-run `omnigent host osudo install` to pick up a newer gate or change the allowed
+rules. It keeps the installed token and mints nothing, so you can run it through
+`osudo` itself (`--print-sudo`, then replace `sudo` with `osudo` in the printed
+command), and a command you never run changes nothing. This needs an `--allow`
+rule that covers the command, such as `--allow-all`.
+
+Pass `--new-token` after revoking the token, or to move the host to another server.
+The old token stops working as soon as the new one is minted.
+
 ### Installing on a secondary host (CLI not logged in)
 
 If the target host's local `omnigent` CLI is not logged in to the server (so
