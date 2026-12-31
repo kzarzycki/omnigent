@@ -88,7 +88,7 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { followPhonePush, followScreen, usePhonePush } from "@/lib/phonePush";
+import { followPhonePush, followScreen, phoneLink, usePhonePush } from "@/lib/phonePush";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import {
   canReadLevel,
@@ -4382,7 +4382,10 @@ function AppShellListObservers({ conversationId }: { conversationId: string | un
     () =>
       followPhonePush(() => {
         toast.warning("Notices through ntfy aren't getting through", {
-          description: "Omnigent notifies you itself for now, while its app is running.",
+          description:
+            phoneLink() === "app"
+              ? "Omnigent notifies you itself for now, while its app is running."
+              : "This browser can't notify you instead, so you may miss some.",
           action: { label: "Settings", onClick: () => navigate("/settings/general#phone-notices") },
           duration: Number.POSITIVE_INFINITY,
         });

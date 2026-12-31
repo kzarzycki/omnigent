@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -19,7 +20,11 @@ from omnigent.server.phone_push_sender import PhonePushSender, load_topic
 from omnigent.server.routes.phone_notices import create_phone_notices_router
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from omnigent.stores.user_settings_store import PhoneNotices, UserSettingsStore
+from omnigent.stores.user_settings_store import (
+    PHONE_NOTICES_PREFERENCE_KEY,
+    PhoneNotices,
+    UserSettingsStore,
+)
 
 _ORIGIN = "https://omnigent.example"
 _URL = "/v1/settings/phone-notices"
@@ -113,6 +118,10 @@ async def test_the_user_turns_notices_on_changes_them_and_turns_them_off(api: _A
     assert api.settings.get_phone_notices(user_id="alice") == PhoneNotices(
         "questions", True, _ORIGIN
     )
+    assert (await api.call("PUT", "alice", app_origin=_ORIGIN, link="web")).status_code == 204
+    in_browser = api.settings.get_phone_notices(user_id="alice")
+    assert in_browser is not None and in_browser.link == "web"
+    assert (await api.call("PUT", "alice", app_origin=_ORIGIN, link="ftp")).status_code == 422
 
     assert (await api.call("DELETE", "alice")).status_code == 204
     assert (await api.call("GET", "alice")).json()["on"] is False
@@ -152,7 +161,11 @@ async def test_a_test_notice_opens_one_of_the_users_own_sessions(api: _Api, db_u
 
     accepted = await api.call("POST", "alice", "/test", app_origin=_ORIGIN, session_id=own)
     assert accepted.json() == {"accepted": True, "failure": None}
-    assert f"omnigent://omnigent.example/c/{own}" in api.sent[0].content.decode()
+    await api.call("POST", "alice", "/test", app_origin=_ORIGIN, session_id=own, link="web")
+    assert [json.loads(request.content)["click"] for request in api.sent] == [
+        f"omnigent://omnigent.example/c/{own}",
+        f"{_ORIGIN}/c/{own}",
+    ]
 
     api.answer = httpx.Response(403)
     refused = await api.call("POST", "alice", "/test", app_origin=_ORIGIN, session_id=own)
@@ -160,6 +173,16 @@ async def test_a_test_notice_opens_one_of_the_users_own_sessions(api: _Api, db_u
     state = (await api.call("GET", "alice")).json()
     assert state["failure"] == "HTTP 403"
     assert state["failed_at"] >= state["last_sent_at"] > 0
+
+
+@pytest.mark.asyncio
+async def test_settings_stored_before_links_had_a_kind_still_open_the_app(api: _Api) -> None:
+    stored = {"filter": "all", "hold_for_background_work": False, "app_origin": _ORIGIN}
+    api.settings._write_value(
+        PHONE_NOTICES_PREFERENCE_KEY, json.dumps(stored), user_id="alice", operation="test"
+    )
+    notices = api.settings.get_phone_notices(user_id="alice")
+    assert notices is not None and notices.link == "app"
 
 
 @pytest.mark.asyncio

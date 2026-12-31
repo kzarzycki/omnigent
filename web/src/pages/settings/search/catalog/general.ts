@@ -145,7 +145,16 @@ export const PHONE_NOTICES_ENTRY = settingsEntry({
   label: "Get notices through ntfy on this phone",
   description:
     "The server sends notices to the ntfy app, so Omnigent needs no connection in the background and saves battery.",
-  keywords: ["notifications", "push", "phone", "android", "battery", "background", "ntfy"],
+  keywords: [
+    "notifications",
+    "push",
+    "phone",
+    "android",
+    "battery",
+    "background",
+    "ntfy",
+    "instant delivery",
+  ],
   parts: {
     topic: "Open the topic in ntfy",
     test: "Send test notice",

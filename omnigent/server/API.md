@@ -1408,7 +1408,7 @@ GET /v1/settings/phone-notices
 
 PUT /v1/settings/phone-notices
 {"filter": "all", "hold_for_background_work": false,
- "app_origin": "https://omnigent.example"}
+ "app_origin": "https://omnigent.example", "link": "app"}
 
 204 No Content
 
@@ -1417,7 +1417,7 @@ DELETE /v1/settings/phone-notices
 204 No Content
 
 POST /v1/settings/phone-notices/test
-{"session_id": "<32 hex>", "app_origin": "https://omnigent.example"}
+{"session_id": "<32 hex>", "app_origin": "https://omnigent.example", "link": "app"}
 
 200 OK
 {"accepted": true, "failure": null}
@@ -1430,10 +1430,11 @@ it) and at once when an agent asks something. Child, archived and muted sessions
 those in a muted project, are never told about. `filter` is `all`, `questions` or
 `off`.
 
-A notice holds a generic title, the session's title and an
-`omnigent://<host>/c/<id>` link that opens the session in the phone's app.
-`app_origin` is the address that app uses; it must be `https`, except on the phone
-itself. A new notice replaces the session's last one, and opening the session clears
+A notice holds a generic title, the session's title and a link that opens the session.
+`link` says where: `app` (the default) is `omnigent://<host>/c/<id>`, which only the
+Omnigent app opens, and `web` is `https://<host>/c/<id>`, for a phone that uses the
+browser. `app_origin` is the address the phone uses; it must be `https`, except on the
+phone itself. A new notice replaces the session's last one, and opening the session clears
 it. The session on the phone's screen gets none while the app keeps naming it on
 `/v1/sessions/updates`.
 

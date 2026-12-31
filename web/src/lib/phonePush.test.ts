@@ -39,6 +39,15 @@ function relyOnNotices(): void {
   server.on = true;
 }
 
+/** A browser or installed web app: no shell, and a browser's user agent. */
+function browseWith(userAgent: string): void {
+  vi.stubGlobal("omnigentNative", undefined);
+  vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(userAgent);
+}
+
+const ANDROID_CHROME =
+  "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 Chrome/143.0 Mobile Safari/537.36";
+
 const settled = () => vi.waitFor(() => expect(sent("GET").length).toBeGreaterThan(0));
 
 beforeEach(() => {
@@ -69,6 +78,7 @@ afterEach(() => {
   Reflect.deleteProperty(document, "hidden");
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   fetchMock.mockReset();
 });
 
@@ -88,7 +98,18 @@ describe("turning notices on and off", () => {
       filter: "all",
       hold_for_background_work: false,
       app_origin: window.location.origin,
+      link: "app",
     });
+  });
+
+  it("is offered in a browser on Android, whose notices open the browser", async () => {
+    browseWith(ANDROID_CHROME);
+    const stop = followPhonePush(vi.fn());
+    await settled();
+    expect(await turnOnPhonePush()).toBe(true);
+    expect(isPhonePushActive()).toBe(true);
+    expect(sent("PUT").at(-1)).toMatchObject({ link: "web" });
+    stop();
   });
 
   it("stays on when the server can't be told to stop", async () => {
@@ -136,7 +157,16 @@ describe("sendPhonePushTest", () => {
   ] as const)("opens the user's newest own session (accepted=%s)", async (accepted, result) => {
     answerWith(accepted, 1, null, null);
     expect(await sendPhonePushTest()).toBe(result);
-    expect(sent("POST")).toEqual([{ session_id: "s1", app_origin: window.location.origin }]);
+    expect(sent("POST")).toEqual([
+      { session_id: "s1", app_origin: window.location.origin, link: "app" },
+    ]);
+  });
+
+  it("opens the browser when tested from one", async () => {
+    browseWith(ANDROID_CHROME);
+    answerWith(true, null);
+    expect(await sendPhonePushTest()).toBe("accepted");
+    expect(sent("POST")).toMatchObject([{ link: "web" }]);
   });
 
   it("sends nothing without a session of the user's own", async () => {
@@ -147,9 +177,13 @@ describe("sendPhonePushTest", () => {
 });
 
 describe("followPhonePush", () => {
-  it("does nothing outside the Android app", () => {
+  it("does nothing off Android", () => {
     vi.stubGlobal("omnigentNative", { kind: "ios" });
     followPhonePush(vi.fn())();
+    for (const agent of ["iPhone; CPU iPhone OS 19_0", "X11; Linux x86_64"]) {
+      browseWith(`Mozilla/5.0 (${agent})`);
+      followPhonePush(vi.fn())();
+    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
