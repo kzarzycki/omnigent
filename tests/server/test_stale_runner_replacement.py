@@ -14,9 +14,10 @@ import pytest
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
 from omnigent.host.frames import HostReplaceRunnerFrame
 from omnigent.runner.routing import RoutedRunner
-from omnigent.runtime import set_runner_router
+from omnigent.runtime import pending_elicitations, set_runner_router
 from omnigent.server import stale_runner_replacement
 from omnigent.server.routes import terminal_attach
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.stale_runner_replacement import (
     _BACKGROUND_PROBE_TIMEOUT_S,
     NO_ROUTE,
@@ -199,15 +200,95 @@ async def test_queued_turn_keeps_the_runner(
     assert machinery.launched == []
 
 
-async def test_pending_question_card_keeps_the_runner(
+def _prompt(elicitation_id: str) -> dict[str, object]:
+    return {
+        "type": "response.elicitation_request",
+        "elicitation_id": elicitation_id,
+        "params": {"ask_user_question": {"questions": [{"question": "Ship it?"}]}},
+    }
+
+
+def _ask_question(store: SqlAlchemyConversationStore, session_id: str) -> None:
+    """Open a ``sys_ask_user_question`` card: stored, indexed and counted."""
+    store.add_open_question(session_id, "question_1", _prompt("question_1"))
+    pending_elicitations.record_publish(session_id, _prompt("question_1"))
+    store.set_pending_elicitation_count(session_id, pending_elicitations.count_for(session_id))
+
+
+async def test_open_question_card_does_not_keep_the_runner(
     store: SqlAlchemyConversationStore, machinery: _FakeSessionMachinery
 ) -> None:
     session_id = _bound_session(store)
-    store.add_open_question(session_id, "question_1", {"type": "response.elicitation_request"})
+    _ask_question(store, session_id)
 
     result = await replace_stale_runner(_HOST, _request(session_id), machinery.deps())
 
-    assert (result.status, result.reason) == ("skipped", "pending_question")
+    assert (result.status, result.reason) == ("replaced", None)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.runner_id == _NEW
+    assert list(conv.open_questions) == ["question_1"]
+    assert pending_elicitations.lookup("question_1", conversation_id=session_id) is not None
+
+
+async def test_stored_question_card_not_yet_restored_does_not_keep_the_runner(
+    store: SqlAlchemyConversationStore, machinery: _FakeSessionMachinery
+) -> None:
+    """After a server restart the card is in the store and the count, not the index."""
+    session_id = _bound_session(store)
+    store.add_open_question(session_id, "question_1", _prompt("question_1"))
+    store.set_pending_elicitation_count(session_id, 1)
+
+    result = await replace_stale_runner(_HOST, _request(session_id), machinery.deps())
+
+    assert (result.status, result.reason) == ("replaced", None)
+
+
+async def test_replaced_session_still_takes_the_answer_to_its_open_card(
+    store: SqlAlchemyConversationStore, machinery: _FakeSessionMachinery
+) -> None:
+    session_id = _bound_session(store)
+    _ask_question(store, session_id)
+    result = await replace_stale_runner(_HOST, _request(session_id), machinery.deps())
+    assert result.status == "replaced"
+    posted: list[str] = []
+
+    async def post_answer(text: str) -> None:
+        posted.append(text)
+
+    verdict = {"action": "accept", "content": {"Ship it?": "Yes"}}
+    await orchestration._answer_question(session_id, "question_1", verdict, store, post_answer)
+
+    assert posted == ["[answer to question_1] Ship it?: Yes"]
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.open_questions == {}
+
+
+@pytest.mark.parametrize(
+    ("indexed", "stored_count"),
+    [
+        # An approval parked here, its count not written yet: the card's own count hides it.
+        pytest.param(True, 1, id="count_not_written"),
+        # A child's approval mirrored by another replica: only the stored count has it.
+        pytest.param(False, 2, id="stored_count_only"),
+    ],
+)
+async def test_approval_next_to_a_question_card_keeps_the_runner(
+    store: SqlAlchemyConversationStore,
+    machinery: _FakeSessionMachinery,
+    indexed: bool,
+    stored_count: int,
+) -> None:
+    session_id = _bound_session(store)
+    _ask_question(store, session_id)
+    if indexed:
+        pending_elicitations.record_publish(session_id, _prompt("elicit_1"))
+    store.set_pending_elicitation_count(session_id, stored_count)
+
+    result = await replace_stale_runner(_HOST, _request(session_id), machinery.deps())
+
+    assert (result.status, result.reason) == ("skipped", "pending_elicitation")
     assert machinery.launched == []
 
 
