@@ -2708,6 +2708,15 @@ def _subscribe(space: dict, limit: int = 10, collections: list[str] | None = Non
     }
 
 
+def _receive_snapshot(socket: Any) -> dict:
+    """The next frame that isn't a keepalive, which can be sent before the snapshot is ready."""
+    frame = socket.receive_json()
+    while frame["type"] == "heartbeat":
+        frame = socket.receive_json()
+    assert frame["type"] == "snapshot"
+    return frame
+
+
 def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2728,11 +2737,14 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
         with pytest.raises(WebSocketDisconnect) as malformed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json({**_subscribe(space), "revision_id": "not a revision"})
-                socket.receive_json()
+                # A keepalive can be sent before the close here too.
+                while True:
+                    assert socket.receive_json()["type"] == "heartbeat"
         with pytest.raises(WebSocketDisconnect) as binary:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_bytes(b"\x00subscribe")
-                socket.receive_json()
+                while True:
+                    assert socket.receive_json()["type"] == "heartbeat"
         with pytest.raises(WebSocketDisconnect) as closed_once_off:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
@@ -4263,10 +4275,10 @@ def test_a_revoke_pass_stops_when_the_feature_turns_off_mid_pass(
         try:
             with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as bob:
                 bob.send_json(_subscribe(space))
-                assert bob.receive_json()["type"] == "snapshot"
+                _receive_snapshot(bob)
                 with client.websocket_connect(_socket_path(space), headers=_as(carol)) as other:
                     other.send_json(_subscribe(space))
-                    assert other.receive_json()["type"] == "snapshot"
+                    _receive_snapshot(other)
                     armed["on"] = True  # before the revoke, so the pass cannot outrun it
                     removed = client.delete(
                         f"/v1/spaces/{space['id']}/permissions/{BOB}", headers=_as(ALICE)
@@ -5532,7 +5544,7 @@ def test_publisher_withdrawal_closes_live_socket(
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
-                assert socket.receive_json()["type"] == "snapshot"
+                _receive_snapshot(socket)
                 monkeypatch.setattr(owner, "writers_publish", lambda: False)
                 for _ in range(10):
                     assert socket.receive_json()["type"] == "heartbeat"
