@@ -181,6 +181,7 @@ import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
 import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
+import { PhoneNoticesControl } from "@/pages/settings/PhoneNoticesControl";
 import {
   Select,
   SelectContent,
@@ -468,6 +469,7 @@ import {
   writeOpenLinksInApp,
   type DefaultBrowser,
 } from "@/lib/linkOpenPreferences";
+import { checkPhonePush, usePhonePush } from "@/lib/phonePush";
 import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
 import {
   isPullRequestRefreshChoice,
@@ -2650,6 +2652,8 @@ function GeneralSection() {
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const thinkingSummaries = info !== "loading" && info.thinking_summaries === true;
   const inboxBadge = info !== "loading" && info.inbox_badge_setting === true;
+  const phoneNotices = usePhonePush().state !== "unavailable";
+  useEffect(() => void checkPhonePush(), []);
   const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
@@ -2697,6 +2701,11 @@ function GeneralSection() {
           <div className="mt-4 border-t border-border pt-4">
             <HoldNotificationsForBackgroundWorkControl />
           </div>
+          {phoneNotices && (
+            <div className="mt-4 border-t border-border pt-4">
+              <PhoneNoticesControl />
+            </div>
+          )}
         </SettingsGroup>
         {inboxBadge && (
           <SettingsGroup title="Inbox" testId="settings-group-inbox">

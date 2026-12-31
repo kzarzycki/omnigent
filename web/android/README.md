@@ -449,3 +449,18 @@ in Chrome.
 
 To check it by hand, connect to an HTTPS server on a port other than 443 with the approval broker on, add a
 passkey, and see it listed. Repeat with a browser without Auth Tab, and once closing the tab instead.
+
+## Notices while the app is closed
+
+Android stops the app sooner or later, and its own notifications with it. A server set up
+for [ntfy](https://docs.ntfy.sh) (see `omnigent/server/API.md`, Phone Notices) can reach
+the phone then, through the ntfy app:
+
+1. Install the ntfy app and sign in to your ntfy server there.
+2. In Omnigent, open Settings → General → Notifications and turn on **Get notices through
+   ntfy on this phone**. It opens the topic, sends a test notice and turns on once you say
+   it arrived.
+
+Omnigent then posts no notifications of its own and closes its connection 30 seconds after
+you leave it. A tap on a notice opens the session through an `omnigent://` link. This app
+needs no push library or service for it.

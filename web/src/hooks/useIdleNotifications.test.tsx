@@ -74,6 +74,7 @@ import {
   markConversationSeen,
   seedReadState,
 } from "@/hooks/useUnseenConversations";
+import * as phonePush from "@/lib/phonePush";
 import { useIdleNotifications } from "./useIdleNotifications";
 
 const useConvMock = vi.mocked(useConversations);
@@ -538,6 +539,25 @@ describe("useIdleNotifications turn-end transitions", () => {
 
     await settle();
     expect(showMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("useIdleNotifications with notices sent by the server", () => {
+  it.each([
+    ["hidden", true],
+    ["visible", false],
+  ])("a %s page posts nothing, and its badge no second notice", async (_name, hidden) => {
+    vi.spyOn(phonePush, "isPhonePushActive").mockReturnValue(true);
+    vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+    seedReadState([]);
+    setConversations([conv("a", "running"), conv("b", "running")]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setBadgeMock.mockClear();
+    setConversations([conv("a", "idle"), conv("b", "running", 1)]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+    expect(setBadgeMock.mock.calls.map(([count]) => count)).toEqual(hidden ? [] : [1]);
   });
 });
 
