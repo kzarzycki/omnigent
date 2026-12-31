@@ -841,3 +841,40 @@ async def test_a_card_restored_after_a_restart_reads_back_as_waiting(
         status = (await _read_answer(restarted, session, question_id))["status"]
 
     assert status == "waiting"
+
+
+async def test_a_router_answer_never_reaches_a_question_card(
+    client: httpx.AsyncClient, runner: _Runner, db_uri: str
+) -> None:
+    """``sys_read_answer`` vouches that the user answered, so a Factory router can't."""
+    from omnigent.errors import OmnigentError
+    from omnigent.factory.session_prompts import _verdict
+    from omnigent.planes.api import SessionPromptAnswer
+
+    session = (await create_test_session(client))["id"]
+    question_id = await _ask(client, session, _question("Ship it?", "Yes", "No"))
+    event = pending_elicitations.snapshot_for(session, include_generation=True)[0]
+    content = {"Ship it?": "Yes"}
+
+    with pytest.raises(OmnigentError, match="only they can answer"):
+        _verdict(
+            SessionPromptAnswer(
+                session_id=session,
+                elicitation_id=question_id,
+                generation=event["generation"],
+                action="accept",
+                content=content,
+            ),
+            event["params"],
+        )
+    outcome = await orchestration._resolve_elicitation(
+        session,
+        {"elicitation_id": question_id, "action": "accept", "content": content},
+        None,
+        SqlAlchemyConversationStore(db_uri),
+        generation=event["generation"],
+    )
+
+    assert outcome == "not_delivered"
+    assert runner.notices(session) == []
+    assert (await _read_answer(client, session, question_id))["status"] == "waiting"

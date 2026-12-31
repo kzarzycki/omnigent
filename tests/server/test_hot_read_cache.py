@@ -442,10 +442,8 @@ def test_store_hot_read_caches_invalidation_deep_copy_and_ttl_zero(
 
 def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
     from omnigent.entities import Conversation
-    from omnigent.server.routes._sessions.orchestration import (
-        _build_session_list_item,
-        _build_session_list_item_dict,
-    )
+    from omnigent.server.routes._sessions.orchestration import _build_session_list_item
+    from omnigent.server.routes._sessions.session_list_items import _build_session_list_item_dict
     from omnigent.server.schemas import SessionFamily
     from omnigent.stores.comment_store import CommentsFingerprint
     from omnigent.stores.permission_store import SessionPermission
@@ -559,7 +557,7 @@ def test_build_session_list_item_dict_matches_pydantic_model_dump() -> None:
 def test_session_list_item_dict_ranks_a_comment_grant_below_the_projects_level() -> None:
     from omnigent.entities import Conversation
     from omnigent.server.auth import LEVEL_COMMENT, LEVEL_MANAGE
-    from omnigent.server.routes._sessions.orchestration import _build_session_list_item_dict
+    from omnigent.server.routes._sessions.session_list_items import _build_session_list_item_dict
     from omnigent.stores.permission_store import SessionPermission
 
     row = _build_session_list_item_dict(
