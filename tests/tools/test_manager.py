@@ -94,6 +94,12 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_pr_watch",
         "sys_pr_unwatch",
         "sys_pr_watches",
+        # Session role aliases, unless the server turns the feature off.
+        "sys_session_alias_bind",
+        "sys_session_alias_unbind",
+        "sys_session_alias_resolve",
+        "sys_session_alias_list",
+        "sys_session_rebind",
         # Read-only agent discovery tools are likewise always available
         # (global, permission-bounded reads of any accessible session's
         # agent / bundle).
@@ -1937,13 +1943,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 38 gated tools are gone but the session
+    With every group off, the 39 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 38
+    assert len(gated) == 39
     assert not (gated & names)
     assert {
         "sys_session_list",

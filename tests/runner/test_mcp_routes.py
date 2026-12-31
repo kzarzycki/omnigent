@@ -448,7 +448,10 @@ async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: 
 
 
 @pytest.mark.parametrize("guarded", [True, False])
-async def test_partial_scheduled_update_requires_the_guarded_envelope(guarded: bool) -> None:
+async def test_a_partial_scheduled_update_takes_the_guarded_path_only_when_guarded(
+    guarded: bool,
+) -> None:
+    """An update may name only the fields it changes, guarded or not."""
     # Record outbound writes without requiring a second server.
     writes = []
 
@@ -467,14 +470,9 @@ async def test_partial_scheduled_update_requires_the_guarded_envelope(guarded: b
         status, body = await runner.execute(_call("sys_scheduled_task_update", **params))
     assert status == 200
     output = json.loads(body["result"]["output"])
-    if guarded:
-        assert output == {"saved": True}
-        assert writes == [
-            ("PATCH", f"/v1/scheduled-tasks/{task_id}/guarded", {"reasoning_effort": "medium"})
-        ]
-    else:
-        assert "Missing review fields" in output["error"]
-        assert writes == []
+    assert output == {"saved": True}
+    path = f"/v1/scheduled-tasks/{task_id}" + ("/guarded" if guarded else "")
+    assert writes == [("PATCH", path, {"reasoning_effort": "medium"})]
 
 
 async def test_builtin_tool_dispatch_passes_session_context(

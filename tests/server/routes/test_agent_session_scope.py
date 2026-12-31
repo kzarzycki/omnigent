@@ -40,6 +40,8 @@ from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 
+pytestmark = pytest.mark.usefixtures("no_hot_read_cache")
+
 _LIST = "/v1/sessions?kind=any&limit=100"
 
 
@@ -912,7 +914,7 @@ async def test_agent_list_workspace_factory_off_matches_main_statement_count(
         "has_more": True,
         "page_boundary": {"id": denied, "created_at": 1, "updated_at": 1},
     }
-    assert len(statements) == 26, statements
+    assert len(statements) == 16, statements
     assert not any(
         "FROM (SELECT session_permissions.user_id AS user_id" in statement
         for statement in statements
@@ -998,7 +1000,7 @@ async def test_a_persons_requests_never_reach_the_scope(
     monkeypatch.setattr(AgentSessionScope, "source", unreachable)
     with recorded_statements(db_uri, own_work_only=True) as statements:
         assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
-    assert len(statements) == 10, statements
+    assert len(statements) == 8, statements
     assert not any(
         "FROM (SELECT session_permissions.user_id AS user_id" in statement
         for statement in statements
@@ -1238,7 +1240,7 @@ async def test_shared_boundary_owner_controls_private_cursor(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_grant_read)
     assert overflow.status_code == 200, overflow.text
-    assert len(statements) == 37, statements
+    assert len(statements) == 25, statements
     assert len(grant_reads) == 2, grant_reads
     (probe_sql, _), (enrichment_sql, enrichment_parameters) = grant_reads
     assert "LIMIT" in probe_sql and "NOT IN" not in probe_sql
@@ -1447,7 +1449,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         page = await client.get("/v1/sessions", params=params, headers=headers)
     assert _listed(page) == {first}
-    assert len(statements) == 23, statements
+    assert len(statements) == 15, statements
     with recorded_statements(db_uri, own_work_only=True) as statements:
         denied = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=headers
@@ -1462,7 +1464,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         continuation = await client.get("/v1/sessions", params=following, headers=headers)
     assert _listed(continuation) == {last}
-    assert len(statements) == 35, statements
+    assert len(statements) == 19, statements
     for changed, caller in (
         (following, _as_user(BOB)),
         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
@@ -1491,10 +1493,10 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         for statement in statements
         if "FROM session_permissions" in statement
         and "session_permissions.conversation_id IN (" in statement
-        and "SELECT session_permissions.workspace_id" in statement
+        and "SELECT session_permissions.user_id" in statement
     ]
     assert grant_reads == []
-    assert len(statements) == 32, statements
+    assert len(statements) == 20, statements
     store.delete_label(hidden, "omnigent.side_chat")
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
@@ -1552,8 +1554,10 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_root_grant_read)
     assert _listed(raw_child) == {child}
-    assert len(grant_reads) == 1, grant_reads
-    assert "LIMIT" in grant_reads[0], grant_reads
+    probe_sql, position_sql = grant_reads
+    assert "LIMIT" in probe_sql, grant_reads
+    # The page finds its place by one key lookup, which checks the viewer's grant with it.
+    assert position_sql.startswith("SELECT conversations.created_at, conversations.rowid")
 
     enabled_owners = {ALICE if root_enabled else BOB}
 
@@ -1685,8 +1689,6 @@ async def test_split_database_cursor_grant_queries(
                         ).encode()
                     )
                 expected_sequence = [
-                    "PRAGMA foreign_keys = ON",
-                    "PRAGMA busy_timeout = 20000",
                     "SELECT session_permissions.conversation_id FROM session_permissions "
                     "WHERE session_permissions.workspace_id = ? "
                     "AND session_permissions.user_id = ?",
@@ -1698,18 +1700,17 @@ async def test_split_database_cursor_grant_queries(
                 if granted:
                     expected_sequence.extend(
                         [
-                            "PRAGMA foreign_keys = ON",
-                            "PRAGMA busy_timeout = 20000",
                             "SELECT conversations.created_at, conversations.rowid "
                             "FROM conversations",
                             "SELECT conversations.workspace_id, conversations.id,",
                             "SELECT conversation_labels.conversation_id AS conversation_id,",
                             "SELECT omnigent_conversation_metadata.workspace_id,",
+                            "SELECT session_permissions.user_id, "
+                            "session_permissions.conversation_id,",
                             "SELECT users.is_admin FROM users",
-                            "SELECT session_permissions.workspace_id,",
                             "SELECT agents.workspace_id,",
-                            "SELECT conversations.parent_conversation_id, conversations.id "
-                            "FROM conversations",
+                            "SELECT json_group_array(json_array(CASE WHEN "
+                            "(anon_1.parent_conversation_id IS NULL)",
                             "SELECT omnigent_conversation_metadata.id, "
                             "omnigent_conversation_metadata.pull_requests "
                             "FROM omnigent_conversation_metadata",
@@ -1746,7 +1747,7 @@ async def test_split_database_cursor_grant_queries(
             and "session_permissions.conversation_id =" in sql
         ]
         assert cursor_grant_reads == [], cursor_grant_reads
-        assert len(statements) == 42, statements
+        assert len(statements) == 20, statements
         permissions.revoke(ALICE, hidden)
         stale = await client.get("/v1/sessions", params=following, headers=headers)
         assert stale.status_code == 400 and hidden not in stale.text

@@ -81,6 +81,7 @@ export function fakeSuggestionServer(
     links: record.links,
     actions: record.actions,
     media: record.media,
+    topic: record.topic,
     source_session_id: record.sourceSessionId,
     agent_id: record.agentId,
     status: record.status,

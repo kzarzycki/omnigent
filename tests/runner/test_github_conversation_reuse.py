@@ -35,6 +35,7 @@ def conversation_reads(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
     monkeypatch.setattr(github_resource, "_CHANGED_CONVERSATIONS", {})
     monkeypatch.setattr(github_resource, "_gh_active_token", lambda _root, _host: _ACTIVE[0])
+    monkeypatch.setattr(github_resource, "_active_gh_token", lambda _root, _host: "active-token")
     _ACTIVE[0] = "ambient-token"
     return reads
 

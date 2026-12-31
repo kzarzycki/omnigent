@@ -1868,6 +1868,9 @@ def _handle_waiting_permission(acp_id: str, cascade_id: str, perm: dict) -> None
             "toolCallId": f"agy-perm-{perm['stepIndex']}",
             "title": perm["tool"],
             "rawInput": perm["rawInput"],
+            # Policies match this name; Omnigent denies a call that has none
+            # (omnigent/inner/acp_executor.py).
+            "_meta": {"omnigent/toolName": perm["tool"]},
         },
         "options": [
             {"optionId": "allow", "name": "Allow", "kind": "allow_once"},

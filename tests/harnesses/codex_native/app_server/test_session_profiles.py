@@ -59,7 +59,6 @@ def test_a_plain_session_pre_approves_only_tools_that_change_nothing() -> None:
         "sys_session_create",
         "sys_session_send",
         "sys_session_close",
-        "sys_read_inbox",
     }
     high_risk = {
         "sys_terminal_launch",

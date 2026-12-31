@@ -18684,7 +18684,7 @@ async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
     call = {"name": "sys_session_message", "arguments": {}}
     try:
         results = [
-            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            await asyncio.to_thread(native_mcp_server._call_mcp_tool, params, bridge_dir)
             for params in (
                 {**call, "_meta": {"threadId": "thread_side"}},
                 call,

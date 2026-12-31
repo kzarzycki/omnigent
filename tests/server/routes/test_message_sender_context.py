@@ -422,6 +422,7 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.parametrize(
     "first_enabled,workflow_run,harness_source",
     [

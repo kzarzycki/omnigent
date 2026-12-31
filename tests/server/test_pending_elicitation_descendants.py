@@ -13,7 +13,8 @@ from omnigent.stores import ConversationStore
 def _store_for(conversations: dict[str, Conversation]) -> ConversationStore:
     """Keep storage out of the in-memory ancestry resolver's operation budget."""
     store = Mock(spec=ConversationStore)
-    store.get_conversations.side_effect = lambda session_ids: {
+    # The walk reads only each session's ancestry fields.
+    store.get_conversation_lineage.side_effect = lambda session_ids: {
         session_id: conversations[session_id]
         for session_id in session_ids
         if session_id in conversations

@@ -517,7 +517,7 @@ def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(
 ) -> None:
     """Project metadata failures spare valid own agents while launch validation stays closed."""
     factory, project_id, agents, artifacts, _default = board
-    broken_id = _agent(agents, artifacts, "broken-project-agent", spec=b"spec_version: 1\n")
+    broken_id = _agent(agents, artifacts, "broken-project-agent", spec=b"spec_version: 99\n")
     if damage == "archive":
         artifacts.put(f"{broken_id}/bundle", b"not an archive")
     own_id = _agent(agents, artifacts, "valid-role-agent")

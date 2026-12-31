@@ -174,22 +174,23 @@ _EXPECTED = {
 
 
 @pytest.mark.parametrize(
-    "spec",
+    ("spec", "evaluations"),
     [
-        _spec(),
-        _spec(_upper_policy([PhaseSelector(Phase.TOOL_CALL)])),
-        _spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT, "other__tool")])),
+        # With no policy at all, the TOOL_RESULT phase is skipped.
+        (_spec(), 0),
+        (_spec(_upper_policy([PhaseSelector(Phase.TOOL_CALL)])), 1),
+        (_spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT, "other__tool")])), 1),
     ],
     ids=["no-policy", "tool-call-policy", "other-tool-result-policy"],
 )
 async def test_relays_the_runner_string_when_no_tool_result_policy_can_see_it(
-    monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec, evaluations: int
 ) -> None:
     """No policy could see this result and capture is off: it's relayed unparsed.
 
     The response carries the runner's serialized string byte for byte, the client
-    gets the same JSON as before, and the TOOL_RESULT phase still ran on a fresh
-    engine (two builds, as before), without the result.
+    gets the same JSON as before, and where the session has a policy the TOOL_RESULT
+    phase still ran on a fresh engine, without the result.
     """
     reply = _runner_reply(_OUTPUT)
     call = _Call(monkeypatch, db_uri, spec)
@@ -200,7 +201,7 @@ async def test_relays_the_runner_string_when_no_tool_result_policy_can_see_it(
     assert call.parses == 0, "the runner's reply was parsed"
     serialized = reply[len(b'{"result":{"output":') : -2]
     assert serialized in body, "the response doesn't carry the runner's string as sent"
-    assert call.tool_results == [(_UnreadToolResult, {"result": None})]
+    assert call.tool_results == [(_UnreadToolResult, {"result": None})] * evaluations
 
 
 @pytest.mark.parametrize(
@@ -249,7 +250,9 @@ async def test_parses_when_content_capture_is_on(
 ) -> None:
     """With content capture on, the TOOL_RESULT evaluation gets the parsed result."""
     monkeypatch.setattr(telemetry, "_capture_content", True)
-    call = _Call(monkeypatch, db_uri, _spec())
+    # A policy that can't see this result: with none, the phase is skipped.
+    spec = _spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT, "other__tool")]))
+    call = _Call(monkeypatch, db_uri, spec)
 
     _body, payload = await call.run(_runner_reply(_OUTPUT))
 

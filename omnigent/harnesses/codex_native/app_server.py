@@ -366,6 +366,9 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 #: requires approval in codex.
 CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_files_upload": "Uploads workspace files into the file store; requires approval in codex.",
+    "sys_files_upload_factory_image_v1": (
+        "Uploads workspace images into the file store; requires approval in codex."
+    ),
     # Desktop browser control
     "browser_check": "Drives the user's desktop browser; requires approval in codex.",
     "browser_click": "Drives the user's desktop browser; requires approval in codex.",
@@ -386,6 +389,7 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_terminal_launch": "Shell-running tool; requires interactive approval in codex.",
     "sys_terminal_send": "Sends shell input to a running terminal; requires approval in codex.",
     "sys_terminal_close": "Destructive terminal termination; requires approval in codex.",
+    "sys_watch_set": "Runs a check command on a schedule; requires approval in codex.",
     # Policy management
     "sys_add_policy": "Policy-changing tool; requires interactive approval in codex.",
     # Destructive, permission, cross-session, and metadata mutations/reads
@@ -404,6 +408,18 @@ CODEX_ROUTED_EXCLUDED_AUTO_APPROVE_TOOLS: dict[str, str] = {
     "sys_session_unsubscribe": "Mutates session event subscriptions; requires approval in codex.",
     "sys_session_subscriptions": (
         "Lists session subscriptions; outside codex's framework pre-approval set."
+    ),
+    "sys_session_answer_question": (
+        "Answers a child session's question; requires approval in codex."
+    ),
+    "sys_session_alias_bind": "Points a role name at a session; requires approval in codex.",
+    "sys_session_alias_unbind": "Removes a role name; requires approval in codex.",
+    "sys_session_rebind": (
+        "Hands a role and its subscriptions to another session; requires approval in codex."
+    ),
+    "sys_session_alias_list": "Lists role names; outside codex's framework pre-approval set.",
+    "sys_session_alias_resolve": (
+        "Resolves a role name; outside codex's framework pre-approval set."
     ),
     "sys_pr_watch": "Subscribes to PR events; requires approval in codex.",
     "sys_pr_unwatch": "Mutates PR event watches; requires approval in codex.",

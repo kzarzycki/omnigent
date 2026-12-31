@@ -431,10 +431,12 @@ async def test_handle_async_request_enforces_write_timeout_and_cancels_runner(
     transport = WSTunnelTransport(reg, "r1")
     real_send_text = reg.send_text
 
-    async def _stalled_request_send(sess: Any, text: str) -> None:
+    async def _stalled_request_send(
+        sess: Any, text: str, *, request_id: str | None = None
+    ) -> None:
         if '"kind": "request"' in text:
             await asyncio.Future()
-        await real_send_text(sess, text)
+        await real_send_text(sess, text, request_id=request_id)
 
     monkeypatch.setattr(reg, "send_text", _stalled_request_send)
     request = _make_request("POST", "/v1/sessions/conv_1/events")
@@ -523,7 +525,7 @@ async def test_a_request_abandoned_after_it_was_written_asks_the_runner_to_stop(
 
 @pytest.mark.asyncio
 async def test_a_request_that_didnt_ask_is_still_delivered_after_its_caller_gives_up() -> None:
-    """A session event given up on the server must still reach the runner, as before."""
+    """A session event given up on the server still reaches the runner, then its cancel does."""
     reg = TunnelRegistry()
     session = reg.register("r1", _NoopWS(), _hello())
     transport = WSTunnelTransport(reg, "r1")
@@ -531,5 +533,8 @@ async def test_a_request_that_didnt_ask_is_still_delivered_after_its_caller_give
     await _abandon_post(transport, b"event", cancel_on_abandon=False)
 
     queued = [session.outbound_queue.get_nowait() for _ in range(session.outbound_queue.qsize())]
-    assert [type(decode_frame(frame.data)) for frame in queued] == [RequestFrame]
+    assert [type(decode_frame(frame.data)) for frame in queued] == [
+        RequestFrame,
+        RequestCancelFrame,
+    ]
     assert session.in_flight == {}

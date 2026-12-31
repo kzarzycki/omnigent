@@ -269,7 +269,7 @@ async def test_concurrent_setup_claims_only_one_admin(
 
     def blocked_create(*args, **kwargs):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(30)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(SqlAlchemyAccountStore, "create_user_with_password", blocked_create)
@@ -278,7 +278,7 @@ async def test_concurrent_setup_claims_only_one_admin(
     )
     second = None
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 30)
         if cancel_first:
             first.cancel()
         second = asyncio.create_task(

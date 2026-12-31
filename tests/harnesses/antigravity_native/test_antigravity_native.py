@@ -951,7 +951,8 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
     iso_settings = json.loads(
         (iso_gemini / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")
     )
-    assert str(Path.cwd().resolve()) not in iso_settings.get("trustedWorkspaces", [])
+    # This session's own folder is trusted, so agy doesn't stop to ask about it.
+    assert iso_settings["trustedWorkspaces"] == [str(Path.cwd().resolve())]
     assert iso_settings["showFeedbackSurvey"] is False
     allowed = iso_settings["permissions"]["allow"]
     assert "mcp(omnigent/sys_session_list)" in allowed

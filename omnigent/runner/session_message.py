@@ -23,7 +23,7 @@ from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 # A queued message older than this is dropped instead of landing out of context.
 DEFAULT_MESSAGE_TTL_SECONDS = 3600
 MAX_MESSAGE_TTL_SECONDS = 7 * 24 * 3600
-# Definite refusal codes returned as structured errors even on 5xx (e.g. 503 host_offline).
+# Refusals returned with their own code and message once the retries run out.
 _STRUCTURED_REFUSAL_CODES = frozenset({"host_offline"})
 
 
@@ -202,11 +202,6 @@ async def execute_message_tool(
         }
         assert client is not None
         response = await client.post(path, headers=headers, json=payload, timeout=timeout)
-        if (
-            response.status_code == 503
-            and _extract_structured_error(response)[0] in _STRUCTURED_REFUSAL_CODES
-        ):
-            return response
         if response.status_code in (429, 503):
             try:
                 response.raise_for_status()
@@ -219,18 +214,20 @@ async def execute_message_tool(
         response = await retry_unaccepted(
             send, budget=SESSION_MESSAGE_SEND_BUDGET_S, retryable=retryable
         )
-        error_code, error_message = _extract_structured_error(response)
-        if error_code is not None and error_code in _STRUCTURED_REFUSAL_CODES:
-            return _failed_send(
-                error_message or "Session message refused",
-                "refused",
-                error_code=error_code,
-                detail=response.text[:1000],
-            )
+        error_code, _ = _extract_structured_error(response)
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except httpx.HTTPError as error:
         if _send_was_not_accepted(error):
+            if isinstance(error, httpx.HTTPStatusError):
+                error_code, error_message = _extract_structured_error(error.response)
+                if error_code is not None and error_code in _STRUCTURED_REFUSAL_CODES:
+                    return _failed_send(
+                        error_message or "Session message refused",
+                        "refused",
+                        error_code=error_code,
+                        detail=error.response.text[:1000],
+                    )
             if not _retryable_send_failure(error) and isinstance(error, httpx.HTTPStatusError):
                 reason = _server_error(error.response).get("message")
                 return _failed_send(

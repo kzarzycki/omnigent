@@ -49,7 +49,7 @@ terminals:
         user_inbox=False,
         memory=False,
         files=False,
-        gadgets=False,
+        spaces=False,
         session_read=True,
         session_control=False,
         host_inspect=False,

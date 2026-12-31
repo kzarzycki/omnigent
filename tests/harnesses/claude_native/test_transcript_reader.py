@@ -32,6 +32,16 @@ _PRICES = {
 }
 
 
+# The forwarder reads a transcript with one sidechain mode, so its memo holds one per path.
+_SPAWN_ID_MEMOS: dict[bool, dict[Path, Any]] = {False: {}, True: {}}
+
+
+def _spawn_ids(path: Path, *, include_sidechains: bool) -> set[str]:
+    """The spawn ids a poll of ``path`` finds, resuming after this mode's last poll."""
+    forwarder._SPAWN_TOOL_USE_ID_CACHE = _SPAWN_ID_MEMOS[include_sidechains]
+    return set(forwarder._spawn_tool_use_ids_cached(path, include_sidechains=include_sidechains))
+
+
 @pytest.fixture(autouse=True)
 def _fresh_readers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start with nothing carried over, and prices for two of the three models."""
@@ -40,12 +50,9 @@ def _fresh_readers(monkeypatch: pytest.MonkeyPatch) -> None:
         "_TRANSCRIPT_USAGE_READER",
         IncrementalTranscriptReader(max_transcripts=8, max_carried=10_000),
     )
-    monkeypatch.setattr(
-        forwarder,
-        "_SPAWN_TOOL_USE_ID_READER",
-        IncrementalTranscriptReader(max_transcripts=8, max_carried=10_000),
-    )
     monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE", {})
+    for memo in _SPAWN_ID_MEMOS.values():
+        memo.clear()
     monkeypatch.setattr(bridge, "_TRANSCRIPT_PRICING_CACHE", {})
     monkeypatch.setattr("omnigent.llms.context_window.fetch_model_pricing", _PRICES.get)
     monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
@@ -157,9 +164,9 @@ def _assert_reads_like_a_full_read(path: Path) -> None:
         )
         assert tokens == expected_tokens
         assert cost == (None if expected_cost is None else pytest.approx(expected_cost))
-        assert forwarder._tool_use_ids_in_transcript(
-            path, include_sidechains=include_sidechains
-        ) == _full_read_spawn_ids(content, include_sidechains=include_sidechains)
+        assert _spawn_ids(path, include_sidechains=include_sidechains) == _full_read_spawn_ids(
+            content, include_sidechains=include_sidechains
+        )
 
 
 def _random_transcript(rng: random.Random) -> bytes:
@@ -526,7 +533,7 @@ def test_a_spawn_beside_undecodable_text_is_still_found(tmp_path: Path) -> None:
     """Broken text in a record hides no spawn, as its parent could never be found again."""
     path = tmp_path / "transcript.jsonl"
     path.write_bytes(_jsonl(_spawn("toolu", text="BROKEN")).replace(b"BROKEN", b"\xff"))
-    assert forwarder._tool_use_ids_in_transcript(path, include_sidechains=False) == {"toolu"}
+    assert _spawn_ids(path, include_sidechains=False) == {"toolu"}
 
 
 @pytest.mark.parametrize(
