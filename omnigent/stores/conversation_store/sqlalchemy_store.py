@@ -222,6 +222,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
+    ConversationHostChangedError,
     ConversationLineage,
     ConversationNotFoundError,
     ConversationPlacement,
@@ -239,6 +240,8 @@ from omnigent.stores.conversation_store import (
     OpenQuestionLimitError,
     PolicyTreeRead,
     ProfileHostBinding,
+    ProjectFence,
+    ProjectFenceOptions,
     ProjectTextRefreshPage,
     ResolvedSupersededTarget,
     RunnerLivenessDebouncer,
@@ -298,6 +301,11 @@ from omnigent.stores.host_store import (
     host_is_live,
     invalidate_online_cache_for_engine,
     lock_host_for_binding,
+)
+from omnigent.stores.project_store import ProjectAdmissionError, require_project_admission
+from omnigent.stores.project_store.sqlalchemy_store import (
+    decode_config,
+    require_project_for_filing,
 )
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
@@ -3201,6 +3209,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
         initial_subscription: tuple[str, int | None] | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -3407,6 +3417,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
                 def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
+                    if fence_project:
+                        require_project_for_filing(
+                            meta_sess, project_id, fence_project=fence_project
+                        )
                     lock_host_for_binding(meta_sess, host_id)
                     previous = (
                         meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
@@ -5739,7 +5753,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         return families
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         source = self.get_conversation(source_id)
         if source is None:
@@ -5812,6 +5832,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             leaving: list[str] = []
+            if fence_project:
+                require_project_for_filing(
+                    session, source.project_id, fence_project=fence_project, inherited=True
+                )
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
@@ -5829,6 +5853,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if source_meta is None or target_meta is None:
                 raise ConversationNotFoundError(source_id if source_meta is None else session_id)
+            # A moved source would admit under a project whose fence we did not lock.
+            if fence_project and source_meta.project_id != source.project_id:
+                raise OmnigentError("Sibling source changed projects", code=ErrorCode.CONFLICT)
             with self._profile_label_session(session) as labels_session:
                 source_row = labels_session.get(
                     SqlConversation, (current_workspace_id(), source_id), with_for_update=True
@@ -5942,12 +5969,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._invalidate_conv(*affected_ids, family=True)
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         if source_id == session_id:
             return
         if source_id is not None:
-            self.add_new_sibling(source_id, session_id, user_id=user_id, move_existing=True)
+            fence_options: ProjectFenceOptions = (
+                {"fence_project": fence_project} if fence_project else {}
+            )
+            self.add_new_sibling(
+                source_id, session_id, user_id=user_id, move_existing=True, **fence_options
+            )
             return
         source = self.get_conversation(session_id)
         if source is None:
@@ -6205,6 +6242,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -6224,6 +6263,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source.family_id is None:
 
             def move_standalone(session: Session) -> bool:
+                if fence_project:
+                    require_project_for_filing(session, project_id, fence_project=fence_project)
                 result = session.execute(
                     update(SqlConversationMetadata)
                     .where(
@@ -6272,6 +6313,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         moved_ids: list[str] = []
 
         def write(session: Session) -> bool:
+            if fence_project:
+                require_project_for_filing(session, project_id, fence_project=fence_project)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
             with self._profile_label_session(session) as labels_session:
@@ -11598,6 +11641,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
+        :raises ConversationHostChangedError: If *expected_binding* names a different host.
         :raises ValueError: If *expected_binding* or *expected_runner* no longer matches.
         """
 
@@ -11611,10 +11655,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
                 )
-            if expected_binding is not None and (
-                meta.runner_id != expected_binding.runner_id
-                or meta.host_id != expected_binding.host_id
-            ):
+            if expected_binding is not None and meta.host_id != expected_binding.host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
+            if expected_binding is not None and meta.runner_id != expected_binding.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
@@ -12216,7 +12261,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> ProfileHostBinding:
+        """Check a host pin under the metadata lock before accepting any profile labels."""
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> ProfileHostBinding:
@@ -12228,6 +12275,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if meta is None:
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
+            if expected_host_id is not None and meta.host_id != expected_host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
             if not self._can_bind_profile_host(session, meta.host_id, host_id):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner_id is not None and (
@@ -12545,12 +12596,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
 
         Last-write-wins — mirrors :meth:`replace_runner_id` — unless
-        *expected_runner_id* is set.
+        an expected runner or host is set.
 
         ``workspace`` is updated together with ``host_id`` when
         provided so the row never violates
@@ -12576,11 +12628,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             supplied workspace changes.
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked under the row lock.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
-        :raises ValueError: If *expected_runner_id* is set and the session
-            has another runner or another host.
+        :raises ValueError: If an expected runner or host no longer matches the binding.
         :raises IntegrityError: If the resulting row violates
             ``ck_conversations_workspace_required_for_host`` (i.e.
             ``host_id`` is being set on a row with no ``workspace``
@@ -12597,6 +12649,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if meta is None:
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
+                )
+            if expected_host_id is not None and meta.host_id != expected_host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
                 )
             if expected_runner_id is not None and (
                 meta.runner_id != expected_runner_id
@@ -12854,6 +12910,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
         initial_subscription: tuple[str, int | None] | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -12912,6 +12969,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``parent_conversation_id`` is set but no such
             conversation exists.
         """
+        fence_options: ProjectFenceOptions = (
+            {"fence_project": fence_project} if fence_project else {}
+        )
         return self._create_session_with_agent_with_id(
             generate_conversation_id(),
             agent_id=agent_id,
@@ -12932,6 +12992,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             inference_snapshot=inference_snapshot,
             created_by=created_by,
             initial_subscription=initial_subscription,
+            **fence_options,
         )
 
     def _create_session_with_agent_with_id(
@@ -12956,6 +13017,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
         initial_subscription: tuple[str, int | None] | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """Body of :meth:`create_session_with_agent` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -13036,6 +13098,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             def insert_metadata(
                 session: Session,
             ) -> tuple[SqlConversationMetadata, SqlAgent]:
+                if fence_project:
+                    require_project_for_filing(session, project_id, fence_project=fence_project)
                 lock_host_for_binding(session, host_id)
                 agent_row = _new_session_agent_row(
                     created_by=created_by,
@@ -13125,6 +13189,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -13300,6 +13365,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             copy has more than *max_copied_items* items, if
             *before_item_id* names no source item, or if both are set.
         """
+        fence_options: ProjectFenceOptions = (
+            {"fence_project": fence_project} if fence_project else {}
+        )
         return self._fork_conversation_with_id(
             conversation_id or generate_conversation_id(),
             source_conversation_id,
@@ -13333,6 +13401,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             side_chat_parent_id=side_chat_parent_id,
             forked_by_owner=forked_by_owner,
             max_copied_items=max_copied_items,
+            **fence_options,
         )
 
     def _fork_conversation_with_id(
@@ -13370,6 +13439,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -13387,6 +13457,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_meta_ref: SqlConversationMetadata | None = meta_sess.get(
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
+            if fence_project and project_id is not None:
+                project = meta_sess.get(SqlProject, (current_workspace_id(), project_id))
+                if project is None:
+                    raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
+                if not callable(fence_project) or fence_project(project.user_id):
+                    require_project_admission(decode_config(project.config))
 
         if copy_inference_snapshot:
             _validate_inference_snapshot(
@@ -14002,7 +14078,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Write fork metadata (and cloned agent if any) to the Omnigent DB.
         def insert_metadata(
             meta_sess: Session,
+            destination_project_id: str | None = project_id,
+            *,
+            check_admission: bool = True,
         ) -> SqlConversationMetadata:
+            if fence_project and check_admission:
+                require_project_for_filing(
+                    meta_sess, destination_project_id, fence_project=fence_project
+                )
             fork_meta = SqlConversationMetadata(
                 id=new_conv_id,
                 kind=encoded_default_kind,
@@ -14012,7 +14095,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if source_meta_ref and copy_inference_snapshot
                     else None
                 ),
-                project_id=project_id,
+                project_id=destination_project_id,
                 side_chat_parent_id=side_chat_parent_id,
             )
             if continue_source:
@@ -14053,11 +14136,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             return fork_meta
 
-        fork_meta = run_write_transaction(
-            self._session_immediate,
-            "insert_fork_metadata",
-            insert_metadata,
-        )
+        try:
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                insert_metadata,
+            )
+        except ProjectAdmissionError:
+            # A destination refusal after copying must not discard the fork's history.
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                lambda session: insert_metadata(session, None, check_admission=False),
+            )
         self._invalidate_conv(new_conv.id, connectivity=True)
         if new_conv.agent_id is not None:
             invalidate_agent_cache_for_engine(self._engine, new_conv.agent_id)
@@ -15589,6 +15680,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return None
             subtree_ids, retained_tasks, deleted_labels, deleted_agent_id = ap_result
             _invalidate_activity_context(*subtree_ids)
+            # The sessions are gone now; a wake racing the cleanup below must not read them cached.
+            self._invalidate_conv(
+                *subtree_ids, connectivity=True, family=True, usage_tree=True, children=True
+            )
             # Batches that committed before a failure still notify their hooks.
             deleted_conversations: list[DeletedConversation] = []
             deleted_any_host = False

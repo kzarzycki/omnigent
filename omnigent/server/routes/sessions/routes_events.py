@@ -3999,7 +3999,7 @@ def register_events_routes(
             # to the runner for runner-side (policy) elicitations.
             # The dedicated URL endpoint (``.../elicitations/{eid}/
             # resolve``) routes through the same helper.
-            await _resolve_elicitation(
+            resolution = await _resolve_elicitation(
                 session_id,
                 body.data,
                 runner_router,
@@ -4012,6 +4012,10 @@ def register_events_routes(
                 request=request if isinstance(request, Request) else None,
                 resolved_by=created_by,
             )
+            if resolution == "in_flight":
+                return {"queued": False, "already_answered": True}
+            if resolution in ("stale", "expired"):
+                return {"queued": False}
             await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.

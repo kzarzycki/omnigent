@@ -309,7 +309,7 @@ async def _dismiss(
         _publish_elicitation_resolved,
         _publish_elicitation_resolved_to_ancestors,
     )
-    from omnigent.server.routes._sessions.orchestration import _question_choices
+    from omnigent.server.routes._sessions.question_cards import _question_choices
 
     ask = (event.get("params") or {}).get("ask_user_question") or {}
     await question_answers.save(
@@ -346,7 +346,7 @@ async def _settle_card(
     client: httpx.AsyncClient,
 ) -> None:
     from omnigent.server.routes._sessions.helpers import _ancestor_session_ids
-    from omnigent.server.routes._sessions.orchestration import _answering_questions
+    from omnigent.server.routes._sessions.question_cards import _answering_questions
 
     if question_id in _answering_questions:
         return  # Its answer is being delivered right now.

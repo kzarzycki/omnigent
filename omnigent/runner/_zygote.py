@@ -109,6 +109,7 @@ _SESSION_INIT_MODULES = (
     "omnigent.harnesses.antigravity_native.bridge",
     "omnigent.harnesses.codex_native.bridge",
     "omnigent.harnesses.codex_native.process_registry",
+    "omnigent.harnesses.opencode_native.process_registry",
     "omnigent.harnesses.codex_native.side_chat",
     "omnigent.harnesses.cursor_native.bridge",
     "omnigent.harnesses.devin_native.bridge",
