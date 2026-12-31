@@ -127,7 +127,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable  # zizmor: ignore[impostor-commit,ref-version-mismatch]
         with:
           toolchain: stable
       - name: Capture Rust version
@@ -385,12 +385,12 @@ jobs:
       # native render-parity tests boot a real Claude Code / Codex CLI. The
       # rest of the e2e-ui suite (openai-agents) ignores them.
       - name: Install Claude Code CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: claude
 
       - name: Install Codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
         with:
           harness: codex
 

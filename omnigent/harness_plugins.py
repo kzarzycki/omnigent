@@ -465,6 +465,9 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
     ),
+    # agy's catalog is the signed-in account's (Gemini plus Claude/GPT), so the
+    # model family is multi. Efforts are the Anthropic set: the Claude models agy serves
+    # take more levels than Gemini's.
     "antigravity-native": _C(
         _IM.NATIVE_TUI,
         _EL.NONE,
