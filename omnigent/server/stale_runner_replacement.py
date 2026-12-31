@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 from omnigent.entities.conversation import Conversation
 from omnigent.host.frames import HostReplaceRunnerFrame, HostReplaceRunnerResultFrame
+from omnigent.runtime import pending_elicitations
 from omnigent.server import orphaned_background_work
 from omnigent.stores import ConversationStore
 
@@ -99,6 +100,22 @@ def _has_recent_user_message(store: ConversationStore, session_id: str, now: flo
     return full_page and now - items[-1].created_at < OWNER_ACTIVE_WINDOW_S
 
 
+def _has_pending_elicitation(conv: Conversation) -> bool:
+    """Whether a prompt the runner is parked on is open for *conv*.
+
+    A ``sys_ask_user_question`` card is no such prompt: it lives in the store
+    and its answer arrives as a message. Both the prompt index and the stored
+    count include it. The index holds this replica's prompts before the count
+    is written; only the count holds a child's prompt another replica mirrored.
+    """
+    if any(
+        event.get("elicitation_id") not in conv.open_questions
+        for event in pending_elicitations.snapshot_for(conv.id)
+    ):
+        return True
+    return (conv.pending_elicitation_count or 0) > len(conv.open_questions)
+
+
 def busy_reason(conv: Conversation, deps: ReplacementDeps) -> str | None:
     """What stopping *conv*'s runner now would interrupt, or ``None`` when it is idle.
 
@@ -112,7 +129,7 @@ def busy_reason(conv: Conversation, deps: ReplacementDeps) -> str | None:
         return "background_work_running"
     if deps.has_queued_input(conv.id) or deps.store.list_pending_inputs(conv.id):
         return "turn_queued"
-    if conv.pending_elicitation_count:
+    if _has_pending_elicitation(conv):
         return "pending_elicitation"
     if deps.has_terminal_attach(conv.id):
         return "terminal_attached"
@@ -129,8 +146,6 @@ def session_blocker(conv: Conversation, deps: ReplacementDeps, now: float) -> st
     """
     if (reason := busy_reason(conv, deps)) is not None:
         return reason
-    if conv.open_questions:
-        return "pending_question"
     if _has_recent_user_message(deps.store, conv.id, now):
         return "owner_active"
     return None
