@@ -843,3 +843,148 @@ def test_cli_uninstall_revoke_token_targets_user_config_and_never_invoker_host(
     res_ok = CliRunner().invoke(host_osudo_uninstall, ["--user", "bob", "--revoke-token"], obj={})
     assert res_ok.exit_code == 0, res_ok.output
     assert deleted_urls == ["https://bob.example/v1/hosts/HOST_OF_BOB/osudo-token"]
+
+
+def test_bob_install_next_to_alice_unreadable_legacy_without_and_with_new_token(
+    fake_omnigent: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.server.approval_signing import GrantSigner
+
+    paths = installer_mod.OsudoPaths(
+        sudoers_path=tmp_path / "etc" / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "etc" / "omnigent" / "sudo-gate.yaml",
+        gate_path=tmp_path / "libexec" / "omnigent-sudo-gate",
+        runtime_dir=tmp_path / "lib",
+        wrapper_path=tmp_path / "bin" / "osudo",
+        audit_log_path=tmp_path / "log" / "audit.jsonl",
+        consumed_db_path=tmp_path / "state" / "consumed.db",
+    )
+    signer = GrantSigner()
+    installer_mod.install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/systemctl *"],
+        server_url="https://srv.example",
+        host_id="a" * 32,
+        token="tok-alice",
+        pinned_public_key=signer.public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=False,
+    )
+    os.replace(paths.user_sudoers_path("alice"), paths.sudoers_path)
+    os.replace(paths.user_config_path("alice"), paths.config_path)
+    alice_sudoers_before = paths.sudoers_path.read_bytes()
+    alice_cfg_before = paths.config_path.read_bytes()
+
+    monkeypatch.setattr(installer_mod, "DEFAULT_OSUDO_PATHS", paths)
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://srv.example", "b" * 32, None),
+    )
+    minted_as_uid: list[int] = []
+    monkeypatch.setattr(
+        cli_mod,
+        "_mint_osudo_token_request",
+        lambda **kw: minted_as_uid.append(os.geteuid()) or {"token": "tok-bob-fresh"},
+    )
+    monkeypatch.setattr(cli_mod, "_stdin_is_interactive", lambda: False)
+
+    # 1. Non-root half for bob without --new-token when alice's legacy files are unreadable.
+    real_read_text = Path.read_text
+    unreadable = {paths.sudoers_path, paths.config_path}
+
+    def _deny_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self in unreadable:
+            raise PermissionError(f"Permission denied: {self}")
+        return real_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: 1001)
+        mp.setattr(Path, "read_text", _deny_read)
+        res_user = CliRunner().invoke(
+            host_osudo_install,
+            ["--user", "bob", "--allow", "/usr/bin/true", "--print-sudo"],
+            obj={},
+        )
+    assert res_user.exit_code == 0, res_user.output
+    assert minted_as_uid == []
+    assert "Keeping the installed osudo token" not in res_user.output
+    assert "requires root to verify owner" in res_user.output
+
+    # 2. Root half for bob without --new-token / --token-file MUST fail closed and NEVER mint.
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: 0)
+        res_root_fail = CliRunner().invoke(
+            host_osudo_install,
+            ["--user", "bob", "--allow", "/usr/bin/true"],
+            obj={},
+        )
+    assert res_root_fail.exit_code != 0
+    assert "--new-token" in res_root_fail.output
+    assert minted_as_uid == []
+
+    # 3. With --new-token, bob mints as non-root and installs without touching alice's legacy.
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: 1001)
+        mp.setattr(Path, "read_text", _deny_read)
+        res_bob_mint = CliRunner().invoke(
+            host_osudo_install,
+            ["--user", "bob", "--allow", "/usr/bin/true", "--new-token", "--print-sudo"],
+            obj={},
+        )
+    assert res_bob_mint.exit_code == 0, res_bob_mint.output
+    assert minted_as_uid == [1001]
+    assert "--token-file" in res_bob_mint.output
+    # Clean up printed temp token file and run root install with it.
+    tokens = [tok for tok in res_bob_mint.output.split() if "omnigent-osudo-token-" in tok]
+    assert len(tokens) >= 1
+    tok_file = Path(tokens[0].strip("'\".,"))
+    try:
+        assert tok_file.read_text(encoding="utf-8").strip() == "tok-bob-fresh"
+        installer_mod.install_osudo(
+            username="bob",
+            allowed_uid=1001,
+            allowed_commands=["/usr/bin/true"],
+            server_url="https://srv.example",
+            host_id="b" * 32,
+            token="tok-bob-fresh",
+            pinned_public_key=signer.public_jwk(),
+            paths=paths,
+            require_root=False,
+            validate_sudoers=False,
+        )
+    finally:
+        tok_file.unlink(missing_ok=True)
+    assert paths.user_config_path("bob").exists()
+    assert paths.sudoers_path.read_bytes() == alice_sudoers_before
+    assert paths.config_path.read_bytes() == alice_cfg_before
+
+
+def test_cli_status_reports_unknown_when_legacy_owner_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.cli import host_osudo_status
+
+    monkeypatch.setattr(
+        installer_mod,
+        "status_osudo",
+        lambda **kw: {
+            "installed": False,
+            "legacy_owner_unknown": True,
+            "username": "bob",
+            "platform": "Linux",
+            "files": {},
+            "sudoers_valid": None,
+            "sudoers_detail": "Run as root (sudo) to inspect /etc/sudoers.d/omnigent",
+            "allowed_commands": [],
+            "allow_all": False,
+            "config": {"readable": False, "note": "Run as root (sudo) to inspect config"},
+            "users": {},
+        },
+    )
+    res = CliRunner().invoke(host_osudo_status, ["--user", "bob"], obj={})
+    assert res.exit_code == 0, res.output
+    assert "Installed: unknown" in res.output
+    assert "verify owner for bob" in res.output

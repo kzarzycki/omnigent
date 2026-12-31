@@ -894,30 +894,44 @@ def _legacy_belongs_to_user(username: str, paths: OsudoPaths) -> bool | None:
         return False
 
 
-def has_installed_config(
+def installed_config_state(
     username: str | None = None,
     paths: OsudoPaths | None = None,
-) -> bool:
-    """Whether an ``osudo`` config exists for *username* (or legacy); works without root."""
+) -> str:
+    """Return ``'installed'``, ``'not_installed'``, or ``'legacy_owner_unknown'``."""
     resolved_paths = paths or DEFAULT_OSUDO_PATHS
     if username is None:
-        return _path_exists_safe(resolved_paths.config_path) is not False
+        return (
+            "not_installed"
+            if _path_exists_safe(resolved_paths.config_path) is False
+            else "installed"
+        )
     try:
         valid_user = validate_username(username)
         target = resolved_paths.user_config_path(valid_user)
     except SudoersValidationError as exc:
         raise OsudoInstallError(str(exc)) from exc
-    user_exists = _path_exists_safe(target)
-    if user_exists is not False:
-        return True
+    if _path_exists_safe(target) is not False:
+        return "installed"
     legacy_config_exists = _path_exists_safe(resolved_paths.config_path)
     if legacy_config_exists is False:
-        return False
+        return "not_installed"
     if legacy_config_exists is None:
-        return True
-    # Fail-safe when legacy sudo-gate.yaml exists and sudoers/config are unreadable without root:
-    # return True so a non-root refresh never mints a new token and revokes the working legacy one.
-    return _legacy_belongs_to_user(valid_user, resolved_paths) is not False
+        return "legacy_owner_unknown"
+    legacy_owner = _legacy_belongs_to_user(valid_user, resolved_paths)
+    if legacy_owner is True:
+        return "installed"
+    if legacy_owner is None:
+        return "legacy_owner_unknown"
+    return "not_installed"
+
+
+def has_installed_config(
+    username: str | None = None,
+    paths: OsudoPaths | None = None,
+) -> bool:
+    """Whether an ``osudo`` config exists for *username* (or legacy); works without root."""
+    return installed_config_state(username=username, paths=paths) != "not_installed"
 
 
 def read_installed_token(
@@ -1491,11 +1505,13 @@ def status_osudo(
                 shared_installed=shared_installed,
                 visudo_bin=visudo_bin,
             )
+            owner_unknown = legacy_owner is None
             return {
-                "installed": acct["installed"],
+                "installed": False if owner_unknown else acct["installed"],
                 "platform": platform.system(),
                 "username": valid_user,
                 "is_legacy": True,
+                "legacy_owner_unknown": owner_unknown,
                 "files": {
                     "sudoers": acct["files"]["sudoers"],
                     "config": acct["files"]["config"],
@@ -1507,7 +1523,7 @@ def status_osudo(
                 "allow_all": acct["allow_all"],
                 "config": acct["config"],
                 "users": {valid_user: acct},
-                "legacy_installed": acct["installed"],
+                "legacy_installed": False if owner_unknown else acct["installed"],
             }
         acct = _inspect_account_install(
             sudoers_path=user_sudoers,

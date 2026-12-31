@@ -14101,7 +14101,8 @@ def host_osudo_install(
     if new_token and token_file is not None:
         raise click.UsageError("--new-token cannot be combined with --token-file")
 
-    from omnigent.host.osudo.installer import OsudoInstallError, has_installed_config
+    from omnigent.host.osudo import installer as osudo_installer
+    from omnigent.host.osudo.installer import OsudoInstallError, installed_config_state
 
     if os.geteuid() == 0 and delete_token_file and token_file is not None:
         # Runs when the command ends, even if resolving the target below fails.
@@ -14112,11 +14113,10 @@ def host_osudo_install(
 
     # Minting revokes the previous token at once, so a refresh must not do it.
     try:
-        reuse_token = (
-            token_file is None and not new_token and has_installed_config(username=resolved_user)
-        )
+        config_state = installed_config_state(username=resolved_user)
     except OsudoInstallError as exc:
         raise click.ClickException(str(exc)) from exc
+    reuse_token = token_file is None and not new_token and config_state != "not_installed"
 
     base_url, target_host_id, default_name = _resolve_token_command_target(ctx, server, host_id)
 
@@ -14141,11 +14141,14 @@ def host_osudo_install(
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     os.fchmod(handle.fileno(), 0o600)
                     handle.write(token_value + "\n")
-            token_note = (
-                "Keeping the installed osudo token"
-                if tmp_name is None
-                else f"Minted osudo token to {tmp_name} (mode 0600)"
-            )
+            if tmp_name is None:
+                token_note = (
+                    "Found legacy osudo config (requires root to verify owner)"
+                    if config_state == "legacy_owner_unknown"
+                    else "Keeping the installed osudo token"
+                )
+            else:
+                token_note = f"Minted osudo token to {tmp_name} (mode 0600)"
             wrapped = bool((os.environ.get(WRAPPER_COMMAND_ENV) or "").strip())
             run_sudo = not print_sudo and not wrapped and _stdin_is_interactive()
             exe = _osudo_executable_argv()
@@ -14208,6 +14211,15 @@ def host_osudo_install(
         )
     elif token_file is not None:
         token_value = token_file.read_text(encoding="utf-8").strip()
+    elif (
+        not new_token
+        and config_state == "not_installed"
+        and osudo_installer.DEFAULT_OSUDO_PATHS.config_path.exists()
+    ):
+        raise click.ClickException(
+            "Existing legacy osudo install belongs to another user; "
+            f"re-run with --new-token to install osudo for {resolved_user!r}."
+        )
     else:
         token_value = _mint_osudo_token()
     _host_osudo_install_as_root(
@@ -14460,7 +14472,14 @@ def host_osudo_status(username: str | None, as_json: bool) -> None:
     if as_json:
         click.echo(json.dumps(info, indent=2, sort_keys=True))
         return
-    click.echo(f"Installed: {'yes' if info['installed'] else 'no'} ({info['platform']})")
+    if info.get("legacy_owner_unknown"):
+        user_label = info.get("username") or target_user or "this user"
+        click.echo(
+            "Installed: unknown (legacy osudo config present; "
+            f"run with sudo to verify owner for {user_label})"
+        )
+    else:
+        click.echo(f"Installed: {'yes' if info['installed'] else 'no'} ({info['platform']})")
     for label, entry in info["files"].items():
         state = f"present ({entry.get('mode', '?')})" if entry["exists"] else "missing"
         click.echo(f"  {label:8s} {entry['path']} — {state}")

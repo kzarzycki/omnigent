@@ -1015,23 +1015,41 @@ def test_audit_append_uses_flock_and_installer_hardens_config_d_and_rolls_back_r
 
 
 def test_non_root_unreadable_legacy_files_and_untraversable_sudoers_dir(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Non-root refresh/status must fail-safe on 0440/0600 legacy files and 0750 sudoers.d."""
+    """Non-root refresh/status must fail-safe on 0440/0600 legacy files and 0750 sudoers.d.
+
+    Injects ``PermissionError`` via ``monkeypatch`` on ``Path.exists`` / ``Path.read_text``
+    so the checks are equally effective when tests run as uid 0 (root) in CI/cloud VMs.
+    """
     import omnigent.host.osudo.installer as installer_mod
 
-    # 1. Legacy install with unreadable sudoers (0440 root:root simulated via 0000) and config.
+    real_exists = Path.exists
+    real_read_text = Path.read_text
+
+    # 1. Legacy install where sudoers and config raise PermissionError on read_text.
     legacy_paths = _make_legacy_install(tmp_path / "legacy", user="alice", uid=1000)
-    os.chmod(legacy_paths.sudoers_path, 0)
-    os.chmod(legacy_paths.config_path, 0)
-    try:
+    unreadable_read = {legacy_paths.sudoers_path, legacy_paths.config_path}
+
+    def _deny_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self in unreadable_read:
+            raise PermissionError(f"Permission denied: {self}")
+        return real_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _deny_read)
+        assert (
+            installer_mod.installed_config_state("alice", legacy_paths) == "legacy_owner_unknown"
+        )
+        assert installer_mod.installed_config_state("bob", legacy_paths) == "legacy_owner_unknown"
         assert has_installed_config("alice", legacy_paths) is True
-        st = status_osudo(username="alice", paths=legacy_paths)
-        assert st["installed"] is True
-        assert st["is_legacy"] is True
-    finally:
-        os.chmod(legacy_paths.sudoers_path, 0o440)
-        os.chmod(legacy_paths.config_path, 0o600)
+        st_alice = status_osudo(username="alice", paths=legacy_paths)
+        assert st_alice["installed"] is False
+        assert st_alice["legacy_owner_unknown"] is True
+        assert st_alice["is_legacy"] is True
+        st_bob = status_osudo(username="bob", paths=legacy_paths)
+        assert st_bob["installed"] is False
+        assert st_bob["legacy_owner_unknown"] is True
 
     # Root-side read_installed_token for a different user gives a clear --new-token error.
     with pytest.raises(installer_mod.OsudoInstallError, match=r"different user.*--new-token"):
@@ -1042,29 +1060,49 @@ def test_non_root_unreadable_legacy_files_and_untraversable_sudoers_dir(
             paths=legacy_paths,
         )
 
-    # 2. Untraversable sudoers.d (0750 root:root simulated via 0000) on a fresh host.
+    # 2. Untraversable sudoers.d (0750 root:root) on a fresh host: exists() raises PermissionError.
     fresh_paths = _make_paths(tmp_path / "fresh")
     fresh_paths.sudoers_path.parent.mkdir(parents=True)
-    os.chmod(fresh_paths.sudoers_path.parent, 0)
-    try:
+    untraversable_fresh = fresh_paths.sudoers_path.parent
+
+    def _deny_exists_fresh(self: Path, *args: Any, **kwargs: Any) -> bool:
+        if self.parent == untraversable_fresh:
+            raise PermissionError(f"Permission denied: {self}")
+        return real_exists(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "exists", _deny_exists_fresh)
+        assert installer_mod.installed_config_state("alice", fresh_paths) == "not_installed"
         assert has_installed_config("alice", fresh_paths) is False
         st_fresh = status_osudo(username="alice", paths=fresh_paths)
         assert st_fresh["installed"] is False
-    finally:
-        os.chmod(fresh_paths.sudoers_path.parent, 0o755)
+        assert not st_fresh.get("legacy_owner_unknown")
 
-    # 3. Untraversable sudoers.d on a legacy host where sudo-gate.yaml exists (0000 unreadable).
+    # 3. Untraversable sudoers.d on a legacy host where sudo-gate.yaml exists but is unreadable.
     legacy_untrav = _make_legacy_install(tmp_path / "legacy_untrav", user="alice", uid=1000)
-    os.chmod(legacy_untrav.config_path, 0)
-    os.chmod(legacy_untrav.sudoers_path.parent, 0)
-    try:
+    untraversable_legacy = legacy_untrav.sudoers_path.parent
+
+    def _deny_exists_legacy(self: Path, *args: Any, **kwargs: Any) -> bool:
+        if self.parent == untraversable_legacy:
+            raise PermissionError(f"Permission denied: {self}")
+        return real_exists(self, *args, **kwargs)
+
+    def _deny_read_legacy_cfg(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == legacy_untrav.config_path:
+            raise PermissionError(f"Permission denied: {self}")
+        return real_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "exists", _deny_exists_legacy)
+        mp.setattr(Path, "read_text", _deny_read_legacy_cfg)
+        assert (
+            installer_mod.installed_config_state("alice", legacy_untrav) == "legacy_owner_unknown"
+        )
         assert has_installed_config("alice", legacy_untrav) is True
         st_untrav = status_osudo(username="alice", paths=legacy_untrav)
-        assert st_untrav["installed"] is True
+        assert st_untrav["installed"] is False
+        assert st_untrav["legacy_owner_unknown"] is True
         assert st_untrav["is_legacy"] is True
-    finally:
-        os.chmod(legacy_untrav.sudoers_path.parent, 0o755)
-        os.chmod(legacy_untrav.config_path, 0o600)
 
 
 def test_exclusive_legacy_ownership_guard_blocks_multi_user_and_multi_uid_deletion(
@@ -1104,11 +1142,11 @@ def test_exclusive_legacy_ownership_guard_blocks_multi_user_and_multi_uid_deleti
     assert paths_multi.sudoers_path.read_bytes() == before_sudoers
     assert paths_multi.config_path.read_bytes() == before_cfg
 
-    # 2. Legacy config without legacy sudoers whose allowed_uids has 0 or 2 UIDs -> False.
+    # 2. Legacy config without legacy sudoers whose allowed_uids has 0, 2, or bool UIDs -> False.
     paths_uids = _make_legacy_install(tmp_path / "multi_uids", user="alice", uid=1000)
     paths_uids.sudoers_path.unlink()
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=1000))
-    for bad_uids in ([], [1000, 1001]):
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=1))
+    for bad_uids in ([], [1, 2], [True], [False]):
         raw = yaml.safe_load(paths_uids.config_path.read_text(encoding="utf-8"))
         raw["allowed_uids"] = bad_uids
         paths_uids.config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
