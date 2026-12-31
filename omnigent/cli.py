@@ -14366,30 +14366,56 @@ def host_osudo_uninstall(
     """Remove per-user (or legacy) osudo config and sudoers drop-in."""
     import getpass
 
-    from omnigent.host.osudo.installer import OsudoInstallError, uninstall_osudo
+    from omnigent.host.osudo.installer import (
+        OsudoInstallError,
+        read_uninstall_revoke_target,
+        uninstall_osudo,
+    )
 
+    invoking_user = (os.environ.get("SUDO_USER") or "").strip() or getpass.getuser()
     resolved_user = username or (os.environ.get("SUDO_USER") or "").strip() or None
-    if resolved_user is None and os.geteuid() != 0:
-        current_user = getpass.getuser()
-        if current_user != "root":
-            resolved_user = current_user
+    if resolved_user is None and os.geteuid() != 0 and invoking_user != "root":
+        resolved_user = invoking_user
+
+    targeting_other_user = bool(username and username != invoking_user)
+    revoke_base_url: str | None = None
+    revoke_host_id: str | None = None
+    if revoke_token:
+        try:
+            cfg_server, cfg_host_id = read_uninstall_revoke_target(username=resolved_user)
+        except OsudoInstallError as exc:
+            raise click.ClickException(str(exc)) from exc
+        effective_server = server or cfg_server
+        effective_host_id = host_id or cfg_host_id
+        if targeting_other_user and (not effective_server or not effective_host_id):
+            raise click.ClickException(
+                f"Cannot revoke osudo token for user {resolved_user!r}: "
+                "server_url and host_id were not found in their osudo config. "
+                "Pass --server and --host-id explicitly to revoke."
+            )
+        if effective_server and effective_host_id:
+            revoke_base_url = effective_server.rstrip("/")
+            revoke_host_id = effective_host_id
+        else:
+            revoke_base_url, revoke_host_id, _ = _resolve_token_command_target(
+                ctx, effective_server, effective_host_id
+            )
 
     try:
         result = uninstall_osudo(username=resolved_user, keep_audit_log=keep_audit_log)
     except OsudoInstallError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    if revoke_token:
+    if revoke_token and revoke_base_url and revoke_host_id:
         import httpx as _httpx
 
         from omnigent.chat import _remote_headers
         from omnigent.util.tls import client_ssl_context
 
-        base_url, target_host_id, _ = _resolve_token_command_target(ctx, server, host_id)
         try:
             resp = _httpx.delete(
-                f"{base_url}/v1/hosts/{target_host_id}/osudo-token",
-                headers=_remote_headers(base_url, host_id=target_host_id),
+                f"{revoke_base_url}/v1/hosts/{revoke_host_id}/osudo-token",
+                headers=_remote_headers(revoke_base_url, host_id=revoke_host_id),
                 timeout=15.0,
                 verify=client_ssl_context(),
             )

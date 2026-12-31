@@ -786,3 +786,49 @@ def test_cli_uninstall_and_status_accept_user_option(
     res_root = CliRunner().invoke(host_osudo_status, ["--json"], obj={})
     assert res_root.exit_code == 0, res_root.output
     assert captured_status["username"] is None
+
+
+def test_cli_uninstall_revoke_token_targets_user_config_and_never_invoker_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.cli import host_osudo_uninstall
+
+    paths = installer_mod.OsudoPaths(
+        sudoers_path=tmp_path / "sudoers.d" / "omnigent",
+        config_path=tmp_path / "sudo-gate.yaml",
+    )
+    monkeypatch.setattr(installer_mod, "DEFAULT_OSUDO_PATHS", paths)
+    monkeypatch.setattr(
+        cli_mod,
+        "_resolve_token_command_target",
+        lambda ctx, server, host_id: ("https://invoker.example", "HOST_OF_INVOKER", None),
+    )
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
+
+    deleted_urls: list[str] = []
+
+    class _Resp:
+        status_code = 200
+
+    monkeypatch.setattr(httpx, "delete", lambda url, **k: deleted_urls.append(url) or _Resp())
+    monkeypatch.setattr(
+        installer_mod, "uninstall_osudo", lambda **kw: {"uninstalled": True, "removed": []}
+    )
+
+    # Without bob's config or explicit --server/--host-id, fail closed (never revoke invoker).
+    res_missing = CliRunner().invoke(
+        host_osudo_uninstall, ["--user", "bob", "--revoke-token"], obj={}
+    )
+    assert res_missing.exit_code != 0
+    assert deleted_urls == []
+
+    # With bob's per-user config present, revoke bob's host_id on bob's server.
+    bob_cfg = paths.user_config_path("bob")
+    bob_cfg.parent.mkdir(parents=True, exist_ok=True)
+    bob_cfg.write_text(
+        yaml.safe_dump({"server_url": "https://bob.example", "host_id": "HOST_OF_BOB"}),
+        encoding="utf-8",
+    )
+    res_ok = CliRunner().invoke(host_osudo_uninstall, ["--user", "bob", "--revoke-token"], obj={})
+    assert res_ok.exit_code == 0, res_ok.output
+    assert deleted_urls == ["https://bob.example/v1/hosts/HOST_OF_BOB/osudo-token"]

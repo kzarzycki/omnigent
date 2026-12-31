@@ -192,9 +192,22 @@ def test_username_validation_and_sudoers_sanitization(tmp_path: Path) -> None:
     assert validate_username("svc_user-1") == "svc_user-1"
 
     assert sanitize_sudoers_username("alice") == "alice"
-    assert sanitize_sudoers_username("bob.smith") == "bob_smith"
+    assert sanitize_sudoers_username("bob.smith") == "bob_2esmith"
+    assert sanitize_sudoers_username("a.b") == "a_2eb"
+    assert sanitize_sudoers_username("a_b") == "a_5fb"
+    assert sanitize_sudoers_username("a_2eb") == "a_5f2eb"
+    assert (
+        len(
+            {
+                sanitize_sudoers_username("a.b"),
+                sanitize_sudoers_username("a_b"),
+                sanitize_sudoers_username("a_2eb"),
+            }
+        )
+        == 3
+    )
     assert sudoers_path_for_user("bob.smith", sudoers_dir=tmp_path) == (
-        tmp_path / "omnigent-bob_smith"
+        tmp_path / "omnigent-bob_2esmith"
     )
     assert config_path_for_user("bob.smith", config_d_dir=tmp_path) == tmp_path / "bob.smith.yaml"
 
@@ -489,7 +502,7 @@ def test_dual_user_install_status_and_uninstall_isolation(tmp_path: Path) -> Non
     )
     bob_cfg = paths.user_config_path("bob.smith")
     bob_sudoers = paths.user_sudoers_path("bob.smith")
-    assert bob_sudoers.name == "omnigent-bob_smith"
+    assert bob_sudoers.name == "omnigent-bob_2esmith"
     assert res_bob["config_path"] == str(bob_cfg)
     assert res_bob["sudoers_path"] == str(bob_sudoers)
 
@@ -680,3 +693,322 @@ def test_concurrent_two_user_gate_execution_against_distinct_servers(tmp_path: P
     finally:
         server_a.close()
         server_b.close()
+
+
+def _make_legacy_install(tmp_path: Path, *, user: str = "alice", uid: int = 1000) -> OsudoPaths:
+    paths = _make_paths(tmp_path)
+    install_osudo(
+        username=user,
+        allowed_uid=uid,
+        allowed_commands=["/usr/bin/systemctl *"],
+        server_url="https://legacy.example.com",
+        host_id="1" * 32,
+        token="tok-legacy-alice",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=False,
+    )
+    os.replace(paths.user_sudoers_path(user), paths.sudoers_path)
+    os.replace(paths.user_config_path(user), paths.config_path)
+    return paths
+
+
+def test_legacy_single_account_lifecycle_status_refresh_and_uninstall(tmp_path: Path) -> None:
+    paths = _make_legacy_install(tmp_path, user="alice", uid=1000)
+
+    # Status recognizes alice's legacy install, but does not claim bob is installed.
+    st_alice = status_osudo(username="alice", paths=paths)
+    assert st_alice["installed"] is True
+    assert st_alice["is_legacy"] is True
+    assert st_alice["allowed_commands"] == ["/usr/bin/systemctl *"]
+    assert st_alice["config"]["host_id"] == "1" * 32
+
+    st_bob = status_osudo(username="bob", paths=paths)
+    assert st_bob["installed"] is False
+
+    # Refresh reuses legacy token for alice, never for bob.
+    assert has_installed_config(username="alice", paths=paths) is True
+    assert has_installed_config(username="bob", paths=paths) is False
+    assert (
+        read_installed_token(
+            server_url="https://legacy.example.com",
+            host_id="1" * 32,
+            username="alice",
+            paths=paths,
+        )
+        == "tok-legacy-alice"
+    )
+
+    # Uninstalling bob must not touch alice's legacy install.
+    rm_bob = uninstall_osudo(username="bob", paths=paths, require_root=False)
+    assert rm_bob["removed"] == []
+    assert paths.sudoers_path.exists()
+    assert paths.config_path.exists()
+
+    # Uninstalling alice removes her legacy files and shared runtime when no other user exists.
+    rm_alice = uninstall_osudo(username="alice", paths=paths, require_root=False)
+    assert rm_alice["uninstalled"] is True
+    assert rm_alice["shared_removed"] is True
+    assert not paths.sudoers_path.exists()
+    assert not paths.config_path.exists()
+    assert not paths.gate_path.exists()
+
+
+def test_same_user_reinstall_removes_own_legacy_grant_while_other_user_preserves_it(
+    tmp_path: Path,
+) -> None:
+    paths = _make_legacy_install(tmp_path, user="alice", uid=1000)
+    legacy_sudoers_before = paths.sudoers_path.read_bytes()
+    legacy_cfg_before = paths.config_path.read_bytes()
+
+    # Different user (bob) installing must leave alice's legacy files completely untouched.
+    install_osudo(
+        username="bob",
+        allowed_uid=1001,
+        allowed_commands=["/usr/bin/true"],
+        server_url="https://bob.example.com",
+        host_id="b" * 32,
+        token="tok-bob",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=False,
+    )
+    assert paths.sudoers_path.read_bytes() == legacy_sudoers_before
+    assert paths.config_path.read_bytes() == legacy_cfg_before
+
+    # Same user (alice) reinstalling with narrower rules removes her old broad legacy grant.
+    install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/true"],
+        server_url="https://legacy.example.com",
+        host_id="1" * 32,
+        token="tok-legacy-alice",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=False,
+    )
+    assert "systemctl" not in paths.user_sudoers_path("alice").read_text(encoding="utf-8")
+    assert not paths.sudoers_path.exists()
+    assert not paths.config_path.exists()
+    # Bob's per-user files are still intact.
+    assert paths.user_sudoers_path("bob").exists()
+    assert paths.user_config_path("bob").exists()
+
+
+def test_sudoers_dropin_naming_has_no_dot_underscore_collision(tmp_path: Path) -> None:
+    paths = _make_paths(tmp_path)
+    install_osudo(
+        username="a.b",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/systemctl *"],
+        server_url="https://server-a.example.com",
+        host_id="a" * 32,
+        token="tok-ab-dot",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=bool(find_visudo()),
+    )
+    install_osudo(
+        username="a_b",
+        allowed_uid=1001,
+        allowed_commands=["/usr/bin/journalctl *"],
+        server_url="https://server-b.example.com",
+        host_id="b" * 32,
+        token="tok-ab-under",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=False,
+        validate_sudoers=bool(find_visudo()),
+    )
+    dot_sudoers = paths.user_sudoers_path("a.b")
+    under_sudoers = paths.user_sudoers_path("a_b")
+    assert dot_sudoers != under_sudoers
+    assert "." not in dot_sudoers.name and "." not in under_sudoers.name
+    assert "/usr/bin/systemctl *" in dot_sudoers.read_text(encoding="utf-8")
+    assert "/usr/bin/journalctl *" in under_sudoers.read_text(encoding="utf-8")
+
+    # Uninstalling a_b must not delete a.b's drop-in or config.
+    rm = uninstall_osudo(username="a_b", paths=paths, require_root=False)
+    assert rm["shared_removed"] is False
+    assert dot_sudoers.exists()
+    assert paths.user_config_path("a.b").exists()
+    assert not under_sudoers.exists()
+
+
+def test_shared_runtime_survives_with_only_per_user_configs_until_last_removed(
+    tmp_path: Path,
+) -> None:
+    paths = _make_paths(tmp_path)
+    assert not paths.config_path.exists()
+
+    for user, uid, hid in (("alice", 1000, "a" * 32), ("bob", 1001, "b" * 32)):
+        install_osudo(
+            username=user,
+            allowed_uid=uid,
+            allowed_commands=["/usr/bin/true"],
+            server_url="https://srv.example.com",
+            host_id=hid,
+            token=f"tok-{user}",
+            pinned_public_key=GrantSigner().public_jwk(),
+            paths=paths,
+            require_root=False,
+            validate_sudoers=False,
+        )
+
+    # Uninstalling alice with NO legacy config keeps shared binaries/runtime because bob remains.
+    rm_alice = uninstall_osudo(username="alice", paths=paths, require_root=False)
+    assert rm_alice["shared_removed"] is False
+    assert not paths.user_config_path("alice").exists()
+    assert paths.user_config_path("bob").exists()
+    assert paths.gate_path.exists()
+    assert paths.wrapper_path.exists()
+    assert paths.runtime_dir.exists()
+
+    # Uninstalling bob (the last remaining user) removes the shared runtime.
+    rm_bob = uninstall_osudo(username="bob", paths=paths, require_root=False)
+    assert rm_bob["shared_removed"] is True
+    assert not paths.user_config_path("bob").exists()
+    assert not paths.gate_path.exists()
+    assert not paths.wrapper_path.exists()
+    assert not paths.runtime_dir.exists()
+
+
+def test_gate_refuses_unsafe_sudo_gate_d_directory_permissions_and_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signer = GrantSigner()
+    config_d = tmp_path / "sudo-gate.d"
+    config_d.mkdir(mode=0o755)
+    legacy = tmp_path / "sudo-gate.yaml"
+    _write_config_file(
+        config_d / "alice.yaml",
+        signer,
+        host_id="a" * 32,
+        token="tok-a",
+        allowed_uids=[1000],
+        audit_log_path=tmp_path / "audit.jsonl",
+        consumed_db_path=tmp_path / "consumed.db",
+    )
+
+    # Non-root owner check on sudo-gate.d fails closed when check_permissions=True.
+    if os.getuid() != 0:
+        with pytest.raises(SudoGateSecurityError, match="owned by root"):
+            resolve_gate_config_path(
+                {"SUDO_USER": "alice"},
+                config_d_dir=config_d,
+                legacy_config_path=legacy,
+                check_permissions=True,
+            )
+
+    # World-writable / group-writable sudo-gate.d fails closed even if owner check is bypassed.
+    os.chmod(config_d, 0o777)
+    real_verify = __import__(
+        "omnigent.host.osudo.security", fromlist=["verify_root_owned_path"]
+    ).verify_root_owned_path
+    monkeypatch.setattr(
+        "omnigent.host.osudo.gate.verify_root_owned_path",
+        lambda p, *, require_private=False, check_owner=True: real_verify(
+            p, require_private=require_private, check_owner=False
+        ),
+    )
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    exe = _make_executable(tmp_path / "cmd.sh")
+    err = io.StringIO()
+    rc = run_gate(
+        ["--", str(exe)],
+        config_d_dir=config_d,
+        legacy_config_path=legacy,
+        env={"SUDO_UID": "1000", "SUDO_GID": "1000", "SUDO_USER": "alice"},
+        cwd=str(tmp_path),
+        check_root=True,
+        stderr=err,
+    )
+    assert rc == EXIT_REFUSED
+    assert "unsafe permissions" in err.getvalue().lower()
+
+
+def test_audit_append_uses_flock_and_installer_hardens_config_d_and_rolls_back_reinstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    import omnigent.host.osudo.gate as gate_mod
+    import omnigent.host.osudo.installer as installer_mod
+
+    # 1. Verify append_audit_entry acquires LOCK_EX and releases LOCK_UN via fcntl.flock.
+    flock_ops: list[int] = []
+    real_flock = fcntl.flock
+
+    def _spy_flock(fd: int, op: int) -> None:
+        flock_ops.append(op)
+        real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", _spy_flock)
+    audit_path = tmp_path / "audit.jsonl"
+    gate_mod.append_audit_entry(audit_path, {"outcome": "exec", "sudo_user": "alice"})
+    assert flock_ops == [fcntl.LOCK_EX, fcntl.LOCK_UN]
+
+    # 2. Verify install_osudo enforces 0755 on pre-existing permissive sudo-gate.d
+    #    and calls chown(0, 0) on config_d_dir when running as root.
+    paths = _make_paths(tmp_path)
+    paths.resolved_config_d_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(paths.resolved_config_d_dir, 0o775)
+    chowned: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(os, "chown", lambda p, u, g: chowned.append((Path(p), u, g)))
+    monkeypatch.setattr(os, "lchown", lambda p, u, g: chowned.append((Path(p), u, g)))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    install_osudo(
+        username="alice",
+        allowed_uid=1000,
+        allowed_commands=["/usr/bin/systemctl *"],
+        server_url="https://srv.example.com",
+        host_id="a" * 32,
+        token="tok-v1",
+        pinned_public_key=GrantSigner().public_jwk(),
+        paths=paths,
+        require_root=True,
+        verify_root_trust=False,
+        provision_venv=False,
+        validate_sudoers=False,
+    )
+    assert stat.S_IMODE(os.stat(paths.resolved_config_d_dir).st_mode) == 0o755
+    assert (paths.resolved_config_d_dir, 0, 0) in chowned
+
+    # 3. Failed reinstall restores pre-existing config (neither deletes it nor leaves mismatch).
+    alice_cfg = paths.user_config_path("alice")
+    alice_sudoers = paths.user_sudoers_path("alice")
+    old_cfg_bytes = alice_cfg.read_bytes()
+    old_sudoers_bytes = alice_sudoers.read_bytes()
+
+    real_atomic = installer_mod._atomic_write_file
+
+    def _fail_on_sudoers(
+        path: Path, content: bytes, *, mode: int, chown_root: bool = False
+    ) -> None:
+        if path == alice_sudoers:
+            raise OSError("disk full")
+        real_atomic(path, content, mode=mode, chown_root=chown_root)
+
+    monkeypatch.setattr(installer_mod, "_atomic_write_file", _fail_on_sudoers)
+    with pytest.raises(installer_mod.OsudoInstallError, match="rolled back"):
+        install_osudo(
+            username="alice",
+            allowed_uid=1000,
+            allowed_commands=["/usr/bin/true"],
+            server_url="https://srv.example.com",
+            host_id="a" * 32,
+            token="tok-v2-should-rollback",
+            pinned_public_key=GrantSigner().public_jwk(),
+            paths=paths,
+            require_root=False,
+            validate_sudoers=False,
+        )
+    assert alice_cfg.exists()
+    assert alice_cfg.read_bytes() == old_cfg_bytes
+    assert alice_sudoers.read_bytes() == old_sudoers_bytes

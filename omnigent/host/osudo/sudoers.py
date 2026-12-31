@@ -41,9 +41,25 @@ def validate_username(username: str) -> str:
     return cleaned
 
 
+_SUDOERS_PASSTHROUGH_RE = re.compile(r"^[a-zA-Z0-9\-]$")
+
+
 def sanitize_sudoers_username(username: str) -> str:
-    """Return a sudoers drop-in safe username (dots replaced so ``sudo`` never skips it)."""
-    return validate_username(username).replace(".", "_")
+    """Return a collision-free sudoers drop-in safe username in ``[A-Za-z0-9_-]+``.
+
+    Escapes ``_`` (``_5f``), ``.`` (``_2e``), and any other non-``[A-Za-z0-9-]`` byte
+    as ``_<hex>`` so ``sudo`` never skips dots and distinct usernames such as ``a.b``
+    and ``a_b`` never map to the same drop-in filename.
+    """
+    valid = validate_username(username)
+    out: list[str] = []
+    for ch in valid:
+        if _SUDOERS_PASSTHROUGH_RE.match(ch):
+            out.append(ch)
+        else:
+            for byte in ch.encode("utf-8"):
+                out.append(f"_{byte:02x}")
+    return "".join(out)
 
 
 def sudoers_path_for_user(
@@ -208,3 +224,23 @@ def parse_sudoers_allowed_commands(
             if rule:
                 rules.append(rule)
     return rules
+
+
+def parse_sudoers_users(
+    content: str,
+    *,
+    gate_path: Path = DEFAULT_GATE_PATH,
+) -> set[str]:
+    """Extract the set of Unix usernames granted rules in a managed sudoers file."""
+    marker = f"ALL=(root) NOPASSWD: {gate_path} -- "
+    users: set[str] = set()
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "Defaults")):
+            continue
+        if marker in line:
+            prefix, _ = line.split(marker, 1)
+            user = prefix.strip()
+            if user:
+                users.add(user)
+    return users
