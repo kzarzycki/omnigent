@@ -14,7 +14,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import open_questions, question_answers
 from omnigent.server.app import create_app
-from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions import question_cards
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sqlalchemy_store
@@ -51,7 +51,7 @@ def _clean_state() -> Any:
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     fake = _Clock()
-    monkeypatch.setattr(orchestration, "now_epoch", fake)
+    monkeypatch.setattr(question_cards, "now_epoch", fake)
     monkeypatch.setattr(pending_elicitations, "now_epoch", fake)
     return fake
 
