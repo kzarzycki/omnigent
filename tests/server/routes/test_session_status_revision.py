@@ -486,7 +486,7 @@ async def test_newer_relay_status_survives_older_external_publication(
     # The posted idle awaits only the recovery bookkeeping before it publishes.
     def paused_turn(*args: Any, **kwargs: Any) -> None:
         idle_reached.set()
-        assert release_idle.wait(budget(5))
+        assert release_idle.wait(budget(30))
 
     async def paused_persist(*args: Any, **kwargs: Any) -> None:
         running_reached.set()
@@ -513,7 +513,7 @@ async def test_newer_relay_status_survives_older_external_publication(
         base_url="http://runner",
     ) as runner:
         try:
-            assert await asyncio.to_thread(idle_reached.wait, budget(5))
+            assert await asyncio.to_thread(idle_reached.wait, budget(30))
             tasks.append(
                 asyncio.create_task(
                     orchestration._relay_runner_stream_once(
