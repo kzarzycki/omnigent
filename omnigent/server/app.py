@@ -126,6 +126,7 @@ from omnigent.server import (
     open_questions_archive,
     orphaned_background_work,
     owner_notify,
+    phone_push,
     pr_watches,
     session_journal,
     session_live_state,
@@ -240,6 +241,7 @@ from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.model_upgrades import create_model_upgrades_router
 from omnigent.server.routes.passkeys import create_passkeys_router
+from omnigent.server.routes.phone_notices import create_phone_notices_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -3701,6 +3703,10 @@ def create_app(
         lambda runner_id: tunnel_registry.get(runner_id) is not None, _attach_joined_session
     )
     user_settings_store = open_user_settings_store(conversation_store)
+    push_config = phone_push.sender_from_config(
+        resolved_server_config, single_user=auth_provider is None
+    )
+
     if user_settings_store is not None:
         host_registry.thinking_summaries_resolver = session_owner_thinking_summaries(
             user_settings_store, conversation_store, single_user=auth_provider is None
@@ -4025,6 +4031,25 @@ def create_app(
             if notifier is not None
             else None
         )
+        push = (
+            phone_push.PhonePush(
+                push_config[0],
+                owner=push_config[1],
+                settings=user_settings_store,
+                conversations=conversation_store,
+                projects=project_store,
+                enabled=lambda: app.state.feature_flags.enabled(Feature.PHONE_PUSH),
+            )
+            if push_config is not None and user_settings_store is not None
+            else None
+        )
+        if push is not None and push_config is not None and user_settings_store is not None:
+            push.settings_changed(
+                await asyncio.to_thread(
+                    user_settings_store.get_phone_notices, user_id=push_config[1]
+                )
+            )
+        phone_push.configure(push)
         turn_wedged_watchdog_task = asyncio.create_task(
             turn_wedged.run_watchdog_loop(conversation_store),
             name="turn-wedged-watchdog",
@@ -4491,6 +4516,9 @@ def create_app(
                 owner_notify_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await owner_notify_task
+            phone_push.configure(None)
+            if push is not None:
+                await push.close()
             await idle_queue.shutdown()
             if model_upgrades is not None and model_upgrade_task is not None:
                 with suppress(asyncio.CancelledError):
@@ -7380,6 +7408,13 @@ def create_app(
         prefix="/v1",
         tags=["circuit_breaker"],
     )
+
+    if user_settings_store is not None:
+        app.include_router(
+            create_phone_notices_router(user_settings_store, conversation_store, auth_provider),
+            prefix="/v1",
+            tags=["settings"],
+        )
 
     if preference_store is not None:
         app.include_router(
