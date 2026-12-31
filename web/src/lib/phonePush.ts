@@ -11,7 +11,7 @@ import {
   subscribeHoldNotificationsForBackgroundWork,
 } from "@/lib/backgroundWorkNotifications";
 import { authenticatedFetch } from "@/lib/identity";
-import { isAndroidShell } from "@/lib/nativeBridge";
+import { isAndroidShell, isNativeShell } from "@/lib/nativeBridge";
 import { readNotificationMode, subscribeNotificationMode } from "@/lib/notificationPreferences";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { isPageHidden } from "@/lib/reconnectBackoff";
@@ -25,7 +25,16 @@ export const ON_SCREEN_EVERY_MS = 10_000;
 export const LEAVE_TIMEOUT_MS = 2_000;
 
 /**
- * - `unavailable`: the server can't notify this user, or this isn't the Android app.
+ * What a notice should open on this phone: the Omnigent app, or the browser where that's what
+ * the user has. `null` off Android, where notices aren't offered.
+ */
+export function phoneLink(): "app" | "web" | null {
+  if (isAndroidShell()) return "app";
+  return !isNativeShell() && /Android/i.test(navigator.userAgent) ? "web" : null;
+}
+
+/**
+ * - `unavailable`: the server can't notify this user, or this isn't an Android phone.
  * - `off`: offered, and not turned on here.
  * - `on`: the server notifies, and the page doesn't.
  * - `failing`: ntfy refused the last notice, so the page notifies too.
@@ -54,7 +63,10 @@ let checks = 0;
 
 function read(): PhonePush {
   // Trusted until the first check answers, or a start would notify twice.
-  current ??= { state: isAndroidShell() && relied.read() ? "on" : "unavailable", topicLink: null };
+  current ??= {
+    state: phoneLink() !== null && relied.read() ? "on" : "unavailable",
+    topicLink: null,
+  };
   return current;
 }
 
@@ -86,6 +98,7 @@ function wanted(): string {
     filter: readNotificationMode(),
     hold_for_background_work: readHoldNotificationsForBackgroundWork(),
     app_origin: window.location.origin,
+    link: phoneLink(),
   });
 }
 
@@ -109,7 +122,7 @@ async function save(): Promise<boolean> {
 
 /** Ask the server whether notices are on and getting through. */
 export async function checkPhonePush(): Promise<void> {
-  if (!isAndroidShell()) return;
+  if (phoneLink() === null) return;
   checks += 1;
   const check = checks;
   let next: PhonePush;
@@ -155,7 +168,11 @@ export async function sendPhonePushTest(): Promise<PhonePushTest> {
     method: "POST",
     retryRateLimited: true,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: own.id, app_origin: window.location.origin }),
+    body: JSON.stringify({
+      session_id: own.id,
+      app_origin: window.location.origin,
+      link: phoneLink(),
+    }),
   });
   if (!response.ok) throw new Error(`Test notice failed: ${response.status}`);
   const accepted = ((await response.json()) as { accepted: boolean }).accepted;
@@ -207,7 +224,7 @@ export async function leavePhonePush(): Promise<void> {
  * @returns Stops following.
  */
 export function followPhonePush(onTrouble: () => void): () => void {
-  if (!isAndroidShell()) return () => {};
+  if (phoneLink() === null) return () => {};
   const inTrouble = () => ["failing", "stopped"].includes(read().state);
   let troubled = false;
   const unsubscribes = [

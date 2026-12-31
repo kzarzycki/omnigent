@@ -611,12 +611,19 @@ async def test_background_work_that_ends_after_the_turn_was_seen_is_told_only_on
 
 
 @pytest.mark.asyncio
-async def test_a_notice_names_the_session_and_links_to_it(server: _Server) -> None:
+@pytest.mark.parametrize(
+    ("chosen", "scheme"),
+    [({}, "omnigent"), ({"link": "app"}, "omnigent"), ({"link": "web"}, "https")],
+)
+async def test_a_notice_names_the_session_and_links_to_it(
+    server: _Server, chosen: dict[str, object], scheme: str
+) -> None:
+    server.choose(**chosen)
     session = server.store.create_conversation(title="Fix the build").id
     _publish(session, "running", "idle")
     await server.wait()
     assert server.phone.sent == [
-        (_FINISHED, "Fix the build", f"omnigent://omnigent.example/c/{session}", session)
+        (_FINISHED, "Fix the build", f"{scheme}://omnigent.example/c/{session}", session)
     ]
     assert server.push.record.last_sent_at is not None
 
@@ -707,7 +714,10 @@ def test_a_link_is_made_only_for_an_address_the_app_can_open(
     origin: str, host: str | None
 ) -> None:
     if host is None:
-        with pytest.raises(ValueError, match="can only open links"):
-            phone_push.app_link(origin, "abc")
+        for link in ("app", "web"):
+            with pytest.raises(ValueError, match="can only open links"):
+                phone_push.session_link(origin, "abc", link)
     else:
-        assert phone_push.app_link(origin, "abc") == f"omnigent://{host}/c/abc"
+        assert phone_push.session_link(origin, "abc", "app") == f"omnigent://{host}/c/abc"
+        page = f"{origin.removesuffix('/')}/c/abc"
+        assert phone_push.session_link(origin, "abc", "web") == page

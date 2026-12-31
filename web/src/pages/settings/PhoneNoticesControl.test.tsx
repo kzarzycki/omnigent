@@ -5,7 +5,8 @@ import { MemoryRouter } from "react-router-dom";
 import * as phonePush from "@/lib/phonePush";
 import { PhoneNoticesControl } from "./PhoneNoticesControl";
 
-function show(state: phonePush.PhonePushState): void {
+function show(state: phonePush.PhonePushState, link: "app" | "web" = "app"): void {
+  vi.spyOn(phonePush, "phoneLink").mockReturnValue(link);
   vi.spyOn(phonePush, "usePhonePush").mockReturnValue({
     state,
     topicLink: "ntfy://ntfy.example/omnigent",
@@ -45,6 +46,7 @@ describe("PhoneNoticesControl", () => {
       "ntfy://ntfy.example/omnigent",
     );
     expect(screen.queryByRole("button", { name: "It arrived" })).toBeNull();
+    expect(document.body).toHaveTextContent(/Instant delivery.*battery use to Unrestricted/);
 
     fireEvent.click(button("Send test notice"));
     await screen.findByRole("button", { name: "It arrived" });
@@ -75,6 +77,12 @@ describe("PhoneNoticesControl", () => {
     show(state);
     expect(screen.getByRole("alert")).toHaveTextContent("Omnigent notifies you itself");
     expect(button("Send test notice")).toBeEnabled();
+  });
+
+  it.each(["failing", "stopped"] as const)("promises no fallback in a browser when %s", (state) => {
+    show(state, "web");
+    expect(screen.getByRole("alert")).toHaveTextContent("this browser can't notify you instead");
+    expect(document.body).not.toHaveTextContent("notifies you itself");
   });
 
   it("asks for a session when there is none to test with", async () => {

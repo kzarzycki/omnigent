@@ -83,13 +83,19 @@ def _decode_main_session_id(raw: bytes | str | memoryview | None) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+# Whether a notice opens the Omnigent app or the phone's browser.
+PhoneLink = Literal["app", "web"]
+
+
 @dataclass(frozen=True)
 class PhoneNotices:
-    """What a user wants to hear on their phone, and the address its app uses."""
+    """What a user wants to hear on their phone, and what a notice opens there."""
 
     filter: Literal["all", "questions", "off"]
     hold_for_background_work: bool
     app_origin: str
+    # Settings stored without it came from the app.
+    link: PhoneLink = "app"
 
 
 class UserSettingsStore:
