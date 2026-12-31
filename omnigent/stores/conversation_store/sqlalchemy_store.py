@@ -15680,6 +15680,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return None
             subtree_ids, retained_tasks, deleted_labels, deleted_agent_id = ap_result
             _invalidate_activity_context(*subtree_ids)
+            # The sessions are gone now; a wake racing the cleanup below must not read them cached.
+            self._invalidate_conv(
+                *subtree_ids, connectivity=True, family=True, usage_tree=True, children=True
+            )
             # Batches that committed before a failure still notify their hooks.
             deleted_conversations: list[DeletedConversation] = []
             deleted_any_host = False

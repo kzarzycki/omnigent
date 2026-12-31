@@ -93,6 +93,9 @@ from tests.server.helpers import (
     start_session_stream_collector,
 )
 
+# These tests count statements and pause on the reads they expect.
+pytestmark = pytest.mark.usefixtures("no_hot_read_cache")
+
 
 @pytest.fixture
 def sqlite_db_uri(tmp_path: Path) -> str:
@@ -480,7 +483,7 @@ async def test_runner_only_launches_on_the_expected_live_host(
                 env, api, runner_only=runner_only, expected_host_id=env.conv.host_id
             )
         assert outcome == "launched"
-        assert len(statements) == (29 if runner_only else 32)
+        assert len(statements) == (17 if runner_only else 18)
         current = env.session()
         assert env.peer.started == [current.runner_id]
         assert current.host_id == env.conv.host_id
@@ -1475,14 +1478,14 @@ async def test_held_wake_gap_isolates_sessions_workspaces_and_ordinary_starts(
 @pytest.mark.parametrize(
     ("case", "sql_count", "outcome"),
     [
-        ("default-live", 32, "launched"),
-        ("default-stopped", 59, "launched"),
-        ("host-changed", 5, "host_changed"),
-        ("runner-only-stopped", 5, "host_not_ready"),
-        ("expected-dead", 37, "launched"),
-        ("both-dead", 34, "launched"),
-        ("expected-alive", 9, "deferred"),
-        ("expected-stopped", 67, "launched"),
+        ("default-live", 18, "launched"),
+        ("default-stopped", 31, "launched"),
+        ("host-changed", 3, "host_changed"),
+        ("runner-only-stopped", 3, "host_not_ready"),
+        ("expected-dead", 25, "launched"),
+        ("both-dead", 24, "launched"),
+        ("expected-alive", 5, "deferred"),
+        ("expected-stopped", 35, "launched"),
         ("held-gap-blocked", 0, "blocked"),
     ],
 )

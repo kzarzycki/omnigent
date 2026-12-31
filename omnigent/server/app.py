@@ -6183,17 +6183,24 @@ def create_app(
                 liveness = cached_liveness
                 _maybe_schedule_health_refresh(all_ids)
             else:
-                liveness = await asyncio.to_thread(
-                    _bulk_session_liveness,
-                    all_ids,
-                    read_connectivity=partial(
-                        health_liveness_reads.connectivity,
-                        read=conversation_store.get_session_connectivity,
-                    ),
-                    read_hosts_online=partial(
-                        health_liveness_reads.hosts_online, read=_bulk_hosts_online
-                    ),
+                from omnigent.server.hot_read_cache import hot_read_cache_ttl_s
+
+                # The stores' own cache already shares these reads, and a rebind clears it
+                # at once; polls share them for a fixed time only when it is off.
+                shared_reads: dict[str, Any] = (
+                    {}
+                    if hot_read_cache_ttl_s() > 0
+                    else {
+                        "read_connectivity": partial(
+                            health_liveness_reads.connectivity,
+                            read=conversation_store.get_session_connectivity,
+                        ),
+                        "read_hosts_online": partial(
+                            health_liveness_reads.hosts_online, read=_bulk_hosts_online
+                        ),
+                    }
                 )
+                liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids, **shared_reads)
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)

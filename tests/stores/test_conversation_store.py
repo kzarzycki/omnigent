@@ -15276,3 +15276,22 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+async def test_a_deleted_session_is_not_read_from_the_cache_during_its_cleanup(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wake racing the cleanup must see the session gone, not the copy a read kept."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    assert store.get_conversation(session.id) is not None
+    seen: list[object] = []
+    cleanup = store.delete_session_subscriptions_for
+
+    def during_cleanup(*args: Any, **kwargs: Any) -> Any:
+        seen.append(store.get_conversation(session.id))
+        return cleanup(*args, **kwargs)
+
+    monkeypatch.setattr(store, "delete_session_subscriptions_for", during_cleanup)
+    assert await store.delete_conversation(session.id)
+    assert seen == [None]

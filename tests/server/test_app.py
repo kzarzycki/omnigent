@@ -379,6 +379,7 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
     }
 
 
+@pytest.mark.usefixtures("no_hot_read_cache")
 @pytest.mark.asyncio
 async def test_health_polls_share_connectivity_reads_until_the_ttl(
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
