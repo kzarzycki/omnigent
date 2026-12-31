@@ -72,17 +72,17 @@ runs:
         sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
     - name: Install Claude Code CLI
-      uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+      uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
       with:
         harness: claude
 
     - name: Install Codex CLI
-      uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+      uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
       with:
         harness: codex
 
     - name: Install Pi CLI
-      uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+      uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@5f0fe2424406737c9e1c2130710088e059f2b540
       with:
         harness: pi
 
