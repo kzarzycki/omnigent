@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from omnigent.entities.conversation import Conversation
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.project_store import ProjectStore
-    from omnigent.stores.user_settings_store import PhoneNotices, UserSettingsStore
+    from omnigent.stores.user_settings_store import PhoneLink, PhoneNotices, UserSettingsStore
 
 _logger = logging.getLogger(__name__)
 
@@ -73,11 +73,12 @@ class SendRecord:
     failure: str | None = None
 
 
-def app_link(origin: str, session_id: str) -> str:
+def session_link(origin: str, session_id: str, link: PhoneLink) -> str:
     """
-    The link that opens a session in the phone's app.
+    The link that opens a session on the phone.
 
-    :param origin: The address the app reaches this server at.
+    :param origin: The address the phone reaches this server at.
+    :param link: Whether it opens in the Omnigent app or in the browser.
     :raises ValueError: For an address the app's links can't express: they name a host and
         port only, and the app reads them as https, except on the phone itself.
     """
@@ -96,8 +97,8 @@ def app_link(origin: str, session_id: str) -> str:
         or parts.query
         or parts.fragment
     ):
-        raise ValueError(f"the app can only open links to a server at {scheme}://host")
-    return f"omnigent://{parts.netloc}/c/{session_id}"
+        raise ValueError(f"notices can only open links to a server at {scheme}://host")
+    return f"{scheme if link == 'web' else 'omnigent'}://{parts.netloc}/c/{session_id}"
 
 
 class PhonePush:
@@ -207,13 +208,13 @@ class PhonePush:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def send_test(self, session_id: str, origin: str) -> str | None:
+    async def send_test(self, session_id: str, origin: str, link: PhoneLink) -> str | None:
         """Send a notice now; returns why it was dropped, or ``None`` once accepted."""
         return self._recorded(
             await self.sender.send(
                 title="Omnigent can reach this phone",
                 text="Tap to open one of your sessions.",
-                link=app_link(origin, session_id),
+                link=session_link(origin, session_id, link),
                 session_id="omnigent-test",
             )
         )
@@ -282,7 +283,7 @@ class PhonePush:
             await self.sender.send(
                 title=_TITLES[kind],
                 text=target.text,
-                link=app_link(target.settings.app_origin, key[1]),
+                link=session_link(target.settings.app_origin, key[1], target.settings.link),
                 session_id=key[1],
             )
         )

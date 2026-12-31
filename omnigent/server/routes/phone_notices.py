@@ -13,19 +13,20 @@ from omnigent.server import phone_push
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores.conversation_store import ConversationStore
-from omnigent.stores.user_settings_store import PhoneNotices, UserSettingsStore
+from omnigent.stores.user_settings_store import PhoneLink, PhoneNotices, UserSettingsStore
 
 _Origin = Annotated[str, Field(min_length=1, max_length=512)]
 
 
 class PhoneNoticesRequest(BaseModel):
-    """What to hear about, and the address the phone's app reaches this server at."""
+    """What to hear about, and what a notice opens on the phone."""
 
     model_config = ConfigDict(extra="forbid")
 
     filter: Literal["all", "questions", "off"] = "all"
     hold_for_background_work: bool = False
     app_origin: _Origin
+    link: PhoneLink = "app"
 
 
 class PhoneNoticesResponse(BaseModel):
@@ -47,6 +48,7 @@ class PhoneNoticeTestRequest(BaseModel):
 
     session_id: Annotated[str, Field(min_length=1, max_length=128)]
     app_origin: _Origin
+    link: PhoneLink = "app"
 
 
 class PhoneNoticeTestResponse(BaseModel):
@@ -80,9 +82,9 @@ def create_phone_notices_router(
             )
         return push, user_id
 
-    def checked_link(origin: str, session_id: str) -> None:
+    def check_origin(origin: str) -> None:
         try:
-            phone_push.app_link(origin, session_id)
+            phone_push.session_link(origin, "", "app")
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
@@ -110,7 +112,7 @@ def create_phone_notices_router(
     async def turn_on_phone_notices(request: Request, body: PhoneNoticesRequest) -> Response:
         """Turn notices on, or change what they are about."""
         push, user_id = offered(request)
-        checked_link(body.app_origin, "")
+        check_origin(body.app_origin)
         return await save(push, user_id, PhoneNotices(**body.model_dump()))
 
     @router.delete("/settings/phone-notices", status_code=204)
@@ -125,7 +127,7 @@ def create_phone_notices_router(
     ) -> PhoneNoticeTestResponse:
         """Send a notice now that opens one of the caller's sessions."""
         push, _ = offered(request)
-        checked_link(body.app_origin, body.session_id)
+        check_origin(body.app_origin)
 
         def own_session() -> bool:
             session = conversations.get_conversation(body.session_id)
@@ -133,7 +135,7 @@ def create_phone_notices_router(
 
         if not await asyncio.to_thread(own_session):
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-        failure = await push.send_test(body.session_id, body.app_origin)
+        failure = await push.send_test(body.session_id, body.app_origin, body.link)
         return PhoneNoticeTestResponse(accepted=failure is None, failure=failure)
 
     return router

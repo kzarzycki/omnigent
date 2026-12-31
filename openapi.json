@@ -8474,6 +8474,15 @@
             "title": "App Origin",
             "type": "string"
           },
+          "link": {
+            "default": "app",
+            "enum": [
+              "app",
+              "web"
+            ],
+            "title": "Link",
+            "type": "string"
+          },
           "session_id": {
             "maxLength": 128,
             "minLength": 1,
@@ -8516,7 +8525,7 @@
       },
       "PhoneNoticesRequest": {
         "additionalProperties": false,
-        "description": "What to hear about, and the address the phone's app reaches this server at.",
+        "description": "What to hear about, and what a notice opens on the phone.",
         "properties": {
           "app_origin": {
             "maxLength": 512,
@@ -8538,6 +8547,15 @@
             "default": false,
             "title": "Hold For Background Work",
             "type": "boolean"
+          },
+          "link": {
+            "default": "app",
+            "enum": [
+              "app",
+              "web"
+            ],
+            "title": "Link",
+            "type": "string"
           }
         },
         "required": [

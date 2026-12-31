@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
   type PhonePushTest,
+  phoneLink,
   sendPhonePushTest,
   turnOffPhonePush,
   turnOnPhonePush,
@@ -16,10 +17,8 @@ import { settingsControlProps } from "./search/settingsControl";
 type Test = "none" | PhonePushTest | "arrived" | "missing" | "failed";
 
 const TROUBLE = {
-  failing:
-    "The server couldn't reach ntfy the last time, so Omnigent notifies you itself while its app is running. Send a test notice to try again.",
-  stopped:
-    "The server stopped sending notices, so Omnigent notifies you itself while its app is running. Send a test notice to turn them on again.",
+  failing: ["The server couldn't reach ntfy the last time", "Send a test notice to try again."],
+  stopped: ["The server stopped sending notices", "Send a test notice to turn them on again."],
 };
 
 /** Turns on notices through ntfy, but only once the user has seen one arrive. */
@@ -31,6 +30,8 @@ export function PhoneNoticesControl() {
   if (state === "unavailable") return null;
 
   const relied = state !== "off";
+  // A mobile browser doesn't let a page show notifications, so only the app can stand in.
+  const appStandsIn = phoneLink() === "app";
 
   async function run(action: () => Promise<Test>): Promise<void> {
     setBusy(true);
@@ -70,13 +71,18 @@ export function PhoneNoticesControl() {
       </div>
       {(state === "failing" || state === "stopped") && (
         <p role="alert" className="text-sm text-destructive">
-          {TROUBLE[state]}
+          {TROUBLE[state][0]}
+          {appStandsIn
+            ? ", so Omnigent notifies you itself while its app is running. "
+            : ", and this browser can't notify you instead. "}
+          {TROUBLE[state][1]}
         </p>
       )}
       {settingUp && (
         <p className="text-sm text-muted-foreground">
-          Open the topic in the ntfy app and sign in there, then send a test notice. Notices turn on
-          once you say it arrived.
+          In the ntfy app, sign in, open the topic and turn on Instant delivery. In Android's
+          settings, set the ntfy app's battery use to Unrestricted, or notices may wait until you
+          open it. Then send a test notice. Notices turn on once you say it arrived.
         </p>
       )}
       {(settingUp || relied) && (
@@ -127,8 +133,11 @@ export function PhoneNoticesControl() {
       {test === "missing" && (
         <p role="status" className="text-sm">
           Check in the ntfy app that you're signed in, subscribed to the topic and have Instant
-          delivery on, and that Android lets ntfy show notifications.
-          {relied ? " Until it works, turn this off so Omnigent notifies you itself." : ""}
+          delivery on, and that Android lets ntfy show notifications and use the battery
+          unrestricted.
+          {relied && appStandsIn
+            ? " Until it works, turn this off so Omnigent notifies you itself."
+            : ""}
         </p>
       )}
       {test === "refused" && (
