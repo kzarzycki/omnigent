@@ -109,7 +109,10 @@ find_red 0 "$retry" "$base1" GH_FAILS=jobs; runs "a jobs API error" "its jobs ca
 find_red 0 "$retry" "$base1" GH_FAILS=pulls; runs "a pulls API error" "its base can't be read"
 find_red 0 "$retry" "$base1" GH_FAILS=runs; runs "a run list error" "Can't list the red gate runs" full
 find_red 0 "$retry" "$base1" TITLE="merge queue: checking #55 on mine"; runs "another PR" "No red gate run for #55" full
+find_red 0 "$retry" "$base1" BASE_SHA=0123456789abcdef0123456789abcdef01234567; runs "an unreadable base" "the changed files can't be read"
 find_red 0 "$retry" "$base1" TITLE="a PR of a person"; runs "no PR number" "No PR number in the title" full
+sed -i.bak 's/#5 /#55 /' "$tmp/gh/runs.json"
+find_red 0 "$retry" "$base1"; runs "only a red run of a PR whose number starts alike" "No red gate run for #5" full
 # the red run's PR by commit, not by branch alone; and its base must be here to read the tree
 fresh; red_run 101 "$red" "$base0" success failure success; jq '.[0].head.sha = "0"' "$tmp/gh/pulls.json" > "$tmp/new"; mv "$tmp/new" "$tmp/gh/pulls.json"
 find_red 0 "$retry" "$base1"; runs "a PR at another head" "its base can't be read"
