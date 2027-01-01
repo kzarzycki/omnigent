@@ -5,7 +5,7 @@ name: Gate
 # `gate` check is green there; a PR's own head runs only the `lint` and `native-guard` jobs, so the rest of a
 # change is tested once. The full suite is nightly (fork-nightly.yml). A PR's next gate run after a red one reruns through the pack's
 # `approvals.py rerun-tests`: the failed tests plus what the fix reaches, else the red run's whole selection,
-# where a pass is a flake.
+# where a pass is a flake. A shard that passed in that red run on the same tree is skipped (find-red-run.sh).
 # The selection runs as parallel shard jobs (a hash partition of the tests by node id, one record each), so a
 # whole-suite run takes about an eighth of the time and memory per runner; `gate` passes only if every shard did.
 
@@ -162,7 +162,8 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     permissions:
       contents: read
-      actions: read  # find and download the red run's failed tests
+      actions: read  # find the red run, its jobs' results and its failed tests
+      pull-requests: read  # the base the red run tested against
       issues: write  # comment on or open the `Flaky:` issues
     steps:
       - name: Check out repo
@@ -199,8 +200,8 @@ jobs:
       - name: Put the venv on PATH
         run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
-      # The PR's newest red gate run (this run's earlier attempts included): its head and failed tests are the
-      # inputs of `rerun-tests`. Finding none, or any failure here, leaves the output empty: the full selection runs.
+      # The PR's newest red gate run: whether this shard already passed there on the same tree (`passed`: its checks
+      # are skipped), else the inputs of `rerun-tests`. Empty outputs, or any failure here: the full selection runs.
       - name: Find the PR's last red gate run
         id: earlier
         continue-on-error: true
@@ -208,24 +209,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           SHARD: ${{ matrix.shard }}
-          RED: ${{ runner.temp }}/red-run
-        run: |
-          # ponytail: the PR number comes from Mergify's draft title ("merge queue: checking #<n> on ...");
-          # another title finds nothing and the full selection runs.
-          pr=$(printf '%s\n' "$TITLE" | sed -n 's/.*checking #\([0-9][0-9]*\).*/\1/p' | head -1)
-          if [ -z "$pr" ]; then echo "No PR number in the title '$TITLE': the full selection runs."; exit 0; fi
-          run='' sha=''
-          read -r run sha < <(gh run list --workflow gate.yml --status failure --limit 100 --json databaseId,displayTitle,headSha \
-            --jq ".[] | select(.displayTitle | test(\"checking #$pr([^0-9]|\$)\")) | [.databaseId, .headSha] | @tsv" < /dev/null | head -1) || true
-          if [ -z "$run" ]; then echo "No red gate run for #$pr: the full selection runs."; exit 0; fi
-          gh run download "$run" --pattern "failed-tests-shard-$SHARD-attempt-*" --dir "$RED" < /dev/null
-          failed=$(find "$RED" -name failed-tests.json | sort -V | tail -1)
-          if [ -z "$failed" ]; then echo "Red run $run left no failed tests: the full selection runs."; exit 0; fi
-          git fetch --no-tags origin "$sha" < /dev/null || { echo "Can't fetch the red head $sha: the full selection runs."; exit 0; }
-          url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run"
-          echo "Rerunning after $url (head $sha)." >> "$GITHUB_STEP_SUMMARY"
-          { echo "failed=$failed"; echo "run=$url"; echo "sha=$sha"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
+          SHARDS: ${{ strategy.job-total }}
+        run: bash .claude/skills/cloud-dev/find-red-run.sh "$RUNNER_TEMP/red-run"
 
       # The pack's `queue-select` (R6) on the draft: when every PR of the batch has an `affected-tests --record`
       # pass for its head's tree and command, the tests below are already proved and are skipped; a PR
@@ -247,7 +234,7 @@ jobs:
       # check-fast (mise.toml): check:all, then pytest on the tests the change touches. Shard 0 alone runs
       # check:all; the others install the same environment and run only their slice of the tests.
       - name: Run the checks
-        if: steps.records.outputs.skip != 'true'
+        if: steps.records.outputs.skip != 'true' && steps.earlier.outputs.passed == ''
         env:
           # The matrix's own size, so a shard dropped from the list is never silently skipped.
           AFFECTED_TESTS_SHARDS: ${{ strategy.job-total }}

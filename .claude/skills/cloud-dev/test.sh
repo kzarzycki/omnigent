@@ -98,6 +98,7 @@ bash "$here/gate-setup-test.sh" || exit 1
 python3 "$here/affected-tests-test.py" || exit 1
 bash "$here/run-affected-tests-test.sh" || exit 1
 bash "$here/record-flakes-test.sh" || exit 1
+bash "$here/find-red-run-test.sh" || exit 1
 bash "$here/queue-skip-test.sh" || exit 1
 bash "$here/gate-base-test.sh" || exit 1
 # the policy parses, and the same check fails on a copy whose working-tree `land.queue` is not one the pack
