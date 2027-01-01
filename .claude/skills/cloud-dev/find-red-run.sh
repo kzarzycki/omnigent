@@ -45,7 +45,7 @@ unproved() {
   git diff --name-only --no-renames "$base" HEAD > "$work/covered" &&
     git diff --name-only --no-renames "$BASE_SHA" HEAD > "$work/changed" ||
     { echo "the changed files can't be read"; return; }
-  awk 'NR == FNR { covered[$0]; next } !($0 in covered) { exit 1 }' "$work/covered" "$work/changed" ||
+  awk 'FILENAME == ARGV[1] { covered[$0]; next } !($0 in covered) { exit 1 }' "$work/covered" "$work/changed" ||
     echo "the base moved and adds a changed file"
 }
 why=$(unproved)

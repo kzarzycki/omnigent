@@ -103,6 +103,11 @@ echo '{"failed": ["tests/a.py::t"]}' > "$tmp/gh/records/101/failed-tests-shard-1
 find_red 1 "$retry" "$base1"; runs "a shard that failed" "this shard didn't pass there"
 find_red 0 "$fixed" "$base1"; runs "another tree" "it tested another tree"
 find_red 0 "$more" "$base_more"; runs "a base that adds a changed file" "the base moved and adds a changed file"
+# a red run whose base already had the whole tree covers no file, so any file a moved base adds runs the shard
+fresh; red_run 101 "$retry" "$retry" success failure success
+find_red 0 "$retry" "$retry"; skips "no changed file in either run" 101
+find_red 0 "$more" "$base_more"; runs "a base that adds the only changed file" "the base moved and adds a changed file"
+fresh; red_run 101 "$red" "$base0" success failure success
 find_red 0 "$retry" "$base1" SHARDS=4; runs "another shard count" "it didn't have 4 shards"
 find_red 3 "$retry" "$base1"; runs "no such shard" "this shard didn't pass there" full
 find_red 0 "$retry" "$base1" GH_FAILS=jobs; runs "a jobs API error" "its jobs can't be read"
