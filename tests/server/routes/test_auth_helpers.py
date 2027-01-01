@@ -863,3 +863,116 @@ def test_factory_session_batch_filter_excludes_legacy_share_for_pending_prompts(
         assert filter_accessible_sessions(
             owner, [root.id, child.id], LEVEL_READ, perm_store, conv_store
         ) == {root.id, child.id}
+
+
+def test_batch_filter_adds_no_row_read_when_factory_off_in_request_scope(
+    db_uri: str, perm_store, conv_store
+) -> None:
+    """Default store with Factory off adds zero extra reads in project_session_access_scope."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.permissions import (
+        filter_accessible_sessions,
+        project_session_access_scope,
+    )
+    from omnigent.server.session_sharing import factory_session_policy_enabled
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+    from tests._helpers.statements import recorded_statements
+
+    guest = "guest@example.com"
+    perm_store.ensure_user(guest)
+    allowed_roots = [conv_store.create_conversation().id for _ in range(3)]
+    denied_root = conv_store.create_conversation().id
+    for root_id in allowed_roots:
+        perm_store.grant(guest, root_id, LEVEL_EDIT)
+    candidates = [*allowed_roots, denied_root]
+
+    with recorded_statements(db_uri) as plain:
+        assert filter_accessible_sessions(
+            guest, candidates, LEVEL_READ, perm_store, conv_store
+        ) == set(allowed_roots)
+
+    perm_store._invalidate_resolve_cache_all()
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: False,
+        may_be_enabled=lambda: False,
+        access_provider=DefaultProjectAccessProvider(),
+    )
+    with project_session_access_scope(runtime):
+        assert not factory_session_policy_enabled()
+        with recorded_statements(db_uri) as scoped:
+            assert filter_accessible_sessions(
+                guest, candidates, LEVEL_READ, perm_store, conv_store
+            ) == set(allowed_roots)
+
+    assert scoped == plain
+
+
+def test_batch_filter_honours_project_conferred_access(
+    db_uri: str, perm_store, conv_store
+) -> None:
+    """A session readable only through its project is allowed by filter_accessible_sessions too."""
+    from omnigent.server.permissions import (
+        check_session_access,
+        filter_accessible_sessions,
+        project_session_access_scope,
+    )
+
+    project, root = _factory_filed_session(db_uri, conv_store)
+    free = conv_store.create_conversation()
+    guest = "guest@example.com"
+    perm_store.ensure_user(guest)
+
+    class _ProjectAccess:
+        def session_levels(self, user_id, sessions):
+            return {s.id: LEVEL_READ for s in sessions if s.project_id == project.id}
+
+        def shares_input(self, user_id, session):
+            return False
+
+    with project_session_access_scope(_ProjectAccess()):
+        for level in (LEVEL_READ, LEVEL_EDIT):
+            expected = {
+                cid
+                for cid in (root.id, free.id)
+                if check_session_access(guest, cid, level, perm_store, conv_store)
+            }
+            assert expected == ({root.id} if level == LEVEL_READ else set())
+            assert (
+                filter_accessible_sessions(
+                    guest, [root.id, free.id], level, perm_store, conv_store
+                )
+                == expected
+            )
+
+
+def test_batch_filter_shares_project_policy_read_across_multiple_roots(
+    db_uri: str, perm_store, conv_store
+) -> None:
+    """Batch filtering reads each Factory project once across multiple root sessions."""
+    from omnigent.server.permissions import filter_accessible_sessions
+    from omnigent.server.session_sharing import factory_session_policy_scope
+    from tests._helpers.statements import recorded_statements
+
+    project, first_root = _factory_filed_session(db_uri, conv_store)
+    other_roots = [conv_store.create_conversation(project_id=project.id) for _ in range(2)]
+    roots = [first_root, *other_roots]
+    owner = "owner@example.com"
+    guest = "guest@example.com"
+    perm_store.ensure_user(owner)
+    perm_store.ensure_user(guest)
+    for root in roots:
+        perm_store.grant(owner, root.id, LEVEL_OWNER)
+        perm_store.grant(guest, root.id, LEVEL_READ)
+    runtime = _factory_runtime(db_uri, owner_flag=True)
+
+    with factory_session_policy_scope(runtime), recorded_statements(db_uri) as recorded:
+        assert (
+            filter_accessible_sessions(
+                guest, [r.id for r in roots], LEVEL_READ, perm_store, conv_store
+            )
+            == set()
+        )
+
+    project_reads = [sql for sql in recorded if "FROM projects" in sql]
+    assert len(project_reads) == 1, recorded

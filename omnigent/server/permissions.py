@@ -88,7 +88,7 @@ def _load_root_conversations(
 ) -> dict[str, Conversation]:
     """Batch-load root conversations by canonical ID for project filtering and access."""
     loaded: dict[str, Conversation] = {}
-    get_convs = getattr(conversation_store, "get_conversations", None)
+    get_convs: Callable[..., Any] | None = getattr(conversation_store, "get_conversations", None)
     if callable(get_convs):
         params = inspect.signature(get_convs).parameters
         kwargs: dict[str, Any] = {}
@@ -204,15 +204,20 @@ def filter_accessible_sessions(
 
         needs_filter = permission_store_needs_project_filter(permission_store)
         project_access = _project_session_access.get()
+        if (
+            isinstance(project_access, FactorySessionPolicy)
+            and not project_access.may_be_enabled()
+        ):
+            project_access = None
         roots_by_id: dict[str, Conversation] = {}
-        if needs_filter or project_access is not None:
+        if needs_filter:
             roots_by_id = _load_root_conversations(conversation_store, top_level_ids)
 
-        filter_access = (
+        filter_access: Callable[..., ResolvedAccess] | None = (
             getattr(permission_store, "filter_session_access", None) if needs_filter else None
         )
         allowed_roots: set[str] = set()
-        remaining_roots: list[Conversation] = []
+        denied_root_ids: list[str] = []
         for root_id in top_level_ids:
             user_level: int | None = None
             public_level: int | None = None
@@ -237,18 +242,23 @@ def filter_accessible_sessions(
                 )
             if resolved_allows(access, required_level):
                 allowed_roots.add(root_id)
-            elif (
-                project_access is not None
-                and root_conv is not None
-                and root_conv.project_id is not None
-            ):
-                remaining_roots.append(root_conv)
+            elif project_access is not None:
+                denied_root_ids.append(root_id)
 
-        if project_access is not None and remaining_roots:
-            project_levels = project_access.session_levels(user_id, remaining_roots)
-            for root_conv in remaining_roots:
-                if level_satisfies(project_levels.get(root_conv.id), required_level):
-                    allowed_roots.add(_canonical_session_id(root_conv.id))
+        if project_access is not None and denied_root_ids:
+            if not needs_filter:
+                roots_by_id = _load_root_conversations(conversation_store, denied_root_ids)
+            remaining_roots = [
+                root_conv
+                for root_id in denied_root_ids
+                if (root_conv := roots_by_id.get(root_id)) is not None
+                and root_conv.project_id is not None
+            ]
+            if remaining_roots:
+                project_levels = project_access.session_levels(user_id, remaining_roots)
+                for root_conv in remaining_roots:
+                    if level_satisfies(project_levels.get(root_conv.id), required_level):
+                        allowed_roots.add(_canonical_session_id(root_conv.id))
 
         return {
             cid
