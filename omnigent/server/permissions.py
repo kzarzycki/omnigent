@@ -9,10 +9,11 @@ this single function.
 from __future__ import annotations
 
 import contextlib
+import inspect
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from itertools import batched
-from typing import Protocol
+from typing import Any, Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -72,6 +73,43 @@ def conversation_parent_ids(
     return result
 
 
+def permission_store_needs_project_filter(permission_store: PermissionStore) -> bool:
+    """Whether *permission_store* may filter session grants by ``project_id`` now."""
+    from omnigent.server.session_sharing import factory_session_policy_enabled
+
+    if factory_session_policy_enabled():
+        return True
+    store_filter = getattr(type(permission_store), "filter_session_access", None)
+    return store_filter is not None and store_filter is not PermissionStore.filter_session_access
+
+
+def _load_root_conversations(
+    conversation_store: ConversationStore, root_ids: Sequence[str]
+) -> dict[str, Conversation]:
+    """Batch-load root conversations by canonical ID for project filtering and access."""
+    loaded: dict[str, Conversation] = {}
+    get_convs = getattr(conversation_store, "get_conversations", None)
+    if callable(get_convs):
+        params = inspect.signature(get_convs).parameters
+        kwargs: dict[str, Any] = {}
+        if "include_detail_blobs" in params:
+            kwargs["include_detail_blobs"] = False
+        if "label_keys" in params:
+            kwargs["label_keys"] = ()
+        for batch in batched(root_ids, 500):
+            fetched = get_convs(list(batch), **kwargs)
+            convs = fetched.values() if isinstance(fetched, dict) else fetched
+            for conv in convs:
+                if conv is not None:
+                    loaded[_canonical_session_id(conv.id)] = conv
+        return loaded
+    for root_id in root_ids:
+        conv = conversation_store.get_conversation(root_id)
+        if conv is not None:
+            loaded[_canonical_session_id(conv.id)] = conv
+    return loaded
+
+
 def filter_accessible_sessions(
     user_id: str | None,
     conversation_ids: Sequence[str],
@@ -84,7 +122,8 @@ def filter_accessible_sessions(
     Batched equivalent of :func:`check_session_access`: resolves admin bypass
     once, walks sub-agent parent chains in depth-batched queries (rejecting
     missing rows and cycles), and checks direct plus capped public grants in
-    one batched permission read.
+    one batched permission read, applying Factory/custom store project filters
+    and project-conferred access.
     """
     unique_ids = list(dict.fromkeys(conversation_ids))
     if not unique_ids or user_id is None:
@@ -100,87 +139,122 @@ def filter_accessible_sessions(
             )
         }
 
-    canonical_by_input = {cid: _canonical_session_id(cid) for cid in unique_ids}
-    canonical_ids = list(dict.fromkeys(canonical_by_input.values()))
+    shared = (
+        shared_read_scope()
+        if factory_session_policy_enabled_for(user_id)
+        else contextlib.nullcontext()
+    )
+    with shared, project_policy_read_scope():
+        canonical_by_input = {cid: _canonical_session_id(cid) for cid in unique_ids}
+        canonical_ids = list(dict.fromkeys(canonical_by_input.values()))
 
-    known_parents: dict[str, str | None] = {}
-    missing: set[str] = set()
-    frontier: list[str] = list(canonical_ids)
-    while frontier:
-        raw_fetched = conversation_parent_ids(conversation_store, frontier)
-        fetched = {
-            _canonical_session_id(cid): (
-                _canonical_session_id(parent_id) if parent_id is not None else None
-            )
-            for cid, parent_id in raw_fetched.items()
-        }
-        next_frontier: list[str] = []
-        seen_next: set[str] = set()
-        for cid in frontier:
-            if cid not in fetched:
-                missing.add(cid)
-            else:
-                parent_id = fetched[cid]
-                known_parents[cid] = parent_id
-                if (
-                    parent_id is not None
-                    and parent_id not in known_parents
-                    and parent_id not in missing
-                    and parent_id not in seen_next
-                ):
-                    seen_next.add(parent_id)
-                    next_frontier.append(parent_id)
-        frontier = next_frontier
+        known_parents: dict[str, str | None] = {}
+        missing: set[str] = set()
+        frontier: list[str] = list(canonical_ids)
+        while frontier:
+            raw_fetched = conversation_parent_ids(conversation_store, frontier)
+            fetched = {
+                _canonical_session_id(cid): (
+                    _canonical_session_id(parent_id) if parent_id is not None else None
+                )
+                for cid, parent_id in raw_fetched.items()
+            }
+            next_frontier: list[str] = []
+            seen_next: set[str] = set()
+            for cid in frontier:
+                if cid not in fetched:
+                    missing.add(cid)
+                else:
+                    parent_id = fetched[cid]
+                    known_parents[cid] = parent_id
+                    if (
+                        parent_id is not None
+                        and parent_id not in known_parents
+                        and parent_id not in missing
+                        and parent_id not in seen_next
+                    ):
+                        seen_next.add(parent_id)
+                        next_frontier.append(parent_id)
+            frontier = next_frontier
 
-    root_by_cid: dict[str, str] = {}
-    for cid in canonical_ids:
-        if cid in missing:
-            continue
-        cur = cid
-        visited = {cid}
-        valid = True
-        while (parent_id := known_parents.get(cur)) is not None:
-            if parent_id in missing or parent_id in visited:
-                valid = False
-                break
-            visited.add(parent_id)
-            cur = parent_id
-        if valid:
-            root_by_cid[cid] = cur
+        root_by_cid: dict[str, str] = {}
+        for cid in canonical_ids:
+            if cid in missing:
+                continue
+            cur = cid
+            visited = {cid}
+            valid = True
+            while (parent_id := known_parents.get(cur)) is not None:
+                if parent_id in missing or parent_id in visited:
+                    valid = False
+                    break
+                visited.add(parent_id)
+                cur = parent_id
+            if valid:
+                root_by_cid[cid] = cur
 
-    if not root_by_cid:
-        return set()
+        if not root_by_cid:
+            return set()
 
-    top_level_ids = list(dict.fromkeys(root_by_cid.values()))
-    grants_by_root: dict[str, list[SessionPermission]] = {}
-    for batch in batched(top_level_ids, 500):
-        for root_key, grants in permission_store.list_for_sessions(list(batch)).items():
-            grants_by_root[_canonical_session_id(root_key)] = grants
+        top_level_ids = list(dict.fromkeys(root_by_cid.values()))
+        grants_by_root: dict[str, list[SessionPermission]] = {}
+        for batch in batched(top_level_ids, 500):
+            for root_key, grants in permission_store.list_for_sessions(list(batch)).items():
+                grants_by_root[_canonical_session_id(root_key)] = grants
 
-    allowed_roots: set[str] = set()
-    for root_id in top_level_ids:
-        user_level: int | None = None
-        public_level: int | None = None
-        for grant in grants_by_root.get(root_id, ()):
-            if grant.user_id == user_id:
-                user_level = grant.level
-            elif grant.user_id == RESERVED_USER_PUBLIC:
-                public_level = grant.level
-        if resolved_allows(
-            ResolvedAccess(
+        needs_filter = permission_store_needs_project_filter(permission_store)
+        project_access = _project_session_access.get()
+        roots_by_id: dict[str, Conversation] = {}
+        if needs_filter or project_access is not None:
+            roots_by_id = _load_root_conversations(conversation_store, top_level_ids)
+
+        filter_access = (
+            getattr(permission_store, "filter_session_access", None) if needs_filter else None
+        )
+        allowed_roots: set[str] = set()
+        remaining_roots: list[Conversation] = []
+        for root_id in top_level_ids:
+            user_level: int | None = None
+            public_level: int | None = None
+            for grant in grants_by_root.get(root_id, ()):
+                if grant.user_id == user_id:
+                    user_level = grant.level
+                elif grant.user_id == RESERVED_USER_PUBLIC:
+                    public_level = grant.level
+            access = ResolvedAccess(
                 is_admin=False,
                 user_grant_level=user_level,
                 public_grant_level=public_level,
-            ),
-            required_level,
-        ):
-            allowed_roots.add(root_id)
+            )
+            root_conv = roots_by_id.get(root_id)
+            if (
+                callable(filter_access)
+                and root_conv is not None
+                and root_conv.project_id is not None
+            ):
+                access = filter_access(
+                    user_id, root_conv.id, access, project_id=root_conv.project_id
+                )
+            if resolved_allows(access, required_level):
+                allowed_roots.add(root_id)
+            elif (
+                project_access is not None
+                and root_conv is not None
+                and root_conv.project_id is not None
+            ):
+                remaining_roots.append(root_conv)
 
-    return {
-        cid
-        for cid, canonical_id in canonical_by_input.items()
-        if root_by_cid.get(canonical_id) in allowed_roots
-    }
+        if project_access is not None and remaining_roots:
+            project_levels = project_access.session_levels(user_id, remaining_roots)
+            for root_conv in remaining_roots:
+                if level_satisfies(project_levels.get(root_conv.id), required_level):
+                    allowed_roots.add(_canonical_session_id(root_conv.id))
+
+        return {
+            cid
+            for cid, canonical_id in canonical_by_input.items()
+            if root_by_cid.get(canonical_id) in allowed_roots
+        }
 
 
 def session_owner_id(
@@ -431,15 +505,12 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if conv is None:
-        from omnigent.server.session_sharing import factory_session_policy_enabled
-
-        if factory_session_policy_enabled():
-            conv = (
-                conversation_store.get_conversation(conversation_id)
-                if label_keys is None
-                else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
-            )
+    if conv is None and permission_store_needs_project_filter(permission_store):
+        conv = (
+            conversation_store.get_conversation(conversation_id)
+            if label_keys is None
+            else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+        )
     root_id = conv.id if conv is not None else conversation_id
     project_id = conv.project_id if conv is not None else None
     # A filed root's grants pass the store's Factory filter; stores without it get the old call.

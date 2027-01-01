@@ -683,6 +683,9 @@ def test_factory_session_ignores_legacy_grants_with_one_project_read(
         assert allowed(unfiled)
     if helper == "snapshot":
         conv_store.set_conversation_project(conv.id, project.id)
+        # Re-warm the fork's hot-read cache invalidated by set_conversation_project so
+        # baseline and restricted compare equal cache states.
+        assert allowed(conv) is (owner or not factory_on)
     with recorded_statements(db_uri) as restricted:
         assert allowed(conv) is (owner or not factory_on)
     if factory_on:
@@ -715,6 +718,23 @@ def test_factory_session_store_filter_dispatches_extension_result(db_uri: str, c
     assert not check_session_access(viewer, conv.id, LEVEL_EDIT, permissions, conv_store)
     access = require_access_and_level_sync(viewer, conv.id, LEVEL_READ, permissions, conv_store)
     assert access.level == LEVEL_READ
+    lightweight = require_access_and_level_sync(
+        viewer, conv.id, LEVEL_READ, permissions, conv_store, load_conversation=False
+    )
+    assert lightweight.level == LEVEL_READ
+    with pytest.raises(OmnigentError) as denied:
+        require_access_and_level_sync(
+            viewer, conv.id, LEVEL_EDIT, permissions, conv_store, load_conversation=False
+        )
+    assert denied.value.code == ErrorCode.FORBIDDEN
+    from omnigent.server.permissions import filter_accessible_sessions
+
+    assert filter_accessible_sessions(viewer, [conv.id], LEVEL_READ, permissions, conv_store) == {
+        conv.id
+    }
+    assert (
+        filter_accessible_sessions(viewer, [conv.id], LEVEL_EDIT, permissions, conv_store) == set()
+    )
 
 
 @pytest.mark.parametrize("helper", ["check", "snapshot"])
@@ -778,3 +798,68 @@ def test_factory_session_admin_needs_no_project_read_and_public_grants_count_for
         assert allowed is (caller == "admin"), helper
         project_reads = sum("FROM projects" in sql for sql in recorded)
         assert project_reads == (0 if caller == "admin" else 1), (helper, recorded)
+
+
+def test_factory_session_cached_auth_retry_still_denies_legacy_share(
+    db_uri: str, perm_store, conv_store
+) -> None:
+    """A blocked user's retry on a warm cache must not bypass Factory session share filtering."""
+    from omnigent.server.routes._auth_helpers import (
+        require_access_and_level_sync,
+        try_require_access_and_level_cached,
+    )
+    from omnigent.server.session_sharing import factory_session_policy_scope
+
+    _, conv = _factory_filed_session(db_uri, conv_store)
+    owner = "owner@example.com"
+    blocked = "blocked@example.com"
+    perm_store.ensure_user(owner)
+    perm_store.ensure_user(blocked)
+    perm_store.grant(owner, conv.id, LEVEL_OWNER)
+    perm_store.grant(blocked, conv.id, LEVEL_EDIT)
+    runtime = _factory_runtime(db_uri, owner_flag=True)
+
+    with factory_session_policy_scope(runtime):
+        # First attempt warms both conversation and permission caches, then denies with 404.
+        with pytest.raises(OmnigentError) as first_error:
+            require_access_and_level_sync(blocked, conv.id, LEVEL_EDIT, perm_store, conv_store)
+        assert first_error.value.code == ErrorCode.NOT_FOUND
+
+        # Identical retry must not take the cache-only fast path and must still fail with 404.
+        assert (
+            try_require_access_and_level_cached(
+                blocked, conv.id, LEVEL_EDIT, perm_store, conv_store
+            )
+            is None
+        )
+        with pytest.raises(OmnigentError) as retry_error:
+            require_access_and_level_sync(blocked, conv.id, LEVEL_EDIT, perm_store, conv_store)
+        assert retry_error.value.code == ErrorCode.NOT_FOUND
+
+
+def test_factory_session_batch_filter_excludes_legacy_share_for_pending_prompts(
+    db_uri: str, perm_store, conv_store
+) -> None:
+    """Batch session filtering (used by pending-prompts) ignores legacy Factory session shares."""
+    from omnigent.server.permissions import filter_accessible_sessions
+    from omnigent.server.session_sharing import factory_session_policy_scope
+
+    _, root = _factory_filed_session(db_uri, conv_store)
+    child = conv_store.create_conversation(parent_conversation_id=root.id)
+    unfiled = conv_store.create_conversation(title="unfiled")
+    owner = "owner@example.com"
+    blocked = "blocked@example.com"
+    perm_store.ensure_user(owner)
+    perm_store.ensure_user(blocked)
+    perm_store.grant(owner, root.id, LEVEL_OWNER)
+    perm_store.grant(blocked, root.id, LEVEL_MANAGE)
+    perm_store.grant(blocked, unfiled.id, LEVEL_READ)
+    runtime = _factory_runtime(db_uri, owner_flag=True)
+
+    with factory_session_policy_scope(runtime):
+        assert filter_accessible_sessions(
+            blocked, [root.id, child.id, unfiled.id], LEVEL_READ, perm_store, conv_store
+        ) == {unfiled.id}
+        assert filter_accessible_sessions(
+            owner, [root.id, child.id], LEVEL_READ, perm_store, conv_store
+        ) == {root.id, child.id}

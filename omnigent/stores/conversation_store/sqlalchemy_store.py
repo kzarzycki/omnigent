@@ -5702,6 +5702,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not miss_keys:
             return families
         miss_ids = [key[1] for key in miss_keys]
+        family_label_keys = (CREATED_BY_SESSION_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
         gen = self._family_summary_cache.generation()
         fetched: dict[str, list[FamilyMemberSummary]] = {fid: [] for fid in miss_ids}
         for family_batch in batched(miss_ids, _FAMILY_SUMMARY_BATCH_SIZE):
@@ -5711,6 +5712,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         select(
                             SqlConversation.id,
                             SqlConversationMetadata.family_id,
+                            SqlConversationMetadata.project_id,
                             SqlConversation.title,
                             SqlConversation.archived,
                             SqlConversation.created_at,
@@ -5727,6 +5729,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                         .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                     ).all()
+                    labels_by_id: dict[str, dict[str, str]] = {}
+                    joined_ids = [row.id for row in joined]
+                    if joined_ids:
+                        for id_batch in batched(joined_ids, 500):
+                            for cid, key, val in session.execute(
+                                select(
+                                    SqlConversationLabel.conversation_id,
+                                    SqlConversationLabel.key,
+                                    SqlConversationLabel.value,
+                                ).where(
+                                    SqlConversationLabel.workspace_id == ws,
+                                    SqlConversationLabel.conversation_id.in_(id_batch),
+                                    SqlConversationLabel.key.in_(family_label_keys),
+                                )
+                            ).all():
+                                labels_by_id.setdefault(cid, {})[key] = val
                 for row in joined:
                     fid = row.family_id
                     if fid is not None and fid in fetched:
@@ -5737,12 +5755,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 title=row.title or None,
                                 archived=bool(row.archived),
                                 created_at=row.created_at,
+                                project_id=row.project_id,
+                                labels=labels_by_id.get(row.id, {}),
                             )
                         )
             else:
                 with self._session("read_session_family_summaries") as session:
                     meta_rows = session.execute(
-                        select(SqlConversationMetadata.id, SqlConversationMetadata.family_id)
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.family_id,
+                            SqlConversationMetadata.project_id,
+                        )
                         .where(
                             SqlConversationMetadata.workspace_id == ws,
                             SqlConversationMetadata.family_id.in_(family_batch),
@@ -5752,6 +5776,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).all()
                 member_ids = [row.id for row in meta_rows]
                 conv_by_id: dict[str, tuple[str | None, bool, int]] = {}
+                labels_by_id = {}
                 if member_ids:
                     with self._conv_session("read_session_family_summaries") as ap_sess:
                         for id_batch in batched(member_ids, 500):
@@ -5771,6 +5796,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     bool(crow.archived),
                                     crow.created_at,
                                 )
+                            for cid, key, val in ap_sess.execute(
+                                select(
+                                    SqlConversationLabel.conversation_id,
+                                    SqlConversationLabel.key,
+                                    SqlConversationLabel.value,
+                                ).where(
+                                    SqlConversationLabel.workspace_id == ws,
+                                    SqlConversationLabel.conversation_id.in_(id_batch),
+                                    SqlConversationLabel.key.in_(family_label_keys),
+                                )
+                            ).all():
+                                labels_by_id.setdefault(cid, {})[key] = val
                 for row in meta_rows:
                     info = conv_by_id.get(row.id)
                     if info is not None and row.family_id is not None and row.family_id in fetched:
@@ -5781,12 +5818,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 title=info[0],
                                 archived=info[1],
                                 created_at=info[2],
+                                project_id=row.project_id,
+                                labels=labels_by_id.get(row.id, {}),
                             )
                         )
         for family_id, members in fetched.items():
             if len(members) > MAX_SESSION_FAMILY_MEMBERS:
                 raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
-            members.sort(key=lambda member: (member.id != family_id, member.created_at, member.id))
+            members.sort(
+                key=lambda member: family_head_key(
+                    member.id,
+                    family_id,
+                    archived=member.archived,
+                    created_at=member.created_at,
+                    labels=member.labels,
+                )
+            )
             families[family_id] = members
         self._family_summary_cache.put_many(
             {(ws, fid): tuple(members) for fid, members in fetched.items()},

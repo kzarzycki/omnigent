@@ -83,7 +83,10 @@ async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> No
     assert len(requests) == 3
     call = json.loads(requests[0].content)["data"]
     assert call["item_type"] == "function_call"
-    assert call["item_data"] == {
+    item_data = dict(call["item_data"])
+    started_at = item_data.pop("started_at", None)
+    assert started_at is None or isinstance(started_at, (int, float))
+    assert item_data == {
         "agent": "codex-native-ui",
         "name": "shell" if tool_result == "command" else "search",
         "arguments": json.dumps(arguments),

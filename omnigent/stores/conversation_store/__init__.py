@@ -11,7 +11,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypedDict
 
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
@@ -526,7 +526,18 @@ def family_head_key(
     return (archived, is_agent_created(labels), member_id != family_id, created_at, member_id)
 
 
-def family_representative(members: Sequence[Conversation], family_id: str) -> Conversation | None:
+class _FamilyMemberLike(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def archived(self) -> bool: ...
+    @property
+    def created_at(self) -> float: ...
+    @property
+    def labels(self) -> Mapping[str, str] | None: ...
+
+
+def family_representative[T: _FamilyMemberLike](members: Sequence[T], family_id: str) -> T | None:
     """The member that lists for, moves and pins its family."""
     return min(
         members,

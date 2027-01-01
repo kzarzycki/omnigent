@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from itertools import batched
+from typing import Any
 
 from fastapi import Request
 
@@ -214,12 +215,12 @@ def try_project_families_cached(
         seen.add(family_id)
         members = summaries_by_family.get(family_id, [])
         owned = [member for member in members if member.id in member_owners]
-        active = [member for member in owned if not member.archived]
-        representative = (active or owned)[0] if owned else None
+        representative = family_representative(owned, family_id)
         info = SessionFamily(
             id=family_id,
             representative_id=representative.id if representative else None,
             representative_title=representative.title if representative else None,
+            role_created=representative is not None and _role_created(representative, owned),
             pinned=pin_key in item.labels,
             pinned_at=item.labels.get(pin_key),
         )
@@ -228,7 +229,7 @@ def try_project_families_cached(
     return families
 
 
-def _role_created(representative: Conversation, members: list[Conversation]) -> bool:
+def _role_created(representative: Any, members: Sequence[Any]) -> bool:
     """Whether a role session in *members* started *representative* in its own project."""
     labels = representative.labels or {}
     creator = labels.get(CREATED_BY_SESSION_LABEL_KEY)
@@ -344,12 +345,12 @@ def project_families(
             seen.add(family_id)
             members = summaries_by_family.get(family_id, [])
             owned = [member for member in members if member.id in member_owners]
-            active = [member for member in owned if not member.archived]
-            representative = (active or owned)[0] if owned else None
+            representative = family_representative(owned, family_id)
             info = SessionFamily(
                 id=family_id,
                 representative_id=representative.id if representative else None,
                 representative_title=representative.title if representative else None,
+                role_created=representative is not None and _role_created(representative, owned),
                 pinned=pin_key in item.labels,
                 pinned_at=item.labels.get(pin_key),
             )

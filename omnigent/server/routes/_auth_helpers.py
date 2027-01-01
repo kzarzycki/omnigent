@@ -43,6 +43,7 @@ from omnigent.server.permissions import (
     authorized_write_watched,
     check_session_access,
     conversation_parent_id,
+    permission_store_needs_project_filter,
     project_level,
     report_authorized,
     resolved_allows,
@@ -521,9 +522,7 @@ def require_access_and_level_sync(
             ancestry[conv.id] = conv
 
         if parent_id is None and conv is None:
-            from omnigent.server.session_sharing import factory_session_policy_enabled
-
-            if factory_session_policy_enabled():
+            if permission_store_needs_project_filter(permission_store):
                 conv = (
                     conversation_store.get_conversation(conversation_id)
                     if label_keys is None
@@ -708,6 +707,8 @@ def try_require_access_and_level_cached(
             conv,
         )
     if conv.parent_conversation_id is not None:
+        return None
+    if conv.project_id is not None and permission_store_needs_project_filter(permission_store):
         return None
     if not resolved_allows(resolved, required_level):
         return None

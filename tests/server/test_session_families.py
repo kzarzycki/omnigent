@@ -106,3 +106,45 @@ def test_nesting_a_session_reads_only_fixed_label_keys(
 
     assert reads and None not in reads
     assert store.get_conversation(joining.id).family_id == source.id
+
+
+def test_try_project_families_cached_matches_head_selection_and_role_created(db_uri: str) -> None:
+    """The cached summary fast path picks the same family head and role_created flag."""
+    from omnigent.server.session_families import try_project_families_cached
+
+    store = SqlAlchemyConversationStore(db_uri)
+    lead = store.create_conversation(project_id=_PROJECT_ID).id
+    worker_founder = store.create_conversation(
+        project_id=_PROJECT_ID, title="worker", labels={CREATED_BY_SESSION_LABEL_KEY: lead}
+    )
+    person_joined = store.create_conversation(project_id=_PROJECT_ID, title="person")
+    store.add_new_sibling(worker_founder.id, person_joined.id, user_id=None)
+
+    role = store.create_conversation(
+        project_id=_PROJECT_ID, title="role", labels={PROJECT_IDENTITY_LABEL_KEY: "role"}
+    )
+    role_worker = store.create_conversation(
+        project_id=_PROJECT_ID,
+        title="role-worker",
+        labels={CREATED_BY_SESSION_LABEL_KEY: role.id},
+    )
+    store.add_new_sibling(role.id, role_worker.id, user_id=None)
+    store.update_conversation(role.id, archived=True)
+
+    rows = [
+        store.get_conversation(item.id) for item in (worker_founder, person_joined, role_worker)
+    ]
+    assert all(row is not None for row in rows)
+    loaded_rows = [row for row in rows if row is not None]
+
+    # Warm the summary cache through project_families, then verify the cache-only path matches.
+    _, expected = project_families(store, None, loaded_rows, None)
+    cached = try_project_families_cached(store, None, loaded_rows, None)
+
+    assert cached is not None
+    assert cached[worker_founder.id].representative_id == person_joined.id
+    assert cached[person_joined.id].representative_id == person_joined.id
+    assert cached[worker_founder.id].role_created is False
+    assert cached[role_worker.id].representative_id == role_worker.id
+    assert cached[role_worker.id].role_created is True
+    assert cached == expected

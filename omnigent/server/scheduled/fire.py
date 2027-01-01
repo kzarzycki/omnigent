@@ -1841,10 +1841,12 @@ async def _continue_session(
                 session_id,
                 task.id,
             )
-        # An offline host is named, so the store's breaker counts it.
+        # An offline host is named, so the store's breaker counts it, without
+        # overwriting a specific _CannotLaunchScheduledFire reason from dispatch.
         host_id = conv.host_id or task.host_id
         offline = (
-            task.execution_target == "connected_host"
+            not isinstance(exc, _CannotLaunchScheduledFire)
+            and task.execution_target == "connected_host"
             and host_id is not None
             and deps.host_registry is not None
             and deps.host_registry.get(host_id) is None
