@@ -148,3 +148,99 @@ def test_try_project_families_cached_matches_head_selection_and_role_created(db_
     assert cached[role_worker.id].representative_id == role_worker.id
     assert cached[role_worker.id].role_created is True
     assert cached == expected
+
+
+def test_split_database_family_summaries_preserve_labels_and_project_id(db_uri: str) -> None:
+    """Split conversation/metadata engines select the same family head and role_created."""
+    import sqlalchemy as sa
+
+    joined_store = SqlAlchemyConversationStore(db_uri)
+    role = joined_store.create_conversation(
+        project_id=_PROJECT_ID, title="role", labels={PROJECT_IDENTITY_LABEL_KEY: "role"}
+    )
+    worker = joined_store.create_conversation(
+        project_id=_PROJECT_ID, title="worker", labels={CREATED_BY_SESSION_LABEL_KEY: role.id}
+    )
+    joined_store.add_new_sibling(role.id, worker.id, user_id=None)
+    joined_store.update_conversation(role.id, archived=True)
+
+    worker_row = joined_store.get_conversation(worker.id)
+    assert worker_row is not None
+    _, joined_families = project_families(joined_store, None, [worker_row], None)
+
+    split_store = SqlAlchemyConversationStore(db_uri)
+    split_engine = sa.create_engine(db_uri)
+    try:
+        split_store._conv_engine = split_engine
+        assert split_store._conv_engine is not split_store._engine
+        split_store._family_summary_cache.clear()
+
+        summaries = split_store.get_session_family_summaries([role.id])[role.id]
+        by_id = {member.id: member for member in summaries}
+        assert by_id[role.id].project_id == _PROJECT_ID
+        assert by_id[role.id].labels == {PROJECT_IDENTITY_LABEL_KEY: "role"}
+        assert by_id[worker.id].project_id == _PROJECT_ID
+        assert by_id[worker.id].labels == {CREATED_BY_SESSION_LABEL_KEY: role.id}
+
+        split_store._family_summary_cache.clear()
+        _, split_families = project_families(split_store, None, [worker_row], None)
+    finally:
+        split_engine.dispose()
+
+    assert split_families == joined_families
+    assert split_families[worker.id].representative_id == worker.id
+    assert split_families[worker.id].role_created is True
+
+
+@pytest.mark.parametrize("split_db", [False, True])
+def test_family_summary_project_id_prevents_cross_project_role_created(
+    db_uri: str, split_db: bool
+) -> None:
+    """Family summaries carry project_id so role_created stays False across different projects."""
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    other_project = "b" * 32
+    base_store = SqlAlchemyConversationStore(db_uri)
+    role = base_store.create_conversation(
+        project_id=_PROJECT_ID, title="role", labels={PROJECT_IDENTITY_LABEL_KEY: "role"}
+    )
+    worker = base_store.create_conversation(
+        project_id=_PROJECT_ID, title="worker", labels={CREATED_BY_SESSION_LABEL_KEY: role.id}
+    )
+    base_store.add_new_sibling(role.id, worker.id, user_id=None)
+    base_store.update_conversation(role.id, archived=True)
+
+    # Place worker in a different project so role_created requires matching project_id.
+    with base_store._session("test_update_worker_project") as session:
+        session.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == worker.id)
+            .values(project_id=other_project)
+        )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    split_engine = sa.create_engine(db_uri) if split_db else None
+    try:
+        if split_engine is not None:
+            store._conv_engine = split_engine
+            assert store._conv_engine is not store._engine
+        store._family_summary_cache.clear()
+
+        summaries = store.get_session_family_summaries([role.id])[role.id]
+        assert {member.id: member.project_id for member in summaries} == {
+            role.id: _PROJECT_ID,
+            worker.id: other_project,
+        }
+
+        worker_row = store.get_conversation(worker.id)
+        assert worker_row is not None
+        store._family_summary_cache.clear()
+        _, families = project_families(store, None, [worker_row], None)
+    finally:
+        if split_engine is not None:
+            split_engine.dispose()
+
+    assert families[worker.id].representative_id == worker.id
+    assert families[worker.id].role_created is False
