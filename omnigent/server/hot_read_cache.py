@@ -20,8 +20,8 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -115,6 +115,8 @@ class FamilyMemberSummary:
     title: str | None
     archived: bool
     created_at: int
+    project_id: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
 
 class TtlLruCache[K, V]:

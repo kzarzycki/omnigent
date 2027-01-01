@@ -35,10 +35,15 @@ def _dump_session_family_dict(
             "id": family.id,
             "representative_id": family.representative_id,
             "representative_title": family.representative_title,
+            "role_created": family.role_created,
             "pinned": family.pinned,
             "pinned_at": family.pinned_at,
         }
-    out: dict[str, Any] = {"id": family.id, "pinned": family.pinned}
+    out: dict[str, Any] = {
+        "id": family.id,
+        "role_created": family.role_created,
+        "pinned": family.pinned,
+    }
     if family.representative_id is not None:
         out["representative_id"] = family.representative_id
     if family.representative_title is not None:

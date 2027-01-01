@@ -150,6 +150,7 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.machine_access import native_input_runs_on_host
 from omnigent.server.message_sender import session_sender_context
+from omnigent.server.project_session_cleanup import guarded_launch_read
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -2476,6 +2477,12 @@ def register_events_routes(
         peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
+        # Set only by the server, on a validated forward or the saved input it delivers.
+        connection_delivery = (
+            request.factory_connection_delivery
+            if isinstance(request, StartupInputContext)
+            else None
+        )
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -2535,11 +2542,14 @@ def register_events_routes(
                 orchestration_message,
             )
 
-            context = await asyncio.to_thread(
+            destination = await asyncio.to_thread(
                 peer_message_context, request.app.state, source, session_id
             )
-            if context is not None:
+            context = destination.context if destination is not None else None
+            if destination is not None:
                 forwarding_source_id = source.id
+                if destination.delivery is not None:
+                    connection_delivery = destination.delivery.saved()
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 
             same_project = getattr(request.state, "factory_same_project_message", False) or (
@@ -3157,6 +3167,7 @@ def register_events_routes(
                 user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                factory_connection_delivery=connection_delivery,
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)
@@ -3429,6 +3440,7 @@ def register_events_routes(
                 absent here but the host is live on another replica.
             """
             _app_state = request.app.state
+            _woken_from = None
             if wake_conv.host_id is not None and await _maybe_wake_stale_resumable_managed_sandbox(
                 session_id=session_id,
                 conv=wake_conv,
@@ -3440,7 +3452,9 @@ def register_events_routes(
                     conversation_store.get_conversation, session_id
                 )
                 if _refreshed is not None:
-                    wake_conv = _refreshed
+                    _woken_from, wake_conv = wake_conv, _refreshed
+            # Cleanup's guard still decides from the read the wake started from.
+            _launch_read = guarded_launch_read(getattr(_app_state, "factory", None), _woken_from)
             _client = await _get_runner_client(session_id, runner_router)
             if _client is None and wake_conv.host_id is not None:
                 _host_reg = getattr(_app_state, "host_registry", None)
@@ -3474,6 +3488,7 @@ def register_events_routes(
                         conversation_store,
                         _host_reg,
                         _host_conn,
+                        **({"original_launch": _launch_read} if _launch_read else {}),
                     )
                     # A structured refusal (harness not configured / workspace
                     # missing) leaves no runner to compact against — treat as
@@ -3486,6 +3501,7 @@ def register_events_routes(
                     app_state=_app_state,
                     conversation_store=conversation_store,
                     request=request,
+                    original_launch=_launch_read,
                 ):
                     _refreshed = await asyncio.to_thread(
                         conversation_store.get_conversation, session_id
@@ -5177,6 +5193,7 @@ def register_events_routes(
         # message, even if we reused the original binding instead of launching
         # a replacement.
         _runner_needs_session_init = False
+        woken_from = None
         # Item event (message, function_call_output, etc.).
         if (
             forwarding_source_id is None
@@ -5201,7 +5218,7 @@ def register_events_routes(
             )
             if conv_after_wake is None:
                 raise _session_not_found()
-            conv = conv_after_wake
+            woken_from, conv = conv, conv_after_wake
             _runner_needs_session_init = True
         runner_client = await _get_runner_client(session_id, runner_router, conversation=conv)
         dispatch_conv = conv if runner_client is not None else None
@@ -5400,6 +5417,10 @@ def register_events_routes(
                     )
             # Relaunch on the session's host after runner recovery fails.
             # An absent host needs its own grace before it can spawn a runner.
+            # Cleanup's guard still decides from the read a wake started from.
+            launch_read = guarded_launch_read(
+                getattr(request.app.state, "factory", None), woken_from
+            )
             _host_reg = getattr(request.app.state, "host_registry", None)
             if runner_client is None and _host_reg is not None:
                 _host_conn = _host_reg.get(conv.host_id)
@@ -5412,6 +5433,7 @@ def register_events_routes(
                             conversation_store=conversation_store,
                             request=request,
                             launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
+                            original_launch=launch_read,
                         ),
                         headers=request.headers,
                     ):
@@ -5456,6 +5478,7 @@ def register_events_routes(
                         conversation_store,
                         _host_reg,
                         _host_conn,
+                        **({"original_launch": launch_read} if launch_read else {}),
                     )
                     from omnigent.server.managed_hosts import is_move_claim
 
@@ -6096,6 +6119,7 @@ def register_events_routes(
                 user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                factory_connection_delivery=connection_delivery,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -6151,6 +6175,7 @@ def register_events_routes(
             factory_project=factory_project,
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=bool(factory_live),
+            connection_delivery=connection_delivery,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

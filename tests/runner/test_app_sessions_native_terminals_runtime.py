@@ -724,6 +724,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         # Known wrappers can differ; unknown versions retain the server's fallback.
         codex_cli_version = app_server_version
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test", "IGNORED": "nope"}  # pragma: allowlist secret
@@ -1296,6 +1299,9 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
@@ -1604,6 +1610,9 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
@@ -1851,6 +1860,9 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
+
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -2124,6 +2136,9 @@ async def test_auto_create_codex_terminal_fresh_launch_loads_relaunch_graph(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """:returns: None."""
             self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
@@ -2377,6 +2392,9 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
 
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
+
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
 
         def __init__(self) -> None:
             """:returns: None."""
@@ -6082,6 +6100,9 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = (0, 145, 0)
 
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
+
         def __init__(self) -> None:
             """Initialize the fake app-server state."""
             self.env = {"OPENAI_API_KEY": "sk-test"}  # pragma: allowlist secret
@@ -6327,6 +6348,9 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
 
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = (0, 145, 0)
+
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
+            return []
 
         def __init__(self) -> None:
             """Initialize the fake app-server state."""

@@ -349,6 +349,8 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    #: The connection delivery a saved forward's notice names.
+    factory_connection_delivery: dict[str, str] | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
     # Automation can record a sender without being a person's input.
@@ -543,6 +545,7 @@ def startup_input_context(
         input_created_at=item.created_at,
         waiting_inputs=waiting_inputs,
         factory_source_session_id=options.factory_source_session_id if options else None,
+        factory_connection_delivery=(options.factory_connection_delivery if options else None),
         user_authored=bool(
             options
             and options.user_authored
@@ -997,6 +1000,7 @@ class ManagedStartupInputs:
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
         factory_delivery: bool = False,
+        factory_connection_delivery: dict[str, str] | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -1058,6 +1062,7 @@ class ManagedStartupInputs:
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
+                    factory_connection_delivery=factory_connection_delivery,
                 )
             }
         )
