@@ -29,9 +29,13 @@ trust setting is written. ``run`` and ``setup``'s proof start the session the sa
 
 ``run`` runs one command in a cloud session on the checkout's HEAD and exits with the command's own code (125 when the
 cloud route itself fails or is refused, as ``docker run``'s 125 is its own): the session checks the head out, runs the
-command and pushes one empty commit whose message is ``exit <code>`` and the output's last lines to a branch this script
-polls (for ``--timeout`` seconds, ``RUN_WAIT`` by default), prints the lines and deletes the branch. It refuses tracked changes, a detached HEAD and a HEAD its branch's
+command and pushes one empty commit, whose subject is a Conventional Commit (``RUN_SUBJECT``) and whose body is
+``exit <code>`` and the output's last lines, to a branch this script polls (for ``--timeout`` seconds, ``RUN_WAIT`` by
+default), prints the lines and deletes the branch. It refuses tracked changes, a detached HEAD and a HEAD its branch's
 remote does not hold, never pushing for the user. ``check`` reports whether ``run`` can run, and changes nothing.
+
+Every session started here (``start``, ``run``, ``setup``'s proof) sends the checkout to Claude, so each is refused where
+``harnesses:`` leaves ``claude`` out, ``setup`` before it changes anything, and ``check`` reports it (``refuse_unlisted``).
 
 ``start``, ``run`` and ``check`` find the environment with ``resolve``; ``start`` and ``run`` pin the checkout to it. With
 none they refuse, since an unpinned ``claude --cloud`` would start in another project's.
@@ -50,25 +54,26 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 
-def _load_environments():
-    path = Path(__file__).resolve().with_name("claude_environments.py")
-    spec = importlib.util.spec_from_file_location(f"{__name__}_claude_environments", path)
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(f"{__name__}_{name}", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-ENVS = _load_environments()
+ENVS = _load("claude_environments", Path(__file__).resolve().with_name("claude_environments.py"))
+INSTALLED = _load("installed", Path(__file__).resolve().with_name("_installed.py"))
 Refused = ENVS.Refused
 SETTINGS = Path(".claude") / "settings.local.json"
 PROFILE = "claude-cloud"  # the fnox profile holding a project's registry tokens
@@ -254,6 +259,93 @@ def checkout(path: str = ".") -> Path:
     return Path(done.stdout.strip())
 
 
+# an escape in a double-quoted scalar, a line continuation included, can spell a key the text doesn't show
+ESCAPE = re.compile(r"\\(?:[xuU]|$)")
+SETUP_WORD = re.compile(r"(?<![\w.-])setup(?![\w.-])")
+# the one form of the `setup:` key followed here: at the start of its line, the path plain or quoted on the same line
+PLAIN_SETUP = re.compile(
+    r"""(["']?)setup\1[ \t]*:[ \t]+(?:"([^"\\]+)"|'([^']+)'|([^\s"'#\[\]{}&*!|>%@`][^#]*?))[ \t]*(?:(?<=[ \t])#.*)?"""
+)
+
+
+def uncommented(path: Path) -> list[str] | None:
+    """``path``'s lines but whole-line comments, none where it isn't there; None where it can't be read as UTF-8."""
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError):
+        return None
+    return [line for line in text.splitlines() if not line.lstrip(" \t").startswith("#")]
+
+
+def may_list(lines: list[str] | None) -> bool:
+    """Whether a file holding ``lines`` could set ``harnesses:``."""
+    return lines is None or any("harnesses" in line or ESCAPE.search(line) for line in lines)
+
+
+def setup_names(lines: list[str]) -> list[str] | None:
+    """The paths ``lines`` name as ``setup:``; None where ``setup`` stands in any other way."""
+    names = []
+    for i, line in enumerate(lines):
+        if not SETUP_WORD.search(line):
+            continue
+        plain = PLAIN_SETUP.fullmatch(line)
+        after = next((later for later in lines[i + 1 :] if later.strip()), "")
+        if not plain or after.startswith((" ", "\t")):  # or its value goes on
+            return None
+        names.append(next(name for name in plain.groups()[1:] if name))
+    return names
+
+
+def list_file(root: Path) -> Path | None:
+    """The first file ``loop_config.py`` would read for ``root`` that could set ``harnesses:``: a cautious look at the
+    text, not a parse, so it errs towards naming a file."""
+    home = Path.home()
+    for base in filter(None, (root, main_checkout(root), home)):
+        for name in ("loop.local.yml", "loop.yml"):
+            path = base / ".agents" / name
+            lines = uncommented(path)
+            if may_list(lines):
+                return path
+            # the reader takes `setup:` from a checkout's local file only
+            if base == home or name != "loop.local.yml":
+                continue
+            names = setup_names(lines or [])
+            if names is None:
+                return path
+            for each in names:
+                named = base / Path(each).expanduser()
+                if not named.is_file() or may_list(uncommented(named)):
+                    return named
+    return None
+
+
+def refuse_unlisted(root: Path) -> None:
+    """Refuse where ``root``'s ``harnesses:`` leaves ``claude`` out, as the omnigent-agents skill's ``loop_config.py``,
+    its one reader, decides. That skill may not be installed, since cloud-run depends on nothing: then a file that may
+    set the list refuses, since nothing can read it."""
+    scripts = INSTALLED.found("omnigent-agents")
+    if scripts is None:
+        if path := list_file(root):
+            raise NotAllowed(
+                f"{path} may set `harnesses:`, which can't be checked: install the omnigent-agents skill (the omnigent"
+                " package), which reads it"
+            )
+        return
+    reader = _load("loop_config", scripts / "loop_config.py")
+    try:
+        config = reader.load_config(root)
+    except reader.ConfigError as e:
+        raise NotAllowed(f"loop config: {e}") from None
+    if why := reader.harness_refusal(config, "claude"):
+        raise NotAllowed(why)
+
+
+class NotAllowed(Refused):
+    """``harnesses:`` leaves ``claude`` out, or the config that says so can't be read."""
+
+
 def repo_name(root: Path) -> str:
     url = _run("git", "-C", str(root), "remote", "get-url", "origin", check=False).stdout.strip()
     name = url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
@@ -357,11 +449,18 @@ def task_text(task: str, branch: str, push_to: str = "") -> str:
 
 def commit_tree(parent: str, ref: str) -> str:
     """How a session makes its result commit: ``git commit`` would run the repository's ``commit-msg`` hook, which
-    rejects a message such as ``exit 0``; ``commit-tree`` runs no commit hook, and ``pre-push`` still runs."""
+    may reject the output's lines in the body (their length, say); ``commit-tree`` runs no commit hook, and ``pre-push``
+    still runs. A refusal is reported in the session, never worked around."""
     return (
         "Write the message to a file outside the checkout and build the commit with plumbing, not `git commit`:"
         f" `c=$(git commit-tree '{parent}^{{tree}}' -p {parent} -F <file>) && git push origin \"$c:refs/heads/{ref}\"`."
+        " If the commit or the push is refused, do not work around the refusal and do not ask: end with its output as"
+        " your last message."
     )
+
+
+PROOF_SUBJECT = "chore: cloud env check"  # a Conventional Commit, as a repository may require
+PROOF_EXIT = re.compile(r"exit (\d+)\s*$")
 
 
 def proof_task(commands: list[str], user: str) -> str:
@@ -369,8 +468,10 @@ def proof_task(commands: list[str], user: str) -> str:
     listing = "\n".join(f"- `{c}`" for c in commands) or "- (none)"
     return (
         f"Run each of these commands from the repository root, in order, and note each one's exit code:\n"
-        f"{listing}\n\nThen make one empty commit whose message is one line per command,"
-        f" `<command>: exit <code>`, and push it to origin as the branch {target}. {commit_tree('HEAD', target)}"
+        f"{listing}\n\nThen make one empty commit whose message is this, with one"
+        f" `<command>: exit <code>` line per command, in order:\n\n"
+        f"```text\n{PROOF_SUBJECT}\n\n<command>: exit <code>\n```\n\n"
+        f"Push it to origin as the branch {target}. {commit_tree('HEAD', target)}"
         " Change nothing else and open no pull request."
     )
 
@@ -387,6 +488,7 @@ def start_session(
     """Push ``branch`` (unless ``push`` is off: ``run`` never pushes), run ``claude --cloud <task>`` under a pseudo-terminal, print its session id and URL as
     soon as they appear, and return claude's exit code, or ``RUN_FAILED`` when it runs past ``START_LIMIT`` or shows its
     trust dialog, which nobody can answer here."""
+    refuse_unlisted(root)
     try:
         ensure_pin(root, run, say)
     except NoEnvironment as e:
@@ -458,8 +560,8 @@ def prove(
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """One cloud run of the definition's ``proof`` commands: the session pushes an empty commit to
-    ``claude-cloud-proof/<github user>`` whose message lists each exit code; poll that branch, print the codes,
-    delete it. 0 when every code is 0."""
+    ``claude-cloud-proof/<github user>`` whose body lists each exit code; poll that branch, print the codes,
+    delete it. 0 when it lists a code and every code is 0."""
     commands = definition.get("proof") or []
     if not commands:
         say("no proof commands in the definition: skipped")
@@ -470,12 +572,16 @@ def prove(
     message = handoff(
         proof_task(commands, user), ref, root, branch, run, say, PROOF_WAIT, sleep, clock
     )
-    bad = 0
+    codes = []
     for line in message.splitlines():
+        if not line.strip() or line.strip() == PROOF_SUBJECT:
+            continue
         say(f"proof: {line}")
-        found = re.search(r"exit (\d+)\s*$", line)
-        bad += bool(found and found.group(1) != "0")
-    return 1 if bad or not message else 0
+        if found := PROOF_EXIT.search(line):
+            codes.append(int(found.group(1)))
+    if not codes:
+        say("proof: the commit names no `<command>: exit <n>` line", err=True)
+    return 1 if any(codes) or not codes else 0
 
 
 def handoff(
@@ -512,7 +618,8 @@ def handoff(
             # ponytail: a session that pushes after this leaves {ref} on origin; a sweep of stale refs is the fix
             raise Refused(
                 f"the branch {ref} did not appear in {wait / 60:g} minutes: the session may"
-                " still be running, see claude.ai/code. Collect a late result with"
+                " still be running, or its result commit or push was refused (a repository hook, a"
+                " branch rule): see its last message at claude.ai/code. Collect a late result with"
                 f" `git fetch origin {ref} && git log -1 --format=%B FETCH_HEAD`"
             )
         if now - beat >= BEAT_EVERY:
@@ -527,7 +634,8 @@ def handoff(
 
 RUN_FAILED = 125  # run's own exit when the cloud route fails, as docker run's 125, so it never reads as the command's
 RUN_TAIL = 30  # output lines the session copies into the handoff commit
-RUN_EXIT = re.compile(r"^exit (\d+)\s*$")
+RUN_SUBJECT = "chore: cloud run result"  # a Conventional Commit, as a repository may require
+RUN_EXIT = re.compile(r"^exit (\d+)[ \t\r]*$", re.MULTILINE)
 
 
 def run_task(command: str, branch: str, head: str, ref: str) -> str:
@@ -536,9 +644,10 @@ def run_task(command: str, branch: str, head: str, ref: str) -> str:
         f"Check out commit {head} of branch {branch} (`git fetch origin {branch} && git checkout --detach {head}`)."
         f" From the repository root run this command exactly as written, and note its exit code and output:\n\n"
         f"{fence}sh\n{command}\n{fence}\n\n"
-        f"Then make one empty commit on top of {head} whose message is the line `exit <code>` (the command's own"
-        f" exit code), a blank line, and the last {RUN_TAIL} lines of the command's output copied verbatim. Push"
-        f" it to origin as the new branch {ref}. {commit_tree(head, ref)} Change nothing else, push nothing else"
+        f"Then make one empty commit on top of {head} whose message is this, `<code>` being the command's own exit"
+        f" code and `<output>` the last {RUN_TAIL} lines of its output copied verbatim:\n\n"
+        f"```text\n{RUN_SUBJECT}\n\nexit <code>\n\n<output>\n```\n\n"
+        f"Push it to origin as the new branch {ref}. {commit_tree(head, ref)} Change nothing else, push nothing else"
         " and open no pull request."
     )
 
@@ -580,6 +689,8 @@ def run_command(
     say = say or Out()
     try:
         root = checkout(path)
+        # before the checks below, so the refusal and its host fallback come first
+        refuse_unlisted(root)
         ensure_pin(root, run, say)
         branch = _run("git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         if branch == "HEAD":
@@ -602,26 +713,118 @@ def run_command(
         )
     except (Refused, OSError, subprocess.CalledProcessError) as e:
         say(f"claude-cloud run: the cloud route failed: {e}", err=True)
-        say(f"claude-cloud run: run it on this host instead: {command}", err=True)
+        # cloud_run_guard sends a heavy run here, so without its prefix it would refuse the fallback again
+        host = "LOOP_HOST_RUN=harness-not-allowed " if isinstance(e, NotAllowed) else ""
+        say(f"claude-cloud run: run it on this host instead: {host}{command}", err=True)
         return RUN_FAILED
-    first, _, rest = message.partition("\n")
-    found = RUN_EXIT.match(first.strip())
+    found = RUN_EXIT.search(message)  # the first: a later one is the command's output
     if not found:
         say(f"claude-cloud run: the handoff commit names no `exit <n>` line:\n{message}", err=True)
         return RUN_FAILED
-    if rest.strip():
-        say(rest.strip("\n"))
+    if rest := message[found.end() :].strip("\r\n"):
+        say(rest)
     say(f"claude-cloud run: exit {found.group(1)}", err=True)
     return int(found.group(1))
 
 
-def check(path: str = ".", say: Out | None = None) -> int:
-    """Whether ``run`` can run here: a cloud environment (``resolve``), a clean pushed HEAD. One line per finding; 0 when
-    it can. It pins nothing."""
+AGY_CLOUD_FALSY = frozenset({"", "0", "false", "no", "off"})
+AGY_REQUIRED_TOOLS = ("git", "python3", "gh")
+AGY_PRESET_SDK_VARS = (
+    "ANDROID_HOME",
+    "JAVA_HOME",
+    "GOPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "FLUTTER_HOME",
+    "DOTNET_ROOT",
+)
+
+
+def is_agy_cloud(env: Mapping[str, str] | None = None) -> bool:
+    """Whether this process is running inside an Antigravity cloud VM (``agy-cloud``).
+
+    Requires a positive cloud-VM signal: ``ANTIGRAVITY_CLOUD`` set to a truthy value
+    (rejecting empty/whitespace and ``0``/``false``/``no``/``off``) or ``JULES_SESSION_ID``
+    non-empty. Local desktop/CLI markers such as ``/opt/antigravity`` or
+    ``ANTIGRAVITY_APP_DATA_DIR`` alone do not trigger ``agy-cloud`` mode.
+    A Claude Code session (``CLAUDECODE`` or ``CLAUDE_CODE_REMOTE`` set) is never
+    treated as ``agy-cloud``.
+    """
+    environ = os.environ if env is None else env
+    if environ.get("CLAUDECODE") or environ.get("CLAUDE_CODE_REMOTE"):
+        return False
+    cloud_flag = environ.get("ANTIGRAVITY_CLOUD", "").strip().lower()
+    if cloud_flag not in AGY_CLOUD_FALSY:
+        return True
+    return bool(environ.get("JULES_SESSION_ID", "").strip())
+
+
+def check_agy_cloud(
+    path: str = ".",
+    say: Out | None = None,
+    env: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> int:
+    """Run local VM diagnostics on an ``agy-cloud`` VM: validate checkout and required baseline
+    tools, and print advisory notes for any preset VM SDK env vars.
+
+    Does not require a Claude Code login, ``claude`` CLI, or ``.claude/settings.local.json`` pin.
+    """
     say = say or Out()
+    environ = os.environ if env is None else env
     try:
         root = checkout(path)
-        env, found = resolve(root, _run, say)
+        branch = _run("git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        head = _run("git", "-C", str(root), "rev-parse", "HEAD").stdout.strip()
+        missing = [tool for tool in AGY_REQUIRED_TOOLS if not which(tool)]
+        if missing:
+            raise Refused(
+                f"missing required tools on agy-cloud VM: {', '.join(missing)};"
+                " install required CLI tools explicitly in your setup or gate script"
+            )
+    except (Refused, OSError, subprocess.CalledProcessError) as e:
+        say(f"claude-cloud check: {e}", err=True)
+        return 1
+    preset = []
+    for var in AGY_PRESET_SDK_VARS:
+        val = environ.get(var, "").strip()
+        if val:
+            try:
+                Path(val).stat()
+                suffix = ""
+            except FileNotFoundError:
+                suffix = " (missing)"
+            except OSError:
+                suffix = " (unavailable)"
+            preset.append(f"{var}={val}{suffix}")
+    if preset:
+        say(
+            f"claude-cloud check: note: preset VM env vars ({', '.join(preset)});"
+            " setup and gate scripts should explicitly export project-owned SDK paths"
+        )
+    ref_label = "detached" if branch == "HEAD" else branch
+    say(f"claude-cloud check: ok, agy-cloud VM, {ref_label} at {head[:12]}")
+    return 0
+
+
+def check(
+    path: str = ".",
+    say: Out | None = None,
+    env: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    agy_cloud: bool = False,
+) -> int:
+    """In Claude mode, checks whether ``run`` can run here (a Claude cloud environment via
+    ``resolve`` and a clean pushed HEAD). On an ``agy-cloud`` VM (or with ``agy_cloud=True``),
+    runs a local VM diagnostic (checkout, baseline tools, and advisory preset SDK env var notes).
+    One line per finding; 0 on pass. It pins nothing."""
+    say = say or Out()
+    if agy_cloud or is_agy_cloud(env=env):
+        return check_agy_cloud(path=path, say=say, env=env, which=which)
+    try:
+        root = checkout(path)
+        refuse_unlisted(root)
+        env_id, found = resolve(root, _run, say)
         branch = _run("git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         head = _run("git", "-C", str(root), "rev-parse", "HEAD").stdout.strip()
         if branch == "HEAD":
@@ -630,7 +833,7 @@ def check(path: str = ".", say: Out | None = None) -> int:
     except (Refused, OSError, subprocess.CalledProcessError) as e:
         say(f"claude-cloud check: {e}", err=True)
         return 1
-    say(f"claude-cloud check: ok, environment {env} ({found}), {branch} at {head[:12]}")
+    say(f"claude-cloud check: ok, environment {env_id} ({found}), {branch} at {head[:12]}")
     return 0
 
 
@@ -647,6 +850,7 @@ def setup(
     say = say or Out()
     try:
         root = checkout(path)
+        refuse_unlisted(root)  # before the environment, its secrets or the pin change
         text = ENVS.committed(root, ENVS.DEFINITION)
         if text is None:
             raise Refused(
@@ -759,8 +963,18 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument(
         "--checkout", default=".", help="the checkout to run on (default: the current one)"
     )
-    sub.add_parser("check", help="say whether `run` can run in this checkout").add_argument(
-        "--checkout", default="."
+    check_help = (
+        "in Claude mode, check whether `run` can run here; on an `agy-cloud` VM"
+        " (or with `--agy-cloud`), run local VM diagnostics (SDK path notes are advisory)"
+    )
+    c = sub.add_parser("check", help=check_help, description=check_help)
+    c.add_argument(
+        "--checkout", default=".", help="the checkout to check (default: the current one)"
+    )
+    c.add_argument(
+        "--agy-cloud",
+        action="store_true",
+        help="run local agy-cloud VM diagnostics instead of Claude cloud `run` readiness",
     )
     r.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args(argv)
@@ -772,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
             words[0] if len(words) == 1 else shlex.join(words), args.timeout, args.checkout
         )
     if args.cmd == "check":
-        return check(args.checkout)
+        return check(args.checkout, agy_cloud=args.agy_cloud)
     if args.cmd == "setup":
         return setup(args.secret_as_variable, proof=not args.no_proof)
     return start(args.task_file, args.branch)

@@ -17,7 +17,14 @@ failure before the first turn (a cloud setup failure), which holds nothing to re
 **Follow-ups** (a fix pass, a merge of the base) are a fresh run whose brief points at the earlier
 report: after an idle hour the cache is cold, so the report is cheaper than the old
 transcript. That is a new pass with a new brief, not a dead child: a child that died before its
-report is resumed (above). A `run` may reuse the report path: a report already there counts only once
+report is resumed (above). For a Codex verifier on an unchanged PR head, a fresh pass is refused
+while an earlier pass is live or after `SATISFIED: yes` (including `same-family`), and permitted
+only once every earlier Codex session on that head is archived, every recorded Codex verdict has a
+valid timestamp with the latest ending `SATISFIED: no`, and a newly created (`created_at`) trusted
+non-verifier PR comment carrying an explicit evidence marker (`## Evidence`, `Manual:`, `Evidence:`,
+or `Proof:`) was posted strictly after every verdict timestamp and strictly after every earlier
+completed session's valid `created_at` (failing closed when session timestamps or PR metadata are
+missing, invalid, or unreadable). A `run` may reuse the report path: a report already there counts only once
 rewritten after the launch. `start` refuses one, since the `wait` after it has no launch
 time to compare.
 
@@ -115,7 +122,7 @@ each and `already archived` for one finished before, and prints which it kept. I
 labels the session `omni.pr=<owner>/<name>#<n>` (a start whose label fails archives the session and fails), and
 `reap` looks the PR up in that repository, never the caller's checkout; a PR it can't read keeps the worker. A verifier
 started with `--pr` carries the same label, so its spend groups by PR, but neither `reap` nor `reap --merged` holds or finds one
-on it: a verifier ends with its verdict. A lead's own `omni.pr` label may list several PRs, comma-joined: `python3 scripts/omnigent_agent.py own-pr <owner>/<name>#<n> [--session <id>]` adds them, in one write, to this session's (or the named one's), once, so a lead that lands a second PR or takes one over labels itself. `reap` holds a labelled session until every PR it lists is merged or closed. `own-pr` checks the ref's format only, with no GitHub call per ref, so a mistyped PR number keeps the session held by `reap` until the label is fixed. A
+on it: a verifier ends with its verdict. A lead's own `omni.pr` label may list several PRs, comma-joined: `python3 scripts/omnigent_agent.py own-pr <owner>/<name>#<n> [--session <id>]` adds them, in one write, to this session's (or the named one's), once, so a lead that lands a second PR or takes one over labels itself. `reap` holds a labelled session until every PR it lists is merged or closed. `own-pr` checks the ref's format only, with no GitHub call per ref, so a mistyped PR number keeps the session held by `reap` until the label is fixed. A helper started before its PR existed gets the label once the PR is known: `send --pr` adds it to a worker or verifier it reaches, and the `gh-quota` skill's gh shim adds a PR its session creates with `gh pr create`; a cloud session, whose VM can't reach the server, calls `sys_session_link_pr` with the PR's URL. A verifier's `start` or `run` with no `--pr` is refused when its title or report name names a PR or its brief asks for a PR's review, since a verifier with no label can't be tied to its PR's end; one that reviews something else (a spec, a local diff) needs none. A
 verdict does not release a worker, since the landing gate alone judges a verdict. `reap --merged [--pr <n>]` also
 finishes every live `--pr` worker whose PR is merged or closed, leaving an open PR's: the lead runs it after its merge, since `land` starts no Omnigent command (#4682). A finish that fails is printed and the rest still run, and
 `reap` then exits 1. It cannot tell an idle child whose report is still

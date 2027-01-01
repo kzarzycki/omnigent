@@ -15,9 +15,9 @@ uv run scripts/approvals.py check <build|merge> [pr]  # one line per missing pro
     uv run scripts/approvals.py check stalled              # every open PR land would take that its queue does not hold, or verified (a satisfied verdict on the head) and idle past `--stalled-after-hours` (the loop's `workflow.stalled_after_hours`, default 4) with no go or record: one line each, exit 1; one not judged here: its line, which changes no exit
     uv run scripts/approvals.py land [<pr>... [--only|--all]] [--wait] [--json]  # land named PR(s) (default --only) or every landable PR (bare or --all); exit 0, 1 or 3
     uv run scripts/gatekeeper.py auto-land <pr> [--dry-run]  # opt-in forge auto-land: squash-merge <pr> pinned to its head when origin/<base> sets land.auto_land: true, no land.queue is set, and check merge passes with merge: gates; exit 0 when merged or safely skipped
-    uv run scripts/approvals.py approve <spec|plan> <issue> [--withdraw]  # on a person's word; --withdraw supersedes the approval, removes approved:<point> and restores needs-owner
-    uv run scripts/approvals.py approve merge <pr> --head <sha> [--withdraw]  # an approver's go on that head
-    uv run scripts/approvals.py approve breakglass <pr> --head <sha> (--reason <why> [--expires <iso>] | --withdraw)  # an approver's word: --head applies to a withdrawal too (breakglass.md)
+    uv run scripts/approvals.py approve <spec|plan> <issue> [--question-id <id> | --withdraw]  # on a person's word; --question-id (every point) names the card they gave it on, refused unless `answered` where the ask store can read it; --withdraw supersedes the approval, removes approved:<point> and restores needs-owner
+    uv run scripts/approvals.py approve merge <pr> --head <sha> [--question-id <id> | --withdraw]  # an approver's go on that head
+    uv run scripts/approvals.py approve breakglass <pr> --head <sha> (--reason <why> [--expires <iso>] [--question-id <id>] | --withdraw)  # an approver's word: --head applies to a withdrawal too (breakglass.md)
     uv run scripts/approvals.py verdict <pr> <report>      # post a verifier report as a PR review
     uv run scripts/approvals.py report <report> [--prior <report>]  # check a verifier report as verdict reads it; posts nothing
     uv run scripts/approvals.py overlap <pr>|--files <path>... [--base <b>]  # other open PRs changing the same files: hunks, and whether the heads merge

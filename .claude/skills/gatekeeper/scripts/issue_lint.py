@@ -17,6 +17,8 @@ rules, by id:
     LBL-003  creating: approved:spec is an owner's approval, never set at creation
     INT-001  a title of at least 10 characters
     INT-002  a body saying something
+    INT-003  (warning) an imperative title: its clause after an optional `<area>:` and `Exx-yy ·` opens with a verb
+             of IMPERATIVES; a `Flaky:` or `Nightly red` title is exempt
     SPEC-001 the canonical headings of the spec's size (Problem, Solution, Acceptance with Before and After merge,
              Out of Scope; size:M and size:L also Implementation Decisions and Testing Decisions)
     SPEC-002 every Before merge bullet ends with its check, or is Manual: with its Evidence:
@@ -167,6 +169,36 @@ POINT_NAME = re.compile(
 )
 # titles the loop files itself, which pass intent on hygiene alone
 AUTOFILED = re.compile(r"^\s*(?:Flaky:|Nightly red\b)", re.IGNORECASE)
+
+# INT-003: what precedes a title's clause (a ticket number as `E18 —` or `E07-03 ·`, then an `<area>:` of one word)
+TITLE_PREFIX = re.compile(r"^\s*(?:E\d+(?:-\d+)?\s*[·—–-]\s*)?(?:[^\s:]+:\s+)?")
+# the verbs a title may open with: a repair verb for a bug, a build or change verb for the rest. A verb this lacks is
+# added here; one that mostly opens a title as a noun (`client`, `state`) stays out
+IMPERATIVES = frozenset(
+    """accept add adopt advise align allow answer apply archive attach audit automate avoid backfill backport batch
+    block bound break build bump cache cap capture carry centralize change check choose claim clarify clean
+    clear close collapse collect combine compare compress compute configure confirm connect consolidate convert
+    copy correct count cover create cut deduplicate default defer define delegate delete deliver deny deprecate
+    derive describe detach detect disable discard dispatch display do document downgrade drop emit enable encode
+    end enforce ensure escalate exclude exempt exit expand expire explain expose extend extract fail fetch file
+    fill filter finish fix flag fold follow forbid force format forward free gate generate give group guard
+    handle harden hide hold honor honour ignore implement import improve include increase index inform
+    initialize inject inline insert install integrate introduce investigate isolate judge keep kill land launch
+    let lift limit link lint list load lock log lower make mark mask match measure merge migrate mirror move
+    name narrow never normalize notify offer omit onboard open opt optimize order overhaul own package paginate
+    park parse pass persist pick pin place plan poll port post prefer prepare preserve prevent print probe
+    promote prompt propagate protect prove provide prune publish pull push put query queue quote raise rank rate
+    reach read reap rebase rebuild recheck reclaim record recover redact reduce refactor reflect refresh refuse
+    regenerate register reject relax release rely remind remove rename render reopen reorder repair replace
+    report reproduce require rerun research reserve reset resolve respect restart restore restrict resume
+    rethink retire retry return reuse reveal revert review revisit reword rework rewrite rotate route run
+    sandbox save say scaffold scan schedule scope seed select send separate serialize serve set settle shard
+    share shift ship shorten show shrink sign simplify skip slim sort spawn spec speed split stabilize stage
+    stamp standardize start stop store stream streamline strip stub submit support suppress surface swap switch
+    sync tag take teach tell terminate test throttle tidy tighten time track treat trigger trim trust try tune
+    turn unblock uncap unify uninstall unpin update upgrade upload use validate vendor verify wait wake warn
+    watch wire wrap write""".split()  # noqa: SIM905  # one word per element would be 250 lines
+)
 
 
 @dataclass
@@ -406,6 +438,7 @@ def lint(
         if found is None and not meaningful(strip_banner(body)):
             result.add("INT-002", "the body is empty: say the problem or the context")
         labels_rule(result, tracker_labels, strict)
+    title_rule(result, title)
     if creating and READY in names:
         result.add(
             "LBL-003", f"`{READY}` is the owner's approval: an item is never created with it"
@@ -463,6 +496,22 @@ def hygiene(
                 f"line {number} is an unedited placeholder: `{said[:60]}`",
                 public=f"line {number} is an unedited placeholder",
             )
+
+
+def title_rule(result: Result, title: str) -> None:
+    """INT-003, a warning: the title's clause opens with an imperative verb, so it names the change to make. An empty
+    title is INT-001's alone."""
+    if not title.strip() or AUTOFILED.match(title):
+        return
+    clause = title[TITLE_PREFIX.match(title).end() :]  # type: ignore[union-attr]  # every part is optional
+    first = re.match(r"(?:[Rr]e-)?([A-Za-z]+)(?![\w'])", clause.strip())
+    if first is None or first[1].lower() not in IMPERATIVES:
+        result.add(
+            "INT-003",
+            "the title opens with no imperative verb: name the change to make, as `<area>: <Verb> ...` (`Fix` or"
+            " `Stop` for a bug, `Add` or `Support` for the rest)",
+            WARNING,
+        )
 
 
 def labels_rule(result: Result, known: Mapping[str, set[str]] | None, strict: bool) -> None:

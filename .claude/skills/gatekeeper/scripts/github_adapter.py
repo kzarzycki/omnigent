@@ -1139,6 +1139,12 @@ def pr_changes(number: int) -> list[dict[str, Any]]:
     return files_read[number]
 
 
+def pull_times(number: int) -> tuple[str, str | None]:
+    """When PR #number was opened and merged (None for one GitHub does not show merged)."""
+    found = json.loads(gh("api", f"repos/{{owner}}/{{repo}}/pulls/{number}"))
+    return found["created_at"], found.get("merged_at")
+
+
 def merged_pull(number: int) -> dict[str, Any] | None:
     """PR #number as GitHub's REST API returns it, when it was merged; None for an open or closed PR, or an issue."""
     try:
@@ -1203,7 +1209,8 @@ def read_required(base: str) -> Required:
     except subprocess.CalledProcessError as error:
         if "(HTTP 403)" not in (error.stderr or "") or PLAN_LIMIT not in error.stderr:
             raise
-        print(f"GitHub enforces no rules on {base} here (its plan has none)")
+        # stderr: `check merge`'s first stdout line is its result, which a status description quotes
+        print(f"GitHub enforces no rules on {base} here (its plan has none)", file=sys.stderr)
         rulesets = ""
     protection = gh(
         "api",
@@ -2045,8 +2052,15 @@ def commit_checks(ref: str) -> dict[str, dict[str, Any]]:
 
 
 def job_log(job: int) -> str:
-    """An Actions job's log, by its id, which is its check run's."""
-    return gh("api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs")
+    """An Actions job's log, by its id, which is its check run's. gh >= 2.108 prints a log holding terminal escapes only
+    with `--allow-escape-sequences`, which an older gh refuses as an unknown flag."""
+    path = f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs"
+    try:
+        return gh("api", path, "--allow-escape-sequences")
+    except subprocess.CalledProcessError as exc:
+        if "unknown flag: --allow-escape-sequences" not in (exc.stderr or ""):
+            raise
+        return gh("api", path)
 
 
 def flaky_issue_ids() -> set[str]:
@@ -2184,6 +2198,7 @@ forge = Port(
     "flaky_issue_ids",
     "commit_tree",
     "repo_tags",
+    "pull_times",
     "tag_tree",
     "file_at",
     "pusher",

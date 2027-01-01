@@ -68,6 +68,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cos_values
 import intake_dispatcher
 import omnigent_hosts
+import rules
 
 RETENTION_DAYS = 14
 BOARD_MAX_KB = 4
@@ -740,8 +741,9 @@ class SessionLookup:
         m = SESSION_LINK_RE.search(link)
         if not m:
             return "unknown"
+        server = link[: m.start()]  # empty for the hostless `/c/<id>` a public repo's record holds
         # a session of another server would read as missing here
-        if not self.cmd and not (self.base and link[: m.start()].endswith(self.base)):
+        if not self.cmd and not (self.base and (not server or server.endswith(self.base))):
             return "unknown"
         sid = m[1]
         if sid not in self.seen:
@@ -754,6 +756,9 @@ class SessionLookup:
                 self.seen[sid] = "unknown"
                 self.errors.append(f"session {sid} ({e})")
                 self.failed_in_a_row += 1
+        # a hostless link may be another server's session, so only what this server knows of it counts
+        if not server and not self.cmd and self.seen[sid] == "missing":
+            return "unknown"
         return self.seen[sid]
 
     def _ask(self, sid: str) -> str:
@@ -1116,11 +1121,61 @@ def check_watchdog(
     return found, []
 
 
+# rules -----------------------------------------------------------------------------------------
+
+
+def check_rules(
+    values: cos_values.Values,
+    now: dt.datetime,
+    *,
+    archive: bool,
+    no_forge: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
+    """(findings, archived paths, refs not reached). No-op when the setup has no ``rules.yml``."""
+    if not rules.has_rules(values.home):
+        return [], [], []
+    found: list[str] = []
+    archived: list[str] = []
+    checked = rules.check_home(values.home, now=now)
+    found.extend(f"schema: {err}" for err in checked["errors"])
+    pruned = rules.prune_home(
+        values.home,
+        now=now,
+        dry_run=not archive,
+        no_forge=no_forge,
+        configured_board=values.path("board"),
+    )
+    for item in pruned["archived"]:
+        if archive:
+            found.append(
+                f"archived rule [{item['id']}] ({item['scope']}, {item['kind']}): {item['reason']}"
+            )
+        else:
+            found.append(
+                f"rule [{item['id']}] ({item['scope']}, {item['kind']}): {item['reason']} (would archive)"
+            )
+    if archive and pruned["archived"] and pruned["archive_file"]:
+        archived.append(pruned["archive_file"])
+    for item in pruned["stale_permanent"]:
+        found.append(
+            f"review permanent rule [{item['id']}] ({item['scope']}): "
+            f"last confirmed {item['last_confirmed']} ({item['age_days']}d ago) — {item['rule']}"
+        )
+    found.extend(pruned["board_sprawl"])
+    return found, archived, list(pruned["not_reached"])
+
+
 # main ------------------------------------------------------------------------------------------
 
 
 def scan(values: cos_values.Values, args: argparse.Namespace) -> dict:
     today = _date(args.today) if args.today else dt.datetime.now(dt.timezone.utc).date()
+    if args.now:
+        now = dt.datetime.fromisoformat(args.now.replace("Z", "+00:00"))
+    elif args.today and today is not None:
+        now = dt.datetime(today.year, today.month, today.day, 12, 0, 0, tzinfo=dt.timezone.utc)
+    else:
+        now = dt.datetime.now(dt.timezone.utc)
     retention, archived = check_retention(values, today, archive=not args.no_archive)
     hosts, offline = hosts_in_scope(values, args.hosts_json)
     lag, host_miss = check_pack_lag(hosts, args.installed_cmd, args.pack_repo or DEFAULT_PACK_REPO)
@@ -1143,21 +1198,28 @@ def scan(values: cos_values.Values, args: argparse.Namespace) -> dict:
     )
     watchdog, watchdog_miss = check_watchdog(
         values.get("server"),
-        dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now(dt.timezone.utc),
+        now,
         report_file=args.report_file,
         required=args.require_task,
         tasks_json=args.tasks_json,
     )
+    rules_found, rules_archived, rules_miss = check_rules(
+        values,
+        now,
+        archive=not args.no_archive,
+        no_forge=bool(getattr(args, "no_rules_forge", False)),
+    )
     return {
         "board": check_board(values.path("board")),
         "retention": retention,
-        "archived": archived,
+        "archived": archived + rules_archived,
         "decisions": check_decisions(values, today),
+        "rules": rules_found,
         "pack lag": lag,
         "restate": restate,
         "wip": wip,
         "watchdog": watchdog,
-        "not reached": host_miss + repo_miss + wip_miss + watchdog_miss,
+        "not reached": host_miss + repo_miss + wip_miss + watchdog_miss + rules_miss,
     }
 
 
@@ -1179,6 +1241,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--today", help=argparse.SUPPRESS)
     ap.add_argument("--now", help=argparse.SUPPRESS)
     ap.add_argument("--no-archive", action="store_true", help="report old reports, move none")
+    ap.add_argument(
+        "--no-rules-forge",
+        action="store_true",
+        help="skip GitHub lookups for workaround until_closed rules during rules pruning",
+    )
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--pack", help="a clone of the pack (its skills' sentences are the rules)")
     ap.add_argument("--pack-repo", help=f"where releases are tagged (default {DEFAULT_PACK_REPO})")

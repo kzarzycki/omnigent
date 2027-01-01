@@ -39,6 +39,10 @@ cloud:
   env: <name or env_ id>           # the environment of every repo's cloud sessions
   envs: {<owner/repo>: <name or env_ id>}
   setup_script: <path>             # claude-cloud-env's script, else .agents/scripts/cloud-setup.sh
+  pools:                           # vendor-generic multi-cloud load-balancing pools (#5357); any harness plugs in
+    claude-cloud: {soft_cap: 20, priority: 1, weight: 1.0, family: claude}
+    agy-cloud: {soft_cap: 20, priority: 2, weight: 1.0, family: gemini, model: <id>}
+    codex-cloud: {soft_cap: 20, priority: 3, enabled: false, family: codex, login: codex}
 ledger:
   path: <path>                     # the loop's ledger, else docs/ledger.md
 workflow:
@@ -54,6 +58,19 @@ verifier:
   angles:                          # extra verifier passes (#5217), only in the repo's committed file
     security: {enabled: true, skill: <skill>, triggers: {paths: ["**/auth/**"]}}
 ```
+
+**Cloud pools.** A pool's `harness_id` is an `acp:<name>` id, `acp:<pool name>` by default. A built-in pool takes its
+harness's model family and ignores `family:`; a third vendor's family is its model's where the model names one, else its
+`family:`, else unknown, which `cross_family: required` excludes. `harnesses:` cannot name a third vendor, so a developer
+allows one with any entry for that pool in a local file (`loop.local.yml` or `~/.agents/loop.yml`); an `agent` or
+`harness_id` other than the default must come from such a file too, never from the repo's.
+
+**Daily-quota cooldown (#5379).** A start, `wait` or `watch` that fails because a pool's vendor reports its daily allowance spent
+("used today's allowance", or an HTTP 429 naming a daily allowance, quota or limit) cools that pool down until the reset the error names, else the next
+00:00 UTC. Pool selection skips it, a preferred or positional pool included, so starts fail over to another vendor; with
+none left the start fails listing each cooldown's end. `--harness <pool>` still runs the pool you name.
+`omnigent_agent.py pool-cooldown show` lists the cooldowns and `pool-cooldown clear [pool]` lifts one or all. They are
+kept per host account in `${XDG_CACHE_HOME:-~/.cache}/the loop/verifier-harnesses.json`.
 
 **Allowed harnesses.** `harnesses:` lists the harnesses the developer lets this code go to: `claude` (its cloud mode
 too, on the same login), `codex` and `agy`. The first of `<repo>/.agents/loop.local.yml`, `~/.agents/loop.local.yml`
@@ -135,10 +152,21 @@ validated from `origin/<base>` (else the default branch), never the working tree
 it is judged by; the working tree's copy only with `working_tree=True` (a pre-commit check, `check setup`) or with no such
 ref. Each start prints `model: <id> (from flag|setup|machine|repo|checkout|harness), effort: ...` on
 stderr, beside a verifier's harness and `Harnesses:` lines; the brief's
-`AGENT_SIGNATURE` still names the model and effort the server recorded. `start` refuses a model the agent's harness doesn't
-list on the host the child runs on (`GET /v1/hosts/<host>/harnesses/<harness>/model-options`: each row's `id` and `model`, so
-`sonnet` and `claude-sonnet-5-5` both pass), naming the ids it does, refuses a Codex model (`gpt-<generation>-<tier>`) when
-the list has a newer generation, naming it (`--allow-older-model` for a deliberate pin), and one it can't check because the
-list doesn't load (an ACP harness has no host list: `start` passes the id on, saying so): Omnigent launches an unlisted id on
-the harness default with no error. A launch that fails on capacity (`server_overloaded`, a rate limit) is retried later
-with backoff on the same model, never on another, which would leave the work on a model nobody chose.
+`AGENT_SIGNATURE` still names the model and effort the server recorded. `start` enforces a cross-harness family guard
+pre-launch: a model from another vendor family (`claude` including `opus`/`sonnet`/`haiku`/`fable`, `gemini`, `codex`)
+is refused before creating a session or VM, even when the host exposes no model list. Without `--model`, a role's
+configured default model is used only when it is compatible with the target harness and (when a target catalog is
+available) listed there; otherwise `start` walks the role's `fallback` entries for that harness and then matching
+`cloud.pools` defaults, skipping entries with no usable model ID. If no compatible, available model ID is found from the
+role default, fallbacks, or pool (including when another role configures an incompatible model or a matching fallback
+omits `model`), `start` fails fast pre-launch naming `--model`. Explicit `--model` is always validated strictly with no
+fallback. `start` refuses a model the agent's harness doesn't list on the host the child runs on
+(`GET /v1/hosts/<host>/harnesses/<harness>/model-options`: each row's `id` and `model`, so `sonnet` and
+`claude-sonnet-5-5` both pass), naming the ids it does, refuses a Codex model (`gpt-<generation>-<tier>`) when the list
+has a newer generation, naming it (`--allow-older-model` for a deliberate pin), and refuses one it can't check because
+the list doesn't load. When `model-options` is unsupported (HTTP 501, e.g. ACP harnesses such as `agy-cloud`), `start`
+checks the selected host's `/v1/hosts` harness catalog first and falls back to the server agent record only when the
+selected host has no list for that harness; only when neither exposes a list does `start` pass a family-compatible id on
+unchecked, saying so: Omnigent launches an unlisted id on the harness default with no error. A launch that fails on
+capacity (`server_overloaded`, a rate limit) is retried later with backoff on the same model, never on another, which
+would leave the work on a model nobody chose.
