@@ -738,6 +738,8 @@ async def test_host_model_options_antigravity_native_catalog_and_refuses_unknown
     spec.loader.exec_module(omnigent_agent)
     # Which harnesses may start depends on the machine's loop config and login, not on this test.
     monkeypatch.setattr(omnigent_agent, "harness_refusal", lambda *_args: "")
+    # A start waits while the host is over capacity, so a busy test machine would hang here.
+    monkeypatch.setattr(omnigent_agent, "wait_for_room", lambda *_args: None)
 
     created: list[tuple[str, str | None]] = []
     sent: list[str] = []
