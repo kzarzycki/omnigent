@@ -57,7 +57,8 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   `project-template-test-`, `gate-slot-test-`, `agent-sync-home-`, `engineering-fixture-`,
   `code-mode-check-`, `playwright-artifacts-`, `cloud-verifier-`, `terraform-task-bin-`, `tmp.`,
   `TemporaryDirectory.`), each removed with its size reported. macOS's own folders (`com.apple.*`, or any carrying the `restricted` flag that
-  System Integrity Protection guards) are skipped without a line. A directory a live
+  System Integrity Protection guards) are skipped without a line. One in macOS's per-user `$TMPDIR` (`/var/folders/…/T`) that macOS refuses to
+  remove (`EPERM`) is kept and named without failing the round; any other failed remove fails it. A directory a live
   process holds, or one another user owns, is kept and named in the report; files and symlinks
   there are left alone. Scratch homes and proof directories belong under `$TMPDIR`, made with
   `T=$(mktemp -d)` and removed on exit (`trap 'rm -rf "$T"' EXIT`), never left under `/var/tmp`
@@ -88,13 +89,18 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
     checkout's copy at the same path; a `.terraform/`; an ignored directory holding no file (only empty directories); `.apm-local/`; a `.claude/settings.local.json`
     holding only the cloud-environment pin (`remote.defaultEnvironmentId`); anything under
     `logs/`, `tmp/` or `.bootstrap-state/`; or what `apm.lock.yaml` lists as deployed by
-    `apm install`. `git worktree remove` deletes ignored files, so a `.env`, a hand-written
+    `apm install` (in a folder it deploys to, each other file is judged by this same list). `git worktree remove` deletes ignored files, so a `.env`, a hand-written
     skill or a nested worktree keeps the worktree; a clone SwiftPM keeps under
     `.build/checkouts/` does not.
 
   A kept worktree's log line names every path and reason that holds it.
 - **Environments:** `.venv` and `node_modules` beside their manifest, in a checkout under
   `~/dev` with no process in it and no change for 14 days (`--idle-days`).
+- **Stale build output:** ignored build and cache directories (`build`, `dist`, `target`,
+  `.build`, `DerivedData`, `.gradle`, `.kotlin`, `.cxx`, `.next`, `.turbo`, `coverage`,
+  `test-results`, `playwright-report`, `snapshot_failures`, `.pytest_cache`, `.mypy_cache`,
+  `.ruff_cache`, `__pycache__`, `static/web-ui`, or one holding `CACHEDIR.TAG`) in a checkout
+  under `~/dev` with no process in it and nothing inside changed for 3 days.
 - **Looping supervisors:** `omnigent-supervise-*` systemd user units that are not active, or
   restarted over 3 times and started within the last hour. `Restart=always` hides a unit that
   exits at once, so its manager sees only silence. They go to the chief of staff with each
@@ -196,7 +202,8 @@ at most 30 per message:
   0, 1 or 2, or exits 1 with no finding makes the run exit 1. A checkout a finding names is first
   brought up to date, then the doctor runs again: a finding that clears is logged, not told.
   With a clean tree it is installed from its committed lock (its `agent-sync` or `agent:sync`
-  mise task with `--frozen` when its `mise.toml` has one, else `apm install --frozen`), after a
+  mise task with `--frozen` when its `mise.toml` is there and the checkout's own config defines
+  one, inline, included or as a file task, never a parent folder's or the global one; else `apm install --frozen`, through `mise exec` when `mise which apm` resolves it), after a
   fast-forward to origin's default branch (`git merge --ff-only`, not `git pull`, which follows the
   branch's own upstream) when it is on that branch with no local commits. A checkout that runs
   services (a process has it open or names it, or a systemd or launchd unit names its path, also
@@ -206,7 +213,8 @@ at most 30 per message:
   `generated_at` would dirty the tree and block the next pull, and puts back any committed agent
   file it changed (`.claude`, `.agents`, `.codex`, `AGENTS.md`, `CLAUDE.md`, `.apm`), since
   committed copies change only in a bump PR: that change is itself a finding, as is a failed
-  install and a checkout with neither the task's `mise` nor `apm` on `PATH`.
+  install, a checkout where `mise tasks ls` fails (nothing is installed there) and one with neither
+  a sync task of its own nor `apm` (via `mise` or on `PATH`).
 - **Forwarders without their target:** a forwarder script in the home skill install
   (`~/.agents/skills`, `~/.claude/skills`; one that says it "only forwards to another skill's
   script") whose target skill is not installed beside it exits naming that skill. The run then

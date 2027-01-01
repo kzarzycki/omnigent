@@ -268,10 +268,11 @@ def _done_ids_from_factory(source: str) -> set[str]:
             data = json.load(r)
     else:
         data = json.loads(Path(source).read_text())
+    work = data.get("work") or {}
     return {
-        str(i["id"])
-        for i in (data.get("initiatives") or [])
-        if isinstance(i, dict) and i.get("state") == "done" and i.get("id")
+        str(row["id"])
+        for row in [*(work.get("main") or []), *(work.get("parked") or [])]
+        if row.get("source") == "manifest" and row.get("finished")
     }
 
 
@@ -323,7 +324,8 @@ def main(argv: list[str] | None = None) -> int:
     pr = sub.add_parser("prune", help="Remove done initiatives by id or from factory data.json")
     pr.add_argument("--done-ids", default="", help="Comma-separated initiative ids to remove")
     pr.add_argument(
-        "--factory-json", help="Path or URL to factory data.json to prune state=done entries"
+        "--factory-json",
+        help="Path or URL to factory data.json to prune the entries whose work is all closed",
     )
 
     args = p.parse_args(argv)

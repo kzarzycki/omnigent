@@ -140,7 +140,7 @@ an issue assigned to anyone but the account it runs as. Once it passes, `uv run 
 assigns the approver (who added `approved:spec`, read from the issue's timeline) where no
 one is and the PR its issue's assignees. Before assigning it comments `Assigned: @<login>`
 on the issue as the record that the loop made the assignment; when that comment is refused
-it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (engineering-loop's references/agent-tracking.md). When you park an issue (`needs-owner`) or drop
+it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (engineering-loop's references/agent-tracking.md). When you park an issue (`loop:hold`) or drop
 it, run `uv run <engineering-loop>/scripts/loop.py release <issue>`: it removes an assignee that record
 names, unless someone assigned them again after the loop did, and keeps any other. Assign by hand
 only a person: `gh issue edit <number> --add-assignee <login>`.
@@ -183,7 +183,8 @@ shows whose each ticket is. Where the project ranks work, the board's `Priority`
 field holds it, since it takes one value per item, in its options' order, where an item can carry
 several labels; the gate never reads it. `uv run <this skill's folder>/scripts/board.py column <issue>` prints the later of the
 loop column the issue's board column shows and the one its labels give, so an issue with `approved:spec` reads
-`Ready` even when its move failed or the repo has no board. Both take and print the loop's names.
+`Ready` even when its move failed or the repo has no board. A move to `Ready` is refused, and `Ready` on the board is
+not printed, while the issue's spec is not approved: a column approves nothing, since agents may share the owner's account. Both take and print the loop's names.
 The board's `Risk` single-select field (`Low`, `Medium`, `High`) holds a PR's risk beside its `risk:high`
 label, one value where labels could show two. `check merge` sets it, adding the PR to the board: `High` beside
 the label, else the verifier's `Risk:` word, so whoever makes the risk call sets it; a field already at `High`

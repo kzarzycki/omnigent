@@ -18,12 +18,12 @@ inspection.
                          [--dry-run] [--json]
 
 Actionable intake classes:
-* ``unclaimed-bug``: open ``kind:bug`` issue (not an ``epic`` container, not ``needs-owner`` or
-  ``loop:hold``, no open linked PR, no active ``Session`` claim).
-* ``approved-spec``: open ``approved:spec`` issue (not an ``epic`` container, not ``needs-owner`` or
-  ``loop:hold``, no open linked PR, no active ``Session`` claim).
-* ``stalled-pr``: open PR carrying ``loop:dequeued`` or failing checks (not ``loop:hold`` or
-  ``needs-owner``) whose owning ``Session`` is idle/stopped (routed directly to that Lead) or
+* ``unclaimed-bug``: open ``kind:bug`` issue (not an ``epic`` container, not ``needs-owner``,
+  ``loop:hold`` or an open ask, no open linked PR, no active ``Session`` claim).
+* ``approved-spec``: open ``approved:spec`` issue (not an ``epic`` container, not ``needs-owner``,
+  ``loop:hold`` or an open ask, no open linked PR, no active ``Session`` claim).
+* ``stalled-pr``: open PR carrying ``loop:dequeued`` or failing checks (not ``loop:hold``,
+  ``needs-owner`` or an open ask) whose owning ``Session`` is idle/stopped (routed directly to that Lead) or
   missing/archived (routed to the repo's owning PM or ``cos_session``).
 """
 
@@ -46,6 +46,7 @@ from typing import Any, Callable, Protocol, runtime_checkable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cos_values
+import factory_asks
 
 DEFAULT_COOLDOWN_SECONDS = 1800.0
 DELIVERY_MODES = ("steer", "queue_on_idle")
@@ -55,6 +56,8 @@ BUG_LABEL = "kind:bug"
 APPROVED_SPEC_LABEL = "approved:spec"
 EPIC_LABEL = "epic"
 DEQUEUED_LABEL = "loop:dequeued"
+# `needs-owner` is the GitHub ask store's label, and an item not migrated yet still waits by it; an Omnigent ask is a
+# card, which `open_asks` names
 SKIP_LABELS = frozenset({"needs-owner", "loop:hold"})
 
 RUNNING_STATES = frozenset({"running", "launching", "queued", "starting"})
@@ -994,7 +997,7 @@ def _format_dispatch_message(
     if kind == "unclaimed-bug":
         return (
             f"[Intake] Unclaimed bug {ref}{link}: {title}\n"
-            f"Action: triage and start a lead (or park with `needs-owner` if owner input is required)."
+            f"Action: triage and start a lead (or park with `loop:hold` if owner input is required)."
         )
     if kind == "approved-spec":
         return (
@@ -1028,6 +1031,7 @@ def evaluate_repo(
     delivery: str = DEFAULT_DELIVERY,
     dry_run: bool = False,
     bootstrap: bool = False,
+    open_asks: frozenset[str] = frozenset(),
 ) -> list[DispatchDecision]:
     """Evaluate one repo snapshot and execute (or plan, under ``dry_run``) dispatches."""
     norm = normalize_repo_snapshot(snapshot)
@@ -1052,6 +1056,12 @@ def evaluate_repo(
             issue_sessions[num] = sid
 
     decisions: list[DispatchDecision] = []
+
+    def waits_for_owner(number: int, low_labels: set[str]) -> str | None:
+        """Why the item is the owner's to move: a skipped label, or an open ask."""
+        if blocked := sorted(low_labels & SKIP_LABELS):
+            return f"excluded_label:{','.join(blocked)}"
+        return "open_ask" if f"{repo}#{number}".lower() in open_asks else None
 
     def _emit_or_suppress(
         *,
@@ -1247,8 +1257,7 @@ def evaluate_repo(
             )
             continue
 
-        if low_labels & SKIP_LABELS:
-            blocked = sorted(low_labels & SKIP_LABELS)
+        if waiting := waits_for_owner(num, low_labels):
             decisions.append(
                 DispatchDecision(
                     repo=repo,
@@ -1256,7 +1265,7 @@ def evaluate_repo(
                     number=num,
                     kind=kind,
                     action="skip",
-                    reason=f"excluded_label:{','.join(blocked)}",
+                    reason=waiting,
                     title=title,
                     url=url,
                 )
@@ -1327,8 +1336,7 @@ def evaluate_repo(
         if not dequeued and not failing:
             continue
 
-        if low_labels & SKIP_LABELS:
-            blocked = sorted(low_labels & SKIP_LABELS)
+        if waiting := waits_for_owner(num, low_labels):
             decisions.append(
                 DispatchDecision(
                     repo=repo,
@@ -1336,7 +1344,7 @@ def evaluate_repo(
                     number=num,
                     kind="stalled-pr",
                     action="skip",
-                    reason=f"excluded_label:{','.join(blocked)}",
+                    reason=waiting,
                     title=title,
                     url=url,
                 )
@@ -1438,14 +1446,21 @@ def sweep(
     delivery: str = DEFAULT_DELIVERY,
     dry_run: bool = False,
     bootstrap: bool = False,
+    open_asks: Callable[[], frozenset[str]] = frozenset,
 ) -> dict[str, Any]:
-    """Run one stateless intake sweep across ``repos`` and return a JSON-serializable report."""
+    """Run one stateless intake sweep across ``repos`` and return a JSON-serializable report. When ``open_asks``
+    (the refs blocked on the owner) can't be read nothing is dispatched, since a blocked item would look free."""
     ts = time.time() if now is None else float(now)
     dedupe = DedupeStore.load(state_file)
     all_decisions: list[DispatchDecision] = []
     errors: list[dict[str, str]] = []
+    asks: frozenset[str] = frozenset()
+    try:
+        asks = open_asks()
+    except Exception as exc:  # noqa: BLE001
+        errors += [{"repo": repo, "error": f"open asks not read: {exc}"} for repo in repos]
 
-    for repo in repos:
+    for repo in repos if not errors else ():
         try:
             snap = fetch(repo)
         except Exception as exc:  # noqa: BLE001
@@ -1472,6 +1487,7 @@ def sweep(
                 delivery=delivery,
                 dry_run=dry_run,
                 bootstrap=bootstrap,
+                open_asks=asks,
             )
         )
 
@@ -1662,6 +1678,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
+    # offline (fixed session states) reads no ask store either
+    live = isinstance(adapter, OmnigentRuntimeAdapter)
     cos_session = args.cos_session or values.get("cos_session")
     report = sweep(
         repos,
@@ -1675,6 +1693,7 @@ def main(argv: list[str] | None = None) -> int:
         delivery=args.delivery,
         dry_run=args.dry_run,
         bootstrap=args.bootstrap,
+        open_asks=(lambda: factory_asks.carded_refs(values.home)) if live else frozenset,
     )
     print(json.dumps(report, indent=2, sort_keys=True) if args.json else render_text(report))
     has_dispatch_errors = any(d["action"] == "error" for d in report["decisions"])

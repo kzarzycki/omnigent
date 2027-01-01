@@ -43,7 +43,7 @@ HARNESSES = ("claude", "claude-cloud", "codex", "agy", "agy-cloud")
 # Omnigent ACP id (`acp:claude-cloud`) is read without its prefix
 HARNESS_IDS = {
     "claude": ("claude", "claude-native", "native-claude", "claude-sdk", "claude_sdk", "claude-cloud"),
-    "codex": ("codex", "codex-native", "native-codex"),
+    "codex": ("codex", "codex-native", "native-codex", "codex-cloud"),
     "agy": (
         "agy", "agy-native", "agy-cloud", "antigravity", "antigravity-native", "native-antigravity",
         "google-antigravity",
@@ -461,6 +461,47 @@ def _int(where: str, value: Any) -> str | None:
     return None if ok else f"{where}: {value!r} is not a whole number"
 
 
+def _positive_int(where: str, value: Any) -> str | None:
+    ok = isinstance(value, int) and not isinstance(value, bool) and value >= 1
+    return None if ok else f"{where}: {value!r} is not a positive whole number"
+
+
+def _non_negative_int(where: str, value: Any) -> str | None:
+    ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return None if ok else f"{where}: {value!r} is not a whole number, 0 or more"
+
+
+def _pool_roles(where: str, value: Any) -> str | None:
+    if isinstance(value, list) and value and all(v in ROLES for v in value):
+        return None
+    return f"{where}: {value!r} is not a non-empty list of {', '.join(ROLES)}"
+
+
+def _acp_id(where: str, value: Any) -> str | None:
+    """A pool's `harness_id` is an Omnigent ACP id, so no pool can name a host harness (`claude-native`) and turn its
+    sessions into cloud ones."""
+    if isinstance(value, str) and value.startswith("acp:") and value != "acp:":
+        return None
+    return f"{where}: {value!r} is not an `acp:<name>` harness id"
+
+
+# vendor-generic cloud harness pool name (e.g. `claude-cloud`, `agy-cloud`, `codex-cloud`, or any future cloud harness)
+POOL_NAME = re.compile(r"[a-z][a-z0-9._-]*")
+CLOUD_POOL: dict[str, Any] = {
+    "soft_cap": _positive_int,
+    "priority": _non_negative_int,
+    "weight": _limit(0, True),
+    "enabled": _bool,
+    "agent": _text,
+    "harness_id": _acp_id,
+    "family": _text,
+    "login": _text,
+    "roles": _pool_roles,
+    "model": _text,
+    "effort": _text,
+}
+SCHEMA["cloud"]["pools"] = ("map", POOL_NAME, CLOUD_POOL)
+
 # the loop's workflow (#4755), out of the repo policy: `check stalled`'s idle limit (the supervisor passes it as
 # `--stalled-after-hours`), and whether a claim needs a session URL and the issue field it writes one to (loop.py)
 # and `enabled` (#4595): false in any layer turns the loop off for that developer; true where it is not set
@@ -537,6 +578,47 @@ def _auto(where: str, value: Any) -> str | None:
     )
 
 
+def _level_spec(where: str, value: Any) -> str | None:
+    """`risk.levels[].spec`: `auto`, `approval`, the legacy `policy`, or a list as `spec.auto` takes."""
+    if value in ("policy", "approval", "auto") or (
+        isinstance(value, list) and not _auto(where, value)
+    ):
+        return None
+    return f"{where}: {value!r} is not one of policy, approval, auto or a list of spec classes"
+
+
+def _spec_value(value: Any, where: str) -> Any:
+    """A `spec` value (`auto`, `approval` or a list) as `spec.auto` holds it."""
+    if isinstance(value, list):
+        return value
+    if value in ("auto", "approval"):
+        return value == "auto"
+    raise ConfigError(f"{where}: must be auto, approval or a list of spec classes, not {value!r}")
+
+
+def current_spec(data: dict[str, Any], where: str) -> dict[str, Any]:
+    """`data`, a parsed .gatekeeper.yml, with `spec: <value>` and `spec.default` read as `spec.auto`, in a `branches:`
+    entry too, as gatekeeper.py's current_spec reads them (#5711); both `auto` and `default` set is refused."""
+    data = dict(data)
+    value = data.get("spec")
+    if isinstance(value, (str, list)):
+        data["spec"] = {"auto": _spec_value(value, f"{where}: spec")}
+    elif isinstance(value, dict) and "default" in value:
+        if "auto" in value:
+            raise ConfigError(f"{where}: sets both spec.auto and spec.default: keep spec.default")
+        data["spec"] = {k: v for k, v in value.items() if k != "default"}
+        data["spec"]["auto"] = _spec_value(value["default"], f"{where}: spec.default")
+    branches = data.get("branches")
+    if isinstance(branches, dict):
+        data["branches"] = {
+            pattern: current_spec(entry, f"{where}: branches.{pattern}")
+            if isinstance(entry, dict)
+            else entry
+            for pattern, entry in branches.items()
+        }
+    return data
+
+
 BOT_WAIVABLE = ("issue", "evidence")
 
 
@@ -567,7 +649,7 @@ RISK_LEVEL = Required(
     name=_text,
     label=_text,
     when={"always": _bool, "labels": _strings, "paths": _strings, "verifier": _bool},
-    spec=("policy", "approval"),
+    spec=_level_spec,
     merge=("gates", "go", "approval"),
     rerun=_bool,
     # what reviews the level's merge (gatekeeper.py's REVIEWERS, #4754)
@@ -621,7 +703,7 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
         "cross_family": ("preferred", "required"),
         "same_family": ("never", "low", "high", "when_unavailable", "allow"),
     },
-    "incubating": {"append_paths": _strings, "waive": _strings},
+    "incubating": {"append_paths": _strings, "waive": _strings, "stale_days": _int},
     "plan": {"always": _bool, "labels": _strings},
     "signoff": {"always": _bool, "labels": _strings, "paths": _strings},
     "issue_lint": {
@@ -654,7 +736,14 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
         "require_trail": _bool,
         "remote": _text,
         "pre_land": _command,
-        "head_proof": Required("status", "env", status=_text, env=_strings),
+        "head_proof": Required(
+            "status",
+            "env",
+            status=_text,
+            env=_strings,
+            test_paths=_strings,
+            exempt_paths=_strings,
+        ),
     },
     "select": {
         "build_inputs": _strings,
@@ -747,7 +836,7 @@ def current_keys(data: dict[str, Any], where: str) -> dict[str, Any]:
     """`data`, the base's parsed policy, with each old key read under its current name, or dropped where it is no
     merge rule, one `ignored:` line each, as gatekeeper.py's current_keys reads it: a PR that bumps the pack across a
     rename can't change the base's copy. A key set under both its names is refused."""
-    data = dict(data)
+    data = current_spec(data, where)
 
     def holds(section: str, key: str) -> bool:
         return isinstance(data.get(section), dict) and key in data[section]
@@ -837,6 +926,8 @@ GATEKEEPER_MOVED: dict[str, str] = {
 }
 
 
+# a `min_pack` value, as gatekeeper.py's RELEASE reads it; a test holds the two to the same pattern (#5246)
+RELEASE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?")
 # policy-file flags the gatekeeper refuses when present but empty (`auto_land:`, `auto_land: ~`)
 GATEKEEPER_NOT_EMPTY = {"land": ("auto_land",)}
 
@@ -851,6 +942,7 @@ def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str,
         raise ConfigError(f"{where}: must hold a map of sections, not {type(data).__name__}")
     if errors := old_spellings(data, where):
         raise ConfigError("\n".join(errors))
+    data = current_spec(data, where)
     for key, value in data.items():
         if key in OPERATIONAL_KEYS:
             errors.append(
@@ -860,6 +952,11 @@ def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str,
             errors += [f"{where}: {key}: {GATEKEEPER_MOVED[key]}"] if strict else []
         elif key == "branches":
             errors += _target_errors(value, where, strict)
+        elif key == "min_pack":  # no section: the oldest gatekeeper that may judge
+            if not RELEASE.fullmatch(str(value)):
+                errors.append(
+                    f"{where}: min_pack: must be a release such as `0.38.0`, not {value!r}"
+                )
         elif key == "tracker" and value == "local":  # tickets are files (the gatekeeper's ask.py)
             continue
         elif key not in GATEKEEPER_SCHEMA:
@@ -1026,7 +1123,10 @@ def load_gatekeeper(
         not working_tree
         and _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0
     ):
-        shown = _git(root, "show", f"{ref}:{GATEKEEPER_FILE.as_posix()}")
+        try:
+            shown = _git(root, "show", f"{ref}:{GATEKEEPER_FILE.as_posix()}")
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"{ref}:{GATEKEEPER_FILE}: not readable: {e}") from None
         if shown.returncode:
             return {}, ""
         where = f"{ref}:{GATEKEEPER_FILE}"
@@ -1161,10 +1261,10 @@ def watched_files(home: Path | None = None) -> list[Path]:
 
 def _read_file(path: Path) -> str | None:
     try:
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"{path}: not readable: {e}") from None
 
 
@@ -1218,7 +1318,12 @@ def load_config(
     def repo_text(rel: Path) -> str | None:
         if root is None:
             return None
-        return read(rel) if read else _read_file(root / rel)
+        if not read:
+            return _read_file(root / rel)
+        try:
+            return read(rel)
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"{root / rel}: not readable: {e}") from None
 
     found: dict[str, tuple[str, str | None]] = {}
     found["checkout"] = (str(root / LOCAL_FILE) if root else "", repo_text(LOCAL_FILE))
@@ -1346,11 +1451,41 @@ def harness_refusal(config: Config, harness: str, env: Any = None) -> str:
     setting and the file to edit; '' when it may."""
     allowed, source = allowed_harnesses(config, env)
     bare = harness.removeprefix("acp:")
+    pool = next(
+        (
+            p
+            for p in cloud_pools(config).values()
+            if harness in (p["name"], p["agent"], p["harness_id"])
+            or bare in (p["name"], p["agent"], p["harness_id"].removeprefix("acp:"))
+        ),
+        None,
+    )
+    if pool is not None and not pool["enabled"]:
+        return f"cloud pool {pool['name']} is disabled (`enabled: false` in {pool['source']})"
+    # Built-in harness ids always map to their own login key; a pool's `login:` can never relabel them.
     name = next((n for n, ids in HARNESS_IDS.items() if bare in ids), "")
+    # A third vendor's opt-in covers its ACP id alone, never a host harness of the same word.
+    if not name and pool is not None and pool["local"] and harness == pool["harness_id"]:
+        # A third-vendor cloud pool outside HARNESS_IDS may only be authorized by a developer-controlled
+        # layer (never by the committed repo `.agents/loop.yml` alone).
+        if not pool["login"]:
+            return ""
+        if pool["login_local"]:
+            name = next((n for n, ids in HARNESS_IDS.items() if pool["login"] in ids), "")
     if name and name in allowed:
         return ""
     said = f"harness {harness or '(none named)'} is not allowed"
     if not name:
+        if pool is not None and pool["unowned"]:
+            return (
+                f"{said}: the repo file sets {', '.join(pool['unowned'])} of third-vendor cloud pool {pool['name']};"
+                f" set it in a local loop config to allow it"
+            )
+        if pool is not None and not pool["local"]:
+            return (
+                f"{said}: third-vendor cloud pool {pool['name']} is declared only in {pool['source']};"
+                f" enable it in a local loop config to allow it"
+            )
         return f"{said}: `harnesses:` can only allow {', '.join(HARNESS_IDS)}"
     value, _ = config.value("harnesses")
     if value:
@@ -1393,6 +1528,23 @@ def prefers_cross_family(config: Config) -> bool:
     return value == "preferred"
 
 
+def verifier_cross_family_mode(config: Config, policy: dict[str, Any] | None = None) -> str:
+    """Effective verifier cross-family constraint: `required` when repo policy `.gatekeeper.yml` sets
+    `verifier.cross_family: required`, else `preferred` when `.gatekeeper.yml` sets `verifier.cross_family: preferred`
+    or `agents.verifier.cross_family` in loop.yml says `preferred`, else `off`."""
+    verifier = policy.get("verifier") if isinstance(policy, dict) else None
+    policy_cf = (
+        str(verifier.get("cross_family") or "").strip().lower()
+        if isinstance(verifier, dict)
+        else ""
+    )
+    if policy_cf == "required":
+        return "required"
+    if policy_cf == "preferred" or prefers_cross_family(config):
+        return "preferred"
+    return "off"
+
+
 def for_harness(
     resolved: dict[str, tuple[Any, str]], harness: str
 ) -> tuple[str | None, str | None, str]:
@@ -1419,6 +1571,80 @@ def cloud_env(config: Config, slug: str = "") -> tuple[str, str]:
         if cloud.get("env"):
             return str(cloud["env"]), f"{layer.path} (cloud.env)"
     return "", ""
+
+
+DEFAULT_POOL_SOFT_CAP = 20
+DEFAULT_POOL_PRIORITY = 100
+DEFAULT_POOL_WEIGHT = 1.0
+
+
+def cloud_pools(config: Config) -> dict[str, dict[str, Any]]:
+    """Configured vendor-generic cloud harness pools (`cloud.pools.<name>`), merged across layers lowest-first per
+    pool and field so a higher layer (e.g. `.agents/loop.local.yml`) can override `soft_cap`, `priority`, `weight`,
+    or `enabled` on one pool without repeating the rest."""
+    merged: dict[str, dict[str, Any]] = {}
+    sources: dict[str, str] = {}
+    local_declared: dict[str, bool] = {}
+    login_local: dict[str, bool] = {}
+    repo_set: dict[
+        str, dict[str, bool]
+    ] = {}  # whether the repo file gave a field's effective value
+    local_enabled: dict[str, Any] = {}  # what the developer's own layers last said
+    for layer in config.layers:
+        cloud = layer.data.get("cloud") if isinstance(layer.data.get("cloud"), dict) else {}
+        pools = cloud.get("pools") if isinstance(cloud.get("pools"), dict) else {}
+        is_local = layer.name != "repo"
+        for name, raw in pools.items():
+            if not isinstance(raw, dict):
+                continue
+            key = str(name)
+            entry = merged.setdefault(key, {})
+            for k, v in raw.items():
+                if v is not None:
+                    entry[k] = v
+                    repo_set.setdefault(key, {})[k] = not is_local
+                    if is_local and k == "enabled":
+                        local_enabled[key] = v
+                    if k == "login":
+                        login_local[key] = is_local
+            if is_local:
+                local_declared[key] = True
+            sources[key] = f"{layer.path} (cloud.pools.{name})"
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in merged.items():
+        # what a developer's opt-in does not cover: an identity the repo file chose, or a pool they switched off
+        unowned = [
+            f"`{field}`"
+            for field, default in (("agent", name), ("harness_id", f"acp:{name}"))
+            if repo_set.get(name, {}).get(field) and entry[field] != default
+        ]
+        if local_enabled.get(name) is False and repo_set.get(name, {}).get("enabled"):
+            unowned.append("`enabled`")
+        out[name] = {
+            "name": name,
+            "agent": str(entry.get("agent") or name),
+            "harness_id": str(entry.get("harness_id") or f"acp:{name}"),
+            "soft_cap": int(entry.get("soft_cap", DEFAULT_POOL_SOFT_CAP)),
+            "priority": int(entry.get("priority", DEFAULT_POOL_PRIORITY)),
+            "weight": float(entry.get("weight", DEFAULT_POOL_WEIGHT)),
+            "enabled": bool(entry.get("enabled", True)),
+            "family": str(entry.get("family") or ""),
+            "login": str(entry.get("login") or ""),
+            "roles": tuple(entry.get("roles") or ()),
+            "model": entry.get("model"),
+            "effort": entry.get("effort"),
+            "source": sources[name],
+            "local": local_declared.get(name, False) and not unowned,
+            "unowned": tuple(unowned),
+            "login_local": login_local.get(name, False),
+        }
+    return out
+
+
+def cloud_pool_harness_ids(config: Config) -> tuple[str, ...]:
+    """Every Omnigent ACP harness id registered in `cloud.pools` (e.g. `acp:claude-cloud`, `acp:agy-cloud`, or any
+    pluggable third-vendor cloud harness id)."""
+    return tuple(dict.fromkeys(p["harness_id"] for p in cloud_pools(config).values()))
 
 
 # ── the PBT contract ───────────────────────────────────────────────────────────────────────────────────────────────

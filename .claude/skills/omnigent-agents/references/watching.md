@@ -6,9 +6,9 @@ index, [SKILL.md](../SKILL.md). A `scripts/` path is relative to this skill's fo
 **Waiting on a run or a PR.** `python3 scripts/omnigent_agent.py wait-for --log <log> [--pid
 <n|file>]`, `--pid <n|file>` or `--pr N [--until checks|merged|closed|gate|verdict]` blocks up to `--budget`
 seconds (default 570, under a 10-minute tool call; pass the run's expected length only where a finished background call wakes the session (a host's Claude Code or Codex), so it wakes you once, never a loop of short calls; a claude-cloud session is not woken by a finished background task, so it waits in the foreground, each call under 10 minutes, and never ends a turn on one), printing nothing until it ends: on the log's
-`exit <n>` line with that code, the line before it and, on red, the last 30 lines (with `--pid`,
-only an `exit` line after the `run <pid>` line naming that run, which the detached recipe writes
-first, since a reused log path still holds the previous run's line; a log alone is trusted as
+`loop-exit <pid> <n>` line with that code, the line before it and, on red, the last 30 lines (with `--pid`,
+only a `loop-exit <pid> <n>` line for that pid after its `run <pid>` line counts while it lives, so a command
+printing `exit 0` never ends the wait early; once the pid is gone, a final bare `exit <n>` line still counts for logs from the old recipe; a log alone is trusted as
 the caller's run); on the pid gone; on the PR's condition settled (red checks named, exit 1; `gate`: the current head's newest signal, a record branch (its commit's date) or `gate` status, exit 1 on a failure one; `verdict`: a report naming the head with its `SATISFIED:` line, exit 1 for `no` or a later `## Verifier question`, its URL printed; both through REST alone, and `--since <ISO time>` ignores a signal older than it, for a run restarted on the same head); else `still running`, exit 6 (a run that itself
 exits 6 prints `exit 6`, and that is its end).
 It needs no session, so it serves every backend. Its `--notify` runs `$LOOP_NOTIFY <outcome>`
