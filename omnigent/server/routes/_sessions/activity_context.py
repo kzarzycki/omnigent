@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 
 from omnigent.entities import Conversation
@@ -13,7 +14,9 @@ from omnigent.server.routes._host_worktree import (
     learned_project_repo,
     learned_workspace_repo,
 )
-from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
+from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY, ConversationStore
+
+_logger = logging.getLogger(__name__)
 
 # Roles a session can be given by label; any other label value is kept as the session's own.
 _ROLE_INTERACTIVE = "interactive"
@@ -199,3 +202,71 @@ def _activity_span_attrs(conv: Conversation, names: dict[str, str | None]) -> di
     if active_pr:
         attrs["omnigent.active_pr"] = active_pr
     return attrs
+
+
+def _record_usage_snapshot_best_effort(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    response_id: str | None = None,
+    model: str | None = None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    reasoning_output_tokens: int = 0,
+    cost_usd: float | None = None,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+    cumulative_cost_usd: float | None = None,
+    source: str,
+) -> None:
+    record_fn = getattr(conversation_store, "record_usage_snapshot", None)
+    if not callable(record_fn):
+        return
+    try:
+        record_fn(
+            session_id,
+            response_id=response_id,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            reasoning_output_tokens=reasoning_output_tokens,
+            cost_usd=cost_usd,
+            context_tokens=context_tokens,
+            context_window=context_window,
+            cumulative_cost_usd=cumulative_cost_usd,
+            source=source,
+        )
+    except Exception:
+        _logger.warning(
+            "Failed to persist usage snapshot for session=%s",
+            session_id,
+            exc_info=True,
+        )
+
+
+def _backfill_usage_snapshot_context_best_effort(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    context_tokens: int | None,
+    context_window: int | None,
+) -> None:
+    backfill_fn = getattr(conversation_store, "backfill_latest_usage_snapshot_context", None)
+    if not callable(backfill_fn):
+        return
+    try:
+        backfill_fn(
+            session_id,
+            context_tokens=context_tokens,
+            context_window=context_window,
+        )
+    except Exception:
+        _logger.warning(
+            "Failed to backfill usage snapshot context for session=%s",
+            session_id,
+            exc_info=True,
+        )

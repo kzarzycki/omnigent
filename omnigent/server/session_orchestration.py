@@ -1,7 +1,7 @@
 """Owner-authorized orchestration with same-project Factory peer messaging."""
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
@@ -39,6 +39,9 @@ from omnigent.tools.builtins.session_message import (
     labelled_sender_session,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
+
+if TYPE_CHECKING:
+    from omnigent.factory.session_messaging import ForwardingDestination
 
 
 def _shared_with_editors(
@@ -636,7 +639,7 @@ def orchestration_message(
 
 def peer_message_context(
     state: Any, source: Conversation, target_id: str, *, input_available: bool = True
-) -> str | None:
+) -> "ForwardingDestination | None":
     """Apply the associated manager's restriction after ordinary source verification."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
 

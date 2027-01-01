@@ -48,6 +48,7 @@ from omnigent.server.permissions import (
     resolved_allows,
     resolved_level,
 )
+from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import ConversationWithAgent
 from omnigent.stores.permission_store import PermissionStore, ResolvedAccess
@@ -203,6 +204,7 @@ def require_user(
     return user_id
 
 
+@project_policy_read_scope()
 def _require_access_sync(
     user_id: str | None,
     conversation_id: str,
@@ -404,6 +406,7 @@ class SessionAccess:
     loaded: ConversationWithAgent | None = None
 
 
+@project_policy_read_scope()
 def require_access_and_level_sync(
     user_id: str | None,
     conversation_id: str,
@@ -517,6 +520,27 @@ def require_access_and_level_sync(
         if ancestry is not None and conv is not None:
             ancestry[conv.id] = conv
 
+        if parent_id is None and conv is None:
+            from omnigent.server.session_sharing import factory_session_policy_enabled
+
+            if factory_session_policy_enabled():
+                conv = (
+                    conversation_store.get_conversation(conversation_id)
+                    if label_keys is None
+                    else conversation_store.get_conversation(
+                        conversation_id, label_keys=label_keys
+                    )
+                )
+        # A filed top-level session's own grants pass the store's Factory filter.
+        if (
+            conv is not None
+            and conv.parent_conversation_id is None
+            and conv.project_id is not None
+        ):
+            access = permission_store.filter_session_access(
+                user_id, conv.id, access, project_id=conv.project_id
+            )
+            level = resolved_level(access)
         via_project: int | None = None
         if parent_id is None:
             # Top-level session: the access-governing grant lives on this same

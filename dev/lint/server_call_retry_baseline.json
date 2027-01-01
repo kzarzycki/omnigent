@@ -52,7 +52,7 @@
   "omnigent/runner/session_projects.py": 10,
   "omnigent/runner/sign_in_watch.py": 1,
   "omnigent/runner/subagent_recovery.py": 1,
-  "omnigent/runner/tool_dispatch.py": 31,
+  "omnigent/runner/tool_dispatch.py": 29,
   "omnigent/runner/turn_routing.py": 2,
   "omnigent/smart_routing_cli.py": 1
 }

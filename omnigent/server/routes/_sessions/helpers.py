@@ -8412,6 +8412,7 @@ async def _launch_runner_on_host_impl(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -8441,6 +8442,8 @@ async def _launch_runner_on_host_impl(
         on the runner; only the move's own sandbox launch may.
     :param stop_superseded: Stop the previously bound runner; ``False`` leaves it
         to a caller that stops it once the new runner is up.
+    :param original_launch: The session as its launch first read it. Its filing and
+        archive state decide cleanup's guard through refreshes.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -8529,6 +8532,7 @@ async def _launch_runner_on_host_impl(
                         if expected_host_id is not None
                         else {}
                     ),
+                    original_launch=original_launch if original_launch is not None else conv,
                 )
             if recovery is not None or not placement.left(attempt.runner_id):
                 break
@@ -8603,6 +8607,7 @@ async def _launch_runner_on_host_locked(
     recovery_allowed: Callable[[], bool] | None = None,
     placement: shared_runners.Placement | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -8649,11 +8654,19 @@ async def _launch_runner_on_host_locked(
         recovery = launching
     try:
         # Do not overwrite a newer runner claim. A host constraint also survives
-        # admission; unconstrained launches may outlive host revocation.
+        # admission; unconstrained launches may outlive host revocation. Cleanup's guard
+        # decides from the launch's own read: a refresh may see cleanup's archive or unfiling.
+        launch = original_launch if original_launch is not None else conv
+        project_id = launch.project_id or conv.project_id
+        expected = (
+            replace(conv, project_id=project_id, archived=launch.archived)
+            if project_id is not None
+            else conv
+        )
         binding_options: dict[str, Any] = (
-            {"expected_binding": conv}
+            {"expected_binding": expected}
             if expected_host_id is not None
-            else {"expected_runner": conv}
+            else {"expected_runner": expected}
         )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
@@ -10795,6 +10808,7 @@ def _build_new_item(
                 "factory_level_cap",
                 "factory_source_session_id",
                 "factory_delivery",
+                "factory_connection_delivery",
             }
         }
 
@@ -12243,6 +12257,7 @@ def _build_policy_engine_from_spec_impl(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_task: Any = None,
+    automation_project: Any = None,
     automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
@@ -12273,6 +12288,7 @@ def _build_policy_engine_from_spec_impl(
         automation_factory=automation_factory,
         automation_owner=automation_owner,
         automation_task=automation_task,
+        automation_project=automation_project,
         automation_delete_review=automation_delete_review,
     )
 
