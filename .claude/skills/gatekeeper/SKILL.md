@@ -21,6 +21,7 @@ it exits with one line saying so. It needs Python 3.9 or later and `gh`, logged 
 | `check build\|merge` | whether the change may be built, or merge |
 | `record approval\|verdict\|checks` | records a person's approval, a verifier report as a review, or a check pass on the head |
 | `land [<pr>... [--only\|--all]] [--wait]` | every merge proof, then marks the PR ready and merges it, pinned to the head (named PRs default to `--only`; bare `land` or `--all` batch-lands) |
+| `batch-run <pr>...` | one gate run on several PRs' combined merge, so they `land` together on one record (references/verbs-land.md, Combined runs) |
 | `auto-land <pr> [--dry-run]` | opt-in forge auto-land: squash-merges `<pr>` pinned to its head only when `origin/<base>` sets `land.auto_land: true`, no `land.queue` is set, and `check merge` passes with `merge: gates` |
 | `report [--json]` | reads a verifier report as the gatekeeper does; `--json` prints its facts |
 | `durations --record <log> --out <file> [--tests-out <file>]\|--check <file> [--tests <file>]` | the nightly's per-file (and per-test) durations; `--check` lists the slowest and exits 1 naming each file or test over `timeouts.file_budget` or `timeouts.test_budget`, judging by neither a test the log's `budget-exempt <node id>` lines name |
@@ -30,13 +31,15 @@ Exit codes, for every verb: `0` allowed or done; `1` refused, with one line per 
 proof; `3` waiting (pending checks, a forge state not computed yet): run it again; `4`, from
 `check merge` only, a PR outside the loop under `land.require_trail: false` that no risk rule holds:
 the project's `loop:approvals` status maps it to success, since its author merges it their way,
-and `land` still refuses it (references/verbs-check.md, `required: false`). The
+and `land` still refuses it (references/verbs-check.md, `required: false`). A refusal that the installed packs are not
+the ones `apm.lock.yaml` pins means the checkout switched branches: run `apm install` there and try again (verbs.md). The
 script's docstring is the manual: every proof each verb checks and every record it writes.
 
 A PR carrying `needs-owner` or `loop:hold` is refused at merge, by `land` and `check merge` alike, with a line naming the
-label: `loop:hold` is a lead's hold, or another coordinator's claim, and its PR comment says who and why.
+label: `loop:hold` is a lead's hold, or another coordinator's claim, and its PR comment says who and why. So is one an
+open ask names; `needs-owner` is the GitHub ask store's label, never set by hand.
 
-When `check merge <pr>` exits `0` against `origin/<base>`'s `.gatekeeper.yml` with `merge: gates` (deterministic checks/paths and cross-family verifier risk evaluation), that machine-checked pass is the owner's standing repo policy authorization to run `land <pr>` without asking for a go; only `merge: go` or `merge: approval` (high-risk or critical paths, unless delegated) requires an approver's go on the head (`approve merge <pr> --head <sha>`).
+When `check merge <pr>` exits `0` against `origin/<base>`'s `.gatekeeper.yml` with `merge: gates` (deterministic checks/paths and cross-family verifier risk evaluation), that machine-checked pass is the owner's standing repo policy authorization to run `land <pr>` without asking for a go; only `merge: go` or `merge: approval` (high-risk or critical paths) requires an approver's go on the head (`approve merge <pr> --head <sha> --reason <line>`), given for that head or in advance by a standing instruction (references/verbs-approvals.md).
 
 The gatekeeper reads no agent bookkeeping: which agent or session built a change, who claimed its issue and which
 agent tree owns its PR decide nothing here. Those records (claims, the PR's `Owner:` and `Waiting on:`, the issue
@@ -50,13 +53,18 @@ them, and the verbs that wrote them left this script (`claim` and `record waitin
 - `scripts/ask.py`: `uv run <this skill's folder>/scripts/ask.py open|close|list|check`, the one record of live work
   blocked on the owner, in one store per setup. Read [references/ask.md](references/ask.md) before opening or closing
   an ask, or writing a store adapter.
-- `scripts/init.py`: `uv run init.py --rung <1|2|3|gatekeeper|solo|team> [--repo DIR] [--gate-cmd CMD] [--dry-run] [--check] [--allow-downgrade]` scaffolds `.gatekeeper.yml` for one rung of the adoption ladder (the merge check and `reviewed_by`; at rung 3 the risk levels and `verifier.cross_family`). It only adds keys the repo has not set, keeps comments, writes nothing on a rerun, and refuses a lower rung than the repo's or a file that is no YAML mapping (exit 1). Run it on a repo's first day or to move it up a rung; `--check` runs `check setup` on the result.
+- `scripts/init.py`: `uv run init.py --rung <1|2|3|gatekeeper|solo|team> [--repo DIR] [--gate-cmd CMD] [--dry-run] [--check] [--allow-downgrade] [--approval-friction low-friction|bugs-only|manual]` scaffolds `.gatekeeper.yml` for one rung of the adoption ladder (the merge check and `reviewed_by`; at rung 3 the risk levels and `verifier.cross_family`, and a preset even in an existing file that sets no `spec`; who approves a spec, policy-keys.md, The `spec` value: `low-friction`, the default in a new file, `spec: auto` with a `high` level asking an approval; `bugs-only` the three spec classes; `manual` `approval`; below rung 3 an existing file gets one only with the flag). It only adds keys the repo has not set, keeps comments, writes nothing on a rerun, and refuses a lower rung than the repo's or a file that is no YAML mapping (exit 1). Run it on a repo's first day or to move it up a rung; `--check` runs `check setup` on the result.
+- `scripts/select_affected.py`: `uv run <this skill's folder>/scripts/select_affected.py --base <ref>`, the tests a
+  change affects in a repo of any language, from targets it declares in `.agents/affected-tests.yml`; `full` whenever it
+  can't tell. Read [references/select-affected.md](references/select-affected.md) before writing that config or wiring
+  it into `checks.changed`.
 - `scripts/github_adapter.py`: the GitHub adapter. The gatekeeper reaches the tracker, the
   forge and the evidence store only through ports, each served by the adapter the policy's
   `adapters` section names; GitHub's is the only one, and `gatekeeper.py` loads it from
   beside itself.
 - `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, the loop's nightly run and the agent runner run on a text before posting it; a chat link is let through. Read it to change the rule.
 - `scripts/folding.py`: builds and reads the folded comments the gatekeeper and the loop post.
+- `scripts/landing_timing.py`: each gate step run's ref (`refs/loop/run/`, or a `loop-run/` branch) and the timing entry `land` posts on a PR before deleting its records, which `loop_metrics.py` reads. A `GATEKEEPER_RUN_PREFIX` that queues a run writes the seconds it waited to the file `GATEKEEPER_WAIT_FILE` names; one that does not leaves the wait unknown. Read it to change what a landed PR keeps.
 - `scripts/verdict_otel.py`: the verifier-verdict OTLP/HTTP span `record verdict` sends when `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) is set: the pass number, whether it is satisfied, the blocker, major and minor counts, whether the PR is a revert, the verifier's family, the repo and the PR number. The span is named `verifier.verdict` unless `GATEKEEPER_VERDICT_SPAN_NAME` names it, and `GATEKEEPER_VERDICT_ATTRIBUTES` (a JSON object, attribute key to name) renames the attributes. Unset, it sends nothing; a collector that is down is one stderr warning, never a failed verdict. Read it to change the span.
 - `scripts/gatekeeper_otel.py`: the timing spans sent over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (with `OTEL_EXPORTER_OTLP_HEADERS`): `gatekeeper.command` for `check`, `land` and `record`, and `gatekeeper.step` for each check the gatekeeper runs, with `gatekeeper.command`, `.step`, `.exit_code` and `.outcome`, never a command line or its output. A span joins the trace `TRACEPARENT` names. Unset, it does nothing; a collector that fails is silent, costs at most a second once per process, and changes no result. Read it to change the spans.
 - `scripts/issue_lint.py`: the tracker-agnostic linter of an issue or its spec (rule ids `HYG`, `LBL`, `INT`, `SPEC` in
@@ -124,8 +132,9 @@ How many checks a host runs at once is not the gatekeeper's: it runs each check 
 
 The policy is the project's `.gatekeeper.yml`, pure YAML at the repo root, and only the gatekeeper reads it
 (the agent runner's `loop_config.py check` validates it in pre-commit). It refuses, naming
-the key, a section or key it doesn't know and a value of the wrong type, so a mistyped
-setting is never read as a rule nobody wrote. [policy.md](policy.md) has every key, with an
+the key, a value of the wrong type, a misspelt key, a top-level section it doesn't know and an unknown key under
+`risk`, `land` or `checks`, so neither a typo nor a newer pack's rule is dropped unread: update the pack (policy.md, A
+policy newer than the gatekeeper; an unknown key elsewhere only warns). [policy.md](policy.md) has every key, with an
 example file, and `SCHEMA` in `gatekeeper.py` is the same list as code. Label names come
 from its `tracker:` section (references/policy-keys.md, `tracker`); the loop's operational settings are `.agents/loop.yml`'s
 (references/policy-land-needs.md, Operational settings).

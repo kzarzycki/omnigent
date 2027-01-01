@@ -25,7 +25,8 @@ Steps, each skipped when in use:
                 `Restart=always` loop): named with their last journal line to the chief of staff, once per unit and state
   temp          directories this user owns directly under /var/tmp and $TMPDIR (default /tmp) that no process has open and
                 nothing in changed for over 3 days (24 h for a test run's prefixed scratch, as agent-task-bin-), with
-                their size; a held-open or other user's one is kept and named; macOS's com.apple.* and `restricted` ones are skipped silently
+                their size; a held-open or other user's one is kept and named; macOS's com.apple.* and `restricted` ones are skipped silently,
+                and one in its per-user $TMPDIR that it refuses to remove (EPERM) is named, not a failure
   strays        asked about, never stopped: Omnigent tmux servers with no pane (ppid 1, no child process), compose containers
                 up over 24 h whose working dir is under a temp folder (skipped with no Docker daemon), and an fseventsd whose
                 memory footprint (`top`, compressed memory counted) is over --fseventsd-gb (default 4)
@@ -50,6 +51,7 @@ was told), 1 a step, the process scan or the message failed. Without a process s
 """
 import argparse
 import calendar
+import errno
 import filecmp
 import getpass
 import hashlib
@@ -540,7 +542,7 @@ def worktrees(run, found, dev, procs, asks):
         if changes := [line for line in kept if not line.startswith('!! ')]:
             why.append(f'not clean: {", ".join(changes)}')
         # `git worktree remove` deletes ignored files: kept are those neither disposable nor APM payload
-        if ignored := [p for line in kept if line.startswith('!! ') for p in not_payload(path, line[3:], deployed)]:
+        if ignored := [p for line in kept if line.startswith('!! ') for p in not_payload(path, line[3:], deployed, root)]:
             why.append(f'ignored files that may not rebuild: {", ".join(ignored)}')
         if nested:
             why.append('another checkout is inside it')  # even under an ignored build/, which disposable() passes
@@ -715,9 +717,9 @@ def apm_deployed(checkout):
     return deployed
 
 
-def not_payload(checkout, entry, deployed):
+def not_payload(checkout, entry, deployed, main=None):
     """What under an ignored entry `apm install` does not deploy (neither listed in the lockfile nor in a
-    listed directory): the entry itself when none of it is, else those files."""
+    listed directory) and disposable() does not pass: the entry itself when none of it is, else those files."""
     top = checkout / entry
     try:
         files = [top] if not deployed or top.is_symlink() or not top.is_dir() else [
@@ -726,7 +728,7 @@ def not_payload(checkout, entry, deployed):
         return [entry]
     rels = [f.relative_to(checkout) for f in files]
     rest = [rel.as_posix() for rel in rels if not any(p.as_posix() in deployed for p in [rel, *rel.parents][:-1])
-            and not (rel.as_posix().endswith('.claude/settings.local.json') and pin_only(checkout / rel))]  # as disposable() does
+            and not disposable('!! ' + rel.as_posix(), checkout, main)]
     target = entry.rstrip('/')  # an APM target such as .claude/skills/: name each file apm doesn't own in it
     apm = any(d == target or d.startswith(target + '/') for d in deployed)
     return [entry] if rest and len(rest) == len(rels) and not apm else rest
@@ -779,6 +781,94 @@ def environments(run, found, idle_days, procs):
                 run.say(f'removed env {env}: freed {(free() - before) / GB:.2f} GB')
 
 
+BUILD_IDLE_DAYS = 3  # regenerable build output untouched for longer than this in an idle checkout
+BUILD_OUTPUT = {
+    'build', 'dist', '.gradle', '.kotlin', '.cxx', '.next', '.turbo', 'target', 'DerivedData',
+    'coverage', '.build', 'test-results', 'playwright-report', 'snapshot_failures',
+    '.pytest_cache', '.mypy_cache', '.ruff_cache', '__pycache__',
+}
+
+
+def is_build_dir(path):
+    """Whether directory ``path`` matches a regenerable build or cache output rule."""
+    if path.name in BUILD_OUTPUT or path.parts[-2:] == ('static', 'web-ui'):
+        return True
+    return head(path / 'CACHEDIR.TAG', len(CACHE_TAG)) == CACHE_TAG
+
+
+def dir_last_change(path):
+    """Newest mtime of ``path`` and entries inside it (non-symlink), else 0."""
+    try:
+        newest = path.lstat().st_mtime
+    except OSError:
+        return 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if info.st_mtime > newest:
+                        newest = info.st_mtime
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+        except OSError:
+            continue
+    return newest
+
+
+def stale_builds(run, found, procs, idle_days=BUILD_IDLE_DAYS):
+    """Remove stale ignored build output directories inside checkouts with no live process (#952)."""
+    cutoff = time.time() - idle_days * 86400
+    for root in found:
+        if not root.is_dir():  # its worktree was removed above
+            continue
+        status = git(root, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=normal')
+        if not status:
+            continue
+        candidates = []
+        for entry in status.split('\0'):
+            if not entry.startswith('!! ') or not entry.endswith('/'):
+                continue
+            path = root / entry[3:].rstrip('/')
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if is_build_dir(path):
+                candidates.append(path)
+            elif (
+                path.name == 'static'
+                and (web_ui := path / 'web-ui').is_dir()
+                and not web_ui.is_symlink()
+            ):
+                candidates.append(web_ui)
+        if not candidates:
+            continue
+        why = in_use(root, procs)
+        for path in candidates:
+            if why:
+                run.say(f'skip build {path}: {why}')
+                continue
+            newest = dir_last_change(path)
+            if newest > cutoff:
+                run.say(f'skip build {path}: changed {(time.time() - newest) / 86400:.0f} days ago')
+                continue
+            if run.dry:
+                run.say(f'would remove build {path}')
+                continue
+            before = free()
+            try:
+                shutil.rmtree(path)
+            except OSError as error:
+                run.failed = True
+                run.say(f'FAIL build {path}: {error}')
+                continue
+            run.say(f'removed build {path}: freed {(free() - before) / GB:.2f} GB')
+
+
 TEMP_IDLE_DAYS = 3  # a scratch directory nothing changed in for longer than this is a straggler
 TEST_IDLE_HOURS = 24  # ... and one a test run made (a known prefix below), after this many hours
 # what the account's own test runs and helpers leave under $TMPDIR (#3418); `tmp.` is a bare `mktemp -d` on macOS
@@ -788,11 +878,24 @@ TEST_PREFIXES = (
 )
 OS_OWNED_PREFIX = 'com.apple.'  # macOS's own folders: protected, never ours to sweep, so not even named
 SF_RESTRICTED = 0x00080000  # macOS's `restricted` file flag (`ls -lO`): System Integrity Protection guards the entry
+MACOS_USER_TEMP = re.compile(r'/var/folders/[^/]+/[^/]+/T$')  # macOS's per-user $TMPDIR, which its own daemons share
 
 
 def restricted(info):
     """Whether a lstat result carries macOS's `restricted` flag (st_flags exists on macOS and BSD, not on Linux)."""
     return bool(getattr(info, 'st_flags', 0) & getattr(stat, 'SF_RESTRICTED', SF_RESTRICTED))
+
+
+def refused_by_macos(root, path, error):
+    """Whether macOS itself refused to remove an entry of its per-user $TMPDIR. System daemons keep folders there under the
+    user's uid, and not every protected one carries the `restricted` flag. Missing permissions are EACCES, not EPERM, and
+    a TEST_PREFIXES entry is the account's own: both stay failures."""
+    return (
+        sys.platform == 'darwin'
+        and error.errno == errno.EPERM
+        and bool(MACOS_USER_TEMP.search(str(root)))
+        and not path.name.startswith(TEST_PREFIXES)
+    )
 
 
 def temp_roots():
@@ -818,10 +921,59 @@ def tree_state(path):
     return newest, size
 
 
+def rmtree_owned(path):
+    """Remove a directory tree owned by the current UID, restoring owner rwx on failing owned paths and parents."""
+    uid = os.getuid()
+    top = os.path.realpath(path)
+
+    def restore(target):
+        if not target:
+            return False
+        real = os.path.realpath(target)
+        if real != top and not real.startswith(top + os.sep):
+            return False
+        try:
+            info = os.lstat(target)
+        except OSError:
+            return False
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid == uid and not stat.S_ISLNK(info.st_mode) and (mode & stat.S_IRWXU) != stat.S_IRWXU:
+            os.chmod(target, mode | stat.S_IRWXU)
+            return True
+        return False
+
+    def onexc(func, failing, exc):
+        if not isinstance(exc, PermissionError):
+            raise exc
+        try:
+            info = os.lstat(failing)
+        except OSError:
+            raise exc
+        if info.st_uid != uid:
+            raise exc
+        changed = restore(os.path.dirname(failing))
+        changed = restore(failing) or changed
+        if not changed:
+            raise exc
+        if not stat.S_ISLNK(info.st_mode) and (func in (os.open, os.scandir, os.listdir) or stat.S_ISDIR(info.st_mode)):
+            real = os.path.realpath(failing)
+            if real != top and not real.startswith(top + os.sep):
+                raise exc
+            rmtree_owned(failing)
+        else:
+            func(failing)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=onexc)
+    else:
+        shutil.rmtree(path, onerror=lambda func, failing, exc_info: onexc(func, failing, exc_info[1]))
+
+
 def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=TEST_IDLE_HOURS):
     """Directories this user owns directly under the temp folders that no process holds and nothing changed in for more
     than idle_days (test_idle_hours for one named by a TEST_PREFIXES prefix): removed, each with its size. Kept and
-    named: one a process holds, another user's. com.apple.* and `restricted`-flagged folders are skipped without a word."""
+    named: one a process holds, another user's, one macOS refuses to remove. com.apple.* and `restricted`-flagged
+    folders are skipped without a word."""
     now = time.time()
     cutoff, test_cutoff = now - idle_days * 86400, now - test_idle_hours * 3600
     for root in temp_roots() if roots is None else roots:
@@ -848,8 +1000,11 @@ def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=
                 run.say(f'would remove tmp {path}: {size / GB:.2f} GB')
             else:
                 try:
-                    shutil.rmtree(path)
+                    rmtree_owned(path)
                 except OSError as error:
+                    if refused_by_macos(root, path, error):
+                        run.say(f'skip tmp {path}: macOS protects it ({error})')
+                        continue
                     run.failed = True
                     run.say(f'FAIL tmp {path}: {error}')
                     continue
@@ -1008,15 +1163,32 @@ def serves(root, procs):
 
 def installer(root):
     """(command, what is missing) for installing a checkout's agent skills from its committed lock: its sync task when
-    its mise.toml has one (frozen: the task also checks nothing it owns changed), else `apm install --frozen`. Both
-    None when it has no APM lock; command None with a reason when the tool it needs is not on PATH."""
+    mise defines one in the checkout itself (frozen: the task also checks nothing it owns changed), else
+    `apm install --frozen` (through mise when mise manages apm, else on PATH). Both None when it has no APM lock;
+    command None with a reason when the tool it needs is unavailable or mise cannot say which tasks it has."""
     if not (root / 'apm.yml').is_file() or not (root / LOCK).is_file():
         return None, None
-    mise = head(root / 'mise.toml').decode(errors='replace')
-    if task := re.search(r'^\[tasks\.["\']?(agent[-:]sync)["\']?\]', mise, re.M):
-        if shutil.which('mise'):
-            return ['mise', 'run', task.group(1), '--frozen'], None
-        return None, f'its `{task.group(1)}` task needs mise, which is not on PATH'
+    has_mise_toml = (root / 'mise.toml').is_file()
+    mise = head(root / 'mise.toml').decode(errors='replace') if has_mise_toml else ''
+    inline_task = re.search(r'^\[tasks\.["\']?(agent[-:]sync)["\']?\]', mise, re.MULTILINE)
+    if shutil.which('mise'):
+        if inline_task:
+            return ['mise', 'run', inline_task.group(1), '--frozen'], None
+        if has_mise_toml:
+            listed = sh(['mise', 'tasks', 'ls', '--json', '--hidden'], cwd=root)
+            if listed is None:  # an untrusted or unparseable config: it may hold the sync task
+                return None, '`mise tasks ls` fails there (an untrusted or unreadable mise config?)'
+            # mise also lists parent folders' and the global config's tasks, which would install somewhere else
+            names = {name for task in json.loads(listed)
+                     if Path(task['source']).resolve().is_relative_to(root.resolve())
+                     for name in (task['name'], *task['aliases'])}
+            for name in ('agent-sync', 'agent:sync'):
+                if name in names:
+                    return ['mise', 'run', name, '--frozen'], None
+            if (sh(['mise', 'which', 'apm'], cwd=root) or '').strip():
+                return ['mise', 'exec', '--', 'apm', 'install', '--frozen'], None
+    elif inline_task:
+        return None, f'its `{inline_task.group(1)}` task needs mise, which is not on PATH'
     if shutil.which('apm'):
         return ['apm', 'install', '--frozen'], None
     return None, 'it has no agent-sync mise task, and apm is not on PATH'
@@ -1375,6 +1547,7 @@ def main():
             found = checkouts(args.dev.resolve())
             worktrees(run, found, args.dev.resolve(), procs, asks)
             environments(run, found, args.idle_days, procs)
+            stale_builds(run, found, procs)
         temp_dirs(run, procs)
     drifted = drift(run, procs)
     looping = supervisors(run)

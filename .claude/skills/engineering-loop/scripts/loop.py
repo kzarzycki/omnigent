@@ -12,6 +12,7 @@
     uv run scripts/loop.py claim --pr <pr>            # building starts: claim the PR's issues, assign them, write its `Owner:` record; refused while a plan is due
     uv run scripts/loop.py record waiting <pr> --on <what> [--within 4h|2d]  # a `Waiting on:` record and its `Deadline:`; --clear ends it
     uv run scripts/loop.py session-field              # the account's `Session` issue field: a note, else its id recorded in the policy
+    uv run scripts/loop.py ask-guard <report> [--ref <ref>]  # a turn that ends `USER NEEDED` has an open ask
     uv run scripts/loop.py release <issue>            # parked or dropped: release the early claim, remove the assignee the loop added
     uv run scripts/loop.py spec-challenge <issue>     # the skill that challenges its spec once, or `none (<why>)`
     uv run scripts/loop.py stamp <report> --pass <n> [--signature S] [--same-family] [--qualifier Q] [--angle <name>]  # a verifier report's lines
@@ -71,6 +72,8 @@ SESSION_LINK_ENVS = ("LOOP_SESSION_URL", "OMNIGENT_SESSION_URL", "OMNIGENT_SESSI
 SESSION_LINK_FORM = re.compile(
     r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~-]+)*/c/[A-Za-z0-9_-]+"
 )
+# the form a public repository's brief and records give a private host's session (posted_link)
+HOSTLESS_FORM = re.compile(r"/c/[A-Za-z0-9_-]+")
 
 
 def valid_session_url(token: str | None) -> bool:
@@ -91,17 +94,36 @@ def valid_session_url(token: str | None) -> bool:
 
 
 def session_links() -> list[str]:
-    """Each session link this run was given, `<server>/c/<session id>` without a trailing slash, in SESSION_LINK_ENVS
-    order: every variable that holds a link of the right form. `OMNIGENT_RUNNER_PRIMARY_SESSION_ID` is never read:
+    """Each session link this run was given, `<server>/c/<session id>` or the hostless `/c/<session id>` (#5741),
+    without a trailing slash, in SESSION_LINK_ENVS order: every variable that holds a link of the right form. `OMNIGENT_RUNNER_PRIMARY_SESSION_ID` is never read:
     it names the root of the session tree, a manager when the lead was started under it, so a claim built on it
     would credit the manager with the lead's work (#4287)."""
     given = (os.environ.get(name, "").strip().rstrip("/") for name in SESSION_LINK_ENVS)
-    return [link for link in given if SESSION_LINK_FORM.fullmatch(link) and valid_session_url(link)]
+    return [link for link in given if HOSTLESS_FORM.fullmatch(link) or valid_session_url(link)]
 
 
 def session_link() -> str | None:
     """The lead's session link, the first of session_links(); None where the run was given none."""
     return next(iter(session_links()), None)
+
+
+def hostless(link: str) -> str:
+    """`link` as `/c/<session id>`, which still names the session to every reader of a record and names no server."""
+    return f"/c/{link.rstrip('/').rpartition('/c/')[2]}"
+
+
+def spellings(links: list[str]) -> set[str]:
+    """Each way a record may name one of `links`' sessions: the link itself, or hostless (posted_link)."""
+    return {*links, *map(hostless, links)}
+
+
+def posted_link(link: str) -> str:
+    """`link` as a record or the `Session` field may say it: hostless where its host is private
+    (gatekeeper.private_link) and the forge does not say the repository is private, since what a public one shows
+    stays in its edit history (#5739)."""
+    if gatekeeper.private_link(link) and gatekeeper.public_repo():
+        return hostless(link)
+    return link
 
 
 def own_link(issues: list[dict[str, Any]]) -> str | None:
@@ -110,8 +132,10 @@ def own_link(issues: list[dict[str, Any]]) -> str | None:
     first link alone would refuse the claiming session as another one (#5118)."""
     links = session_links()
     for issue in issues:
-        if (holder := claim_holder(issue)) and holder[1] in links:
-            return holder[1]
+        if holder := claim_holder(issue):
+            for link in links:
+                if holder[1] in spellings([link]):
+                    return link
     return session_link()
 
 
@@ -281,27 +305,91 @@ def base_only_passes(pull: dict[str, Any], number: int) -> set[int]:
     }
 
 
+def merged_after_satisfied(pull: dict[str, Any]) -> tuple[int, str] | None:
+    """When the newest pass is satisfied (with no blocker or major open) and every commit the PR adds since its commit is
+    a merge of the base branch, conflict resolutions included (#5116), return ``(pass_number, commit)``; else None."""
+    verdicts = gatekeeper.passes(pull)
+    if isinstance(verdicts, str) or not verdicts:
+        return None
+    last = max(n for _, n, _ in verdicts)
+    latest = [(commit, lines) for commit, n, lines in verdicts if n == last]
+    if not all(gatekeeper.held(lines) for _, lines in latest):
+        return None
+    since = latest[-1][0]
+    if since == pull["headRefOid"].lower():
+        return None
+    walked = gatekeeper.base_merges(pull, since)
+    if isinstance(walked, str) or not walked:
+        return None
+    return last, since
+
+
+def pass_budget_extensions(pull: dict[str, Any], number: int) -> int:
+    """How many extra passes (#5566) recorded owner `Approved: pass` comments on `pull` grant, strictly +1 per
+    recorded go (never unlimited). Only comments by an approver (`gatekeeper.approver_note`) with `By: owner` count;
+    an optional `Pass: <n>` line must be a positive integer <= `number` and is deduplicated per pass number so a
+    repeated record for the same pass cannot grant a second extra pass. An approver's `Withdrawn: pass` (`By: owner`)
+    cancels its named `Pass:` or the newest extension."""
+    unnumbered = 0
+    numbered: set[int] = set()
+    for note in gatekeeper.notes(pull):
+        if not gatekeeper.approver_note(note):
+            continue
+        body = note.get("body") or ""
+        if (found := gatekeeper.parsed_withdrawn(body, "pass")) is not None:
+            if found.get("by") != "owner":
+                continue
+            raw_pass = found.get("pass")
+            if raw_pass is None:
+                if unnumbered > 0:
+                    unnumbered -= 1
+                elif numbered:
+                    numbered.remove(max(numbered))
+            elif re.fullmatch(r"[1-9]\d*", raw_pass):
+                numbered.discard(int(raw_pass))
+            continue
+        if (found := gatekeeper.parsed(body, "pass")) is None or found.get("by") != "owner":
+            continue
+        raw_pass = found.get("pass")
+        if raw_pass is None:
+            unnumbered += 1
+        elif re.fullmatch(r"[1-9]\d*", raw_pass):
+            target = int(raw_pass)
+            if target <= number:
+                numbered.add(target)
+    return unnumbered + len(numbered)
+
+
 def over_budget(pull: dict[str, Any], number: int, loop: str | None) -> str | None:
-    """Why pass `number` may not start: past `workflow.max_passes` plus one scoped pass, the lead stops or redirects
-    (narrow the change and file the rest as a follow-up issue, escalate for a go, or park or close the PR) instead of
-    spending another pass. Passes the family policy cannot land (unlandable_passes) and passes on a commit the head
-    no longer contains (a force-push, as Renovate does onto a reused PR, replaced the change they reviewed) are not
-    counted, nor are passes on a head that only takes the base in (base_only_passes), which still needs its verdict; the
-    numbering stays as it is."""
+    """Why pass `number` may not start: past `workflow.max_passes` plus one scoped pass (and any recorded owner
+    `Approved: pass` extensions, strictly +1 pass per recorded go), the lead stops or redirects (narrow the change and
+    file the rest as a follow-up issue, escalate for a go, or park or close the PR) instead of spending another pass.
+    Passes the family policy cannot land (unlandable_passes) and passes on a commit the head no longer contains (a
+    force-push, as Renovate does onto a reused PR, replaced the change they reviewed) are not counted, nor are passes
+    on a head that only takes the base in (base_only_passes) or a re-check after a satisfied pass when every added
+    commit is a merge of the base (merged_after_satisfied), which still need their verdict; the numbering stays as it
+    is."""
     budget = max_passes()
-    if number <= budget + 1:
+    if number <= budget + 1 or merged_after_satisfied(pull) is not None:
         return None
     every, kept = contained_passes(pull)
     free = base_only_passes(pull, number)
+    extensions = pass_budget_extensions(pull, number)
     if (
         number - len((every - kept) | free) - unlandable_passes(pull, loop, kept - free)
-        <= budget + 1
+        <= budget + 1 + extensions
     ):
         return None
+    extra = (
+        f" and {extensions} recorded owner extension{'s' if extensions != 1 else ''}"
+        if extensions
+        else ""
+    )
     return (
-        f"pass {number} is past `workflow.max_passes` ({budget}) plus its one scoped pass: stop or redirect"
-        " (SKILL.md, The pass budget): narrow the change and file the rest as a follow-up issue, escalate for a go,"
-        " or park or close the PR"
+        f"pass {number} is past `workflow.max_passes` ({budget}) plus its one scoped pass{extra}: stop or redirect"
+        " (SKILL.md, The pass budget): narrow the change and file the rest as a follow-up issue, escalate to the"
+        " owner to record `Approved: pass` (`By: owner`) on this PR for one more pass, or park or close the PR"
+        " (never open a replacement PR to reset the pass budget)"
     )
 
 
@@ -365,6 +453,7 @@ def session_field(number: int, link: str) -> str | None:
     field the account lacks, or one no lookup can read, is said once a run and asked no more (unfielded), so an account
     without the field pays one lookup."""
     global unfielded
+    link = posted_link(link)  # the field shows wherever the issue does
     if unfielded is not None or gatekeeper.port("tracker") is not gatekeeper.github.tracker:
         return None
     missing = f"the account has no `{SESSION_FIELD}` issue field"
@@ -495,7 +584,7 @@ def claim(pull: dict[str, Any], issues: list[dict[str, Any]], loop: str | None =
     for issue in issues:
         number, owners = issue["number"], gatekeeper.assignees(issue)
         record = claim_record(issue)
-        if record is not None and link and record[1] not in ("", *links):
+        if record is not None and link and record[1] not in {"", *spellings(links)}:
             held |= owners  # another session's claim: held_claims refuses it, and claim() leaves it alone
             continue
         login = (
@@ -508,7 +597,9 @@ def claim(pull: dict[str, Any], issues: list[dict[str, Any]], loop: str | None =
             continue
         if record is None:
             by = "By: claim\nPreassigned: yes" if owners else "By: loop"
-            details = f"{by}\nPR: #{pull['number']}" + (f"\nSession: {link}" if link else "")
+            details = f"{by}\nPR: #{pull['number']}" + (
+                f"\nSession: {posted_link(link)}" if link else ""
+            )
             try:
                 gatekeeper.comment(number, gatekeeper.fold(f"{ASSIGNED}{login}", details=details))
             except subprocess.CalledProcessError as exc:
@@ -525,7 +616,7 @@ def claim(pull: dict[str, Any], issues: list[dict[str, Any]], loop: str | None =
                 # an early claim wrote its record with no assignee: the assignment made now is the loop's, and says so
                 # (a person who assigned themselves in between is not, and release must keep them)
                 details = f"By: loop\nPR: #{pull['number']}" + (
-                    f"\nSession: {link}" if link else ""
+                    f"\nSession: {posted_link(link)}" if link else ""
                 )
                 try:
                     gatekeeper.comment(
@@ -576,7 +667,7 @@ def owner_record(pull: dict[str, Any]) -> list[str]:
     link = own_link(gatekeeper.closing_issues(pull))
     if not link:
         return []
-    body = f"{OWNER}{link}\n"
+    body = f"{OWNER}{posted_link(link)}\n"
     kept = [n for n in gatekeeper.notes(pull) if n["body"].startswith(OWNER)]
     if kept and kept[-1]["body"].strip() == body.strip():
         return []
@@ -691,7 +782,7 @@ def held_claims(issues: list[dict[str, Any]]) -> list[str]:
         return []
     found = []
     for issue in issues:
-        if (holder := claim_holder(issue)) and holder[1] not in links:
+        if (holder := claim_holder(issue)) and holder[1] not in spellings(links):
             found.append(
                 f"#{issue['number']}: claimed by {holder[0].split(': ', 1)[1]} (session {holder[1]}): "
                 "ask them to `claim --release`, or take it over with `claim --takeover`"
@@ -725,7 +816,7 @@ def claim_verb(number: int, takeover: bool = False, release: bool = False) -> in
         )
     details = "By: claim"
     owners = gatekeeper.assignees(issue)
-    mine = holder is not None and holder[1] == link
+    mine = holder is not None and holder[1] in spellings([link])
     if release:
         if holder is None:
             print(f"#{number}: no claim to release")
@@ -751,7 +842,8 @@ def claim_verb(number: int, takeover: bool = False, release: bool = False) -> in
         gatekeeper.comment(
             number,
             gatekeeper.fold(
-                f"{HANDOVER}{login}", details=f"{details}\nFrom: {holder[1]}\nSession: {link}"
+                f"{HANDOVER}{login}",
+                details=f"{details}\nFrom: {posted_link(holder[1])}\nSession: {posted_link(link)}",
             ),
         )
         print(f"#{number}: taken over from session {holder[1]}")
@@ -759,7 +851,8 @@ def claim_verb(number: int, takeover: bool = False, release: bool = False) -> in
         # an issue already assigned is a person's, whoever wrote the record: release never undoes it (claim() says the same)
         by = f"{details}\nPreassigned: yes" if owners else details
         gatekeeper.comment(
-            number, gatekeeper.fold(f"{ASSIGNED}{login}", details=f"{by}\nSession: {link}")
+            number,
+            gatekeeper.fold(f"{ASSIGNED}{login}", details=f"{by}\nSession: {posted_link(link)}"),
         )
         print(f"#{number}: claimed")
     if said := session_field(number, link):  # claim and claim --pr alone write the field (#4287)
@@ -1181,6 +1274,31 @@ def claim_pr(number: int) -> int:
     return 1 if found else 0
 
 
+# an ending line opening `USER NEEDED`, never one quoted in a `>` quote or backticks
+USER_NEEDED = re.compile(r"^(?:(?![>`])\W)*USER NEEDED\b", re.MULTILINE)
+
+
+def ask_guard(report: Path, ref: str | None) -> int:
+    """Refuse a turn's last message that ends `USER NEEDED` while the gatekeeper's `ask.py` holds no open ask (for
+    `ref` when given), since nothing then tells the owner."""
+    if not USER_NEEDED.search(report.read_text(encoding="utf-8")):
+        return 0
+    command = [sys.executable, str(installed("gatekeeper") / "ask.py"), "list"]
+    said = subprocess.run(
+        [*command, *(["--ref", ref] if ref else [])], capture_output=True, text=True, check=False
+    )
+    if said.returncode:
+        print(f"not checked, the open asks could not be read: {said.stderr.strip()}")
+        return 3
+    if json.loads(said.stdout):
+        return 0
+    print(
+        "missed ask: this turn ends `USER NEEDED` with no open ask, so the owner is never told: open one with"
+        " `ask.py open` (or a question card carrying `ask`), then end the turn"
+    )
+    return 1
+
+
 def release(number: int) -> int:
     """Parked or dropped: release this session's early claim (`claim --release`), remove each assignee the loop added
     (assigned_by_loop), and keep a claim a person made."""
@@ -1201,7 +1319,7 @@ def release(number: int) -> int:
 
 STAMPED = re.compile(r"(Verifier|Head|VERDICT|SATISFIED):")
 NOT_RUN = re.compile(r"Not run:(?!\s*none\.?\s*$)", re.IGNORECASE)
-# a line of the closing block stamp's lines open: one `verdict` reads only after `Head:` (Scope:, Rerun:), one it reads
+# a line of the closing block stamp's lines open: one `verdict` reads only after `Head:` (Scope:, Rerun:, Behaviour change:), one it reads
 # anywhere (Risk:, Logic change:, Not run:, Accepted on evidence:), or one verifier.md places beside them (Out of scope:,
 # After merge: and its list); any case, since gatekeeper reads `Not run:` in any case and a stray case only widens the block
 CLOSING = re.compile(
@@ -1211,6 +1329,7 @@ CLOSING = re.compile(
             "Risk:",
             "Scope:",
             f"{gatekeeper.LOGIC}:",
+            f"{gatekeeper.BEHAVIOUR}:",
             f"{gatekeeper.RERUN_LINE}:",
             "Not run:",
             "Out of scope:",
@@ -1523,6 +1642,98 @@ def reviewed_path(path: Path, top: Path, root: Path | None = None) -> Path:
     return mapped if root is not None or mapped.is_file() else path
 
 
+def _is_git_commit(top: Path, rev: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", str(top), "cat-file", "-e", f"{rev}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def _tracked_in_rev(top: Path, rel: Path, head: str | None, has_head: bool) -> bool:
+    if has_head and head is not None:
+        return (
+            subprocess.run(
+                ["git", "-C", str(top), "cat-file", "-e", f"{head}:{rel.as_posix()}"],
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+    return (
+        subprocess.run(
+            ["git", "-C", str(top), "ls-files", "--error-unmatch", "--", rel.as_posix()],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def _tracked_plugin_verify_skills(top: Path, head: str | None, has_head: bool) -> list[Path]:
+    if has_head and head is not None:
+        listed = subprocess.run(
+            ["git", "-C", str(top), "ls-tree", "-r", "--name-only", head, "--", ".agents/plugins"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if listed.returncode != 0:
+            return []
+        return sorted(
+            Path(line)
+            for line in listed.stdout.splitlines()
+            if re.fullmatch(r"\.agents/plugins/[^/]+/skills/verify/SKILL\.md", line)
+        )
+    return [
+        rel
+        for candidate in sorted(top.glob(".agents/plugins/*/skills/verify/SKILL.md"))
+        if _tracked_in_rev(top, rel := candidate.relative_to(top), None, False)
+    ]
+
+
+def verify_skill_path(top: Path, root: Path | None = None, head: str | None = None) -> Path | None:
+    """The `verify` skill's `SKILL.md` in the reviewed checkout (or `root` for a `--far` worktree): the checkout's own
+    copy at the running script's relative path, else under its `SKILL_HOMES` or `.agents/plugins/*/skills/` (when the
+    script runs from a separate pack clone against a consuming repo). For a local run (`root is None`), falls back to
+    the running script's sibling copy when the checkout has none; for `--far` (`root` given), only paths tracked at
+    `head` (or in `top`'s index when `head` is not a local commit) are mapped into `root`, returning `None` otherwise so
+    the brief never names a file absent from the verifier's worktree (#5259)."""
+    sibling = Path(__file__).resolve().parents[2] / "verify" / "SKILL.md"
+    if root is not None:
+        has_head = head is not None and _is_git_commit(top, head)
+        mapped_in_top = reviewed_path(sibling, top, top)
+        rel: Path | None = None
+        if mapped_in_top.is_relative_to(top):
+            rel = mapped_in_top.relative_to(top)
+        elif mapped_in_top.resolve().is_relative_to(top.resolve()):
+            rel = mapped_in_top.resolve().relative_to(top.resolve())
+        if rel is not None and _tracked_in_rev(top, rel, head, has_head):
+            return root / rel
+        for candidate_rel in (
+            *(Path(home) / "verify" / "SKILL.md" for home in SKILL_HOMES),
+            *_tracked_plugin_verify_skills(top, head, has_head),
+        ):
+            if _tracked_in_rev(top, candidate_rel, head, has_head):
+                return root / candidate_rel
+        return None
+    in_top = reviewed_path(sibling, top)
+    if in_top.is_file() and (
+        in_top.is_relative_to(top) or in_top.resolve().is_relative_to(top.resolve())
+    ):
+        return in_top
+    for candidate in (
+        *(top / home / "verify" / "SKILL.md" for home in SKILL_HOMES),
+        *sorted(top.glob(".agents/plugins/*/skills/verify/SKILL.md")),
+    ):
+        if candidate.is_file():
+            return candidate
+    return sibling
+
+
 def brief(
     pr: int,
     priorities: Path | None,
@@ -1615,13 +1826,26 @@ def brief(
         if not far.is_absolute():
             raise gatekeeper.Refused(f"--far {far}: an absolute path on the verifier's host")
         role = reviewed_path(role, top, tree)  # the worktree's own copy
+        protocol = verify_skill_path(top, tree, head)
         runner = reviewed_path(runner, top, tree)
     else:
         role = reviewed_path(role, top)
+        protocol = verify_skill_path(top)
         runner = reviewed_path(runner, top)
+    protocol_line = (
+        f"- Protocol: the `verify` skill — read `{os.path.relpath(protocol) if not far else protocol}`"
+        " as a file, not through the Skill tool (it sets `disable-model-invocation: true`);"
+        " the parameters below are its run parameters"
+        if protocol is not None
+        else "- Protocol: the `verify` skill — read your installed `verify/SKILL.md` as a file"
+        " (for example under `~/.agents/skills/verify/SKILL.md`, `~/.claude/skills/verify/SKILL.md`,"
+        " or your pack clone's `loop/skills/verify/SKILL.md`; with no copy, as in a fresh cloud VM, first run"
+        ' `git clone -q --depth 1 https://github.com/kzarzycki/agent-skills "$HOME/pack"`), not through the Skill tool'
+        " (it sets `disable-model-invocation: true`); the parameters below are its run parameters"
+    )
     lines = [
         f"Review PR #{pr} as the verifier, pass {number}, following {os.path.relpath(role) if not far else role}.",
-        "- Protocol: the `verify` skill; the parameters below are its run parameters",
+        protocol_line,
         f"- Base: {base}",
         f"- Reviewed head: {head}",
         f"- Spec: {', '.join(f'#{n}' for n in issues) or 'none linked'}",
@@ -1671,6 +1895,12 @@ def brief(
             )
             + " and rerun its repros"
         )
+        if not angle and (merged := merged_after_satisfied(seen)):
+            done_pass, since = merged
+            lines.append(
+                f"- Merge re-check: every commit since pass {done_pass} ({since[:7]}) is a merge of"
+                f" {pull['baseRefName']}; scope this pass to the merge and its conflict resolution"
+            )
         # the findings themselves, since the previous report stays on the lead's host and a cloud verifier can't read it
         if prior := gatekeeper.previous_findings(seen, number - 1):
             repeats = repeat_counts(seen, number - 1)
@@ -1773,6 +2003,9 @@ def main(argv: list[str]) -> int:
     releasing.add_argument("issue", type=int)
     challenging = commands.add_parser("spec-challenge")
     challenging.add_argument("issue", type=int)
+    guarding = commands.add_parser("ask-guard")
+    guarding.add_argument("report", type=Path)
+    guarding.add_argument("--ref")
     stamping = commands.add_parser("stamp")
     stamping.add_argument("report", type=Path)
     stamping.add_argument("--pass", dest="number", type=int, required=True)
@@ -1794,6 +2027,8 @@ def main(argv: list[str]) -> int:
         except gatekeeper.Refused as exc:
             print(exc)
             return 1
+    if args.command == "ask-guard":  # ask.py picks its own store
+        return ask_guard(args.report, args.ref)
     # the policy's adapters, read at the first port call, as gatekeeper.py's main does
     gatekeeper.running, gatekeeper.using = True, None
     try:

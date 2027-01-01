@@ -33,6 +33,8 @@ capabilities:
     - cos.decisions.append
     - cos.registry.read_write
     - cos.on_duty.read_write
+    - cos.rules.read
+    - cos.rules.write
     # Issue tracker (read + issue filing only; optional on air-gapped setups)
     - tracker.read
     - tracker.issue.create

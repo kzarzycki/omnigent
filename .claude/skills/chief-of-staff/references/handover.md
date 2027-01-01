@@ -18,9 +18,11 @@ buys nothing, but a lead missing from the board is one a successor never finds:
 - **Shape.** One page (about 4 KB), overwritten in place, with these sections:
   - Owner contact: your Omnigent session id (the one `start` subscribes as, `own_id` in the
     script), harness, host and checkout, and your predecessor's session id.
-  - Standing decisions: the owner's, one line each, quoted with the date and the session
-    id they were given in, never "this session", which names someone else after a
-    replacement. Your own decisions under them go in a section of their own, since a
+  - Standing decisions: keep typed standing rules, temporary pauses, and workarounds in
+    `rules.yml` (with `source` provenance quoting the date and session id, never "this session",
+    which names someone else after a replacement) rather than duplicating rule prose on the board.
+    On `board.md`, keep only live operational state and pointers to `rules.yml` (e.g.
+    `rules.yml#<id>`); your own reversible operational decisions go in a section of their own, since a
     successor may revise yours but not the owner's.
   - Owner asks: one line per cause you involved the owner for, with its count and the issue
     proposing its fix once it repeats (Authority).
@@ -69,6 +71,16 @@ buys nothing, but a lead missing from the board is one a successor never finds:
   lacks. Carry on without greeting the owner again. Read no transcript or report to rebuild
   state, since that is what the file saves; read one only when a lead's notice or the
   owner's question needs it.
+- **Role directory and atomic `takeover`.** Keep logical coordinator targets (`cos`,
+  `project-a-pm`, `project-b-pm`, …) in a Git-tracked `roles.json` (`role -> {backend,
+  target_id, previous_id, updated_at}`) managed by `scripts/role_directory.py` (`get`,
+  `list`, `set`, `resolve`, `takeover`), so cross-role routing works with `role:<name>`
+  independently of Omnigent or raw session IDs. At takeover, run
+  `python3 scripts/role_directory.py takeover <role> --target <new-id> [--backend <name>] [--board <board.md> | --no-board]`
+  to atomically update `roles.json` and `board.md` in one step (creating `<roles-dir>/board.md`
+  when no existing board is found, unless `--no-board` is passed) and invoke Omnigent's
+  `POST /v1/session-aliases/role:<role>/rebind` when on the Omnigent backend (falling back cleanly to
+  the file-only update if the server does not yet expose `rebind`).
 
 ## Context rotation
 

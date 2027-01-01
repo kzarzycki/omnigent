@@ -60,7 +60,10 @@ is set: a command prefix, split as a shell splits it and never run through one (
 the gate (`lint-changed`, pre-commit) stays bare. The gatekeeper never reads what the prefix does: its exit is the
 step's, one that can't be split is refused naming the variable, and one that can't be started is refused, the step not
 run. The step's own environment carries no `GATEKEEPER_RUN_PREFIX`, so a check nested in it runs behind none. Unset, every
-check runs bare, with no wait. `local-ci --record` makes one on HEAD with no PR. On a checkout with changes `--record` is refused at once, listing the changed files, before any step runs, since such a run could record nothing: commit or remove them (a log or pid file written into the worktree root counts) and run it again.
+check runs bare, with no wait. Once a check's command exits, its exit code stands: a process it left running has 5
+seconds to end, then is named on stderr and killed, whatever `timeouts.run` has left (where the check's output is
+piped, as `pre_land`'s is, one holding the pipe is still waited for), so start a service that later
+steps need outside the gate. `local-ci --record` makes one on HEAD with no PR. On a checkout with changes `--record` is refused at once, listing the changed files, before any step runs, since such a run could record nothing: commit or remove them (a log or pid file written into the worktree root counts) and run it again.
 Unless it already leads its own session, `local-ci` starts itself again in a new one, stdin from /dev/null, and follows
 it, exiting with its exit code: a caller killed with its process group (a harness capping a background command) leaves
 the check running, and it still records its pass or failure. Beside the records it writes `<head>.log` (its output),
@@ -104,7 +107,8 @@ publishes the pass as the commit status `<context>` instead of `gate`, described
 <name>=<value> ...` for the `env` names it ran with (`default` for none), so the verifier reads the values off the head.
 `land` reads it, the one status a decision reads for a pass: a green status of that context on the head commit itself, naming the head's tree,
 by the account running this or a writer. A status on an older head never counts, since a status belongs to one commit.
-Which tests prove a change is the project's rule (the PR's own acceptance tests); `land` checks only that a head proof exists.
+Which tests prove a change is the project's rule (the PR's own acceptance tests); `land` checks only that a head proof exists,
+unless `head_proof.test_paths` is set: then the diff and the status must name an end-to-end test ([policy-keys.md](policy-keys.md)).
 Narrowed mode: the policy's `checks.changed` (narrowing). Its
 command is the whole narrowed check: the project's selector plus its cheap whole-repo lint and type checks, reading the
 base from the variable `checks.gate_base` names, else `GATE_BASE`. `affected-tests` runs it against `--base <rev>` (a PR's
@@ -163,3 +167,25 @@ verdict only, never the owner's go.
 `match-hosts` and `local-ci --place` are no longer the gatekeeper's (#4680): where a run goes is scheduling, not
 gating. A call of either exits 1 naming where it went, the agent runner's `match-hosts` and `place-gate`
 (the agent runner's SKILL.md).
+
+## The gate's own statuses
+
+The project's approvals workflow posts `check merge`'s exit and first line as `loop:approvals` and `gatekeeper`, but it
+runs on its own events, so a proof recorded after a push would leave them saying the proof is missing (#2163). So
+`record approval merge` (`--withdraw` too), `record verdict`, `record checks` and `affected-tests --record` end by judging the PR
+again and posting the answer, for each of the two the base requires or the head already carries. They post none on a
+draft or a closed PR, and leave a status the workflow wrote meanwhile. The judge is the base's code and policy, as for
+`check merge`: a checkout whose copy differs writes nothing. A recording verb judges only while one of them is not green.
+
+`land` does the same for each one the base requires right before it merges or queues a PR (#4443). Where GitHub refuses
+the write (a cloud session's proxy), it reads them every 10 seconds for up to 2 minutes, since the workflow answers the
+proof in that time (#2238), then exits 1 naming the status that is not green. Mergify waits for them itself, so a
+hand-over to it waits for nothing.
+
+A verb whose write is refused leaves the refresh to the workflow, which must then start on the proof itself: on
+`pull_request_review` for a verdict, and on `issue_comment` (`created`) for a comment on a PR holding a line
+`Approved: merge`, or starting `Withdrawn: merge` or `Local check passed`. `record checks --record` posts no comment
+otherwise, so it posts that last one, `Head: <sha>` in its fold, only in this case, once per head. Run that job from the default branch, never the PR's
+code, and only for a comment whose `author_association` is `OWNER`, `MEMBER` or `COLLABORATOR`: the comment only starts
+the check, which reads the proofs again. No verb reruns a finished run of the workflow, since the rerun of a push's run
+removes `approved:merge` again.

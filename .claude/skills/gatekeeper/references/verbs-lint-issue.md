@@ -28,6 +28,12 @@ An issue created before `issue_lint.since` is reported exempt, `since:<date>`, i
 A `## Spec` comment is found as the gate finds it (`issue_lint.first_line`: a leading `> 🤖 AI` line with any
 words after it skipped, CRLF read as LF), so `spec_sha256` and `approve spec` always name the same text.
 
+### Title (INT-003)
+
+A warning, at either stage: the title's clause, after an optional `E18 —` or `E07-03 ·` ticket number and a one-word
+`<area>:`, opens with a verb of `issue_lint.py`'s `IMPERATIVES` (an optional `re-` aside). Add a verb the list lacks
+there. A `Flaky:` or `Nightly red` title is exempt, as is an empty one (INT-001's). `--strict` turns it into exit 1.
+
 ### Framing (FRM-001)
 
 The spec of a `kind:enhancement` of `size:M`, `size:L` or `size:XL` (an epic's too) needs a `## Framing` section with

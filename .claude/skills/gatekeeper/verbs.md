@@ -15,12 +15,22 @@ the policy's `adapters` section names for it (`tracker`, `forge`, `evidence`), `
 github_adapter.py, through `gh`, with its GraphQL reads falling back to REST where GitHub refuses GraphQL, and every
 posted body checked against the deny list first. A name no adapter has is refused, naming it. The gate's own commit
 status counts under `loop:approvals`, the name the project template's workflow posts, and under `gatekeeper` for one
-release line: `check merge` and `land` wait for neither, and `land` posts each one the base requires as `success` on
-a head right before its merge call, since the project's workflow may still show its run from before the go (#4443).
+release line. `check merge` never waits for them, and the verbs that record a proof keep them current
+(verbs-records.md, The gate's own statuses).
 
 At start every verb warns on stderr, once, when this script's checkout is behind its upstream's last fetched tip (no
 fetch) and the script differs there: the count and `git pull`. The policy's `checks.pack_staleness: refuse` makes
 it a refusal (exit 1).
+
+`check build`, `check merge`, `land`, `auto-land`, every `record` kind and `affected-tests --record` first match the
+packs installed in the checkout with its `apm.lock.yaml` (#5281). Installed skills are usually git-ignored, so switching
+branches changes the lock and leaves the other branch's gatekeeper in place. Each skill file the lock lists for the
+pack's packages must be there with the hash the lock records; else the verb exits 1, naming the files and `apm install`
+(or the repo's agent sync), with nothing judged or recorded. So does a lock that can't be read, one that records no
+hashes, and a git-ignored gatekeeper under `.agents`, `.claude` or `.codex` that the lock doesn't name. Nothing is
+matched with no `apm.lock.yaml`, in the pack's own repo, or for a skills folder that holds none of the lock's files (a fresh
+worktree or a CI checkout that runs the gatekeeper from elsewhere). Hooks and other authors' packages aren't matched.
+A gatekeeper older than this check can't refuse, so the check holds only between branches that both pin one that has it.
 
 Run anywhere in the checkout: it reads `.gatekeeper.yml` from `origin/<base>` (the ref `land` builds its merge on), so a PR can't loosen its own gate. The checkout's copy is read only with no `origin` ref (one stderr line says so), with `GATEKEEPER_POLICY_FROM_WORKING_TREE` set, by `queue-config` and `timeouts`, by `local-ci` and `affected-tests` where `origin/<base>` has no `.gatekeeper.yml` yet (the PR that adds it, saying so once), and by `check setup`'s Mergify drift check, which reads it after its base-policy check; where the base's copy is read (`project()`), a differing copy in the working tree gets a stderr line and the base's is used. The policy is the whole file, pure YAML (policy.md); ".gatekeeper.yml's"
 setting below means the policy's. The project's `mise run loop:approvals
@@ -48,8 +58,8 @@ never worked around.
 
 ## Reverts, approvals and the spec's identity
 
-[references/verbs-approvals.md](references/verbs-approvals.md). Only people approve: an agent records a person's word,
-never its own judgment.
+[references/verbs-approvals.md](references/verbs-approvals.md). An approval is the owner's word, for one change or in
+advance for many: an agent records it with what it rests on, never on its own judgment.
 
 ## The policy block and its rules
 

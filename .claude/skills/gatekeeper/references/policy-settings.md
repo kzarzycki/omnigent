@@ -19,7 +19,8 @@ it does, and what happens when it is off.
 
 ### in .gatekeeper.yml
 
-- `spec.auto`: the kinds of spec that pass with no owner approval; off, every spec waits for the owner.
+- `min_pack`: the oldest gatekeeper release that may judge by this file, at the top level; off, any version that knows the file's gate keys may.
+- `spec` (legacy `spec.auto`): who approves a spec, `auto`, `approval` or the classes that pass with no owner approval (policy-keys.md, The `spec` value); off, every spec waits for the owner.
 - `checks.required`: checks that must be green on the head though the forge requires none; off, only the checks the forge requires are held.
 - `land.require_trail`: `false` lets a person work outside the loop, and `land` then refuses a PR with no loop trail, leaving its author to merge it, while `check merge` exits 4 on it (1 while a risk rule holds it without a person's `approved:merge`); `true` (the default), every PR goes through the loop.
 - `spec.required`: `false` drops the approved spec from a PR's merge bar and keeps every other gate, so a promoted spike merges through `land` on the same proof as a loop PR; `true` (the default), every PR needs its spec approved.
@@ -44,7 +45,7 @@ The other keys of the file, by section (each is described in this file, under it
 - `mutate.` `inconclusive_exit`
 - `risk.` `levels`, `rerun_pusher`
 - `verifier.` `cross_family`, `same_family`; `max_passes` is refused, naming `.agents/loop.yml`'s `workflow.max_passes` (#4832)
-- `incubating.` `append_paths`, `waive`
+- `incubating.` `append_paths`, `waive`, `stale_days`
 - `plan.` `always`, `labels`
 - `signoff.` `always`, `labels`, `paths`
 - `bot_lanes.<login>.` `paths`, `branch`, `waive`, `verifier`

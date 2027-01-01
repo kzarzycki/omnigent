@@ -18,7 +18,6 @@ import collections
 import os
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -83,6 +82,41 @@ def manager_folders(path: str) -> list[Path]:
     return found
 
 
+def omnigent_driver() -> Path | None:
+    """omnigent-agents' script in the tree this file sits in (an APM or user-level skills folder, a pack checkout, a plugin cache), for
+    the shim to record a created PR with; None where this file was fetched alone, and the shim then looks under $HOME."""
+    skill = Path(__file__).resolve().parents[1]
+    tail = Path("omnigent-agents") / "scripts" / "omnigent_agent.py"
+    # a plugin cache entry is <marketplace>/<plugin>/<version>/skills/<skill>
+    cached = sorted(
+        skill.parents[3].glob(f"omnigent/*/skills/{tail}"), key=lambda p: p.stat().st_mtime
+    )
+    beside = (skill.parent / tail, skill.parents[2] / "omnigent" / "skills" / tail, *cached[::-1])
+    return next((found for found in beside if found.is_file()), None)
+
+
+def is_script(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def find_system_gh(path: str) -> Path | None:
+    """The gh to run past the shim: the first binary among `real_ghs`, else the first script, since a script may be
+    a launcher that looks gh up on PATH again and so calls back into the shim (#5373)."""
+    reals = real_ghs(path)
+    return next((found for found in reals if not is_script(found)), reals[0] if reals else None)
+
+
+def without_shims(path: str) -> str:
+    """`path` without the folders whose gh is a copy of the shim."""
+    return os.pathsep.join(
+        folder for folder in path.split(os.pathsep) if not is_shim(Path(folder or ".") / "gh")
+    )
+
+
 def install(folder: Path, path: str) -> int:
     """Copy the shim to folder/gh (a copy, so a pack upgrade that moves its folder never breaks gh). Refuses to
     replace a real gh, and says when folder is not ahead of the real gh on PATH, since the shim then never runs."""
@@ -95,7 +129,9 @@ def install(folder: Path, path: str) -> int:
         return 1
     folder.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(".gh.gh-quota")
-    shutil.copyfile(SHIM, temporary)
+    driver = omnigent_driver()
+    line = f"installed_driver={shlex.quote(str(driver))} #" if driver else "installed_driver= #"
+    temporary.write_text(SHIM.read_text().replace("installed_driver= #", line, 1))
     temporary.chmod(temporary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     temporary.replace(target)
     folders = [Path(entry or ".").resolve() for entry in path.split(os.pathsep)]
@@ -264,9 +300,16 @@ class Sample(NamedTuple):
 def read_headers(bucket: str) -> tuple[dict[str, int], int]:
     """(limit, remaining, used, reset) from the headers of one call on `bucket`, a refused one included, and 1 when the
     call was answered, so counted. The real gh is run, not the shim, so a sample logs nothing."""
-    reals = real_ghs(os.environ.get("PATH", ""))
+    path = os.environ.get("PATH", "")
+    reals = real_ghs(path)
+    real = reals[0] if reals else None
+    env = None
+    # a script may be a launcher that sets up credentials, so it is run, and without the shims it cannot call back
+    if real and is_script(real):
+        env = {**os.environ, "PATH": without_shims(path)}
     done = subprocess.run(
-        [str(reals[0]) if reals else "gh", *SAMPLE_CALLS[bucket]],
+        [str(real or "gh"), *SAMPLE_CALLS[bucket]],
+        env=env,
         capture_output=True,
         text=True,
         check=False,

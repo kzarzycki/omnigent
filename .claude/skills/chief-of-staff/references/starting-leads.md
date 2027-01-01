@@ -27,13 +27,14 @@ its epic or the epic's sub-issues.
   where every later session looks. Work that isn't repo work (a config change on one machine, a
   login) gets none, since there is no board to keep it on.
 - **Delegate, don't investigate.** The investigation is the lead's first step: read no code,
-  logs or history for a cause or a fix before it starts, since that spends your context on work
-  the lead repeats and anchors it on your guess. Add to the issue only a cheap fact the owner
-  left out (a link, an id, which repo or host, the one log line they pointed at), never a
-  diagnosis. When the intent itself is unclear, ask the owner in one line. A case a manager or
-  lead relays is different: check its root cause (what went wrong first, and what led to it)
-  before it is filed or built, since the reporter's fix is a hypothesis, and one built on a
-  wrong cause leaves the next failure open.
+  logs or history for a cause or a fix before it starts, and delegate multi-file, log,
+  session-list/history, or bulky report lookups (>~10 KB or >2 reads) to a `research` subagent or
+  the owning PM/worker instead of loading raw files or histories into coordinator context. Add to
+  the issue only a cheap fact the owner left out (a link, an id, which repo or host, the one log
+  line they pointed at), never a diagnosis. When the intent itself is unclear, ask the owner in
+  one line. A case a manager or lead relays is different: check its root cause (what went wrong
+  first, and what led to it) before it is filed or built, since the reporter's fix is a
+  hypothesis, and one built on a wrong cause leaves the next failure open.
 - **Brief.** The owner's words verbatim, each quoted with where it was said (this session and
   the time), then only what a lead (or a manager you hand it to) could not find itself: a
   project fact, a standing decision or a decision from another thread the owner gave you, and

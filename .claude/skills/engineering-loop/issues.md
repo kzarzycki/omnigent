@@ -20,7 +20,10 @@ that acts on the state it finds.
 
 - **No state label:** an intent that needs triage: the owner's loose idea, bug or
   feedback, an agent's first write for a request, or what a PR leaves unfixed.
-- **`needs-owner`:** waiting for the owner: a decision research can't settle (the
+- **An open ask, or `loop:hold`:** waiting for the owner. Live work that can't go on opens an ask with the
+  gatekeeper's `ask.py` (its references/ask.md); an issue nobody works on until the owner decides is parked with
+  `loop:hold`, the Owner backlog. `needs-owner` is the GitHub ask store's own label, which only `ask.py` and a recorded
+  approval change, never you, since a label with no ask outlives its need. Either waits for: a decision research can't settle (the
   questions are a comment), a step only they can take, or their approval of a spec or
   plan .gatekeeper.yml's policy does not cover.
 - **`approved:spec`:** ready: the spec is written into that same issue and approved
@@ -31,7 +34,7 @@ that acts on the state it finds.
 
 The `triage` skill's categories map as bug = `kind:bug` and enhancement = `kind:enhancement`,
 and its roles as needs-triage = no state label, needs-info =
-`needs-owner`, ready-for-agent = `approved:spec`, which only the owner adds (a spec the
+an open ask or `loop:hold`, ready-for-agent = `approved:spec`, which only the owner adds (a spec the
 policy covers needs no label, since the gate reads the policy): a `ready-for-agent` label that
 `to-spec` or `to-tickets` would set is not added, since a label without its approval would
 read as approved.
@@ -90,6 +93,27 @@ The loop's own renames need no line: `bug`, `enhancement`, `chore` and `document
 become their `kind:` names, and a listed component's or extra category's
 bare name becomes its label. A line stays harmless once its old name is gone.
 
+## Titles
+
+Every title is imperative: it names the change to make, so a reader knows it without the labels. Write
+`<area>: <Verb> ...`, `<Verb> ...`, or `Exx-yy · <Verb> ...` where tickets are numbered.
+
+- A bug opens with a repair verb (`Fix`, `Stop`, `Prevent`, `Avoid`, `Clear`, `Drop`) and names the symptom or its
+  trigger, not a guess at the implementation.
+- An enhancement, chore, doc or epic opens with a build or change verb (`Add`, `Support`, `Enable`, `Remove`, `Move`,
+  `Migrate`, `Document`, `Update`, `Replace`, `Require`, `Split`, `Rename`).
+- No bare declarative present-tense title: it can't be told whether it says what is broken or what should be true.
+
+| Bad | Good |
+|---|---|
+| `android: background socket stays open while hidden` | `android: stop the background socket staying open while hidden` |
+| `ci: nightly shard hangs when a test worker dies` | `ci: fix the nightly shard hang when a test worker dies` |
+| `A passed check is not run again` | `Skip a check that already passed` |
+| `android: push notifications arrive while the app is closed` | `android: add push notifications while the app is closed` |
+
+The titles the loop files itself (`Flaky: ...`, `Nightly red ...`) are exempt. `lint-issue` warns on a title that
+opens with no imperative verb (`INT-003`).
+
 ## Assignee
 
 The assignee says whose issue it is; who is working on it shows in its board column.
@@ -129,7 +153,7 @@ under its epic.
 The test is whether closing the spec's issue without it would be dishonest.
 
 - **Within the issue's own acceptance:** the issue stays open, the PR says `Part of #n` and closes a new sub-issue of #n that holds the part done (`check build` refuses a PR with no `Closes`), and a comment on the issue names what remains (a comment, since an edit to the spec needs approving again).
-- **Outside it** (a ledger entry, or a bug, a flaky test or a problem only the owner can fix, `needs-owner`, found outside the spec's diff): a new issue stating problem, cause, fix, acceptance and a `Found while #n …` line. It is a native sub-issue of the originating issue's epic, or of the originating issue itself when that issue's own goal contains it and it has no parent, which makes it an epic (Epics): the PR then says `Closes #<that issue>`, since an epic stays open until its sub-issues are done. Otherwise it stands alone. Attached, it counts toward the epic's progress instead of starting a flat chain of follow-ups.
+- **Outside it** (a ledger entry, or a bug, a flaky test or a problem only the owner can fix, `loop:hold`, found outside the spec's diff): a new issue stating problem, cause, fix, acceptance and a `Found while #n …` line. It is a native sub-issue of the originating issue's epic, or of the originating issue itself when that issue's own goal contains it and it has no parent, which makes it an epic (Epics): the PR then says `Closes #<that issue>`, since an epic stays open until its sub-issues are done. Otherwise it stands alone. Attached, it counts toward the epic's progress instead of starting a flat chain of follow-ups.
 - **Its cause is in another repo** (a shared skill, a tool, a project template): two issues. In the repo that owns the cause, a generic one: problem, cause, fix and acceptance, the case described so it holds anywhere; when that repo is more public than this one, it names none of this project's names, products, customers, tickets or links. Here, one for this project's side: what happened, the plan (adopting the fix, a workaround meanwhile), and a link to the generic issue. Links point from the less public repo to the more public one, never back.
 
 ## Board
@@ -142,7 +166,7 @@ report it and carry on.
 | Column | The ticket is here when | Moved by |
 |---|---|---|
 | `Intent` | filed, no state label | whoever files it |
-| `Needs owner` | it has `needs-owner` | whoever parks it |
+| `Needs owner` | an open ask or `loop:hold` waits on it | whoever opens or parks it |
 | `Ready` | it has `approved:spec`, or .gatekeeper.yml's policy covers its spec | the spec step, or the owner approving |
 | `Build` | its draft PR is open | the lead |
 | `Verify` | the verifier has the PR | the lead |

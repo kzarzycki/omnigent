@@ -74,7 +74,7 @@ def read(repo: str, now: float) -> dict[str, dict]:
         if entry["state"] == "dequeued" and entry["code"].startswith("CHECKS_"):
             for name, _, job in entry["checks"]:
                 try:
-                    log = OA.gh("api", f"repos/{repo}/actions/jobs/{job}/logs")
+                    log = MERGIFY.job_log(OA.gh, repo, job)
                 except OA.RateLimited:
                     raise
                 except OA.Fail as e:
