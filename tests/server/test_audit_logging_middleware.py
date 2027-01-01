@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -586,6 +587,16 @@ async def test_rejected_runner_id_audit_is_bounded(
         assert "requested_runner_id" not in rejected[0]
 
 
+@pytest.fixture()
+def built_web_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``app`` mount the web UI at ``/``, as it does in a checkout where the UI was built."""
+    dist = tmp_path / "web-ui"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html><title>Test UI</title>")
+    monkeypatch.setattr("omnigent.server.app._WEB_UI_DIST", dist)
+
+
+@pytest.mark.usefixtures("built_web_ui")  # set up before ``app``, which reads the dist path
 @pytest.mark.asyncio
 async def test_offline_host_send_refusal_logs_warning_and_keeps_response(
     app: FastAPI, client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
@@ -596,6 +607,8 @@ async def test_offline_host_send_refusal_logs_warning_and_keeps_response(
         raise OmnigentError("The host for this session is offline.", code=ErrorCode.HOST_OFFLINE)
 
     app.add_api_route("/v1/_probe/offline-host-send", refuse_send, methods=["POST"])
+    # The web UI mount at / answers every path registered after it; keep the route before it.
+    app.router.routes.insert(0, app.router.routes.pop())
     with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
         response = await client.post("/v1/_probe/offline-host-send")
     assert response.status_code == 503
