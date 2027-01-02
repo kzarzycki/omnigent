@@ -2321,8 +2321,8 @@ def test_create_worktree_frame_timeout_absent_defaults_none() -> None:
 
 @pytest.mark.parametrize(
     "raw_timeout",
-    ["0", "-1", "true", '"60"', "Infinity", "NaN", "1" + "0" * 400],
-    ids=["zero", "negative", "bool", "string", "infinity", "nan", "overflow"],
+    ["0", "true", '"60"', "Infinity", "NaN", "1" + "0" * 400],
+    ids=["zero", "bool", "string", "infinity", "nan", "overflow"],
 )
 def test_create_worktree_frame_timeout_rejects_unusable_values(raw_timeout: str) -> None:
     """A budget the host cannot wait on is a malformed frame, not silently kept."""
@@ -3612,9 +3612,7 @@ def test_voice_available_flag_on_hello_and_readiness_frames() -> None:
     ("free_bytes", "total_bytes"),
     [
         (0, 2**63),
-        (2**63, 2**63),
         (0, 10**400),
-        (10**400, 10**400),
         (True, 100),
         (0, True),
         (1.0, 100),

@@ -9267,7 +9267,9 @@ async def test_a_child_stays_open_while_its_bridge_asks_again_for_a_retried_step
         nonlocal polls
         assert cascade == "child-aaa"
         polls += 1
-        return copy.deepcopy(current["steps"])
+        snapshot = copy.deepcopy(current["steps"])
+        time.sleep(0.003)  # An answer can land while agy's reply is in transit.
+        return snapshot
 
     def _deliver(
         port: int,

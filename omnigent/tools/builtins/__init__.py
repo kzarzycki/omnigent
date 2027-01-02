@@ -74,6 +74,7 @@ from omnigent.tools.builtins.pr_watches import (
 from omnigent.tools.builtins.read_skill_file import (
     ReadSkillFileTool,
 )
+from omnigent.tools.builtins.scheduled_run_report import SysScheduledRunReportTool
 from omnigent.tools.builtins.scheduled_tasks import (
     SysReminderSetTool,
     SysScheduledTaskCreateTool,
@@ -164,6 +165,7 @@ __all__ = [
     "SysReadInboxTool",
     "SysReminderSetTool",
     "SysResolveQuestionTool",
+    "SysScheduledRunReportTool",
     "SysScheduledTaskCreateTool",
     "SysScheduledTaskDeleteTool",
     "SysScheduledTaskListTool",

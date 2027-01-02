@@ -593,6 +593,7 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_host_search_files",
         "sys_session_compact",
         "sys_session_rename",
+        "sys_scheduled_run_report",
         "sys_session_message",
         "sys_session_stop",
         "sys_project_list",
