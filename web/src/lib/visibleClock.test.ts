@@ -8,7 +8,6 @@ import {
   RateLimitedSendNotice,
 } from "@/components/chat/chatBubbleParts";
 import { TICK_MS, useNow } from "@/hooks/useNow";
-import { ROTATE_MS, useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
 import { Elapsed } from "@/shell/TasksPanel";
 import { startVisibleClock } from "./visibleClock";
 
@@ -81,7 +80,6 @@ describe("startVisibleClock", () => {
 describe("clocks on a hidden page", () => {
   it.each([
     ["relative times", () => useNow().getTime(), TICK_MS],
-    ["the working label", () => useWorkingLabelTick(), ROTATE_MS],
     ["a running tool's time", () => useElapsedDuration(0), 500],
   ] as const)("stops %s, then shows the current value at once", (_clock, useClock, interval) => {
     const { result, unmount } = renderHook(() => useClock());

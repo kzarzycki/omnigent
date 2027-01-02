@@ -15,7 +15,6 @@ from tests.inner.egress.test_proxy import (
     _mitm_client_send_inner,
     _resolve_to_loopback,
     _stub_getaddrinfo_to,
-    ca_paths,  # noqa: F401 — fixture
 )
 
 _HOST = "unlisted.example.com"
@@ -65,7 +64,7 @@ async def _get_through(proxy_port, upstream_port, bundle, method="GET", path="/r
 
 
 @pytest.fixture
-async def stack(ca_paths, monkeypatch):  # noqa: F811
+async def stack(ca_paths, monkeypatch):
     """A loopback TLS upstream and a factory for proxies in front of it."""
     cert_path, key_path, bundle = ca_paths
     received: list[bytes] = []
@@ -155,7 +154,7 @@ async def test_a_static_rule_wins_and_never_asks(stack) -> None:
     "address", ["127.0.0.1", "10.1.2.3", "169.254.169.254", "100.100.100.200"]
 )
 async def test_destination_guard_runs_first_so_private_hosts_raise_no_card(
-    ca_paths,  # noqa: F811
+    ca_paths,
     monkeypatch,
     address,
 ) -> None:
@@ -185,7 +184,7 @@ async def test_destination_guard_runs_first_so_private_hosts_raise_no_card(
     assert owner.asked == []
 
 
-async def test_credential_bound_host_stays_a_hard_denial(ca_paths, monkeypatch) -> None:  # noqa: F811
+async def test_credential_bound_host_stays_a_hard_denial(ca_paths, monkeypatch) -> None:
     cert_path, key_path, _bundle = ca_paths
     owner = _FakeOwner(AskDecision(True))
     proxy = EgressProxy(
