@@ -2401,6 +2401,19 @@ class Backlog(NamedTuple):
 # Worker-to-client control request subtypes that answer_control() handles.
 _ANSWERABLE_CONTROLS = frozenset({"can_use_tool", "mcp_message"})
 
+# Session statuses where a sandbox may still be waiting on a pending control_request.
+_LIVE_SESSION_STATUSES = frozenset({"running", "requires_action"})
+
+
+def _session_status(cloud_id: str) -> str | None:
+    """Return the cloud session's current ``session_status``, or ``None`` if unavailable."""
+    try:
+        reply = call_api(f"/v1/sessions/{cloud_id}")
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, RuntimeError):
+        return None
+    status = reply.get("session_status") if isinstance(reply, dict) else None
+    return status if isinstance(status, str) else None
+
 
 def _scan_controls(events: list[dict]) -> tuple[list[dict], frozenset[str], dict[str, int]]:
     """Return ``(pending_payloads, settled_ids, asked_seq_by_id)`` from cloud events."""
@@ -2856,6 +2869,15 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         if latest := _latest_init(events):
             reapply_permission_mode(s, latest[1], latest[0])
         pending, settled, asked = _scan_controls(events)
+        if pending and not behind:
+            status = _session_status(s.cloud_id)
+            if status is not None and status not in _LIVE_SESSION_STATUSES:
+                log(
+                    f"{s.cloud_id}: skipping {len(pending)} pending control request(s)"
+                    f" because session_status is {status!r}"
+                )
+                settled |= frozenset(p["request_id"] for p in pending)
+                pending = []
         for pending_payload in pending:
             s.dispatch_control(pending_payload)
     if not record:
@@ -2900,7 +2922,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         log(f"{s.cloud_id}: mirroring pending control turn from {follow_from} before sending")
         thought(acp_id, "[cloud] finishing a pending request before sending this message\n")
         s.follow(follow_from, settled)
-        stop = _mirror(acp_id, s, follow_from)
+        stop = _mirror(acp_id, s, follow_from, began=True)
         if stop == "cancelled":
             return stop
     check_model(acp_id, s)
@@ -2953,7 +2975,13 @@ _NOT_TURN_LIFE = {
 }
 
 
-def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
+def _mirror(
+    acp_id: str,
+    s: Session,
+    after: int,
+    stored: int = 0,
+    began: bool = False,
+) -> str:
     """Mirror the cloud session's events after *after* until its turn ends.
 
     A turn ends with a ``result``. One the cloud cut off has none: its sandbox was
@@ -2964,10 +2992,12 @@ def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
     the new CLI's start (output, a tool's progress) shows it is alive.
 
     Events an earlier, failed turn of this bridge took come first. Text up to *stored* is
-    left out, since the transcript has it.
+    left out, since the transcript has it. *began* is true when the open turn already
+    produced output before *after* (for example, when re-attaching at a pending control
+    request).
     """
     offline = False
-    began, quiet = False, None  # the turn produced output; quiet seconds since a new CLI
+    quiet = None  # quiet seconds since a new CLI announced itself
     again = len(s.taken)
     for n, event in enumerate(itertools.chain(list(s.taken), s.events_while_alive())):
         if s.cancelled.is_set():
