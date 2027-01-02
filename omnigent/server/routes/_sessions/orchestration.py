@@ -149,6 +149,8 @@ from omnigent.policies.types import (
     PolicyResult,
 )
 from omnigent.runner.identity import (
+    ACTIVE_WATCHES_HEADER,
+    CLAUDE_SDK_PREAPPROVED_HEADER,
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
@@ -165,11 +167,6 @@ from omnigent.runner.subagent_routing import (
     auto_harness_session,
     harness_family,
     subagent_routing_enabled,
-)
-from omnigent.runner.subagent_work import (
-    _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX,
-    _SUBAGENT_LOST_STATUS,
-    SUBAGENT_DISPATCH_ID_LABEL_KEY,
 )
 from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
 from omnigent.runner.transports.ws_tunnel.registry import (
@@ -260,6 +257,11 @@ from omnigent.server.circuit_breaker import (
     tool_output_is_error,
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
+from omnigent.server.disconnect_evidence import (
+    drop_fields,
+    note_runner_continued_elsewhere,
+    recent_runner_drop,
+)
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
 from omnigent.server.harness_telemetry import (
@@ -355,6 +357,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _FENCE_EXEMPT_EVENT_TYPES,
     _LAST_CONTEXT_TOKENS_LABEL_KEY,
     _LAST_CONTEXT_WINDOW_LABEL_KEY,
+    _MANAGED_RESUMABLE_TUNNEL_LATE_REPLY_MARGIN_S,
     _MANAGED_RESUMABLE_TUNNEL_STALE_S,
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
     _MODEL_TOKEN_KEYS,
@@ -473,7 +476,6 @@ from omnigent.server.routes._sessions.helpers import (
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
     _is_codex_native_subagent,
-    _is_devin_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
     _labels_with_remembered_launch_mode,
@@ -583,6 +585,30 @@ from omnigent.server.routes._sessions.question_cards import (
     _is_resolvable_descendant,
     _post_question_card,
     _propose_scheduled_task_changes,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _RUNNER_LOSS_ERROR_CODES as _RUNNER_LOSS_ERROR_CODES,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _forward_subagent_status_to_parent_runner as _forward_subagent_status_to_parent_runner,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _notify_parent_of_lost_subagent as _notify_parent_of_lost_subagent,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _resend_lost_subagent_notice as _resend_lost_subagent_notice,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _resend_lost_subagent_notices as _resend_lost_subagent_notices,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _revive_interrupted_session as _revive_interrupted_session,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _revive_subagent_parent as _revive_subagent_parent,
+)
+from omnigent.server.routes._sessions.subagent_recovery import (
+    _unwoken_parent_logged as _unwoken_parent_logged,
 )
 from omnigent.server.runner_session_init import (
     RunnerSessionInitializer,
@@ -923,6 +949,8 @@ async def _publish_and_wait_for_harness_elicitation(
             parked.verdict = verdict
             return verdict
         settled = parked.resolved_elsewhere.is_set()
+        if settled:
+            request.state.elicitation_resolved_elsewhere = True
         return None
     finally:
         if not future.done():
@@ -7065,6 +7093,9 @@ async def _heal_subagent_runner_binding_via_parent(
     runner_router: RunnerRouter | None,
     tunnel_registry: TunnelRegistry | None,
     conversation_store: ConversationStore,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
+    label_keys: tuple[str, ...] = (),
 ) -> httpx.AsyncClient | None:
     """
     Repair a sub-agent's stale ``runner_id`` and return its parent's live client.
@@ -7097,6 +7128,9 @@ async def _heal_subagent_runner_binding_via_parent(
         runner's (re)connect, or ``None`` in setups without runner tunnels.
     :param conversation_store: Store used to look up ancestors and persist the
         healed ``runner_id``.
+    :param ancestry: Ancestor rows already read, by id. The heal uses them and adds
+        each ancestor it reads, so the caller can reuse them.
+    :param label_keys: Labels to load with each ancestor the heal reads; it uses none.
     :returns: The live ``httpx.AsyncClient`` for the nearest live ancestor runner
         after healing, or ``None`` when no live ancestor could be found.
     """
@@ -7119,7 +7153,14 @@ async def _heal_subagent_runner_binding_via_parent(
     live_runner_id: str | None = None
     live_client: httpx.AsyncClient | None = None
     for ancestor_id in candidate_ids:
-        ancestor = await asyncio.to_thread(conversation_store.get_conversation, ancestor_id)
+        if ancestry is not None and ancestor_id in ancestry:
+            ancestor = ancestry[ancestor_id]
+        else:
+            ancestor = await asyncio.to_thread(
+                conversation_store.get_conversation, ancestor_id, label_keys=label_keys
+            )
+            if ancestry is not None:
+                ancestry[ancestor_id] = ancestor
         if ancestor is None or ancestor.runner_id is None:
             continue
         ancestor_runner_id = ancestor.runner_id
@@ -7152,7 +7193,7 @@ async def _heal_subagent_runner_binding_via_parent(
             admitted = runner_router.runner_is_online(live_runner_id)
         else:
             child_owner = await asyncio.to_thread(
-                _lineage_session_owner, conversation_store, child_conv
+                _lineage_session_owner, conversation_store, child_conv, ancestry=ancestry
             )
             if runner_owner == RESERVED_USER_LOCAL:
                 admitted = child_owner in (None, RESERVED_USER_LOCAL)
@@ -7245,339 +7286,6 @@ async def _recover_subagent_status_forward_via_parent(
     )
 
 
-async def _forward_subagent_status_to_parent_runner(
-    child_conv: Conversation,
-    runner_router: RunnerRouter | None,
-    conversation_store: ConversationStore,
-    forward_body: dict[str, Any],
-    runner_result: _RunnerForwardResult | None,
-) -> _RunnerForwardResult | None:
-    """
-    Deliver a sub-agent terminal status through the runner holding the parent inbox.
-
-    A host-bound child is not always on its parent's runner: when the shared
-    runner stops, the child can be relaunched alone (a message or resource
-    access while the parent is down goes through ``_launch_runner_on_host``,
-    which does not heal via the parent). Its terminal status then reaches its
-    own live runner, which has no inbox for the parent: it answers 503
-    ``missing_parent_inbox`` on every retry, or, for a parent that is itself a
-    sub-agent, acknowledges with that reason and keeps the result. When the
-    child's runner is gone instead (a disconnect, a refused launch), nothing
-    reached a runner at all. In each case the parent's runner builds the
-    child's work entry from the server snapshot, queues the result in the
-    parent's inbox and wakes it. The child stays bound to its own runner.
-
-    :param child_conv: The sub-agent child whose terminal status was not delivered.
-    :param runner_router: Router used to resolve the parent's runner client,
-        or ``None`` in in-process setups.
-    :param conversation_store: Store used to look up the parent.
-    :param forward_body: The ``external_session_status`` event body to POST.
-    :param runner_result: The child runner's answer to the first forward, or
-        ``None`` when the child's runner could not be reached.
-    :returns: The parent runner's result, or ``None`` when the child's runner
-        answered for any other reason, the parent shares the child's runner, or
-        the parent has no reachable runner (the caller keeps its own outcome; a
-        ``subagent_delivery_not_confirmed`` 503 gets a bounded forwarder retry).
-    """
-    if runner_result is not None:
-        try:
-            reason = json.loads(runner_result.body).get("reason")
-        except (ValueError, AttributeError):
-            return None
-        if reason != _SUBAGENT_DELIVERY_MISSING_PARENT_INBOX:
-            return None
-    parent_id = child_conv.parent_conversation_id
-    if not parent_id or parent_id == child_conv.id:
-        return None
-    parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
-    if parent is None or parent.runner_id is None or parent.runner_id == child_conv.runner_id:
-        return None
-    client = await _get_runner_client(parent_id, runner_router, conversation=parent)
-    if client is None:
-        return None
-    try:
-        resp = await client.post(
-            f"/v1/sessions/{child_conv.id}/events",
-            json=forward_body,
-            timeout=5.0,
-        )
-    except (httpx.HTTPError, ConnectionError):
-        return None
-    _logger.info(
-        "Delivered sub-agent %s terminal status through parent %s runner %s: %d",
-        child_conv.id,
-        parent_id,
-        parent.runner_id,
-        resp.status_code,
-        extra={"session_id": child_conv.id},
-    )
-    if runner_result is not None and runner_result.status_code < 300 and resp.status_code >= 300:
-        # The child's runner acknowledged and keeps the result; don't turn
-        # that into a retry loop.
-        return None
-    return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
-
-
-# (parent, child) pairs already logged as waiting for a parent that can't be relaunched.
-# custom-lint: disable-next=workspace-scoped-cache -- keys are globally unique session ids
-_unwoken_parent_logged: set[tuple[str, str]] = set()
-
-
-async def _revive_subagent_parent(
-    child_conv: Conversation,
-    runner_router: RunnerRouter | None,
-    conversation_store: ConversationStore,
-) -> bool:
-    """
-    Relaunch a sub-agent's parent whose runner is gone, so the child's result reaches it.
-
-    Nothing is delivered here: the relaunched runner's connect re-sends a loss
-    notice and its init re-queues an undelivered dispatch, and a forwarder's
-    retry lands on it. A parent that can't be relaunched (not host-bound, host
-    offline, out of attempts) is logged once per child.
-
-    :param child_conv: The sub-agent whose result or notice found no parent runner.
-    :param runner_router: Router used to check the parent's runner.
-    :param conversation_store: Store used to read the parent.
-    :returns: ``False`` when no parent will ever take the result (deleted or
-        archived); ``True`` otherwise.
-    """
-    from omnigent.server import session_revival
-
-    parent_id = child_conv.parent_conversation_id
-    if not parent_id or parent_id == child_conv.id:
-        return False
-    parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
-    if parent is None or parent.archived:
-        return False
-    # A client resolves for a runner whose tunnel already dropped; ask the registry.
-    if (
-        parent.runner_id is not None
-        and runner_router is not None
-        and runner_router.runner_is_online(parent.runner_id)
-    ):
-        return True
-    if (
-        parent.parent_conversation_id is None
-        and _session_status_cache.get(parent.id, parent.live_status) in _MID_TURN_STATUSES
-    ):
-        # Its own loss may be processed after this relaunch initializes it.
-        session_revival.note_interrupted(parent.id, parent.runner_id)
-    if session_revival.revive(parent, why=f"sub-agent {child_conv.id} has a result for it"):
-        return True
-    if (parent_id, child_conv.id) not in _unwoken_parent_logged:
-        _unwoken_parent_logged.add((parent_id, child_conv.id))
-        _logger.warning(
-            "Parent %s of sub-agent %s has no runner and can't be relaunched; "
-            "the result waits until the parent runs again",
-            parent_id,
-            child_conv.id,
-            extra={"session_id": child_conv.id},
-        )
-    return True
-
-
-async def _revive_interrupted_session(
-    session_id: str,
-    conversation_store: ConversationStore,
-    *,
-    runner_id: str | None,
-) -> None:
-    """
-    Relaunch a top-level session whose runner died mid-turn, so it continues.
-
-    The caller recorded the interruption (:func:`session_revival.note_interrupted`)
-    before publishing the failure; the relaunched runner's init reads it.
-
-    A sub-agent is left to its parent, which gets the loss notice. Best-effort:
-    never raises.
-
-    :param session_id: The session the departed runner interrupted.
-    :param conversation_store: Store used to read the session.
-    :param runner_id: The departed runner; the row may already name its successor.
-    :returns: None.
-    """
-    try:
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        dead = runner_id or (conv.runner_id if conv is not None else None)
-        # A row already on another runner was relaunched and initialized since;
-        # a turn a person cancelled has nothing to continue.
-        if (
-            conv is None
-            or conv.parent_conversation_id is not None
-            or conv.runner_id != dead
-            or conv.id in _interrupt_fenced_sessions
-        ):
-            return
-        if runner_id is None:
-            # A relay that didn't know its runner couldn't record it up front.
-            session_revival.note_interrupted(conv.id, dead)
-        session_revival.revive(conv, why="its runner died mid-turn")
-    except Exception:  # noqa: BLE001 - the disconnect bookkeeping must still finish
-        _logger.warning(
-            "Could not relaunch interrupted session %s",
-            session_id,
-            exc_info=True,
-            extra={"session_id": session_id},
-        )
-
-
-async def _notify_parent_of_lost_subagent(
-    session_id: str,
-    error: ErrorDetail,
-    conversation_store: ConversationStore,
-    *,
-    snapshot: Conversation | None = None,
-    turn_id: str | None = None,
-    notify_subscribers: bool = True,
-) -> None:
-    """
-    Tell a sub-agent's parent that the child stopped mid-turn with its runner.
-
-    Also tells the session's subscribers: ``cancelled`` for an intentional
-    stop, ``failed`` for a lost runner.
-
-    The child never reports a turn-end, so without this the parent waits on
-    it with no result. A child with no stamped dispatch id is reported as a
-    failed turn. Otherwise the notice is sent as status ``lost`` with that id,
-    which the parent's runner delivers as a ``failed`` result only while that
-    same dispatch is still in flight, keeping the dispatch open: if the child
-    is relaunched
-    (``restore_active_children``) and finishes, its real result replaces this
-    one and is delivered again. A runner that predates ``lost`` ignores it, so
-    it never closes a dispatch for good. A parent with no reachable runner,
-    including one on the same departed runner, is relaunched unless the stop
-    was deliberate; its restart recovers the child. Best-effort: never raises.
-
-    :param session_id: The session the departed runner interrupted.
-    :param error: The cause the sweep or relay recorded, e.g.
-        ``ErrorDetail(code="runner_disconnected", message="...")`` or
-        :data:`_RUNNER_STOPPED_MID_TURN`.
-    :param conversation_store: Store used to look up the session and parent.
-    :param snapshot: The session row when the caller already holds it.
-    :param turn_id: The interrupted turn's response id, when known.
-    :param notify_subscribers: ``False`` for a re-send of a notice already
-        given to subscribers.
-    :returns: None.
-    """
-    from omnigent.runtime import get_runner_router
-
-    if notify_subscribers:
-        session_subscriptions.notify_turn_end(
-            session_id, "cancelled" if error is _RUNNER_STOPPED_MID_TURN else "failed", turn_id
-        )
-    try:
-        conv = snapshot or await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if (
-            conv is None
-            or conv.kind != "sub_agent"
-            or _is_codex_native_subagent(conv)
-            or _is_devin_native_subagent(conv)
-        ):
-            return
-        data: dict[str, Any]
-        if dispatch_id := conv.labels.get(SUBAGENT_DISPATCH_ID_LABEL_KEY):
-            data = {"status": _SUBAGENT_LOST_STATUS, "work_id": dispatch_id}
-        else:
-            # A child briefed by plain messages has no dispatch to keep open, and the
-            # runner ignores a ``lost`` notice naming none: report the failed turn.
-            data = {"status": "failed", "turn_outcome": "failed"}
-        forward_body: dict[str, Any] = {
-            "type": _EXTERNAL_SESSION_STATUS_TYPE,
-            "data": {
-                **data,
-                "output": (
-                    f"Error: sub-agent session {conv.id} stopped mid-turn: {error.message} "
-                    "It may be relaunched and resume; a later result from it replaces this "
-                    "one. Inspect its session before retrying."
-                ),
-            },
-        }
-        router = get_runner_router()
-        # Before the forward, which can outlast this relay: a parent with no runner is
-        # relaunched, and its connect re-sends this notice. A deliberate stop is left down.
-        if error is not _RUNNER_STOPPED_MID_TURN:
-            await _revive_subagent_parent(conv, router, conversation_store)
-        await _forward_subagent_status_to_parent_runner(
-            conv, router, conversation_store, forward_body, None
-        )
-    except Exception:  # noqa: BLE001 - the disconnect bookkeeping must still finish
-        _logger.warning(
-            "Could not tell the parent of sub-agent %s that it stopped",
-            session_id,
-            exc_info=True,
-            extra={"session_id": session_id},
-        )
-
-
-# Persisted failure codes for a child whose runner went away mid-turn.
-_RUNNER_LOSS_ERROR_CODES = frozenset({"runner_disconnected", "runner_failed_to_start"})
-
-
-async def _resend_lost_subagent_notice(
-    conv: Conversation, conversation_store: ConversationStore
-) -> None:
-    """
-    Send again the loss notice of a sub-agent its runner's departure failed.
-
-    The first notice is dropped while the parent's runner is unreachable. The
-    persisted failure lets a later sweep, or the parent runner's reconnect, try
-    again; the parent's runner ignores it once that dispatch has settled.
-
-    :param conv: The child row, with its labels.
-    :param conversation_store: Store used to look up the parent.
-    :returns: None.
-    """
-    if conv.kind != "sub_agent":
-        return
-    if _session_status_cache.get(conv.id, conv.live_status) != "failed":
-        return
-    error = _last_task_error_from_labels(conv.labels)
-    if error is None or error["code"] not in _RUNNER_LOSS_ERROR_CODES:
-        return
-    await _notify_parent_of_lost_subagent(
-        conv.id,
-        ErrorDetail(code=error["code"], message=error["message"]),
-        conversation_store,
-        snapshot=conv,
-        notify_subscribers=False,
-    )
-
-
-async def _resend_lost_subagent_notices(
-    parent_ids: Sequence[str], conversation_store: ConversationStore
-) -> None:
-    """
-    Re-send loss notices for the children of sessions on a reconnected runner.
-
-    A child bound to that same runner is skipped: its parent's runner is back,
-    so its notice would be a no-op that still reads the parent row.
-
-    :param parent_ids: Sessions bound to the runner that just connected.
-    :param conversation_store: Store used to list and read the children.
-    :returns: None. Best-effort: never raises.
-    """
-    on_this_runner = set(parent_ids)
-    try:
-        children = await asyncio.to_thread(
-            conversation_store.list_child_conversation_ids_by_parent, list(parent_ids)
-        )
-        child_ids = [
-            child_id
-            for ids in children.values()
-            for child_id in ids
-            if child_id not in on_this_runner
-        ]
-        if not child_ids:
-            return
-        rows = await asyncio.to_thread(conversation_store.get_conversations, child_ids)
-    except Exception:  # noqa: BLE001 - reconnect recovery must still finish
-        _logger.warning("Could not re-send sub-agent loss notices", exc_info=True)
-        return
-    for child in rows.values():
-        await _resend_lost_subagent_notice(child, conversation_store)
-
-
 async def _drive_terminal_resolved_elicitation(
     session_id: str,
     persisted: ConversationItem,
@@ -7603,10 +7311,11 @@ async def _drive_terminal_resolved_elicitation(
     """
     data = persisted.data
     if persisted.type == "function_call" and isinstance(data, FunctionCallData):
-        _recent_mirrored_tool_calls[data.call_id] = _mirrored_tool_call(data)
+        _remember_mirrored_tool_call(session_id, data)
     elif persisted.type == "function_call_output" and isinstance(data, FunctionCallOutputData):
-        identity = _recent_mirrored_tool_calls.get(data.call_id)
-        if identity is not None:
+        identity = _recent_mirrored_tool_calls.get((session_id, data.call_id))
+        if identity is not None and not identity.answered:
+            identity.answered = True
             if _signal_terminal_resolved_harness_elicitation(
                 session_id, identity.tool_name, identity.tool_input
             ):
@@ -7626,12 +7335,50 @@ async def _drive_terminal_resolved_elicitation(
                     )
 
 
-def _mirrored_tool_call(data: FunctionCallData) -> _MirroredToolCall:
+def _remember_mirrored_tool_call(session_id: str, data: FunctionCallData) -> None:
+    """
+    Cache a mirrored ``function_call``'s identity by session and ``call_id``.
+
+    A call whose result was already seen stays answered, so a re-mirrored
+    ``function_call`` cannot make it claimable again.
+
+    :param session_id: Session the call was mirrored into, e.g. ``"conv_abc123"``.
+    :param data: The mirrored call, e.g. ``name="Bash"`` with
+        ``arguments='{"command": "ls"}'``.
+    """
+    key = (session_id, data.call_id)
+    cached = _recent_mirrored_tool_calls.get(key)
+    if cached is not None and cached.answered:
+        return
+    _recent_mirrored_tool_calls[key] = _mirrored_tool_call(data, session_id)
+
+
+def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) -> None:
+    """
+    Clear the oldest parked prompt in the session that matches a mirrored tool result.
+
+    Each call's result is claimed once, so a repeated or re-mirrored result
+    cannot clear a second, identical prompt.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param call_id: The ``function_call_output``'s call id, e.g. ``"toolu_abc"``.
+    """
+    identity = _recent_mirrored_tool_calls.get((session_id, call_id))
+    if identity is None or identity.answered:
+        return
+    identity.answered = True
+    _signal_terminal_resolved_harness_elicitation(
+        session_id, identity.tool_name, identity.tool_input
+    )
+
+
+def _mirrored_tool_call(data: FunctionCallData, session_id: str) -> _MirroredToolCall:
     """
     Tool identity of a mirrored ``function_call``, as cached by ``call_id``.
 
     :param data: The mirrored call, e.g. ``name="Bash"`` with
         ``arguments='{"command": "ls"}'``.
+    :param session_id: Session the call was mirrored into, e.g. ``"conv_abc123"``.
     :returns: Its name and parsed arguments; ``{}`` when the arguments
         are absent or not a JSON object.
     """
@@ -7642,6 +7389,7 @@ def _mirrored_tool_call(data: FunctionCallData) -> _MirroredToolCall:
     return _MirroredToolCall(
         tool_name=data.name,
         tool_input=parsed if isinstance(parsed, dict) else {},
+        session_id=session_id,
     )
 
 
@@ -7674,7 +7422,7 @@ async def _drive_terminal_resolved_elicitation_from_store(
     data = persisted.data
     if persisted.type != "function_call_output" or not isinstance(data, FunctionCallOutputData):
         return
-    if data.call_id in _recent_mirrored_tool_calls:
+    if (session_id, data.call_id) in _recent_mirrored_tool_calls:
         return
     if not any(
         parked.session_id == session_id and not parked.resolved_elsewhere.is_set()
@@ -7697,11 +7445,8 @@ async def _drive_terminal_resolved_elicitation_from_store(
     for item in page.data:
         call = item.data
         if isinstance(call, FunctionCallData) and call.call_id == data.call_id:
-            identity = _mirrored_tool_call(call)
-            _recent_mirrored_tool_calls[data.call_id] = identity
-            _signal_terminal_resolved_harness_elicitation(
-                session_id, identity.tool_name, identity.tool_input
-            )
+            _remember_mirrored_tool_call(session_id, call)
+            _resolve_parked_prompt_for_mirrored_result(session_id, data.call_id)
             return
 
 
@@ -8096,6 +7841,7 @@ async def _mark_runner_sessions_offline_once(
         if _runner_stamp_is_live_elsewhere(
             stamp=binding[1], reference_stamp=conv.runner_last_seen
         ):
+            note_runner_continued_elsewhere(conv.runner_id)
             _relinquish_session_live_state(conv.id)
             _logger.info(
                 "Runner %s renewed liveness for session %s during offline sweep; "
@@ -9444,9 +9190,28 @@ def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
     )
 
 
-async def _managed_host_connected_elsewhere(
+@dataclass(frozen=True)
+class ObservedManagedHost:
+    """A session's managed host row read before a wake, and its provider's answer if asked.
+
+    Handed to the wake ladder so it decides from what was just read instead of reading
+    it again; nothing between the two changes the host.
+
+    :param host_id: The host that was read.
+    :param host: Its row, ``None`` when it has none.
+    :param sandbox_running: The provider's sandbox status, ``None`` when it has none.
+    :param sandbox_checked: Whether the provider was asked and answered.
+    """
+
+    host_id: str
+    host: Host | None
+    sandbox_running: bool | None = None
+    sandbox_checked: bool = False
+
+
+async def observe_managed_host_connected_elsewhere(
     conv: Conversation, host: Host, app_state: Any
-) -> bool:
+) -> tuple[bool, ObservedManagedHost]:
     """
     Whether a managed host with no tunnel on this replica is connected on another one.
 
@@ -9457,14 +9222,16 @@ async def _managed_host_connected_elsewhere(
     :param conv: Session row whose host may need a wake.
     :param host: The session's managed host row.
     :param app_state: ``request.app.state`` — supplies the tracker and sandbox config.
-    :returns: ``True`` when waking the host would restart a connected host.
+    :returns: ``True`` when waking the host would restart a connected host, and what
+        was observed to decide it. A provider error is not an observation.
     """
+    observed = ObservedManagedHost(host.host_id, host)
     if not host_is_live(host):
-        return False
+        return False, observed
     tracker = getattr(app_state, "managed_launches", None)
     launch = tracker.get(conv.id) if tracker is not None else None
     if launch is not None and not launch.settled.is_set():
-        return False
+        return False, observed
     sandbox_config = getattr(app_state, "sandbox_config", None)
     try:
         running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
@@ -9474,8 +9241,21 @@ async def _managed_host_connected_elsewhere(
             conv.host_id,
             exc_info=True,
         )
-        running = None
-    return running is not False
+        return True, observed
+    return running is not False, ObservedManagedHost(
+        host.host_id, host, running, sandbox_checked=True
+    )
+
+
+async def _managed_host_connected_elsewhere(
+    conv: Conversation, host: Host, app_state: Any
+) -> bool:
+    """Whether waking a managed host would restart one connected on another replica.
+
+    See :func:`observe_managed_host_connected_elsewhere`.
+    """
+    elsewhere, _ = await observe_managed_host_connected_elsewhere(conv, host, app_state)
+    return elsewhere
 
 
 def _raise_if_unattended_relaunch_backing_off(
@@ -9584,9 +9364,16 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     unattended: bool = False,
     launch_wait_s: float | None = None,
     expected_host_id: str | None = None,
+    observed: ObservedManagedHost | None = None,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
+
+    A live host whose runner tunnel alone has gone stale is not woken: only that
+    tunnel is dropped, and the runner reconnects or the caller relaunches it on the
+    same host. Each tunnel wait described below also allows
+    ``_MANAGED_RESUMABLE_TUNNEL_LATE_REPLY_MARGIN_S`` for a healthy peer whose reply
+    to a ping arrives late.
 
     Islo idle pause is memory-preserving: the local host/runner WebSocket
     objects can remain registered until their ping loops time out, even though
@@ -9611,14 +9398,21 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
         for the rendezvous budget. The wake keeps running after the wait ends.
     :param expected_host_id: Refuse recovery if the session moved during liveness checks.
+    :param observed: The host row (and provider status) the caller just read, used
+        instead of reading them again.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
     sandbox_config = getattr(app_state, "sandbox_config", None)
     if host_store is None or sandbox_config is None or conv.host_id is None:
         return False
-
-    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+    if observed is not None and observed.host_id != conv.host_id:
+        observed = None
+    host = (
+        observed.host
+        if observed is not None
+        else await asyncio.to_thread(host_store.get_host, conv.host_id)
+    )
     if host is None or not host_resume_supported(host, sandbox_config):
         return False
     await _raise_if_managed_wake_misses_host_tunnel(
@@ -9628,9 +9422,10 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
     # A healthy host is quiet between its answers to pings, so its tunnel counts as
-    # stale only once silent past its ping gap. Runner tunnels ping every 30 s.
+    # stale only once silent past its ping gap. Runner tunnels ping every 30 s. Both
+    # allow a margin for a healthy peer whose reply to a ping arrives late.
     ping_gap_s = getattr(host_conn, "ping_gap_s", None)
-    host_tunnel_stale_s = max(
+    host_tunnel_stale_s = _MANAGED_RESUMABLE_TUNNEL_LATE_REPLY_MARGIN_S + max(
         _MANAGED_RESUMABLE_TUNNEL_STALE_S,
         ping_gap_s if isinstance(ping_gap_s, (int, float)) else 0.0,
     )
@@ -9642,15 +9437,21 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         if tunnel_registry is not None and conv.runner_id is not None
         else None
     )
+    runner_tunnel_stale_s = (
+        _MANAGED_RESUMABLE_TUNNEL_STALE_S + _MANAGED_RESUMABLE_TUNNEL_LATE_REPLY_MARGIN_S
+    )
+    runner_idle_s: float | None = None
     runner_tunnel_stale = False
     if runner_session is not None and tunnel_registry is not None:
         runner_idle_s = tunnel_registry.seconds_since_last_frame(runner_session)
-        runner_tunnel_stale = (
-            runner_idle_s is not None and runner_idle_s >= _MANAGED_RESUMABLE_TUNNEL_STALE_S
-        )
+        runner_tunnel_stale = runner_idle_s is not None and runner_idle_s >= runner_tunnel_stale_s
 
     host_row_online = host_is_live(host)
-    sandbox_running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    sandbox_running = (
+        observed.sandbox_running
+        if observed is not None and observed.sandbox_checked
+        else await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    )
     if (
         sandbox_running is not False
         and host_row_online
@@ -9658,6 +9459,45 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         and not host_tunnel_stale
         and not runner_tunnel_stale
     ):
+        return False
+    # Past that return, a live host with a fresh tunnel means the runner tunnel is the
+    # stale one. Drop just that tunnel: the runner reconnects, or the caller relaunches
+    # it on this host, without a wake that would restart the host and its runners.
+    if (
+        runner_session is not None
+        and tunnel_registry is not None
+        and runner_idle_s is not None
+        and sandbox_running is not False
+        and host_row_online
+        and host_conn is not None
+        and not host_tunnel_stale
+    ):
+        if expected_host_id is not None:
+            await _check_wake_host_binding(session_id, conversation_store, expected_host_id)
+        # The guard keeps a tunnel the runner reopened during the check above. As in
+        # the full wake's teardown, the drop is not reported as a retire: a retire
+        # reports a handoff, which would hide a runner that has died.
+        removed = tunnel_registry.deregister(
+            runner_session.runner_id, runner_session, retire=False
+        )
+        if removed is not None:
+            _logger.info(
+                "Runner %s of session %s was silent for %.1fs while host %s is live; "
+                "dropped only its tunnel",
+                removed.runner_id,
+                session_id,
+                runner_idle_s,
+                conv.host_id,
+                extra=debug_event(
+                    "runner_tunnel_stale_dropped",
+                    session_id=session_id,
+                    host_id=conv.host_id,
+                    runner_id=removed.runner_id,
+                    connection_id=removed.hello.connection_id,
+                    runner_idle_s=round(runner_idle_s, 3),
+                    stale_after_s=runner_tunnel_stale_s,
+                ),
+            )
         return False
 
     if expected_host_id is not None:
@@ -9711,6 +9551,7 @@ async def ensure_runner_connected(
     runner_only: bool = False,
     expected_host_id: str | None = None,
     on_outcome: Callable[[SessionWakeOutcome], None] | None = None,
+    observed_host: ObservedManagedHost | None = None,
     _checked_host_binding: Conversation | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
@@ -9769,6 +9610,8 @@ async def ensure_runner_connected(
         checks or runner admission.
         Without ``runner_only``, that host may still be resumed or relaunched.
     :param on_outcome: Optional observer for normal returns; exceptions still propagate.
+    :param observed_host: The session's managed host as the caller just read it;
+        the stale-host check uses it instead of reading it again.
     :param _checked_host_binding: Row checked without an intervening status query; direct
         callers leave this unset to read the current binding.
     :returns: ``(runner_client, conv)`` — the client is ``None`` when no
@@ -9852,6 +9695,7 @@ async def ensure_runner_connected(
                 request_driven=request_driven,
                 unattended=unattended,
                 expected_host_id=expected_host_id,
+                observed=observed_host,
             )
         )
     except _WakeBindingChanged as moved:
@@ -10067,7 +9911,7 @@ def _side_chat_source_id(conv: Conversation) -> str | None:
 _SIDE_CHAT_RECOVERY_ATTEMPTS = 3
 
 
-async def _may_edit_side_chat_source(
+async def _may_relaunch_runner_of(
     source_id: str,
     *,
     conversation_store: ConversationStore,
@@ -10075,9 +9919,10 @@ async def _may_edit_side_chat_source(
     permission_store: PermissionStore | None,
     source: Conversation | None = None,
 ) -> bool:
-    """Return whether the caller may relaunch a side chat's source runner.
+    """Return whether the caller may relaunch the runner a side chat or sub-agent shares.
 
-    Recovery restarts the source's runner, so it needs the same edit access a
+    The runner belongs to *source_id*: a side chat's source or a sub-agent's
+    root. Recovery restarts that runner, so it needs the same edit access a
     message to the source would. Always ``True`` when auth is off.
     """
     if permission_store is None:
@@ -10125,7 +9970,7 @@ async def _recover_side_chat_runner_via_source(
     source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
     if source is None:
         return None, side_chat
-    if not await _may_edit_side_chat_source(
+    if not await _may_relaunch_runner_of(
         source_id,
         conversation_store=conversation_store,
         user_id=user_id,
@@ -14677,6 +14522,8 @@ async def _relay_runner_stream(
     # Intake and tunnel connection here when the outage began; see the failure below.
     outage_intake: int | None = None
     outage_generation: int | None = None
+    # Wall-clock start of the attempt whose stream the outage cut; its drop is no older.
+    outage_attempt_started_at = 0.0
     retries = 0
 
     def _on_stream_ready() -> None:
@@ -14717,6 +14564,7 @@ async def _relay_runner_stream(
 
     while True:
         started = loop.time()
+        attempt_started_at = time.time()
         try:
             await _relay_runner_stream_once(
                 session_id,
@@ -14742,6 +14590,7 @@ async def _relay_runner_stream(
                 outage_turn_id = _session_active_response_cache.get(session_id)
                 outage_intake = _next_status_intake()
                 outage_generation = _relay_connection_generation(runner_client)
+                outage_attempt_started_at = attempt_started_at
                 _logger.info(
                     "Relay: runner transport lost for session=%s (intentional=%s, grace=%.1fs)",
                     session_id,
@@ -14810,6 +14659,9 @@ async def _relay_runner_stream(
                 decision = "failed_mid_turn"
             else:
                 decision = "idle_no_failure"
+            drop = drop_fields(
+                recent_runner_drop(outage_runner_id, since=outage_attempt_started_at)
+            )
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
             _logger.warning(
@@ -14833,6 +14685,7 @@ async def _relay_runner_stream(
                     retries=retries,
                     telemetry_schema=_RELAY_TELEMETRY_SCHEMA,
                     **shutdown_state.disconnect_attributes(outage_runner_id),
+                    **drop,
                 ),
             )
             if decision == "intentional_stop":
@@ -14863,6 +14716,7 @@ async def _relay_runner_stream(
             elif decision in ("live_elsewhere", "handed_off"):
                 # The runner re-tunnelled to another replica before this one
                 # noticed the drop; that replica now owns the turn.
+                note_runner_continued_elsewhere(outage_runner_id)
                 _relinquish_session_live_state(session_id)
                 _logger.info(
                     "Relay: runner live on another replica for session=%s; no failure to report",
@@ -14907,6 +14761,7 @@ async def _relay_runner_stream(
                     conversation_store,
                     runner_id,
                     status_intake=outage_intake if reconnected else None,
+                    disconnect_evidence=drop,
                 )
                 disconnect_error = ErrorDetail(
                     code="runner_disconnected",
@@ -14941,7 +14796,10 @@ def _host_recovery_owns_turn(recovery: SessionRecovery | None, conv: Conversatio
 
 
 def _publish_turn_lost_with_runner(
-    session_id: str, *, status_intake: int | None = None
+    session_id: str,
+    *,
+    status_intake: int | None = None,
+    disconnect_evidence: Mapping[str, str] | None = None,
 ) -> tuple[int, str | None] | None:
     """
     Publish a failed status for a turn whose runner is gone, as a runner disconnect.
@@ -14950,6 +14808,7 @@ def _publish_turn_lost_with_runner(
     truncation.
 
     :param status_intake: The observation's intake, so newer edges still win.
+    :param disconnect_evidence: Drop attributes for the failure row, e.g. its close code.
     :returns: The failure's intake and the turn it ended, or ``None`` if it didn't apply.
     """
     if status_intake is None:
@@ -14967,6 +14826,7 @@ def _publish_turn_lost_with_runner(
         _RUNNER_DISCONNECT_ERROR,
         failure_origin="runner_disconnected_mid_turn",
         status_intake=status_intake,
+        disconnect_evidence=disconnect_evidence,
     )
     if _session_status_cache.get(session_id) != "failed":
         return None
@@ -15018,9 +14878,12 @@ async def _fail_turn_lost_with_runner(
     runner_id: str | None,
     *,
     status_intake: int | None = None,
+    disconnect_evidence: Mapping[str, str] | None = None,
 ) -> None:
     """Fail a turn whose runner is gone, as a runner disconnect, recording it if it applied."""
-    failure = _publish_turn_lost_with_runner(session_id, status_intake=status_intake)
+    failure = _publish_turn_lost_with_runner(
+        session_id, status_intake=status_intake, disconnect_evidence=disconnect_evidence
+    )
     if failure is not None:
         await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, failure)
 
@@ -20329,7 +20192,7 @@ def _create_session_from_bundle(
             agent_bundle_location,
         )
         raise
-    return _persist_stored_session_bundle(
+    result = _persist_stored_session_bundle(
         conversation_store,
         artifact_store,
         metadata,
@@ -20345,6 +20208,16 @@ def _create_session_from_bundle(
         subscriber_session_id=subscriber_session_id,
         **project_fence_options(factory, created_by),
     )
+    # Warm the runtime cache, which the first turn's harness lookup reads, only after
+    # the agent row commits, so a failed persist leaves no entry. Artifact reads can
+    # lag a successful write. Best-effort; a tenant bundle never expands ${VAR}.
+    try:
+        from omnigent.runtime import get_agent_cache
+
+        get_agent_cache().replace(agent_id, agent_bundle_location, bundle_bytes, expand_env=False)
+    except Exception:  # noqa: BLE001 — cache warming is best-effort and must not break a create
+        _logger.debug("bundled create: agent-cache warm failed", exc_info=True)
+    return result
 
 
 async def _child_session_summaries_from_conversations(
@@ -21080,6 +20953,30 @@ async def _handle_mcp_tools_call(
         and runner_authorized(request, conv, bound_only=True)
         else None
     )
+    # On a session's own watch or reminder, only its bound runner reports the live
+    # Claude SDK mode and the watches it is running.
+    wakeup_headers = (
+        request.headers
+        if namespaced_name in ("sys_watch_set", "sys_reminder_set")
+        and request is not None
+        and execute_tool is None
+        and (actor or {}).get("run_as") == credential_user
+        and runner_authorized(request, conv, bound_only=True)
+        else {}
+    )
+    claude_sdk_preapproved = (
+        task_protocol == GUARDED_TASK_CHANGE_SDK_V1
+        or wakeup_headers.get(CLAUDE_SDK_PREAPPROVED_HEADER) == "1"
+    )
+    reported_watches = wakeup_headers.get(ACTIVE_WATCHES_HEADER, "")
+    active_watch_count = (
+        int(reported_watches)
+        if namespaced_name == "sys_watch_set"
+        and reported_watches.isascii()
+        and reported_watches.isdigit()
+        and len(reported_watches) <= 6
+        else None
+    )
 
     async def can_guard_change() -> bool:
         # Only runner dispatch supports the second check at the point of mutation.
@@ -21216,7 +21113,8 @@ async def _handle_mcp_tools_call(
             if request is not None
             else None,
             automation_project=automation_project,
-            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
+            claude_sdk_preapproved=claude_sdk_preapproved,
+            active_watch_count=active_watch_count,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -21280,7 +21178,8 @@ async def _handle_mcp_tools_call(
             if request is not None
             else None,
             automation_project=automation_project,
-            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
+            claude_sdk_preapproved=claude_sdk_preapproved,
+            active_watch_count=active_watch_count,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,

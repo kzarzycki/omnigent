@@ -55,6 +55,7 @@ import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
 import {
   useFactoryRoleSessionActionsHidden,
   useFactorySessionProjectFixed,
+  useFactorySessionProjectSharePath,
 } from "@/projectHome/useFactorySessionRole";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
@@ -142,6 +143,7 @@ export function HeaderConversationMenu({
   workspaceItems = null,
 }: HeaderConversationMenuProps) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const projectSharePath = useFactorySessionProjectSharePath(conversation);
   const navigate = useNavigate();
   const info = useServerInfo();
   const queryClient = useQueryClient();
@@ -338,7 +340,7 @@ export function HeaderConversationMenu({
       factoryRoleCurrent: roleActionsHidden,
       pinned: isPinned,
       pinSaving,
-      canShare,
+      canShare: canShare && !projectSharePath,
       shareDisabledReason: shareDisabled
         ? (shareDisabledReason ?? "Sharing is unavailable.")
         : undefined,
@@ -394,7 +396,13 @@ export function HeaderConversationMenu({
           )}
         </DropdownMenuItem>
       )}
-      {canShare && (
+      {projectSharePath && (
+        <DropdownMenuItem className={itemClass} onSelect={() => navigate(projectSharePath)}>
+          <ShareIcon className="size-3.5" />
+          Project Share
+        </DropdownMenuItem>
+      )}
+      {canShare && !projectSharePath && (
         <DropdownMenuItem
           data-testid="header-share-conversation"
           className={itemClass}

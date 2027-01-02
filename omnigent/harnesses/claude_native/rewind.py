@@ -21,13 +21,16 @@ records have been seen.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
     _transcript_items_from_entry,
+    open_transcript,
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import is_compaction_rewrite
 
@@ -107,24 +110,33 @@ class _Record:
     entry: dict[str, object]
 
 
-def _read_records(path: Path, start: int, end: int | None) -> Iterator[_Record]:
+def _read_records(
+    path: Path, start: int, end: int | None, transcript_root: Path | None = None
+) -> Iterator[_Record]:
     """Yield the complete JSON object records in ``[start, end)``, skipping the rest."""
-    with path.open("rb") as handle:
-        handle.seek(start)
-        offset = start
-        for raw in handle:
-            if end is not None and offset >= end:
-                return
-            line_offset = offset
-            offset += len(raw)
-            if not raw.endswith(b"\n"):
-                return
-            try:
-                entry = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(entry, dict):
-                yield _Record(line_offset, entry)
+    with (
+        path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+    ) as handle:
+        yield from _handle_records(handle, start, end)
+
+
+def _handle_records(handle: BinaryIO, start: int, end: int | None) -> Iterator[_Record]:
+    """Yield the complete JSON object records in ``[start, end)`` of an open transcript."""
+    handle.seek(start)
+    offset = start
+    for raw in handle:
+        if end is not None and offset >= end:
+            return
+        line_offset = offset
+        offset += len(raw)
+        if not raw.endswith(b"\n"):
+            return
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            yield _Record(line_offset, entry)
 
 
 def _chained_uuid(entry: dict[str, object]) -> str | None:
@@ -148,8 +160,11 @@ class _Originals:
     names one of them as its parent. Feed records in file order to :meth:`note`.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, transcript_root: Path | None = None) -> None:
         self._path = path
+        self._open_file = (
+            None if transcript_root is None else (lambda p: open_transcript(p, transcript_root))
+        )
         self._original: dict[str, str] = {}
         self._child: dict[str, str] = {}
 
@@ -158,7 +173,9 @@ class _Originals:
 
     def note(self, record: _Record) -> bool:
         """Note *record* and return whether a compaction rewrote it."""
-        rewrite = is_compaction_rewrite(record.entry, self._path, record.offset)
+        rewrite = is_compaction_rewrite(
+            record.entry, self._path, record.offset, open_file=self._open_file
+        )
         uuid = _chained_uuid(record.entry)
         if uuid is None:
             return rewrite
@@ -235,7 +252,12 @@ def _abandoned_prompt(
 
 
 def _point_before(
-    path: Path, parent_uuid: str, *, end: int, agent_name: str
+    path: Path,
+    parent_uuid: str,
+    *,
+    end: int,
+    agent_name: str,
+    transcript_root: Path | None = None,
 ) -> RewindPoint | None:
     """
     Find where the conversation stands when it continues from *parent_uuid*.
@@ -250,14 +272,15 @@ def _point_before(
     :param parent_uuid: Record the conversation continues from.
     :param end: Byte offset where reading stops.
     :param agent_name: Agent name the parser stamps on items.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``.
     :returns: The point, or ``None`` when *parent_uuid* is not in the file.
     """
     parents: dict[str, str | None] = {}
     last_item_response: dict[str, str] = {}
     abandoned: AbandonedPrompt | None = None
     active_response_id: str | None = None
-    originals = _Originals(path)
-    for line_number, record in enumerate(_read_records(path, 0, end), start=1):
+    originals = _Originals(path, transcript_root)
+    for line_number, record in enumerate(_read_records(path, 0, end, transcript_root), start=1):
         items: list[ClaudeTranscriptItem] = []
         rewrite = originals.note(record)
         if not rewrite:
@@ -289,9 +312,11 @@ def _point_before(
     return RewindPoint(None, parent_uuid, abandoned)
 
 
-def _empty_point(path: Path, *, end: int, agent_name: str) -> RewindPoint:
+def _empty_point(
+    path: Path, *, end: int, agent_name: str, transcript_root: Path | None = None
+) -> RewindPoint:
     """Where a conversation rewound to before its first prompt stands: nothing is kept."""
-    for record in _read_records(path, 0, end):
+    for record in _read_records(path, 0, end, transcript_root):
         if _parent_uuid(record.entry) is None and (
             human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name)
         ):
@@ -313,6 +338,7 @@ def find_branched_prompt(
     end: int,
     agent_name: str,
     mark: RewindMark | None = None,
+    transcript_root: Path | None = None,
 ) -> BranchedPrompt | None:
     """
     Find the first unforwarded prompt in ``[cursor, end)`` that rewound the conversation.
@@ -330,17 +356,38 @@ def find_branched_prompt(
     :param agent_name: Agent name the parser stamps on items.
     :param mark: A rewind already acted on. Only the first prompt after its
         resume offset is exempt, so a later rewind to the same record is found.
+    :param transcript_root: A sandboxed session's transcript root, so every read stays
+        under it, or ``None``. A refused read compares nothing.
     :returns: The branched prompt, or ``None`` when no prompt in the snapshot
         rewinds, none has arrived, or the conversation cannot be compared.
     """
     try:
-        end = min(end, path.stat().st_size, cursor + _TAIL_SCAN_BYTES)
-        if end <= cursor:
-            return None
-        tail = [
-            (record, human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name))
-            for record in _read_records(path, cursor, end)
-        ]
+        if transcript_root is None:
+            end = min(end, path.stat().st_size, cursor + _TAIL_SCAN_BYTES)
+            if end <= cursor:
+                return None
+            tail = [
+                (
+                    record,
+                    human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name),
+                )
+                for record in _read_records(path, cursor, end)
+            ]
+        else:
+            # A stat by path would follow a symlink, so the size comes from the confined handle.
+            with open_transcript(path, transcript_root) as handle:
+                end = min(end, os.fstat(handle.fileno()).st_size, cursor + _TAIL_SCAN_BYTES)
+                if end <= cursor:
+                    return None
+                tail = [
+                    (
+                        record,
+                        human_prompt_item(
+                            record.entry, offset=record.offset, agent_name=agent_name
+                        ),
+                    )
+                    for record in _handle_records(handle, cursor, end)
+                ]
         if not any(prompt for _, prompt in tail):
             return None
         since_previous_prompt: set[str] | None = None
@@ -348,9 +395,9 @@ def find_branched_prompt(
         window_start = max(0, cursor - _LOOKBACK_BYTES)
         if window_start:
             # A window starting mid-record would yield one undecodable line; start on the next.
-            window_start = _next_line_start(path, window_start)
-        originals = _Originals(path)
-        for record in _read_records(path, window_start, cursor):
+            window_start = _next_line_start(path, window_start, transcript_root)
+        originals = _Originals(path, transcript_root)
+        for record in _read_records(path, window_start, cursor, transcript_root):
             rewrite = originals.note(record)
             if not rewrite and human_prompt_item(
                 record.entry, offset=record.offset, agent_name=agent_name
@@ -386,9 +433,20 @@ def find_branched_prompt(
             ):
                 if parent is None:
                     # A prompt with no parent after history opens the conversation anew.
-                    point = _empty_point(path, end=record.offset, agent_name=agent_name)
+                    point = _empty_point(
+                        path,
+                        end=record.offset,
+                        agent_name=agent_name,
+                        transcript_root=transcript_root,
+                    )
                 else:
-                    point = _point_before(path, parent, end=record.offset, agent_name=agent_name)
+                    point = _point_before(
+                        path,
+                        parent,
+                        end=record.offset,
+                        agent_name=agent_name,
+                        transcript_root=transcript_root,
+                    )
                 return None if point is None else BranchedPrompt(record.offset, point)
             since_previous_prompt = {uuid} if uuid else set()
     except OSError:
@@ -396,7 +454,7 @@ def find_branched_prompt(
     return None
 
 
-def examined_end(path: Path, *, cursor: int, end: int) -> int:
+def examined_end(path: Path, *, cursor: int, end: int, transcript_root: Path | None = None) -> int:
     """
     Return how far the rewind checks look into ``[cursor, end)``, as a record boundary.
 
@@ -408,6 +466,8 @@ def examined_end(path: Path, *, cursor: int, end: int) -> int:
     :param path: Claude transcript path.
     :param cursor: Byte offset up to which records are already forwarded.
     :param end: The snapshot end the poll would forward up to.
+    :param transcript_root: A sandboxed session's transcript root, or ``None``. A refused
+        read examines nothing.
     :returns: *end*, or the end of the last complete record that starts within the
         bounded stretch; never less than *cursor*.
     """
@@ -416,7 +476,9 @@ def examined_end(path: Path, *, cursor: int, end: int) -> int:
         return end
     boundary = cursor
     try:
-        with path.open("rb") as handle:
+        with (
+            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+        ) as handle:
             handle.seek(cursor)
             offset = cursor
             for raw in handle:
@@ -431,8 +493,10 @@ def examined_end(path: Path, *, cursor: int, end: int) -> int:
     return min(boundary, end)
 
 
-def _next_line_start(path: Path, offset: int) -> int:
-    with path.open("rb") as handle:
+def _next_line_start(path: Path, offset: int, transcript_root: Path | None = None) -> int:
+    with (
+        path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
+    ) as handle:
         handle.seek(offset)
         handle.readline()
         return handle.tell()

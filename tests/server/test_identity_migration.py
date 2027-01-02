@@ -1457,6 +1457,7 @@ _LABELS_WITHOUT_A_USER_ID = {
     "FINDING_LABEL_PREFIX": "a reason",
     "SCHEDULED_TASK_SOURCE_LABEL_KEY": "a task id",
     "SCHEDULED_TASK_LAUNCH_LABEL_KEY": "a task id",
+    "SCHEDULED_TASK_OUTCOME_LABEL_KEY": "a run id and outcome report",
     "CREATED_BY_SESSION_LABEL_KEY": "a session id",
     "LOOP_TIMER_LABEL_KEY": "a loop timer id",
     "LOOP_TIMER_LABEL_PREFIX": "a loop timer key prefix",

@@ -26,9 +26,9 @@ on:
   # (same-repo and fork -- ctx resolves the PR from the head SHA).
   # pull_request_target (not pull_request) so this workflow always runs from
   # main -- a PR cannot modify the gate logic by editing this file.
-  pull_request_target:
+  pull_request_target:  # zizmor: ignore[dangerous-triggers]
     types: [labeled, unlabeled]
-  workflow_run:
+  workflow_run:  # zizmor: ignore[dangerous-triggers]
     workflows: [PR Template, CI, Lint, Docker build, E2E UI Tests, E2E Tests, Integration Tests, UI Snapshot, web Tests, Android Bundle, Security Scan, Trivy CVE Scan, Windows (native), Maintainer Approval]
     types: [completed]
   check_run:
@@ -240,20 +240,26 @@ jobs:
           # Via env, not interpolated: author-controlled, so direct
           # interpolation would be a shell-injection vector.
           WF_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           CHECK_RUN_SHA: ${{ github.event.check_run.head_sha }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           PR_INPUT: ${{ inputs.pr }}
           RESOLVED_SHA: ${{ needs.resolve-head.outputs.sha }}
         run: |
-          # Resolve the open PR from a head SHA -- fork-PR events leave the
-          # payload's pull_requests array empty (cross-repo). Use the search
-          # API, not GET /commits/{sha}/pulls: that endpoint does not associate
-          # a fork PR's head commit (it lives in the fork, not this repo), so it
-          # returns nothing for every fork PR and the gate silently skips them.
-          # The search index covers fork-PR head SHAs.
+          # Fork-PR events leave the payload's pull_requests array empty, and
+          # GET /commits/{sha}/pulls misses fork heads. Match the SHA against the
+          # pull refs, which cover forks and have no Search API rate limit.
           resolve_pr_from_sha() {
-            gh api "search/issues?q=repo:$REPO+type:pr+state:open+sha:$1" \
-              --jq '.items[0].number // empty' 2>/dev/null || true
+            local refs number pull
+            refs=$(git ls-remote "https://x-access-token:${GH_TOKEN}@github.com/$REPO.git" 'refs/pull/*/head') || return 1
+            while IFS= read -r number; do
+              [[ -n "$number" ]] || continue
+              pull=$(gh api "repos/$REPO/pulls/$number") || return 1
+              if [[ $(jq -r '.state' <<<"$pull") == 'open' ]]; then
+                echo "$number"
+                return 0
+              fi
+            done < <(awk -F '[\t/]' -v sha="$1" '$1 == sha { print $4 }' <<<"$refs")
           }
           if [[ "${{ github.event_name }}" == "pull_request_target" ]]; then
             PR="${{ github.event.pull_request.number }}"
@@ -287,7 +293,7 @@ jobs:
             fi
           else
             PR=$(echo "$WF_PRS" | jq -r '.[0].number // empty')
-            SHA="${{ github.event.workflow_run.head_sha }}"
+            SHA="$WF_HEAD_SHA"
             [[ -z "$PR" ]] && PR=$(resolve_pr_from_sha "$SHA")
             if [[ -z "$PR" ]]; then
               echo "::notice::Skipped: workflow_run has no associated PR (push to main, etc)"
@@ -369,7 +375,7 @@ jobs:
         id: parser
         if: steps.ctx.outputs.skip != 'true' && steps.labels.outputs.dependency_required == 'true'
         continue-on-error: true
-        run: |
+        run: |  # zizmor: ignore[github-env]
           python3 -m venv "$RUNNER_TEMP/dependabot-policy-env"
           "$RUNNER_TEMP/dependabot-policy-env/bin/pip" install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3
           echo "$RUNNER_TEMP/dependabot-policy-env/bin" >> "$GITHUB_PATH"
@@ -456,6 +462,8 @@ jobs:
           steps.eligible.outputs.run == 'true' &&
           steps.eligible.outputs.post_red == 'true' &&
           steps.gate.outputs.state == 'failure'
+        env:
+          SHA: ${{ steps.ctx.outputs.sha }}
         run: |
-          echo "::error::Merge Ready gate is red for SHA ${{ steps.ctx.outputs.sha }}"
+          echo "::error::Merge Ready gate is red for SHA $SHA"
           exit 1

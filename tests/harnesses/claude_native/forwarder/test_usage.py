@@ -338,7 +338,10 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     """
     calls: list[Path] = []
 
-    def fake_compute(path: Path, *, include_sidechains: bool) -> tuple[float, dict[str, int]]:
+    def fake_compute(
+        path: Path, *, include_sidechains: bool, transcript_root: Path | None = None
+    ) -> tuple[float, dict[str, int]]:
+        assert transcript_root is None
         calls.append(path)
         size = path.stat().st_size
         return float(size), {"output_tokens": size}
@@ -488,8 +491,9 @@ def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(
     per_path_cost = {parent: 0.10, sub_path: 0.55}
 
     def fake_compute(
-        path: Path, *, include_sidechains: bool
+        path: Path, *, include_sidechains: bool, transcript_root: Path | None = None
     ) -> tuple[float | None, dict[str, int]]:
+        assert transcript_root is None
         return per_path_cost.get(path), {}
 
     monkeypatch.setattr(forwarder, "compute_transcript_cumulative_usage", fake_compute)
@@ -1488,3 +1492,106 @@ async def test_a_sub_agent_model_report_that_keeps_failing_is_retried_until_it_l
 
     assert len(reports) == 4
     assert entry.posted_model == "claude-haiku-4-5"
+
+
+@pytest.mark.asyncio
+async def test_session_token_fields_confines_transcript_root_and_subagent_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Token totals use the pinned transcript root and share the plain-id child check."""
+    from omnigent.harnesses.claude_native import bridge
+
+    root = tmp_path / "root"
+    root.mkdir()
+    bridge_dir = bridge.prepare_bridge_dir(
+        "conv_parent",
+        workspace=tmp_path / "workspace",
+        sandboxed_transcript_root=root,
+    )
+    pinned = bridge.sandboxed_transcript_root(bridge_dir)
+    assert pinned is not None
+    root = pinned
+    parent = root / "session-1.jsonl"
+    parent.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "model": "claude-sonnet-4-5",
+                    "role": "assistant",
+                    "usage": {"input_tokens": 10, "output_tokens": 20},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "agent-evil.jsonl"
+    outside.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_2",
+                    "model": "claude-sonnet-4-5",
+                    "role": "assistant",
+                    "usage": {"input_tokens": 999, "output_tokens": 999},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    seen_roots: list[Path | None] = []
+    real_compute = forwarder.compute_transcript_cumulative_usage
+
+    def tracking_compute(
+        path: Path, *, include_sidechains: bool, transcript_root: Path | None = None
+    ) -> tuple[float | None, dict[str, int]]:
+        seen_roots.append(transcript_root)
+        return real_compute(
+            path, include_sidechains=include_sidechains, transcript_root=transcript_root
+        )
+
+    monkeypatch.setattr(forwarder, "compute_transcript_cumulative_usage", tracking_compute)
+    monkeypatch.setattr(
+        forwarder,
+        "read_claude_context_state",
+        lambda _bridge_dir: {"total_cost_usd": 0.25},
+    )
+    tokens = forwarder._session_token_fields(
+        parent_transcript_path=parent,
+        active_subagents=[
+            forwarder.SubagentEntry(
+                subagent_id="../../agent-evil", child_conversation_id="conv_evil"
+            )
+        ],
+        cost_cache={},
+        transcript_root=root,
+    )
+    assert tokens["input_tokens"] == 10
+    assert tokens["output_tokens"] == 20
+    assert seen_roots == [root]
+
+    seen_roots.clear()
+    posted: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_parent",
+            bridge_dir=bridge_dir,
+            parent_transcript_path=parent,
+            subagent_state=forwarder.SubagentForwardState(subagents={}),
+            dedupe=forwarder._ForwardDedupeState(),
+            cost_cache={},
+        )
+    assert seen_roots == [root]
+    assert posted
