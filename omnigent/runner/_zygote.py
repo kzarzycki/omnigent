@@ -106,6 +106,7 @@ _SESSION_INIT_MODULES = (
     "omnigent.conversation_browser",
     "omnigent.entities.environment_filesystem",
     "omnigent.environments",
+    "omnigent.factory.connection_deliveries",
     "omnigent.harnesses.antigravity_native.bridge",
     "omnigent.harnesses.codex_native.bridge",
     "omnigent.harnesses.codex_native.process_registry",
