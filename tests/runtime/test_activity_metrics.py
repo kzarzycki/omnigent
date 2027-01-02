@@ -1806,7 +1806,150 @@ def span_exporter(
         ),
         (
             "mcp__runner__repl",
-            json.dumps({"code": "const sh = ({c}) => $(c);\nawait $`git checkout x`;"}),
+            json.dumps({"code": "const sh = ({c, ms}) => $(c, ms);\nawait $`git checkout x`;"}),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        # F16: template literals passed to named helpers
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "const run = c => $(c);\n"
+                        "await run(`${src}`);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const run = c => $(c);\n"
+                        "await run(`bash -c ${src}`);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const ref = 'HEAD';\n"
+                        "const run = c => $(c);\n"
+                        "await run(`git show ${ref}`);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("research", "inspect"),
+        ),
+        # F19: data and timeout helper arguments keep visible command labels
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const sha = 'HEAD';\n"
+                        "const inspect = ref => $`git show ${ref}`;\n"
+                        "await inspect(sha);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const timeout = 5000;\n"
+                        "const inspect = ms => $('git status', ms);\n"
+                        "await inspect(timeout);\n"
+                        "await $`git checkout x`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const timeout = 5000;\n"
+                        "const run = (ms, c) => $(c, ms);\n"
+                        "await run(timeout, 'ls');\n"
+                        "await $`git checkout x`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const run = (ms, c) => $(c, ms);\n"
+                        "await run(5000, src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        # F18: object-method and separately assigned helpers
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const h = { run: (c) => $(c) };\n"
+                        "await h.run(src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const h = { run: (c) => $(c) };\n"
+                        "await h.run('ls');\n"
+                        "await $`git checkout x`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "let sh;\nsh = (c) => $(c);\nawait sh('git checkout x');"}),
             "worker",
             ("loop_overhead", "git"),
         ),

@@ -308,10 +308,14 @@ _SHELL_WRAPPER_CALL_RE = re.compile(
 )
 _LOCAL_DEF_RE = re.compile(
     r"\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("
-    r"|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\("
-    r"|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\("
-    r"|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>"
+    r"|(?<![.\w$])(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\("
+    r"|(?<![.\w$])(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*(?:async\s+)?\("
+    r"|(?<![.\w$])(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>"
+    r"|(?<=[{,])\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s+)?function(?:\s+[A-Za-z_$][\w$]*)?\s*\("
+    r"|(?<=[{,])\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s+)?\("
+    r"|(?<=[{,])\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>"
 )
+_OBJ_OWNER_RE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\{[^{}]*$")
 _REPL_HIGH_SIGNAL_ACTIVITIES = frozenset({"e2e", "verifying", "testing", "building"})
 
 
@@ -434,10 +438,21 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
-def _extract_param_names(params_text: str) -> set[str]:
-    """Extract top-level JS parameter identifiers from a blanked parameter list."""
-    names: set[str] = set()
+class _LocalShHelper(NamedTuple):
+    start: int
+    body_start: int
+    end: int
+    name: str
+    params: set[str]
+    cmd_param_indices: frozenset[int]
+    owner: str | None = None
+
+
+def _extract_param_slots(params_text: str) -> list[set[str]]:
+    """Extract bound JS parameter identifier names grouped by argument index."""
+    slots: list[set[str]] = []
     for part in _split_top_level_commas(params_text):
+        names: set[str] = set()
         lhs = part.split("=", 1)[0].strip().lstrip(".")
         if re.fullmatch(r"[A-Za-z_$][\w$]*", lhs):
             names.add(lhs)
@@ -448,21 +463,169 @@ def _extract_param_names(params_text: str) -> set[str]:
                     field = field.split(":", 1)[1].strip()
                 if re.fullmatch(r"[A-Za-z_$][\w$]*", field):
                     names.add(field)
-    return names
+        slots.append(names)
+    return slots
 
 
-def _local_sh_helpers(stripped_js: str) -> list[tuple[int, int, int, str, set[str]]]:
-    """Return ``(start, body_start, end, name, params)`` for local shell-wrapper definitions."""
-    helpers: list[tuple[int, int, int, str, set[str]]] = []
+def _call_arg_span(text: str, open_paren: int, arg_index: int = 0) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the ``arg_index``-th argument after ``open_paren``."""
+    n = len(text)
+    depth = 0
+    cur_idx = 0
+    cur_start = open_paren + 1
+    for i in range(open_paren + 1, n):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                if cur_idx == arg_index:
+                    return (cur_start, i)
+                return None
+            depth -= 1
+        elif ch == "," and depth == 0:
+            if cur_idx == arg_index:
+                return (cur_start, i)
+            cur_idx += 1
+            cur_start = i + 1
+    if cur_idx == arg_index:
+        return (cur_start, n)
+    return None
+
+
+def _arg_param_name(arg_text: str, params: set[str]) -> str | None:
+    """Return the parameter name if *arg_text* directly forwards one of *params*."""
+    arg = arg_text.strip()
+    if arg.startswith("..."):
+        arg = arg[3:].strip()
+    if arg in params:
+        return arg
+    # Concatenation like 'bash -c ' + c: string literal is blanked to quotes of spaces.
+    m = re.match(r"^(?:' *'|\" *\")\s*\+\s*([A-Za-z_$][\w$]*)$", arg)
+    if m and m.group(1) in params:
+        return m.group(1)
+    return None
+
+
+def _scan_template_literal_body(code: str, open_tick: int) -> str | None:
+    """Return raw body inside the template literal starting at *open_tick*, or ``None``."""
+    n = len(code)
+    if open_tick >= n or code[open_tick] != "`":
+        return None
+    j = open_tick + 1
+    # Stack entries: -1 for inside template text, >= 0 for brace depth inside ${...}.
+    stack: list[int] = [-1]
+    while j < n:
+        c = code[j]
+        if c == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if stack[-1] < 0:
+            if c == "`":
+                stack.pop()
+                if not stack:
+                    return code[open_tick + 1 : j]
+            elif c == "$" and j + 1 < n and code[j + 1] == "{":
+                stack.append(0)
+                j += 2
+                continue
+        else:
+            if c in ("'", '"'):
+                quote = c
+                j += 1
+                while j < n:
+                    sc = code[j]
+                    if sc == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if sc == quote:
+                        break
+                    j += 1
+            elif c == "`":
+                stack.append(-1)
+            elif c == "{":
+                stack[-1] += 1
+            elif c == "}":
+                if stack[-1] == 0:
+                    stack.pop()
+                else:
+                    stack[-1] -= 1
+        j += 1
+    return None
+
+
+def _command_position_params_in_template(tmpl_body: str, params: set[str]) -> set[str]:
+    """Return subset of *params* used in command position inside *tmpl_body*."""
+    if not params or "${" not in tmpl_body:
+        return set()
+    cmd_params: set[str] = set()
+    for p in params:
+        if not re.search(rf"\$\{{\s*{re.escape(p)}\s*\}}", tmpl_body):
+            continue
+        only_p = re.sub(
+            r"\$\{\s*([A-Za-z_$][\w$]*)\s*\}",
+            lambda m, target=p: m.group(0) if m.group(1) == target else "HELPER_PARAM",
+            tmpl_body,
+        )
+        if "${" in only_p and _is_dynamic_shell_template(only_p):
+            cmd_params.add(p)
+    return cmd_params
+
+
+def _command_position_params(
+    code: str, stripped_js: str, body_start: int, end: int, params: set[str]
+) -> set[str]:
+    """Return subset of *params* that supply executed command source in a helper body."""
+    cmd_params: set[str] = set()
+    for m in _SHELL_WRAPPER_CALL_RE.finditer(stripped_js, body_start, end):
+        delim_idx = m.end() - 1
+        delim = stripped_js[delim_idx]
+        if delim == "`":
+            tmpl_body = _scan_template_literal_body(code, delim_idx)
+            if tmpl_body is not None:
+                cmd_params.update(_command_position_params_in_template(tmpl_body, params))
+            continue
+        span = _call_arg_span(stripped_js, delim_idx, 0)
+        if span is None:
+            continue
+        arg_start, arg_end = span
+        while arg_start < arg_end and stripped_js[arg_start].isspace():
+            arg_start += 1
+        if arg_start < arg_end and code[arg_start] == "`":
+            tmpl_body = _scan_template_literal_body(code, arg_start)
+            if tmpl_body is not None:
+                cmd_params.update(_command_position_params_in_template(tmpl_body, params))
+            continue
+        pname = _arg_param_name(stripped_js[arg_start:arg_end], params)
+        if pname is not None:
+            cmd_params.add(pname)
+    return cmd_params
+
+
+def _local_sh_helpers(code: str, stripped_js: str) -> list[_LocalShHelper]:
+    """Return local shell-wrapper definitions with their command-position parameter indices."""
+    helpers: list[_LocalShHelper] = []
     n = len(stripped_js)
     last_end = 0
     for m in _LOCAL_DEF_RE.finditer(stripped_js):
         if m.start() < last_end:
             continue
-        name = m.group(1) or m.group(2) or m.group(3) or m.group(4) or ""
+        name = (
+            m.group(1)
+            or m.group(2)
+            or m.group(3)
+            or m.group(4)
+            or m.group(6)
+            or m.group(7)
+            or m.group(8)
+            or ""
+        )
+        is_obj_method = bool(m.group(6) or m.group(7) or m.group(8))
+        single_param = m.group(5) or m.group(9)
+        needs_arrow = bool(m.group(3) or m.group(7))
         i = m.end()
-        if m.group(5):
-            params = {m.group(5)}
+        if single_param:
+            slots = [{single_param}]
         else:
             p_start = i
             depth = 1
@@ -475,17 +638,19 @@ def _local_sh_helpers(stripped_js: str) -> list[tuple[int, int, int, str, set[st
             if depth != 0:
                 last_end = i
                 continue
-            params = _extract_param_names(stripped_js[p_start : i - 1])
+            slots = _extract_param_slots(stripped_js[p_start : i - 1])
             while i < n and stripped_js[i].isspace():
                 i += 1
-            if m.group(3):
+            if needs_arrow:
                 if stripped_js[i : i + 2] != "=>":
                     continue
                 i += 2
+        params = set().union(*slots) if slots else set()
         if not params:
             continue
         while i < n and stripped_js[i].isspace():
             i += 1
+        unclosed_body = False
         if i < n and stripped_js[i] == "{":
             depth = 1
             body_start = i
@@ -497,6 +662,7 @@ def _local_sh_helpers(stripped_js: str) -> list[tuple[int, int, int, str, set[st
                     depth -= 1
                 i += 1
             end = i
+            unclosed_body = depth != 0
         else:
             body_start = i
             paren = bracket = brace = 0
@@ -524,23 +690,29 @@ def _local_sh_helpers(stripped_js: str) -> list[tuple[int, int, int, str, set[st
                     break
                 i += 1
             end = i
-        body = stripped_js[body_start:end]
-        if name == "sh" or (
-            _SHELL_WRAPPER_CALL_RE.search(body)
-            and any(re.search(rf"\b{re.escape(p)}\b", body) for p in params)
-        ):
-            helpers.append((m.start(), body_start, end, name, params))
-            last_end = end
+            unclosed_body = paren > 0 or bracket > 0 or brace > 0
+        cmd_params = _command_position_params(code, stripped_js, body_start, end, params)
+        if not cmd_params:
+            if unclosed_body:
+                last_end = end
+            continue
+        cmd_indices = frozenset(idx for idx, slot in enumerate(slots) if slot & cmd_params)
+        owner: str | None = None
+        if is_obj_method:
+            om = _OBJ_OWNER_RE.search(stripped_js[: m.start()])
+            owner = om.group(1) if om else None
+        helpers.append(
+            _LocalShHelper(m.start(), body_start, end, name, cmd_params, cmd_indices, owner)
+        )
+        last_end = end
     return helpers
 
 
-def _enclosing_helper_params(
-    pos: int, helpers: list[tuple[int, int, int, str, set[str]]]
-) -> set[str]:
+def _enclosing_helper_params(pos: int, helpers: list[_LocalShHelper]) -> set[str]:
     params: set[str] = set()
-    for _start, body_start, end, _name, hparams in helpers:
-        if body_start <= pos < end:
-            params.update(hparams)
+    for helper in helpers:
+        if helper.body_start <= pos < helper.end:
+            params.update(helper.params)
     return params
 
 
@@ -551,35 +723,16 @@ def _first_call_arg_is_param(stripped_js: str, call_pos: int, params: set[str]) 
     open_paren = stripped_js.find("(", call_pos)
     if open_paren == -1:
         return False
-    n = len(stripped_js)
-    depth = 0
-    end = n
-    for i in range(open_paren + 1, n):
-        ch = stripped_js[i]
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            if depth == 0:
-                end = i
-                break
-            depth -= 1
-        elif ch == "," and depth == 0:
-            end = i
-            break
-    arg = stripped_js[open_paren + 1 : end].strip()
-    if arg.startswith("..."):
-        arg = arg[3:].strip()
-    if arg in params:
-        return True
-    # Concatenation like 'bash -c ' + c: string literal is blanked to quotes of spaces.
-    m = re.match(r"^(?:' *'|\" *\")\s*\+\s*([A-Za-z_$][\w$]*)$", arg)
-    return bool(m and m.group(1) in params)
+    span = _call_arg_span(stripped_js, open_paren, 0)
+    if span is None:
+        return False
+    return _arg_param_name(stripped_js[span[0] : span[1]], params) is not None
 
 
-def _scan_call_arg_at(code: str, open_paren: int) -> tuple[str | None, bool, int]:
-    """Inspect first arg after ``(``; return ``(literal_or_prefix, is_dynamic, end_idx)``."""
+def _scan_arg_at(code: str, arg_start: int) -> tuple[str | None, bool, int]:
+    """Inspect arg starting at *arg_start*; return ``(literal_or_prefix, is_dynamic, end_idx)``."""
     n = len(code)
-    j = open_paren + 1
+    j = arg_start
     while j < n and code[j].isspace():
         j += 1
     if j >= n:
@@ -609,41 +762,65 @@ def _scan_call_arg_at(code: str, open_paren: int) -> tuple[str | None, bool, int
         if k < n and code[k] == "+":
             return (lit, _is_dynamic_concat_prefix(lit), j)
         return (lit, False, j)
-    return (None, True, open_paren + 1)
+    return (None, True, arg_start)
 
 
-def _in_helper_header(pos: int, helpers: list[tuple[int, int, int, str, set[str]]]) -> bool:
+def _scan_call_arg_at(code: str, open_paren: int) -> tuple[str | None, bool, int]:
+    """Inspect first arg after ``(``; return ``(literal_or_prefix, is_dynamic, end_idx)``."""
+    return _scan_arg_at(code, open_paren + 1)
+
+
+def _in_helper_header(pos: int, helpers: list[_LocalShHelper]) -> bool:
     """Return True if *pos* is inside a helper declaration header (e.g. ``function sh(c)``)."""
-    return any(start <= pos < body_start for start, body_start, _e, _h, _p in helpers)
+    return any(helper.start <= pos < helper.body_start for helper in helpers)
 
 
 def _has_dynamic_helper_call(
     code: str,
     stripped_js: str,
-    helpers: list[tuple[int, int, int, str, set[str]]],
+    helpers: list[_LocalShHelper],
     written_paths: set[str],
 ) -> bool:
     """Return True if a local shell helper is invoked with dynamic or written-script source."""
-    names = {
-        name
-        for _s, _bs, _e, name, _p in helpers
-        if name and name not in ("sh", "execSync", "exec")
-    }
-    for name in names:
-        esc = re.escape(name)
-        for m in re.finditer(rf"(?<![.\w$]){esc}\s*\(", stripped_js):
+    for helper in helpers:
+        if not helper.name or helper.name in ("sh", "execSync", "exec"):
+            continue
+        esc = re.escape(helper.name)
+        if helper.owner:
+            call_target = rf"(?<![.\w$]){re.escape(helper.owner)}\s*\.\s*{esc}"
+        else:
+            call_target = rf"(?<![.\w$]){esc}"
+        for m in re.finditer(rf"{call_target}\s*\(", stripped_js):
             pos = m.start()
-            enc_params = _enclosing_helper_params(pos, helpers)
-            if enc_params and _first_call_arg_is_param(stripped_js, pos, enc_params):
-                continue
             if _in_helper_header(pos, helpers):
                 continue
+            enc_params = _enclosing_helper_params(pos, helpers)
             open_paren = m.end() - 1
-            lit, is_dyn, _ = _scan_call_arg_at(code, open_paren)
-            if is_dyn or (bool(lit) and _executes_written_path(lit, written_paths)):
-                return True
-        if re.search(
-            rf"\.\s*(?:map|forEach|flatMap|filter|some|every)\s*\(\s*{esc}\s*[,)]", stripped_js
+            for arg_idx in helper.cmd_param_indices:
+                span = _call_arg_span(stripped_js, open_paren, arg_idx)
+                if span is None:
+                    continue
+                arg_start, arg_end = span
+                while arg_start < arg_end and stripped_js[arg_start].isspace():
+                    arg_start += 1
+                if arg_start >= arg_end:
+                    continue
+                if code[arg_start] == "`":
+                    tmpl_body = _scan_template_literal_body(code, arg_start)
+                    if tmpl_body is not None and (
+                        _is_dynamic_shell_template(tmpl_body, ignored_params=enc_params)
+                        or _executes_written_path(tmpl_body, written_paths)
+                    ):
+                        return True
+                    continue
+                if enc_params and _arg_param_name(stripped_js[arg_start:arg_end], enc_params):
+                    continue
+                lit, is_dyn, _ = _scan_arg_at(code, arg_start)
+                if is_dyn or (bool(lit) and _executes_written_path(lit, written_paths)):
+                    return True
+        if 0 in helper.cmd_param_indices and re.search(
+            rf"\.\s*(?:map|forEach|flatMap|filter|some|every)\s*\(\s*{call_target}\s*[,)]",
+            stripped_js,
         ):
             return True
     return False
@@ -2287,7 +2464,7 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
     if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", code):
         items.append(("loop_overhead", "orchestration"))
     stripped_js, shell_templates, sh_calls = _scan_js_repl(code)
-    sh_helpers = _local_sh_helpers(stripped_js)
+    sh_helpers = _local_sh_helpers(code, stripped_js)
     written_paths = _extract_written_paths(code)
     has_dynamic_source = any(
         _is_dynamic_shell_template(body, ignored_params=_enclosing_helper_params(pos, sh_helpers))
