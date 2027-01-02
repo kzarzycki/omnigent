@@ -13,7 +13,7 @@ import logging
 import mmap
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 
 from omnigent.harnesses.claude_native.submit_verification import transcript_timestamp
 
@@ -39,10 +39,15 @@ def _is_stamped_by(entry: Mapping[str, object], boundary: Mapping[str, object]) 
     return written is not None and compacted is not None and written <= compacted
 
 
-def _latest_boundary(transcript_path: Path, end: int | None) -> tuple[int, dict] | None:
+def _latest_boundary(
+    transcript_path: Path,
+    end: int | None,
+    *,
+    open_file: Callable[[Path], BinaryIO] | None = None,
+) -> tuple[int, dict] | None:
     """Return the offset and record of the last ``compact_boundary`` before *end*."""
     with (
-        transcript_path.open("rb") as handle,
+        transcript_path.open("rb") if open_file is None else open_file(transcript_path) as handle,
         mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data,
     ):
         end = len(data) if end is None else end
@@ -59,7 +64,13 @@ def _latest_boundary(transcript_path: Path, end: int | None) -> tuple[int, dict]
     return None
 
 
-def is_compaction_rewrite(entry: Mapping[str, object], transcript_path: Path, offset: int) -> bool:
+def is_compaction_rewrite(
+    entry: Mapping[str, object],
+    transcript_path: Path,
+    offset: int,
+    *,
+    open_file: Callable[[Path], BinaryIO] | None = None,
+) -> bool:
     """
     Whether a compaction re-appended *entry*, so it is not a new turn.
 
@@ -71,17 +82,23 @@ def is_compaction_rewrite(entry: Mapping[str, object], transcript_path: Path, of
     :param entry: Decoded transcript record.
     :param transcript_path: Transcript the record was read from.
     :param offset: Byte offset the record starts at.
+    :param open_file: Optional opener for confined transcript reads.
     :returns: ``True`` for a copy or a rebuilt record.
     """
     if isinstance(entry.get("copyOf"), str):
         return True
     if not _may_be_rebuilt(entry):
         return False
-    found = _latest_boundary(transcript_path, offset)
+    found = _latest_boundary(transcript_path, offset, open_file=open_file)
     return found is not None and _is_stamped_by(entry, found[1])
 
 
-def compaction_kept_history(transcript_path: Path, *, not_before: float | None = None) -> bool:
+def compaction_kept_history(
+    transcript_path: Path,
+    *,
+    not_before: float | None = None,
+    open_file: Callable[[Path], BinaryIO] | None = None,
+) -> bool:
     """
     Whether the latest compaction rewrote the conversation instead of summarizing it.
 
@@ -90,9 +107,10 @@ def compaction_kept_history(transcript_path: Path, *, not_before: float | None =
     :param transcript_path: Claude transcript path.
     :param not_before: Ignore a boundary written before this Unix timestamp; it
         belongs to an earlier compaction.
+    :param open_file: Optional opener for confined transcript reads.
     :returns: ``True`` when rewritten records, and no summary, follow the boundary.
     """
-    found = _latest_boundary(transcript_path, None)
+    found = _latest_boundary(transcript_path, None, open_file=open_file)
     if found is None:
         return False
     offset, boundary = found
@@ -100,7 +118,7 @@ def compaction_kept_history(transcript_path: Path, *, not_before: float | None =
     if not_before is not None and (written is None or written < not_before):
         return False
     rewritten = False
-    with transcript_path.open("rb") as handle:
+    with transcript_path.open("rb") if open_file is None else open_file(transcript_path) as handle:
         handle.seek(offset)
         for line in handle:
             try:
@@ -166,15 +184,23 @@ def read_transcript_records(
     *,
     keep: Callable[[dict[str, object]], bool] | None = None,
     skip_undecodable: bool = False,
+    transcript_root: Path | None = None,
 ) -> dict[str, dict[str, object]]:
     """Return a Claude transcript's records that carry a ``uuid``, keyed by it.
 
     A line that isn't valid JSON is skipped. One that isn't valid UTF-8 raises
     ``UnicodeDecodeError`` unless ``skip_undecodable``, as the transcript parser does.
-    ``keep``, when given, picks the records to return.
+    ``keep``, when given, picks the records to return. ``transcript_root``, set
+    for a sandboxed session, confines the read to that root.
     """
     records: dict[str, dict[str, object]] = {}
-    with transcript_path.open("rb") as transcript:
+    if transcript_root is None:
+        opened = transcript_path.open("rb")
+    else:
+        from omnigent.harnesses.claude_native.bridge import open_transcript
+
+        opened = open_transcript(transcript_path, transcript_root)
+    with opened as transcript:
         for line in transcript:
             try:
                 record = json.loads(line.decode("utf-8"))

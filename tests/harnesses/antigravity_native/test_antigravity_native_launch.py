@@ -223,15 +223,6 @@ class TestBuildAgyLaunch:
         )
         assert list(env) == ["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
 
-    def test_fresh_env_has_no_conversation_id(self, fake_agy: str) -> None:
-        """Fresh session does NOT set ANTIGRAVITY_CONVERSATION_ID (agy ignores it)."""
-        _, env = build_agy_launch(
-            conversation_id=None,
-            model=None,
-            resume=False,
-        )
-        assert "ANTIGRAVITY_CONVERSATION_ID" not in env
-
     def test_fresh_argv_no_conversation_flag(self, fake_agy: str) -> None:
         """Fresh session does NOT include --conversation in argv."""
         argv, _ = build_agy_launch(
@@ -307,15 +298,6 @@ class TestBuildAgyLaunch:
                 resume=resume,
             )
             assert "ANTIGRAVITY_SIDECAR_WEB_PORT" not in env
-
-    def test_no_data_dir_env(self, fake_agy: str) -> None:
-        """ANTIGRAVITY_EXECUTABLE_DATA_DIR is never emitted (agy ignores it)."""
-        _, env = build_agy_launch(
-            conversation_id=None,
-            model=None,
-            resume=False,
-        )
-        assert "ANTIGRAVITY_EXECUTABLE_DATA_DIR" not in env
 
     # ------------------------------------------------------------------
     # extra_args
