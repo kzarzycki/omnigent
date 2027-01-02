@@ -4746,14 +4746,21 @@ async def _execute_session_create(
             )
         if placement == "host" and info_data.get("scripted_host_policy") is False:
             # An older server omits the field; the server's own check still applies.
-            return json.dumps(
-                {
-                    "error": "This server has no scripted host placement policy "
-                    "(scripted_host_policy in its config), so it refuses placement='host' "
-                    f"for host {args.get('host_id')!r} and agent {args.get('agent_id')!r}; "
-                    "no session was created"
-                }
+            caller = cloud_caller or await cloud_children.read_caller(
+                server_client, conversation_id
             )
+            # The policy governs only creates that leave the caller's host. With that host
+            # unknown the server decides, unless a project would be created before it can.
+            server_decides = caller.host_id is None and args.get("project_name") is None
+            if caller.host_id != args["host_id"] and not server_decides:
+                return json.dumps(
+                    {
+                        "error": "This server has no scripted host placement policy "
+                        "(scripted_host_policy in its config), so it refuses placement='host' "
+                        f"for host {args.get('host_id')!r} and agent {args.get('agent_id')!r}; "
+                        "no session was created"
+                    }
+                )
         if placement == "host":
             host_id = str(args["host_id"])
             unconfirmed_creation["host_id"] = host_id
