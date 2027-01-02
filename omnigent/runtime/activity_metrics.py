@@ -258,7 +258,7 @@ _VAR_TOKEN_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?::-)?\})"
 )
 _DYNAMIC_REPL_SOURCE_RE = re.compile(
-    r"(?<!\.)\b(?:exec|eval)\s*\("
+    r"(?<![.\w$])(?:exec|eval)\s*\("
     r"|\(\s*0\s*,\s*eval\s*\)\s*\("
     r"|\bnew\s+Function\s*\("
     r"|\b(?:cp|child_process)\s*\.\s*exec\s*\((?!\s*['\"`])"
@@ -418,22 +418,42 @@ def _blank_preserving_newlines(text: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in text)
 
 
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
 def _extract_param_names(params_text: str) -> set[str]:
     """Extract top-level JS parameter identifiers from a blanked parameter list."""
     names: set[str] = set()
-    depth = 0
-    for part in params_text.split(","):
-        if depth == 0:
-            lhs = part.split("=", 1)[0].strip().lstrip(".")
-            if re.fullmatch(r"[A-Za-z_$][\w$]*", lhs):
-                names.add(lhs)
-        depth += part.count("(") - part.count(")") + part.count("[") - part.count("]")
+    for part in _split_top_level_commas(params_text):
+        lhs = part.split("=", 1)[0].strip().lstrip(".")
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", lhs):
+            names.add(lhs)
+        elif lhs.startswith("{") and lhs.endswith("}"):
+            for item in _split_top_level_commas(lhs[1:-1]):
+                field = item.split("=", 1)[0].strip().lstrip(".")
+                if ":" in field:
+                    field = field.split(":", 1)[1].strip()
+                if re.fullmatch(r"[A-Za-z_$][\w$]*", field):
+                    names.add(field)
     return names
 
 
-def _local_sh_def_spans(stripped_js: str) -> list[tuple[int, int]]:
-    """Return ``(start, end)`` spans of local shell-wrapper definitions in *stripped_js*."""
-    spans: list[tuple[int, int]] = []
+def _local_sh_helpers(stripped_js: str) -> list[tuple[int, int, int, str, set[str]]]:
+    """Return ``(start, body_start, end, name, params)`` for local shell-wrapper definitions."""
+    helpers: list[tuple[int, int, int, str, set[str]]] = []
     n = len(stripped_js)
     last_end = 0
     for m in _LOCAL_DEF_RE.finditer(stripped_js):
@@ -509,13 +529,124 @@ def _local_sh_def_spans(stripped_js: str) -> list[tuple[int, int]]:
             _SHELL_WRAPPER_CALL_RE.search(body)
             and any(re.search(rf"\b{re.escape(p)}\b", body) for p in params)
         ):
-            spans.append((m.start(), end))
+            helpers.append((m.start(), body_start, end, name, params))
             last_end = end
-    return spans
+    return helpers
 
 
-def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start <= pos < end for start, end in spans)
+def _enclosing_helper_params(
+    pos: int, helpers: list[tuple[int, int, int, str, set[str]]]
+) -> set[str]:
+    params: set[str] = set()
+    for _start, body_start, end, _name, hparams in helpers:
+        if body_start <= pos < end:
+            params.update(hparams)
+    return params
+
+
+def _first_call_arg_is_param(stripped_js: str, call_pos: int, params: set[str]) -> bool:
+    """Return True if the call at *call_pos* forwards an enclosing helper parameter."""
+    if not params:
+        return False
+    open_paren = stripped_js.find("(", call_pos)
+    if open_paren == -1:
+        return False
+    n = len(stripped_js)
+    depth = 0
+    end = n
+    for i in range(open_paren + 1, n):
+        ch = stripped_js[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                end = i
+                break
+            depth -= 1
+        elif ch == "," and depth == 0:
+            end = i
+            break
+    arg = stripped_js[open_paren + 1 : end].strip()
+    if arg.startswith("..."):
+        arg = arg[3:].strip()
+    if arg in params:
+        return True
+    # Concatenation like 'bash -c ' + c: string literal is blanked to quotes of spaces.
+    m = re.match(r"^(?:' *'|\" *\")\s*\+\s*([A-Za-z_$][\w$]*)$", arg)
+    return bool(m and m.group(1) in params)
+
+
+def _scan_call_arg_at(code: str, open_paren: int) -> tuple[str | None, bool, int]:
+    """Inspect first arg after ``(``; return ``(literal_or_prefix, is_dynamic, end_idx)``."""
+    n = len(code)
+    j = open_paren + 1
+    while j < n and code[j].isspace():
+        j += 1
+    if j >= n:
+        return (None, False, j)
+    ch_j = code[j]
+    if ch_j == "`":
+        return (None, False, j)
+    if ch_j in ("'", '"'):
+        quote = ch_j
+        buf: list[str] = []
+        j += 1
+        while j < n:
+            c = code[j]
+            if c == "\\" and j + 1 < n:
+                buf.append(code[j + 1])
+                j += 2
+                continue
+            if c == quote:
+                j += 1
+                break
+            buf.append(c)
+            j += 1
+        lit = "".join(buf)
+        k = j
+        while k < n and code[k].isspace():
+            k += 1
+        if k < n and code[k] == "+":
+            return (lit, _is_dynamic_concat_prefix(lit), j)
+        return (lit, False, j)
+    return (None, True, open_paren + 1)
+
+
+def _in_helper_header(pos: int, helpers: list[tuple[int, int, int, str, set[str]]]) -> bool:
+    """Return True if *pos* is inside a helper declaration header (e.g. ``function sh(c)``)."""
+    return any(start <= pos < body_start for start, body_start, _e, _h, _p in helpers)
+
+
+def _has_dynamic_helper_call(
+    code: str,
+    stripped_js: str,
+    helpers: list[tuple[int, int, int, str, set[str]]],
+    written_paths: set[str],
+) -> bool:
+    """Return True if a local shell helper is invoked with dynamic or written-script source."""
+    names = {
+        name
+        for _s, _bs, _e, name, _p in helpers
+        if name and name not in ("sh", "execSync", "exec")
+    }
+    for name in names:
+        esc = re.escape(name)
+        for m in re.finditer(rf"(?<![.\w$]){esc}\s*\(", stripped_js):
+            pos = m.start()
+            enc_params = _enclosing_helper_params(pos, helpers)
+            if enc_params and _first_call_arg_is_param(stripped_js, pos, enc_params):
+                continue
+            if _in_helper_header(pos, helpers):
+                continue
+            open_paren = m.end() - 1
+            lit, is_dyn, _ = _scan_call_arg_at(code, open_paren)
+            if is_dyn or (bool(lit) and _executes_written_path(lit, written_paths)):
+                return True
+        if re.search(
+            rf"\.\s*(?:map|forEach|flatMap|filter|some|every)\s*\(\s*{esc}\s*[,)]", stripped_js
+        ):
+            return True
+    return False
 
 
 def _prev_nonspace_char(code: str, idx: int) -> str:
@@ -571,40 +702,6 @@ def _scan_js_repl(
             j += 1
         return n
 
-    def _scan_call_arg(open_paren: int) -> tuple[str | None, bool, int]:
-        """Inspect first arg after ``(``; return ``(literal_or_prefix, is_dynamic, end_idx)``."""
-        j = open_paren + 1
-        while j < n and code[j].isspace():
-            j += 1
-        if j >= n:
-            return (None, False, j)
-        ch_j = code[j]
-        if ch_j == "`":
-            return (None, False, j)
-        if ch_j in ("'", '"'):
-            quote = ch_j
-            buf: list[str] = []
-            j += 1
-            while j < n:
-                c = code[j]
-                if c == "\\" and j + 1 < n:
-                    buf.append(code[j + 1])
-                    j += 2
-                    continue
-                if c == quote:
-                    j += 1
-                    break
-                buf.append(c)
-                j += 1
-            lit = "".join(buf)
-            k = j
-            while k < n and code[k].isspace():
-                k += 1
-            if k < n and code[k] == "+":
-                return (lit, _is_dynamic_concat_prefix(lit), j)
-            return (lit, False, j)
-        return (None, True, open_paren + 1)
-
     def _handle_wrapper_call(call_pos: int, kind: str, open_paren: int) -> int:
         k = open_paren + 1
         while k < n and code[k].isspace():
@@ -612,7 +709,7 @@ def _scan_js_repl(
         if k < n and code[k] == "`":
             out.append(code[open_paren : k + 1])
             return _scan_template_body(k + 1, call_pos, k + 1)
-        lit, is_dyn, _ = _scan_call_arg(open_paren)
+        lit, is_dyn, _ = _scan_call_arg_at(code, open_paren)
         sh_calls.append((call_pos, kind, lit, is_dyn))
         out.append(code[open_paren : open_paren + 1])
         return open_paren + 1
@@ -904,10 +1001,52 @@ def _skip_shell_launchers(tokens: list[str]) -> int:
     return idx
 
 
-def _is_dynamic_shell_template(body: str) -> bool:
+def _reads_program_from_stdin(cmd_name: str, args: list[str]) -> bool:
+    """Return True if *cmd_name* with *args* reads its program (not just data) from stdin."""
+    if "-n" in args:
+        return False
+    skip_next = False
+    after_ddash = False
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if after_ddash:
+            return tok == "-"
+        if tok == "--":
+            after_ddash = True
+            continue
+        if re.match(r"^[0-9]*[<>]|^&>", tok):
+            skip_next = tok in (">", ">>", "<", "2>", "2>>", "&>")
+            continue
+        if tok in ("-", "-s"):
+            return True
+        if _DASH_C_FLAG_RE.fullmatch(tok):
+            return False
+        if cmd_name in _EVAL_FLAG_INTERPRETERS and tok in _EVAL_FLAGS:
+            return False
+        if cmd_name in ("python", "python3") and tok == "-m":
+            return False
+        if tok.startswith("-"):
+            if tok in ("-o", "+o", "-O", "+O", "-W", "-X", "-r", "--require"):
+                skip_next = True
+            continue
+        return False
+    return True
+
+
+def _is_dynamic_shell_template(body: str, *, ignored_params: set[str] | None = None) -> bool:
     """Return True if a JS template shell body executes an interpolated value as code."""
     if "${" not in body:
         return False
+    if ignored_params:
+        body = re.sub(
+            r"\$\{\s*([A-Za-z_$][\w$]*)\s*\}",
+            lambda m: "HELPER_PARAM" if m.group(1) in ignored_params else m.group(0),
+            body,
+        )
+        if "${" not in body:
+            return False
     lines = re.sub(r"\\\\?\n", " ", body).replace("\\n", "\n").splitlines()
     non_heredoc_lines: list[str] = []
     heredoc_written_paths: set[str] = set()
@@ -961,12 +1100,12 @@ def _is_dynamic_shell_template(body: str) -> bool:
                     except ValueError:
                         ltoks = later.split()
                     lidx = _skip_shell_launchers(ltoks)
-                    if (
-                        lidx < len(ltoks)
-                        and Path(ltoks[lidx]).name in _INTERPRETER_CMDS
-                        and "-n" not in ltoks[lidx + 1 :]
-                    ):
-                        return True
+                    if lidx < len(ltoks):
+                        later_cmd = Path(ltoks[lidx]).name
+                        if later_cmd in _INTERPRETER_CMDS and _reads_program_from_stdin(
+                            later_cmd, ltoks[lidx + 1 :]
+                        ):
+                            return True
         cleaned = stmt.strip().strip("()")
         try:
             toks = shlex.split(cleaned)
@@ -976,7 +1115,7 @@ def _is_dynamic_shell_template(body: str) -> bool:
         if idx >= len(toks):
             continue
         cmd_tok = toks[idx]
-        if cmd_tok.startswith("${"):
+        if cmd_tok.startswith("${") and not re.fullmatch(r"\$\{[^}]+\}/[A-Za-z0-9_./-]+", cmd_tok):
             return True
         cmd_name = Path(cmd_tok).name
         if cmd_name in _INTERPRETER_CMDS:
@@ -2148,23 +2287,33 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
     if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", code):
         items.append(("loop_overhead", "orchestration"))
     stripped_js, shell_templates, sh_calls = _scan_js_repl(code)
-    sh_def_spans = _local_sh_def_spans(stripped_js)
+    sh_helpers = _local_sh_helpers(stripped_js)
     written_paths = _extract_written_paths(code)
     has_dynamic_source = any(
-        not _in_spans(pos, sh_def_spans)
-        and (_is_dynamic_shell_template(body) or _executes_written_path(body, written_paths))
+        _is_dynamic_shell_template(body, ignored_params=_enclosing_helper_params(pos, sh_helpers))
+        or _executes_written_path(body, written_paths)
         for pos, body in shell_templates
     ) or any(
-        not _in_spans(pos, sh_def_spans)
+        not _in_helper_header(pos, sh_helpers)
+        and not _first_call_arg_is_param(
+            stripped_js, pos, _enclosing_helper_params(pos, sh_helpers)
+        )
         and (is_dyn or (bool(lit) and _executes_written_path(lit, written_paths)))
         for pos, _kind, lit, is_dyn in sh_calls
     )
     if not has_dynamic_source:
+        has_dynamic_source = _has_dynamic_helper_call(code, stripped_js, sh_helpers, written_paths)
+    if not has_dynamic_source:
         has_dynamic_source = any(
-            not _in_spans(m.start(), sh_def_spans)
+            not _first_call_arg_is_param(
+                stripped_js, m.start(), _enclosing_helper_params(m.start(), sh_helpers)
+            )
             for m in _DYNAMIC_REPL_SOURCE_RE.finditer(stripped_js)
         ) or any(
-            not _in_spans(m.start(), sh_def_spans) and stripped_js[m.start()] != " "
+            stripped_js[m.start()] != " "
+            and not _first_call_arg_is_param(
+                stripped_js, m.start(), _enclosing_helper_params(m.start(), sh_helpers)
+            )
             for m in _SPAWN_INTERP_C_RE.finditer(code)
         )
     if has_dynamic_source and not any(act in _REPL_HIGH_SIGNAL_ACTIVITIES for act, _ in items):

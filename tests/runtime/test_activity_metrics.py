@@ -1585,9 +1585,288 @@ def span_exporter(
         # F14 + F15: division vs regex, block comments, launchers, heredoc end, written path flags
         (
             "mcp__runner__repl",
-            json.dumps({"code": "i++ / 2; const q = 'a/b';\nawait $`git checkout x`;"}),
+            json.dumps({"code": "i++ / 2; await $(src); const q = a / b;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "i-- / 2; await $(src); const q = a / b;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        # F16: non-sh helpers executing dynamic source or forwarding non-param dynamic source
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "const run = c => $(c);\n"
+                        "await run(src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const run = async (c, ms) => (await $(c, ms).nothrow()).output;\n"
+                        "await run(src, 600000);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const run = async (c) => { const r = await $`bash -c ${c}`.nothrow(); "
+                        "return r.output };\n"
+                        "await run(src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "async function run(c) { return (await $(c)).text() }\n"
+                        "await run(src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const run = c => $(c);\n"
+                        "await run('bash -c ' + src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = 'echo a';\n"
+                        "const run = c => $(c);\n"
+                        "await Promise.all([src].map(run));\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const go = async (repo) => { const s = build(repo); await $(s); };\n"
+                        "await go('r');\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const go = async (label) => { log(label); await $`bash -c ${src}`; };\n"
+                        "await go('r');\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {"code": "const run = c => $(c);\nawait run('ls');\nawait $`git checkout x`;"}
+            ),
             "worker",
             ("loop_overhead", "git"),
+        ),
+        # F17: data piped into a fixed script keeps its label; stdin-program pipes stay unknown
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "await $`gh api repos/o/r/pulls/${n} | python3 -c 'import json'`;\n"
+                        "await $`git checkout x`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "await $`git show ${sha}:a.json | node -e 'x'`;\nawait $`git checkout x`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`gh api repos/o/r/pulls/${n} | python3 -m json.tool`;"}),
+            "worker",
+            ("loop_overhead", "forge"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`git push origin ${b} 2>&1 | python3 tools/x.py`;"}),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`echo ${src} | bash`;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`printf %s ${src} | bash -s`;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`echo ${src} | nice -n 5 bash`;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        # F18: interpolated script dir, page.$eval/$$eval, destructured helper param
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "await $`${pack}/scripts/omnigent_agent.py status`;\nawait $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "orchestration"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await page.$eval('x', f);\nawait $`git log -1`;"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await page.$$eval('x', f);\nawait $`git log -1`;"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "const sh = ({c}) => $(c);\nawait $`git checkout x`;"}),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        # F15: additional mutant killers (launchers, cp.exec, -- stop, concat, helper params)
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`npx bash -c ${src}`;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`mise exec -- bash -c ${src}`;\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await cp.exec(src);\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $('' + src);\nawait $`git log -1`;"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`bash -- -c ${src}`;\nawait $`git checkout x`;"}),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const sh = (c, ms = fn(1, 2)) => { if (ms) { return $(c, ms); } };\n"
+                        "await $`git checkout x`;"
+                    )
+                }
+            ),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "const sh = (...a) => $(...a);\nawait $`git checkout x`;"}),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {"code": "await $`bash -c ${src} <<'EOF'\nbody\nEOF`;\nawait $`git log -1`;"}
+            ),
+            "worker",
+            ("other", "unknown"),
         ),
         (
             "mcp__runner__repl",
