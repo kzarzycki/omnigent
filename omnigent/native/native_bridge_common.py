@@ -121,13 +121,16 @@ def touch_bridge_files(bridge_dir: Path, filenames: Sequence[str]) -> None:
     :param bridge_dir: Per-session bridge directory to keep fresh.
     :param filenames: Entry names inside *bridge_dir* to touch.
     """
-    follow = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
+    follow_symlinks_supported = os.utime in os.supports_follow_symlinks
     for filename in filenames:
         path = bridge_dir / filename
         try:
             if not stat.S_ISREG(path.lstat().st_mode):
                 continue
-            os.utime(path, None, **follow)
+            if follow_symlinks_supported:
+                os.utime(path, None, follow_symlinks=False)
+            else:
+                os.utime(path, None)
         except OSError:
             continue
 
@@ -228,8 +231,13 @@ def prune_orphaned_dirs(
                 if should_prune is None or marker.exists():
                     continue
             elif not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
-                if on_live_dir is not None:
-                    on_live_dir(entry)
+                if on_live_dir is not None and owner_claim.owner_is_alive(
+                    claim, process_alive=_process_alive
+                ):
+                    try:
+                        on_live_dir(entry)
+                    except Exception:
+                        _logger.exception("Error refreshing live bridge dir %s", entry)
                 continue
             if should_prune is not None:
                 try:

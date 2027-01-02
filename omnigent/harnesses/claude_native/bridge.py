@@ -86,6 +86,7 @@ from omnigent.harnesses.claude_native import (
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import is_compaction_rewrite
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
+from omnigent.harnesses.claude_native.mcp_controls import MCP_LAUNCH_CONTEXT_FILE
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import CONTEXT_RAW_FILE
 from omnigent.harnesses.claude_native.submit_verification import (
@@ -2139,6 +2140,8 @@ def prepare_bridge_dir(
 # cleaner does not reap them while a session stays alive.
 _LAUNCH_KEEPALIVE_FILES: tuple[str, ...] = (
     _CONFIG_FILE,
+    _TOOL_RELAY_FILE,
+    _SERVER_FILE,
     _INVOCATION_SETTINGS_FILE,
     CLAUDE_STARTUP_PROMPT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
@@ -2146,6 +2149,7 @@ _LAUNCH_KEEPALIVE_FILES: tuple[str, ...] = (
     _MCP_CONFIG_FILE,
     _TOOL_RELAY_ENV_FILE,
     _TMUX_FILE,
+    MCP_LAUNCH_CONTEXT_FILE,
     native_bridge_common.OWNER_PID_FILENAME,
 )
 
@@ -12421,6 +12425,8 @@ def _tool_relay_handler_factory(
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
+            if bridge_dir is not None and not self._bridge_left_relay_session():
+                touch_bridge_files(bridge_dir)
             if self.path == "/hook/claude/memory-permission":
                 self._send_json(
                     memory_permission(payload) if memory_permission is not None else {}

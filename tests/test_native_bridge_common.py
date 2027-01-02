@@ -38,8 +38,11 @@ def test_write_owner_pid_marker_swallows_missing_dir(tmp_path: Path) -> None:
     native_bridge_common.write_owner_pid_marker(tmp_path / "does-not-exist")
 
 
-def test_touch_bridge_files_refreshes_regular_files_and_skips_symlinks(tmp_path: Path) -> None:
-    """touch_bridge_files refreshes regular files while skipping symlinks and missing entries."""
+def test_touch_bridge_files_refreshes_regular_files_and_skips_non_regular(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """touch_bridge_files refreshes regular files and skips non-regular or missing entries."""
     import time
 
     four_days_ago = time.time() - 4 * 86400
@@ -54,21 +57,82 @@ def test_touch_bridge_files_refreshes_regular_files_and_skips_symlinks(tmp_path:
     link = tmp_path / "claude-settings.json"
     link.symlink_to(outside)
 
-    native_bridge_common.touch_bridge_files(
-        tmp_path,
-        ("bridge.json", "claude-settings.json", "missing.txt"),
-    )
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    os.utime(subdir, (four_days_ago, four_days_ago))
+
+    fifo = tmp_path / "pipe"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+        os.utime(fifo, (four_days_ago, four_days_ago))
+
+    utime_calls: list[tuple[Path, dict[str, object]]] = []
+    real_utime = os.utime
+
+    def recording_utime(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        utime_calls.append((Path(path), dict(kwargs)))
+        real_utime(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native_bridge_common.os, "utime", recording_utime)
+    if real_utime in os.supports_follow_symlinks:
+        monkeypatch.setattr(
+            native_bridge_common.os,
+            "supports_follow_symlinks",
+            {recording_utime},
+        )
+
+    # Put missing.txt before bridge.json so a break-on-error regression skips bridge.json.
+    entries = ("missing.txt", "claude-settings.json", "subdir", "bridge.json")
+    if fifo.exists():
+        entries = (*entries, "pipe")
+    native_bridge_common.touch_bridge_files(tmp_path, entries)
 
     assert target.stat().st_mtime > four_days_ago + 3600
     assert target.stat().st_atime > four_days_ago + 3600
     assert outside.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
+    assert subdir.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
+    if fifo.exists():
+        assert fifo.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
+    if real_utime in os.supports_follow_symlinks:
+        assert utime_calls == [(target, {"follow_symlinks": False})]
+    else:
+        assert utime_calls == [(target, {})]
 
     # Missing bridge dir never raises.
     native_bridge_common.touch_bridge_files(tmp_path / "does-not-exist", ("bridge.json",))
 
 
+def test_touch_bridge_files_continues_after_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PermissionError on one file does not abort touching subsequent files."""
+    import time
+
+    four_days_ago = time.time() - 4 * 86400
+    first = tmp_path / "first.json"
+    second = tmp_path / "second.json"
+    for path in (first, second):
+        path.write_text("{}", encoding="utf-8")
+        os.utime(path, (four_days_ago, four_days_ago))
+
+    real_utime = os.utime
+
+    def deny_first(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        if Path(path) == first:
+            raise PermissionError(1, "denied")
+        real_utime(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native_bridge_common.os, "utime", deny_first)
+
+    native_bridge_common.touch_bridge_files(tmp_path, ("first.json", "second.json"))
+
+    assert first.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
+    assert second.stat().st_mtime > four_days_ago + 3600
+
+
 def test_prune_invokes_on_live_dir_only_for_live_owners(tmp_path: Path) -> None:
-    """on_live_dir runs for live owners, not dead or unmarked directories."""
+    """on_live_dir runs only for provably live owners, not dead, prior-boot, or unmarked dirs."""
     root = tmp_path / "bridge-root"
     root.mkdir()
     live = root / "live"
@@ -77,6 +141,15 @@ def test_prune_invokes_on_live_dir_only_for_live_owners(tmp_path: Path) -> None:
     dead = root / "dead"
     dead.mkdir()
     write_dead_owner_marker(dead / "owner.pid")
+    prior_boot = root / "prior-boot"
+    prior_boot.mkdir()
+    claim_lines = (live / "owner.pid").read_text(encoding="utf-8").splitlines()
+    prior_boot_lines = ["999999"]
+    for line in claim_lines[1:]:
+        prior_boot_lines.append("boot=previous-boot" if line.startswith("boot=") else line)
+    if not any(line.startswith("boot=") for line in claim_lines[1:]):
+        prior_boot_lines.append("boot=previous-boot")
+    (prior_boot / "owner.pid").write_text("\n".join(prior_boot_lines) + "\n", encoding="utf-8")
     unmarked = root / "unmarked"
     unmarked.mkdir()
 
@@ -84,7 +157,29 @@ def test_prune_invokes_on_live_dir_only_for_live_owners(tmp_path: Path) -> None:
     pruned = native_bridge_common.prune_orphaned_dirs(root, on_live_dir=seen.append)
 
     assert pruned == 1
+    assert prior_boot.exists()
     assert seen == [live]
+
+
+def test_prune_continues_when_on_live_dir_raises(tmp_path: Path) -> None:
+    """An exception from on_live_dir does not abort the rest of the sweep."""
+    root = tmp_path / "bridge-root"
+    root.mkdir()
+    for name in ("one", "two"):
+        directory = root / name
+        directory.mkdir()
+        native_bridge_common.write_owner_pid_marker(directory)
+
+    seen: list[str] = []
+
+    def boom(entry: Path) -> None:
+        seen.append(entry.name)
+        raise RuntimeError("callback failed")
+
+    pruned = native_bridge_common.prune_orphaned_dirs(root, on_live_dir=boom)
+
+    assert pruned == 0
+    assert sorted(seen) == ["one", "two"]
 
 
 def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:

@@ -19930,14 +19930,13 @@ def test_prune_orphaned_bridge_dirs_refreshes_stale_launch_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Maintenance sweeps refresh stale launch-time files on live bridge dirs."""
+    """Maintenance sweeps refresh all stale launch-time files on live bridge dirs."""
     import json
     import time
 
     from omnigent.harnesses.claude_native.bridge import (
         _CONFIG_FILE,
-        _INVOCATION_SETTINGS_FILE,
-        CLAUDE_STARTUP_PROMPT_FILE,
+        _LAUNCH_KEEPALIVE_FILES,
         prune_orphaned_bridge_dirs,
         read_active_session_id,
     )
@@ -19951,32 +19950,70 @@ def test_prune_orphaned_bridge_dirs_refreshes_stale_launch_files(
     claim_owner(live_dir / "owner.pid", os.getpid())
 
     four_days_ago = time.time() - 4 * 86400
-    config = live_dir / _CONFIG_FILE
-    config.write_text(json.dumps({"active_session_id": "conv_live"}), encoding="utf-8")
-    settings = live_dir / _INVOCATION_SETTINGS_FILE
-    settings.write_text("{}", encoding="utf-8")
-    prompt = live_dir / CLAUDE_STARTUP_PROMPT_FILE
-    prompt.write_text("hello", encoding="utf-8")
-    for path in (config, settings, prompt):
+    created: list[Path] = []
+    for filename in _LAUNCH_KEEPALIVE_FILES:
+        path = live_dir / filename
+        if filename == _CONFIG_FILE:
+            path.write_text(json.dumps({"active_session_id": "conv_live"}), encoding="utf-8")
+        elif filename != "owner.pid":
+            path.write_text("{}", encoding="utf-8")
         os.utime(path, (four_days_ago, four_days_ago))
+        created.append(path)
 
     assert prune_orphaned_bridge_dirs() == 0
-    for path in (config, settings, prompt):
-        assert path.stat().st_mtime > four_days_ago + 3600
+    for path in created:
+        assert path.stat().st_mtime > four_days_ago + 3600, path.name
     assert read_active_session_id(live_dir) == "conv_live"
+
+
+def test_prepare_bridge_dir_refreshes_stale_launch_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prepare_bridge_dir refreshes stale launch-time files on an existing bridge dir."""
+    import time
+
+    from omnigent.harnesses.claude_native.bridge import (
+        _CONFIG_FILE,
+        _SERVER_FILE,
+        _TOOL_RELAY_FILE,
+        prepare_bridge_dir,
+        read_active_session_id,
+    )
+
+    root = tmp_path / "claude-native"
+    root.mkdir(parents=True)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", root)
+
+    bridge_dir = prepare_bridge_dir("conv_prep", bridge_id="bridge_prep", workspace=tmp_path)
+    server_file = bridge_dir / _SERVER_FILE
+    relay_file = bridge_dir / _TOOL_RELAY_FILE
+    server_file.write_text("{}", encoding="utf-8")
+    relay_file.write_text("{}", encoding="utf-8")
+
+    four_days_ago = time.time() - 4 * 86400
+    for path in (bridge_dir / _CONFIG_FILE, server_file, relay_file):
+        os.utime(path, (four_days_ago, four_days_ago))
+
+    prepare_bridge_dir("conv_prep", bridge_id="bridge_prep", workspace=tmp_path)
+    for path in (bridge_dir / _CONFIG_FILE, server_file, relay_file):
+        assert path.stat().st_mtime > four_days_ago + 3600, path.name
+    assert read_active_session_id(bridge_dir) == "conv_prep"
 
 
 @pytest.mark.asyncio
 async def test_start_tool_relay_and_update_tools_refresh_stale_launch_files(
     tmp_path: Path,
 ) -> None:
-    """Starting or updating a tool relay refreshes stale bridge.json mtime."""
+    """Starting or updating a tool relay refreshes stale bridge, relay, and server files."""
     import asyncio
     import json
     import time
 
     from omnigent.harnesses.claude_native.bridge import (
         _CONFIG_FILE,
+        _SERVER_FILE,
+        _TOOL_RELAY_FILE,
         read_active_session_id,
         start_tool_relay,
     )
@@ -19985,9 +20022,12 @@ async def test_start_tool_relay_and_update_tools_refresh_stale_launch_files(
     bridge_dir.mkdir()
     config = bridge_dir / _CONFIG_FILE
     config.write_text(json.dumps({"active_session_id": "conv_relay"}), encoding="utf-8")
+    server_file = bridge_dir / _SERVER_FILE
+    server_file.write_text("{}", encoding="utf-8")
 
     four_days_ago = time.time() - 4 * 86400
     os.utime(config, (four_days_ago, four_days_ago))
+    os.utime(server_file, (four_days_ago, four_days_ago))
 
     async def _noop_executor(_name: str, _args: dict[str, object]) -> object:
         return {}
@@ -20000,13 +20040,132 @@ async def test_start_tool_relay_and_update_tools_refresh_stale_launch_files(
         session_id="conv_relay",
     )
     try:
+        relay_file = bridge_dir / _TOOL_RELAY_FILE
         assert config.stat().st_mtime > four_days_ago + 3600
+        assert server_file.stat().st_mtime > four_days_ago + 3600
+        assert relay_file.stat().st_mtime > four_days_ago + 3600
         assert read_active_session_id(bridge_dir) == "conv_relay"
 
-        os.utime(config, (four_days_ago, four_days_ago))
+        for path in (config, server_file, relay_file):
+            os.utime(path, (four_days_ago, four_days_ago))
         relay.update_tools([], _noop_executor)
-        assert config.stat().st_mtime > four_days_ago + 3600
+        for path in (config, server_file, relay_file):
+            assert path.stat().st_mtime > four_days_ago + 3600, path.name
         assert read_active_session_id(bridge_dir) == "conv_relay"
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_relay_terminal_hooks_and_mcp_keep_launch_files_alive_past_72h(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Terminal hook and MCP requests keep launch-time files fresh past a 72 h cleaner."""
+    import asyncio
+    import json
+    import time
+
+    import httpx
+
+    from omnigent.harnesses.claude_native.bridge import (
+        _CONFIG_FILE,
+        _LAUNCH_KEEPALIVE_FILES,
+        _SERVER_FILE,
+        _TOOL_RELAY_FILE,
+        _handle_mcp_request,
+        prepare_bridge_dir,
+        start_tool_relay,
+    )
+
+    root = tmp_path / "claude-native"
+    root.mkdir(parents=True)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", root)
+
+    session_id = "conv_terminal_4d"
+    bridge_dir = prepare_bridge_dir(session_id, bridge_id="bridge_terminal_4d", workspace=tmp_path)
+    server_file = bridge_dir / _SERVER_FILE
+    server_file.write_text(
+        json.dumps({"url": "http://127.0.0.1:0", "token": "t"}),
+        encoding="utf-8",
+    )
+
+    async def _echo_executor(name: str, _args: dict[str, object]) -> object:
+        return {"tool": name, "ok": True}
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[
+            {
+                "name": "list_comments",
+                "description": "List comments",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ],
+        tool_executor=_echo_executor,
+        loop=asyncio.get_running_loop(),
+        session_id=session_id,
+    )
+    try:
+        relay_info = json.loads((bridge_dir / _TOOL_RELAY_FILE).read_text(encoding="utf-8"))
+        # Ensure every keepalive file exists so the simulated 72 h sweep tests all of them.
+        for filename in _LAUNCH_KEEPALIVE_FILES:
+            path = bridge_dir / filename
+            if not path.exists():
+                path.write_text("{}", encoding="utf-8")
+
+        hour = 3600.0
+        async with httpx.AsyncClient(
+            base_url=relay_info["url"],
+            timeout=15,
+            headers={"Authorization": f"Bearer {relay_info['token']}"},
+        ) as client:
+            for _round in range(1, 9):
+                for entry in bridge_dir.iterdir():
+                    if entry.is_file():
+                        st = entry.stat()
+                        os.utime(entry, (st.st_atime - 12 * hour, st.st_mtime - 12 * hour))
+
+                # Simulate a terminal turn hitting only Claude hooks and MCP.
+                hook_resp = await client.post(
+                    "/hook/observe-tool",
+                    json={"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {}},
+                )
+                assert hook_resp.status_code == 200
+
+                # Simulate a 72 h temp cleaner removing stale files.
+                cutoff = time.time() - 72 * hour
+                for entry in list(bridge_dir.iterdir()):
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        entry.unlink()
+
+                for filename in (_CONFIG_FILE, _TOOL_RELAY_FILE, _SERVER_FILE):
+                    assert (bridge_dir / filename).is_file(), f"{filename} was reaped"
+
+                mcp_resp = await client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "list_comments", "arguments": {}},
+                    },
+                )
+                assert mcp_resp.status_code == 200
+                assert "previous session" not in mcp_resp.text
+                assert "missing" not in mcp_resp.text
+
+                helper_out = json.dumps(
+                    await asyncio.to_thread(
+                        _handle_mcp_request,
+                        "tools/call",
+                        {"name": "list_comments", "arguments": {}},
+                        bridge_dir,
+                    )
+                )
+                assert "previous session" not in helper_out
+                assert "missing" not in helper_out
+                assert "aren't available" not in helper_out
     finally:
         relay.close()
 
