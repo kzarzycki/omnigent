@@ -2641,7 +2641,8 @@ class ConversationStore(ABC):
         project_id: str,  # noqa: ARG002
         *,
         include_archived: bool = False,  # noqa: ARG002
-        limit: int = 500,  # noqa: ARG002
+        limit: int | None = 500,  # noqa: ARG002
+        deadline: float | None = None,  # noqa: ARG002
     ) -> list[Conversation]:
         """Return conversations assigned to *project_id*, newest-updated first."""
         return []

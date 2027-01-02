@@ -418,3 +418,170 @@ async def test_runner_dispatch_get_history_filters_and_search_history(
             conversation_id=alice_sid,
         )
         assert json.loads(denied_raw)["error"] == "session_not_found"
+
+
+@pytest.mark.asyncio
+async def test_filtered_list_items_sparse_scan_pushdown_and_resumable_cursor(
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: filtered list_items pushes SQL filters and returns a resumable cursor on budget hit."""
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    session_id = _seed_session(db_uri, agent_id, ALICE, title="Sparse Scan Session")
+    store = SqlAlchemyConversationStore(db_uri)
+
+    # 1. SQL role pushdown finds a user message past a tiny raw-row budget (budget=2).
+    role_items = store.append(
+        session_id,
+        [
+            _msg("assistant", "Assistant noise 1"),
+            _msg("assistant", "Assistant noise 2"),
+            _msg("user", "Target user message", created_by=ALICE),
+        ],
+    )
+    monkeypatch.setattr(store_mod, "bounded_store_reads_enabled", lambda: True)
+    monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL", 2)
+
+    role_page = store.list_items(session_id, limit=1, order="asc", role="user")
+    assert [it.id for it in role_page.data] == [role_items[2].id]
+    assert role_page.has_more is False
+
+    # 2. When Python-only origin filtering hits the raw-row budget before a later match,
+    # list_items must return has_more=True and a resumable last_id cursor.
+    origin_sid = _seed_session(db_uri, agent_id, ALICE, title="Origin Budget Session")
+    origin_items = store.append(
+        origin_sid,
+        [
+            _msg("user", "Meta noise 1", created_by=ALICE, is_meta=True),
+            _msg("user", "Meta noise 2", created_by=ALICE, is_meta=True),
+            _msg("user", "Actual human message", created_by=ALICE),
+        ],
+    )
+
+    page1 = store.list_items(origin_sid, limit=1, order="asc", origin="human")
+    assert page1.data == []
+    assert page1.has_more is True
+    assert page1.last_id == origin_items[1].id
+
+    page2 = store.list_items(origin_sid, limit=1, order="asc", origin="human", after=page1.last_id)
+    assert [it.id for it in page2.data] == [origin_items[2].id]
+    assert page2.has_more is False
+
+
+@pytest.mark.asyncio
+async def test_search_history_multi_session_paging_truncation_and_project_order(
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2: multi-session search pages candidates, flags truncation, and sorts project sessions."""
+    from omnigent.server.routes.sessions import routes_items
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    sid1 = _seed_session(db_uri, agent_id, ALICE, title="First Readable")
+    sid2 = _seed_session(db_uri, agent_id, ALICE, title="Second Readable")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.append(sid1, [_msg("user", "MultiPageNeedle in session 1", created_by=ALICE)])
+    store.append(sid2, [_msg("user", "MultiPageNeedle in session 2", created_by=ALICE)])
+
+    # With candidate page size reduced to 1, both readable sessions are still searched.
+    monkeypatch.setattr(routes_items, "_SEARCH_HISTORY_CANDIDATE_CAP", 1)
+    resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "MultiPageNeedle"},
+        headers=_as_user(ALICE),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert {h["conversation_id"] for h in body["data"]} == {sid1, sid2}
+    assert body["truncated"] is False
+
+    # When the overall candidate ceiling stops enumeration early, truncated=True is reported.
+    monkeypatch.setattr(routes_items, "_SEARCH_HISTORY_MAX_CANDIDATES", 1)
+    capped = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "MultiPageNeedle"},
+        headers=_as_user(ALICE),
+    )
+    assert capped.status_code == 200
+    capped_body = capped.json()
+    assert len(capped_body["data"]) == 1
+    assert capped_body["truncated"] is True
+
+    # Project selection filters archived and sorts by updated_at DESC before applying limit.
+    proj_resp = await multi_user_client.post(
+        "/v1/projects", json={"name": "ArchivedFilterProj"}, headers=_as_user(ALICE)
+    )
+    assert proj_resp.status_code in (200, 201)
+    project_id = proj_resp.json()["id"]
+    archived_sid = _seed_session(
+        db_uri, agent_id, ALICE, title="Archived Project Session", project_id=project_id
+    )
+    active_sid = _seed_session(
+        db_uri, agent_id, ALICE, title="Active Project Session", project_id=project_id
+    )
+    store.update_conversation(archived_sid, archived=True)
+    monkeypatch.setattr(store_mod, "_PROJECT_CANDIDATE_PAGE_SIZE", 1)
+    project_convs = store.list_conversations_by_project_id(
+        project_id, include_archived=False, limit=1
+    )
+    assert [c.id for c in project_convs] == [active_sid]
+
+
+@pytest.mark.asyncio
+async def test_search_history_timeout_on_slow_empty_query_and_candidate_selection(
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F3: a slow SELECT returning 0 rows and slow candidate selection report truncated=True."""
+    import time
+
+    from sqlalchemy import event
+
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    empty_sid = _seed_session(db_uri, agent_id, ALICE, title="Empty Slow Session")
+    store = SqlAlchemyConversationStore(db_uri)
+
+    # 1. Delaying the item SELECT beyond timeout_s on an empty DB reports timed_out=True.
+    def _delay_items_select(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if "conversation_items" in statement and statement.lstrip().upper().startswith("SELECT"):
+            time.sleep(0.15)
+
+    event.listen(store._conv_engine, "before_cursor_execute", _delay_items_select)
+    try:
+        hits, has_more, timed_out = store.search_history_items(
+            [empty_sid], query="nothing", timeout_s=0.05
+        )
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", _delay_items_select)
+    assert hits == []
+    assert has_more is False
+    assert timed_out is True
+
+    # 2. Candidate selection time counts against timeout_s and reports truncated=True.
+    orig_list = SqlAlchemyConversationStore.list_conversations
+
+    def _slow_list(self: SqlAlchemyConversationStore, *args: object, **kwargs: object) -> object:
+        time.sleep(0.12)
+        return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _slow_list)
+    resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "anything", "timeout_s": 0.05},
+        headers=_as_user(ALICE),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"data": [], "has_more": False, "truncated": True}

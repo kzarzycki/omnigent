@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
@@ -103,6 +104,7 @@ from omnigent.stores.permission_store import PermissionStore
 _DEFAULT_DESCENDANT_DEPTH = 3
 _MAX_DESCENDANT_DEPTH = 10
 _SEARCH_HISTORY_CANDIDATE_CAP = 500
+_SEARCH_HISTORY_MAX_CANDIDATES = 5_000
 
 
 def _parse_origin_filter(raw: str | None, *, param_name: str) -> tuple[str, ...] | None:
@@ -791,6 +793,8 @@ def register_history_search_routes(
         )
         normalized_project_id = project_id.strip() if project_id and project_id.strip() else None
         scoped = agent_scope_enabled(request)
+        deadline = time.monotonic() + timeout_s
+        candidates_truncated = False
 
         if normalized_conversation_id is not None:
             user_id = _get_user_id(request, auth_provider)
@@ -823,54 +827,103 @@ def register_history_search_routes(
             # Fail closed with 401 when auth is enabled and caller is unauthenticated.
             user_id = _require_user(request, auth_provider)
 
-            def _resolve_multi() -> list[Conversation]:
+            def _resolve_multi() -> tuple[list[Conversation], bool]:
                 with shared_read_scope():
+                    truncated = False
                     if normalized_project_id is not None:
                         candidates = conversation_store.list_conversations_by_project_id(
                             normalized_project_id,
                             include_archived=include_archived,
-                            limit=_SEARCH_HISTORY_CANDIDATE_CAP,
+                            limit=None,
+                            deadline=deadline,
                         )
-                    else:
-                        is_admin = bool(
-                            permission_store is not None
-                            and user_id is not None
-                            and session_admin(permission_store.is_admin(user_id))
-                        )
-                        accessible_by = None if (permission_store is None or is_admin) else user_id
-                        candidates = list(
-                            conversation_store.list_conversations(
-                                limit=_SEARCH_HISTORY_CANDIDATE_CAP,
-                                kind="any",
-                                accessible_by=accessible_by,
-                                include_archived=include_archived,
-                                sort_by="updated_at",
-                                order="desc",
-                            ).data
-                        )
-                    if permission_store is not None and candidates:
-                        allowed_ids = filter_accessible_sessions(
-                            user_id,
-                            [c.id for c in candidates],
-                            LEVEL_READ,
-                            permission_store,
-                            conversation_store,
-                        )
-                        candidates = [c for c in candidates if c.id in allowed_ids]
-                    if scoped and candidates:
-                        loaded = conversation_store.get_conversations(
-                            [c.id for c in candidates],
-                            label_keys=SESSION_SCOPE_LABEL_KEYS,
-                        )
-                        candidates = [loaded[c.id] for c in candidates if c.id in loaded]
-                    return candidates
+                        if time.monotonic() >= deadline:
+                            truncated = True
+                        if permission_store is not None and candidates:
+                            allowed_ids = filter_accessible_sessions(
+                                user_id,
+                                [c.id for c in candidates],
+                                LEVEL_READ,
+                                permission_store,
+                                conversation_store,
+                            )
+                            candidates = [c for c in candidates if c.id in allowed_ids]
+                        if len(candidates) > _SEARCH_HISTORY_MAX_CANDIDATES:
+                            candidates = candidates[:_SEARCH_HISTORY_MAX_CANDIDATES]
+                            truncated = True
+                        if scoped and candidates:
+                            loaded = conversation_store.get_conversations(
+                                [c.id for c in candidates],
+                                label_keys=SESSION_SCOPE_LABEL_KEYS,
+                            )
+                            candidates = [loaded[c.id] for c in candidates if c.id in loaded]
+                        return candidates, truncated
 
-            authorized_convs = await asyncio.to_thread(_resolve_multi)
+                    is_admin = bool(
+                        permission_store is not None
+                        and user_id is not None
+                        and session_admin(permission_store.is_admin(user_id))
+                    )
+                    accessible_by = None if (permission_store is None or is_admin) else user_id
+                    page_size = max(1, _SEARCH_HISTORY_CANDIDATE_CAP)
+                    cursor: str | None = None
+                    candidates = []
+                    while True:
+                        if time.monotonic() >= deadline:
+                            truncated = True
+                            break
+                        page = conversation_store.list_conversations(
+                            limit=page_size,
+                            after=cursor,
+                            kind="any",
+                            accessible_by=accessible_by,
+                            include_archived=include_archived,
+                            sort_by="updated_at",
+                            order="desc",
+                        )
+                        page_convs = list(page.data)
+                        if permission_store is not None and page_convs:
+                            allowed_ids = filter_accessible_sessions(
+                                user_id,
+                                [c.id for c in page_convs],
+                                LEVEL_READ,
+                                permission_store,
+                                conversation_store,
+                            )
+                            page_convs = [c for c in page_convs if c.id in allowed_ids]
+                        if scoped and page_convs:
+                            loaded = conversation_store.get_conversations(
+                                [c.id for c in page_convs],
+                                label_keys=SESSION_SCOPE_LABEL_KEYS,
+                            )
+                            page_convs = [loaded[c.id] for c in page_convs if c.id in loaded]
+                        remaining_slots = _SEARCH_HISTORY_MAX_CANDIDATES - len(candidates)
+                        if len(page_convs) > remaining_slots:
+                            candidates.extend(page_convs[:remaining_slots])
+                            truncated = True
+                            break
+                        candidates.extend(page_convs)
+                        if not page.has_more or not page.last_id or page.last_id == cursor:
+                            break
+                        if len(candidates) >= _SEARCH_HISTORY_MAX_CANDIDATES:
+                            truncated = True
+                            break
+                        cursor = page.last_id
+                    return candidates, truncated
+
+            authorized_convs, candidates_truncated = await asyncio.to_thread(_resolve_multi)
             if scoped and authorized_convs:
                 authorized_convs = await visible_sessions(request, authorized_convs)
 
+        remaining_s = deadline - time.monotonic()
         if not authorized_convs:
-            return {"data": [], "has_more": False, "truncated": False}
+            return {
+                "data": [],
+                "has_more": False,
+                "truncated": candidates_truncated or remaining_s <= 0,
+            }
+        if remaining_s <= 0:
+            return {"data": [], "has_more": False, "truncated": True}
 
         title_by_id = {c.id: c.title for c in authorized_convs}
         authorized_ids = [c.id for c in authorized_convs]
@@ -885,7 +938,7 @@ def register_history_search_routes(
             until=until,
             limit=limit,
             order=order,
-            timeout_s=timeout_s,
+            timeout_s=remaining_s,
         )
         data: list[dict[str, object]] = []
         for hit in hits:
@@ -905,5 +958,5 @@ def register_history_search_routes(
         return {
             "data": data,
             "has_more": has_more,
-            "truncated": timed_out,
+            "truncated": candidates_truncated or timed_out,
         }
