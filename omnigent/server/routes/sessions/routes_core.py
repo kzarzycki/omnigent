@@ -3234,7 +3234,9 @@ def register_core_routes(
                     )
                 if body.project_id is None:
                     resp.project_id = (
-                        await file_session_by_workspace(conversation_store, resp.id, user_id)
+                        await file_session_by_workspace(
+                            conversation_store, resp.id, user_id, conversation=conv
+                        )
                         or resp.project_id
                     )
                 # Notify the runner about the new session so it can resolve

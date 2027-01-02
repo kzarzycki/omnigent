@@ -320,8 +320,14 @@ async def test_a_slack_forward_to_a_fenced_session_is_refused_not_saved(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.factory.session_messaging import ForwardingDestination
+
     worker, parent = await _worker(client, db_uri), await _session(client)
-    monkeypatch.setattr(routes_events, "peer_message_context", lambda *_a, **_kw: "from Slack")
+    monkeypatch.setattr(
+        routes_events,
+        "peer_message_context",
+        lambda *_a, **_kw: ForwardingDestination(parent, "from Slack"),
+    )
     _fence(breaker, db_uri, parent)
 
     response = await _peer_send(client, worker, parent, "done")

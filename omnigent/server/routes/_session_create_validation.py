@@ -357,7 +357,11 @@ def project_for_workspace(projects: list[Any], host_id: str, workspace: str) -> 
 
 
 async def file_session_by_workspace(
-    conversation_store: ConversationStore, session_id: str, user_id: str | None
+    conversation_store: ConversationStore,
+    session_id: str,
+    user_id: str | None,
+    *,
+    conversation: Conversation | None = None,
 ) -> str | None:
     """File a top-level, unfiled, host-bound session into its workspace's project.
 
@@ -372,7 +376,11 @@ async def file_session_by_workspace(
     if project_store is None:
         return None
     try:
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        conv = (
+            conversation
+            if conversation is not None
+            else await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        )
         if (
             conv is None
             or conv.parent_conversation_id is not None
