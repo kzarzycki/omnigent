@@ -10152,6 +10152,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         include_archived: bool = False,
         archived_only: bool = False,
         project: str | None = None,
+        project_ids: Sequence[str] | None = None,
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
@@ -10262,6 +10263,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError("shared_only=True requires accessible_by to be set")
         if search_scope not in _SEARCH_SCOPES:
             raise ValueError(f"invalid search_scope: {search_scope!r}")
+        allowed_project_ids: list[str] | None = None
+        if project_ids is not None:
+            allowed_project_ids = list(dict.fromkeys(pid for pid in project_ids if pid))
+            if not allowed_project_ids:
+                return PagedList(data=[], first_id=None, last_id=None, has_more=False)
 
         # ACL strategy. Single-DB (the AP and Omnigent tables share one bind):
         # push the permission check into the conversations query as a
@@ -10518,6 +10524,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                     stmt = stmt.where(~title_match, content_match)
                 else:
                     stmt = stmt.where(or_(title_match, content_match))
+            if allowed_project_ids is not None:
+                member_stmt = select(SqlConversationMetadata.id).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.project_id.in_(allowed_project_ids),
+                )
+                if self._conv_engine is self._engine:
+                    stmt = stmt.where(
+                        member_stmt.where(
+                            SqlConversationMetadata.id == SqlConversation.id
+                        ).exists()
+                    )
+                else:
+                    if qualifying_ids is not None:
+                        member_stmt = member_stmt.where(
+                            SqlConversationMetadata.id.in_(qualifying_ids)
+                        )
+                    with self._session("list_conversations") as meta_sess:
+                        member_ids = list(meta_sess.execute(member_stmt).scalars())
+                    stmt = stmt.where(SqlConversation.id.in_(member_ids))
             if project is not None:
                 if project == "":
                     # Unfiled: probe each candidate's keys instead of building

@@ -858,7 +858,35 @@ def register_history_search_routes(
             def _resolve_multi() -> tuple[list[Conversation], bool]:
                 with shared_read_scope():
                     truncated = False
+                    scope_project_ids: list[str] | None = None
+                    if scope_guard is not None:
+                        source = scope_guard.source(request)
+                        if source is not None:
+                            if source.unresolved or not source.sessions:
+                                scope_project_ids = []
+                            else:
+                                filed_projects = {
+                                    pid for _, pid in source.sessions if pid is not None
+                                }
+                                ordinary_origins = scope_guard._ordinary_projects(
+                                    request, filed_projects
+                                )
+                                if not (filed_projects <= ordinary_origins):
+                                    # Factory-scoped caller: push the exact allowed project into
+                                    # SQL so out-of-scope rows are never fetched or paginated.
+                                    scope_project_ids = (
+                                        list(filed_projects) if len(filed_projects) == 1 else []
+                                    )
+
+                    if scope_project_ids is not None and not scope_project_ids:
+                        return [], False
+
                     if normalized_project_id is not None:
+                        if (
+                            scope_project_ids is not None
+                            and normalized_project_id not in scope_project_ids
+                        ):
+                            return [], False
                         candidates = conversation_store.list_conversations_by_project_id(
                             normalized_project_id,
                             include_archived=include_archived,
@@ -901,6 +929,7 @@ def register_history_search_routes(
                             kind="any",
                             accessible_by=accessible_by,
                             include_archived=include_archived,
+                            project_ids=scope_project_ids,
                             sort_by="updated_at",
                             order="desc",
                         )

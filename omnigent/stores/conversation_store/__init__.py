@@ -2438,6 +2438,7 @@ class ConversationStore(ABC):
         include_archived: bool = False,
         archived_only: bool = False,
         project: str | None = None,
+        project_ids: Sequence[str] | None = None,
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,

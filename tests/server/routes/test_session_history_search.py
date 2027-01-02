@@ -758,13 +758,40 @@ async def test_search_history_factory_all_session_exact_cap_ignores_hidden_pages
         ORCHESTRATION_SOURCE_HEADER: caller_sid,
     }
 
+    # Track DB page reads and simulate an older continuation page consuming the entire budget.
+    orig_list = SqlAlchemyConversationStore.list_conversations
+    orig_monotonic = routes_items.time.monotonic
+    clock_offset = 0.0
+    list_calls: list[tuple[str | None, object]] = []
+
+    def _counting_list(
+        self: SqlAlchemyConversationStore, *args: object, **kwargs: object
+    ) -> object:
+        nonlocal clock_offset
+        after_arg = kwargs.get("after")
+        list_calls.append(
+            (after_arg if isinstance(after_arg, str) else None, kwargs.get("project_ids"))
+        )
+        if after_arg is not None:
+            clock_offset += 100.0
+        return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _counting_list)
+    monkeypatch.setattr(routes_items.time, "monotonic", lambda: orig_monotonic() + clock_offset)
+
+    # Empty project_ids short-circuits immediately without querying or paginating.
+    assert store.list_conversations(kind="any", project_ids=[]).data == []
+    list_calls.clear()
+
     before_resp = await multi_user_client.get(
         "/v1/sessions/search-history",
-        params={"query": "HiddenAllNeedle"},
+        params={"query": "HiddenAllNeedle", "timeout_s": 5.0},
         headers=scoped_headers,
     )
     assert before_resp.status_code == 200
     assert before_resp.json() == {"data": [], "has_more": False, "truncated": False}
+    assert list_calls == [(None, [p1])]
+    assert clock_offset == 0.0
 
     # Add two older out-of-scope sessions on subsequent pages; caller_sid stays newest.
     from sqlalchemy import update
@@ -782,13 +809,16 @@ async def test_search_history_factory_all_session_exact_cap_ignores_hidden_pages
             )
             sess.commit()
 
+    list_calls.clear()
     after_hidden_resp = await multi_user_client.get(
         "/v1/sessions/search-history",
-        params={"query": "HiddenAllNeedle"},
+        params={"query": "HiddenAllNeedle", "timeout_s": 5.0},
         headers=scoped_headers,
     )
     assert after_hidden_resp.status_code == 200
     assert after_hidden_resp.json() == before_resp.json()
+    assert list_calls == [(None, [p1])]
+    assert clock_offset == 0.0
 
     # Adding a second in-scope session exceeds cap (cap + 1 visible) and sets truncated=True.
     visible_sid = _seed_session(db_uri, agent_id, ALICE, title="SecondVisible", project_id=p1)
@@ -800,9 +830,11 @@ async def test_search_history_factory_all_session_exact_cap_ignores_hidden_pages
         )
         sess.commit()
 
+    monkeypatch.setattr(routes_items.time, "monotonic", orig_monotonic)
+    list_calls.clear()
     after_visible_resp = await multi_user_client.get(
         "/v1/sessions/search-history",
-        params={"query": "HiddenAllNeedle"},
+        params={"query": "HiddenAllNeedle", "timeout_s": 5.0},
         headers=scoped_headers,
     )
     assert after_visible_resp.status_code == 200
@@ -815,7 +847,7 @@ async def test_search_history_candidate_deadline_returns_promptly(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass-2 F3 / Pass-3 F4: blocked multi-session lookup returns truncated=True."""
+    """Pass-2 F3 / Pass-4 F4: blocked multi-session lookup times out before release timer."""
     import threading
 
     agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
@@ -823,13 +855,22 @@ async def test_search_history_candidate_deadline_returns_promptly(
     orig_list = SqlAlchemyConversationStore.list_conversations
     started = threading.Event()
     release = threading.Event()
+    finished = threading.Event()
+    timer: threading.Timer | None = None
 
     def _blocked_list(
         self: SqlAlchemyConversationStore, *args: object, **kwargs: object
     ) -> object:
+        nonlocal timer
         started.set()
+        timer = threading.Timer(0.35, release.set)
+        timer.daemon = True
+        timer.start()
         release.wait(timeout=5.0)
-        return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+        try:
+            return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            finished.set()
 
     monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _blocked_list)
     try:
@@ -840,9 +881,12 @@ async def test_search_history_candidate_deadline_returns_promptly(
         )
         assert started.is_set()
         assert not release.is_set()
+        assert not finished.is_set()
         assert resp.status_code == 200
         assert resp.json() == {"data": [], "has_more": False, "truncated": True}
     finally:
+        if timer is not None:
+            timer.cancel()
         release.set()
 
 
@@ -852,7 +896,7 @@ async def test_search_history_single_session_deadline_returns_promptly(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass-3 F3: blocked single-session lookup returns truncated=True before release."""
+    """Pass-3 F3 / Pass-4 F4: blocked single-session lookup times out before release timer."""
     import threading
 
     from omnigent.server.routes.sessions import routes_items
@@ -862,11 +906,20 @@ async def test_search_history_single_session_deadline_returns_promptly(
     orig_require = routes_items.require_access_and_level_sync
     started = threading.Event()
     release = threading.Event()
+    finished = threading.Event()
+    timer: threading.Timer | None = None
 
     def _blocked_require(*args: object, **kwargs: object) -> object:
+        nonlocal timer
         started.set()
+        timer = threading.Timer(0.35, release.set)
+        timer.daemon = True
+        timer.start()
         release.wait(timeout=5.0)
-        return orig_require(*args, **kwargs)  # type: ignore[arg-type]
+        try:
+            return orig_require(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            finished.set()
 
     monkeypatch.setattr(routes_items, "require_access_and_level_sync", _blocked_require)
     try:
@@ -877,7 +930,10 @@ async def test_search_history_single_session_deadline_returns_promptly(
         )
         assert started.is_set()
         assert not release.is_set()
+        assert not finished.is_set()
         assert resp.status_code == 200
         assert resp.json() == {"data": [], "has_more": False, "truncated": True}
     finally:
+        if timer is not None:
+            timer.cancel()
         release.set()
