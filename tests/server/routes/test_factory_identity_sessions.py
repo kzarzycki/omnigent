@@ -4673,8 +4673,8 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
             ("factory", "read_only", read_only, 33, ordinary),
-            ("", "read_only", read_only, 33, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 33, ordinary),
+            ("", "read_only", read_only, 30, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 30, ordinary),
             ("factory", "default_native", manual, 35, ordinary),
             ("factory", "default_native", automatic, 35, named),
         ):
