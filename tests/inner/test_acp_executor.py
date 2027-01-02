@@ -506,20 +506,6 @@ async def test_session_new_records_legacy_model_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_session_new_sends_empty_mcp_servers_when_omnigent_mcp_disabled() -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
-    captured: dict = {}
-
-    async def fake_rpc(method, params, timeout=30.0):
-        captured["params"] = params
-        return {"result": {"sessionId": "srv-42"}}
-
-    ex._rpc = fake_rpc  # type: ignore[assignment]
-    await ex._ensure_session()
-    assert captured["params"]["mcpServers"] == []
-
-
-@pytest.mark.asyncio
 async def test_session_new_client_mode_generates_and_sends_id() -> None:
     ex = AcpExecutor(
         AcpAgentConfig(

@@ -50,7 +50,8 @@ from tests.server.integration.test_browser_action_bridge import (
     _keep_action_claimable as _keep_action_claimable,
 )
 
-pytestmark = pytest.mark.asyncio
+# No test here is about the claim deadline, so a slow runner must not reach it.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("_keep_action_claimable")]
 
 _OWNER = {"X-Forwarded-Email": "owner@example.com"}
 _EDITOR = {"X-Forwarded-Email": "editor@example.com"}
@@ -62,6 +63,8 @@ _OTHER_RUNNER_TOKEN = "other-session-runner-token"
 _RUNNER = {**_OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}
 # Mac Chrome needs only chrome_browser, not the host Chrome agent tools.
 _ALL_ON = (Feature.CHROME_BROWSER,)
+# Half the extended head start: a claim that waits it out is late, one after a runner pause is not.
+_WELL_BEFORE_HEAD_START_ENDS_S = 30.0
 _MAC_CHROME = {"executor": "mac_chrome", "device_id": "device-1"}
 
 
@@ -531,7 +534,6 @@ async def test_a_session_created_with_a_copied_binding_is_not_bound(
 # ── eligibility: only the session's own runner ───────────────────
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "eligible"),
     [
@@ -646,7 +648,6 @@ def _permission_reads(statements: list[str]) -> tuple[int, int]:
     return lookups, len(reads) - lookups
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_publishing_and_claiming_read_the_owners_grant_once_each(
     auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:
@@ -723,6 +724,7 @@ async def test_with_chrome_browser_off_a_stamp_is_ignored_with_no_extra_sql(
 # ── owner-private sessions only ──────────────────────────────────
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 @pytest.mark.parametrize(
     ("grants", "eligible"),
     [
@@ -762,18 +764,17 @@ async def test_only_a_session_no_one_else_can_add_input_to_offers_mac_chrome(
             started = time.monotonic()
             embedded = await _claim(auth_client, session_id, event["action_id"])
             assert embedded["claimed"] is True
-            assert time.monotonic() - started < 1.0
+            assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
     finally:
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_sharing_a_session_revokes_its_pending_mac_chrome_action(
     auth_client: httpx.AsyncClient,
     bound_action: tuple[str, dict[str, Any]],
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     session, event = bound_action
     _share(db_uri, session)
 
@@ -783,7 +784,7 @@ async def test_sharing_a_session_revokes_its_pending_mac_chrome_action(
     started = time.monotonic()
     embedded = await _claim(auth_client, session, event["action_id"], headers=_EDITOR)
     assert embedded["claimed"] is True
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
 
 
 async def test_a_side_chat_of_a_shared_session_keeps_the_embedded_browser(
@@ -843,7 +844,6 @@ async def test_a_project_that_shares_a_sessions_input_rules_out_mac_chrome(
 # ── mac_chrome claim ─────────────────────────────────────────────
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_the_owners_bound_device_claims_and_resolves(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -865,7 +865,6 @@ async def test_the_owners_bound_device_claims_and_resolves(
         assert registry == {}
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "body", "refused"),
     [
@@ -889,7 +888,6 @@ async def test_a_mac_chrome_claim_needs_the_owner_on_the_bound_device(
     assert winner["claimed"] is True
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_mac_chrome_claim_on_an_unbound_session_is_refused(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -904,7 +902,6 @@ async def test_a_mac_chrome_claim_on_an_unbound_session_is_refused(
         await _abandon(request_task)
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_binding_made_after_the_action_does_not_count(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -918,7 +915,6 @@ async def test_a_binding_made_after_the_action_does_not_count(
         await _abandon(request_task)
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     "rebinds",
     [
@@ -955,7 +951,6 @@ async def test_unbinding_or_rebinding_revokes_a_pending_action(
     assert embedded["claimed"] is True
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize("new_binding", [None, "device-2"])
 async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     auth_client: httpx.AsyncClient,
@@ -998,7 +993,6 @@ async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     assert sessions_routes._browser_action_claims == {}
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
 async def test_a_mac_chrome_claim_is_refused_once_chrome_browser_turns_off(
     auth_app: FastAPI,
@@ -1045,10 +1039,10 @@ def _observe_head_start(action_id: str) -> _ObservedHeadStart:
 @pytest.fixture
 def _extend_bound_device_head_start(monkeypatch: pytest.MonkeyPatch) -> None:
     # The action records its deadline when bound_action publishes it.
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
+    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 60.0)
 
 
-@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1063,7 +1057,7 @@ async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
-@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1078,7 +1072,7 @@ async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
-@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_an_embedded_claim_takes_the_action_after_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
@@ -1112,7 +1106,6 @@ async def test_an_embedded_claim_takes_the_action_after_the_head_start(
         await _abandon(request_task)
 
 
-@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "body", "answer", "ends_head_start"),
     [
@@ -1157,12 +1150,11 @@ async def test_only_the_bound_device_can_decline_and_end_the_head_start(
     assert event["action_id"] not in sessions_routes._browser_action_claims
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
     auth_client: httpx.AsyncClient,
     session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
@@ -1174,12 +1166,12 @@ async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
         assert declined == {"claimed": False, "declined": True}
         embedded = await _claim(auth_client, session_id, event["action_id"])
         assert embedded["claimed"] is True
-        assert time.monotonic() - started < 2.0
+        assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
     finally:
         await _abandon(request_task)
 
 
-@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 async def test_a_refused_bound_device_ends_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
@@ -1202,6 +1194,7 @@ async def test_a_refused_bound_device_ends_the_head_start(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_extend_bound_device_head_start")
 @pytest.mark.parametrize(
     ("bind", "headers"),
     [
@@ -1213,12 +1206,10 @@ async def test_a_refused_bound_device_ends_the_head_start(
 async def test_other_actions_keep_todays_embedded_claim(
     auth_client: httpx.AsyncClient,
     session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
     bind: bool,
     headers: dict[str, str],
     body: dict[str, Any] | None,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     if bind:
         await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id, headers=headers)
@@ -1227,7 +1218,7 @@ async def test_other_actions_keep_todays_embedded_claim(
         started = time.monotonic()
         claim = await _claim(auth_client, session_id, event["action_id"], body=body)
         assert claim["claimed"] is True
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < _WELL_BEFORE_HEAD_START_ENDS_S
         loser = await _claim(auth_client, session_id, event["action_id"])
         assert loser == {"claimed": False}
     finally:

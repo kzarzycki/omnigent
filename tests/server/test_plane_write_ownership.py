@@ -374,20 +374,21 @@ class WriteInventory:
             for item in getattr(self.nodes[target], "decorator_list", [])
         )
 
-    def origins(self, expression, scope, visited=None):
-        """Walk an expression and its local bindings, following each name once."""
-        visited = set() if visited is None else visited
-        yield expression
-        if isinstance(expression, ast.Name):
-            if expression.id in visited:
-                return
-            visited.add(expression.id)
-            children = self.bindings[scope].get(expression.id, [])
-        else:
-            children = ast.iter_child_nodes(expression)
-        for child in children:
-            if isinstance(child, ast.AST):
-                yield from self.origins(child, scope, visited)
+    def origins(self, expression, scope):
+        """Walk an expression and its local bindings, yielding each node once."""
+        pending, visited = [expression], set()
+        while pending:
+            node = pending.pop()
+            if id(node) in visited:
+                continue
+            visited.add(id(node))
+            yield node
+            children = (
+                self.bindings[scope].get(node.id, [])
+                if isinstance(node, ast.Name)
+                else ast.iter_child_nodes(node)
+            )
+            pending.extend(child for child in children if isinstance(child, ast.AST))
 
     def assigned_columns(self, node):
         """Only explicit keywords and inline dictionary literals have known columns."""

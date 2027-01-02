@@ -100,6 +100,7 @@ class IncrementalTranscriptReader(Generic[FoldT]):
         variant: Hashable,
         new_fold: Callable[[], FoldT],
         summarize: Callable[[FoldT], ResultT],
+        open_file: Callable[[Path], BinaryIO] | None = None,
     ) -> ResultT:
         """
         Bring *path*'s fold up to date and summarize it.
@@ -108,6 +109,7 @@ class IncrementalTranscriptReader(Generic[FoldT]):
         :param variant: Separates folds that read one transcript differently.
         :param new_fold: Makes an empty fold.
         :param summarize: Turns the fold into a result that shares no state with it.
+        :param open_file: Optional opener for confined transcript reads.
         :returns: What *summarize* returned.
         :raises OSError: If the transcript cannot be read; its fold is dropped.
         """
@@ -115,7 +117,7 @@ class IncrementalTranscriptReader(Generic[FoldT]):
         # Taken out while in use, so a concurrent read of the same file folds its own copy.
         with self._lock:
             progress = self._progress.pop(key, None)
-        with path.open("rb") as handle:
+        with path.open("rb") if open_file is None else open_file(path) as handle:
             status = os.fstat(handle.fileno())
             if progress is None or not progress.continues_in(handle, status):
                 progress = _Progress(new_fold())
@@ -133,16 +135,23 @@ class IncrementalTranscriptReader(Generic[FoldT]):
         return result
 
 
-def read_edge_lines(path: Path, *, head: int, tail: int) -> Iterator[bytes]:
+def read_edge_lines(
+    path: Path,
+    *,
+    head: int,
+    tail: int,
+    open_file: Callable[[Path], BinaryIO] | None = None,
+) -> Iterator[bytes]:
     """
     Yield a file's first *head* and last *tail* lines, each line once, in file order.
 
     :param path: File to read.
     :param head: Lines wanted from the start, e.g. ``200``.
     :param tail: Lines wanted from the end, e.g. ``200``.
+    :param open_file: Optional opener for confined transcript reads.
     :returns: Raw lines; the last one may lack its newline.
     """
-    with path.open("rb") as handle:
+    with path.open("rb") if open_file is None else open_file(path) as handle:
         for _ in range(head):
             line = handle.readline()
             if not line:
