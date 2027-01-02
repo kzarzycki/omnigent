@@ -2406,13 +2406,28 @@ _LIVE_SESSION_STATUSES = frozenset({"running", "requires_action"})
 
 
 def _session_status(cloud_id: str) -> str | None:
-    """Return the cloud session's current ``session_status``, or ``None`` if unavailable."""
+    """Return the cloud session's current ``session_status``, or ``None`` if unavailable.
+
+    Uses ``/v1/sessions/{id}`` (not ``/v1/code/sessions/{id}``), which is the endpoint
+    verified live to return ``session_status`` for ``cse_`` sessions.
+    """
+    path = f"/v1/sessions/{cloud_id}"
     try:
-        reply = call_api(f"/v1/sessions/{cloud_id}")
-    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, RuntimeError):
+        reply = call_api(path)
+    except (
+        urllib.error.URLError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        log(f"{cloud_id}: session status unavailable from {path}: {exc}")
         return None
     status = reply.get("session_status") if isinstance(reply, dict) else None
-    return status if isinstance(status, str) else None
+    if not isinstance(status, str):
+        log(f"{cloud_id}: session status missing from {path}")
+        return None
+    return status
 
 
 def _scan_controls(events: list[dict]) -> tuple[list[dict], frozenset[str], dict[str, int]]:
@@ -2863,21 +2878,33 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     last_fetched = 0
     if events:
         last_fetched = max((int(e["sequence_num"]) for e in events), default=0)
-        mode = desired_permission_mode(s)
-        if mode and _permission_mode_refused(events, mode):
-            s.permission_mode_refused = True
-        if latest := _latest_init(events):
-            reapply_permission_mode(s, latest[1], latest[0])
         pending, settled, asked = _scan_controls(events)
-        if pending and not behind:
+        if pending:
             status = _session_status(s.cloud_id)
             if status is not None and status not in _LIVE_SESSION_STATUSES:
                 log(
                     f"{s.cloud_id}: skipping {len(pending)} pending control request(s)"
                     f" because session_status is {status!r}"
                 )
-                settled |= frozenset(p["request_id"] for p in pending)
+                skipped = frozenset(p["request_id"] for p in pending)
+                settled |= skipped
                 pending = []
+                if behind:
+                    behind_settled = behind.settled | skipped
+                    waiting = [
+                        seq - 1
+                        for request_id, seq in asked.items()
+                        if request_id not in behind_settled
+                    ]
+                    behind = behind._replace(
+                        settled=behind_settled,
+                        start=min([behind.messages[0], *waiting]),
+                    )
+        mode = desired_permission_mode(s)
+        if mode and _permission_mode_refused(events, mode):
+            s.permission_mode_refused = True
+        if latest := _latest_init(events):
+            reapply_permission_mode(s, latest[1], latest[0])
         for pending_payload in pending:
             s.dispatch_control(pending_payload)
     if not record:
@@ -3046,7 +3073,8 @@ def _mirror(
         elif began and payload.get("subtype") == "turn_handoff_available":
             quiet = 0  # a CLI that starts before the turn does takes the message instead
         elif quiet is not None:
-            quiet = 0 if str(kind) in _NOT_TURN_LIFE else None
+            is_status = kind == "system" and payload.get("subtype") == "status"
+            quiet = 0 if str(kind) in _NOT_TURN_LIFE or is_status else None
         if s.cloud_id and not s.usage.loaded:  # adopted from the replay or the state file
             s.usage.load(s.cloud_id)
         try:
