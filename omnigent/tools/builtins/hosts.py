@@ -381,6 +381,15 @@ class SysHostSearchFilesTool(Tool):
                                 f"max {int(MAX_SEARCH_TIMEOUT_S)})."
                             ),
                         },
+                        "from_end": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: scan each matched file backward from the end "
+                                "within max_bytes (returning matches newest-first) so "
+                                "large append-only logs and transcripts remain searchable "
+                                "for recent entries. Defaults to false."
+                            ),
+                        },
                     },
                     "required": ["host_id", "path"],
                     "additionalProperties": False,

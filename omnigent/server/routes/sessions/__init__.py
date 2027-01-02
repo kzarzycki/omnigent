@@ -931,7 +931,10 @@ def create_sessions_router(
     from omnigent.server.routes.sessions.routes_elicitations import register_elicitations_routes
     from omnigent.server.routes.sessions.routes_events import register_events_routes
     from omnigent.server.routes.sessions.routes_hooks import register_hooks_routes
-    from omnigent.server.routes.sessions.routes_items import register_items_routes
+    from omnigent.server.routes.sessions.routes_items import (
+        register_history_search_routes,
+        register_items_routes,
+    )
     from omnigent.server.routes.sessions.routes_permissions import register_permissions_routes
     from omnigent.server.routes.sessions.routes_pr_watches import register_pr_watch_routes
     from omnigent.server.routes.sessions.routes_resources import register_resources_routes
@@ -943,6 +946,12 @@ def create_sessions_router(
 
     if pull_request_refresher is None:
         pull_request_refresher = PullRequestRefresher()
+    register_history_search_routes(
+        router,
+        conversation_store=conversation_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
     clear_session_into_fresh_session = register_core_routes(
         router,
         conversation_store=conversation_store,
