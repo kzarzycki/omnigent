@@ -61,7 +61,6 @@ from omnigent.server.schemas import (
 from tests.inner.egress.test_proxy import (
     _mitm_client_send_inner,
     _resolve_to_loopback,
-    ca_paths,  # noqa: F401 — pytest fixture
 )
 
 _HOST = "unlisted.example.com"
@@ -377,7 +376,7 @@ async def _send_https_via_proxy(
 
 @pytest.mark.asyncio
 async def test_end_to_end_proxy_relay_broker_allow_lease_deny_and_timeout(
-    ca_paths,  # noqa: F811
+    ca_paths,
     monkeypatch,
 ) -> None:
     cert_path, key_path, bundle = ca_paths
@@ -513,7 +512,7 @@ async def test_end_to_end_proxy_relay_broker_allow_lease_deny_and_timeout(
 
 @pytest.mark.asyncio
 async def test_claude_relay_asks_for_unlisted_host_but_never_for_model_host(
-    ca_paths,  # noqa: F811
+    ca_paths,
     monkeypatch,
 ) -> None:
     cert_path, key_path, bundle = ca_paths

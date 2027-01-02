@@ -139,6 +139,11 @@ _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
 _ResolveAccessCacheKey = tuple[str, int, str, str | None]
 
 
+def _canonical_session_key(conversation_id: str) -> str:
+    """Canonicalize UUID spellings to one bare-hex key for cache and single-flight keys."""
+    return normalize_uuid(conversation_id) or conversation_id
+
+
 @dataclass(slots=True)
 class _ResolveAccessCacheBucket:
     """A session's keys and their peak count since the last geometric rebuild."""
@@ -1451,8 +1456,29 @@ class SqlAlchemyPermissionStore(PermissionStore):
         project_id: str | None = None,
     ) -> bool:
         """Check grant-level access, filtering a filed root's grants through the store seam."""
+        return self._check_access(user_id, conversation_id, required_level, project_id)[0]
+
+    def check_access_with_snapshot(
+        self, user_id: str | None, root_id: str, required_level: int, *, project_id: str | None
+    ) -> tuple[bool, Callable[[], ResolvedAccess]]:
+        """See base class; one read decides and gives it, unless a subclass overrides the check."""
+        if type(self).check_access is not SqlAlchemyPermissionStore.check_access:
+            return super().check_access_with_snapshot(
+                user_id, root_id, required_level, project_id=project_id
+            )
+        allowed, decided = self._check_access(user_id, root_id, required_level, project_id)
+        return allowed, lambda: decided
+
+    def _check_access(
+        self,
+        user_id: str | None,
+        conversation_id: str,
+        required_level: int,
+        project_id: str | None,
+    ) -> tuple[bool, ResolvedAccess]:
+        decided = ResolvedAccess(False, None, None)
         if user_id is None:
-            return False
+            return False, decided
 
         def allows(access: ResolvedAccess) -> bool:
             return any(
@@ -1464,16 +1490,23 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
 
         def filtered_allows(access: ResolvedAccess) -> bool:
-            if project_id is None:
-                return allows(access)
-            return allows(
-                self.filter_session_access(user_id, conversation_id, access, project_id=project_id)
-            )
+            nonlocal decided
+            if project_id is not None:
+                access = self.filter_session_access(
+                    user_id, conversation_id, access, project_id=project_id
+                )
+            decided = access
+            return allows(access)
 
         if self._resolve_cache_ttl_s > 0:
             cached = self._resolve_cache_lookup(conversation_id, user_id)
             if cached is not None:
-                return filtered_allows(cached)
+                return (
+                    filtered_allows(
+                        ResolvedAccess(False, cached.user_grant_level, cached.public_grant_level)
+                    ),
+                    decided,
+                )
 
         def last_read() -> AbstractContextManager[None]:
             # While Factory may be on, the filter's project read reuses the checkout of the
@@ -1488,12 +1521,12 @@ class SqlAlchemyPermissionStore(PermissionStore):
             grant = self.get(user_id, conversation_id)
             user_level = grant.level if grant is not None else None
             if level_satisfies(user_level, required_level):
-                return filtered_allows(ResolvedAccess(False, user_level, None))
+                return filtered_allows(ResolvedAccess(False, user_level, None)), decided
         with last_read():
             public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
             public_level = public_grant.level if public_grant is not None else None
             access = ResolvedAccess(False, user_level, public_level)
-            return allows(access) and filtered_allows(access)
+            return allows(access) and filtered_allows(access), decided
 
     def get_permission_level(
         self,
@@ -1532,7 +1565,8 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def _resolve_cache_lookup(self, conversation_id: str, user_id: str) -> ResolvedAccess | None:
         """Return a live cached resolve_access result, or ``None`` on miss/expiry."""
         now = self._resolve_cache_clock()
-        key = (conversation_id, current_workspace_id(), user_id, account_generation(user_id))
+        cid = _canonical_session_key(conversation_id)
+        key = (cid, current_workspace_id(), user_id, account_generation(user_id))
         with self._resolve_cache_lock:
             entry = self._resolve_cache.get(key)
             if entry is None:
@@ -1576,17 +1610,16 @@ class SqlAlchemyPermissionStore(PermissionStore):
         be stored on top of the eviction it already performed. Enforces the LRU
         entry cap so the cache cannot grow without bound on a long-lived replica.
         """
-        key = (conversation_id, current_workspace_id(), user_id, account_generation(user_id))
+        cid = _canonical_session_key(conversation_id)
+        key = (cid, current_workspace_id(), user_id, account_generation(user_id))
         expiry = self._resolve_cache_clock() + self._resolve_cache_ttl_s
         with self._resolve_cache_lock:
             if generation != self._resolve_cache_generation:
                 return
             self._resolve_cache[key] = (expiry, access)
-            bucket = self._resolve_cache_keys_by_session.get(conversation_id)
+            bucket = self._resolve_cache_keys_by_session.get(cid)
             if bucket is None:
-                self._resolve_cache_keys_by_session[conversation_id] = _ResolveAccessCacheBucket(
-                    {key}, 1
-                )
+                self._resolve_cache_keys_by_session[cid] = _ResolveAccessCacheBucket({key}, 1)
             else:
                 bucket.keys.add(key)
                 bucket.high_watermark = max(bucket.high_watermark, len(bucket.keys))
@@ -1614,18 +1647,17 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
     def _invalidate_resolve_cache_for_session(self, conversation_id: str) -> None:
         """Drop every cached decision for one session (all users + ``__public__``)."""
-        norm_cid = normalize_uuid(conversation_id) or conversation_id
+        cid = _canonical_session_key(conversation_id)
         with _LIVE_PERMISSION_STORES_LOCK:
             stores = [s for s in _LIVE_PERMISSION_STORES if s._engine is self._engine]
         for store in stores:
             with store._resolve_cache_lock:
                 store._resolve_cache_generation += 1
-                for cid in (conversation_id, norm_cid):
-                    bucket = store._resolve_cache_keys_by_session.pop(cid, None)
-                    if bucket is not None:
-                        for key in bucket.keys:
-                            store._resolve_cache.pop(key, None)
-            store._list_for_sessions_cache.invalidate_where(lambda key: key[1] == norm_cid)
+                bucket = store._resolve_cache_keys_by_session.pop(cid, None)
+                if bucket is not None:
+                    for key in bucket.keys:
+                        store._resolve_cache.pop(key, None)
+            store._list_for_sessions_cache.invalidate_where(lambda key: key[1] == cid)
 
     def _invalidate_resolve_cache_all(self) -> None:
         """Drop the whole cache — for admin-flag or bulk-grant changes."""
@@ -1692,11 +1724,12 @@ class SqlAlchemyPermissionStore(PermissionStore):
         if self._resolve_cache_ttl_s <= 0:
             return _load(None)
 
-        flight_key = (conversation_id, user_id, account_generation(user_id))
+        cid = _canonical_session_key(conversation_id)
+        flight_key = (cid, user_id, account_generation(user_id))
         return self._resolve_single_flight.run(
             flight_key,
             generation=self._resolve_cache_generation_now,
-            lookup=lambda: self._resolve_cache_lookup(conversation_id, user_id),
+            lookup=lambda: self._resolve_cache_lookup(cid, user_id),
             load=_load,
         )
 

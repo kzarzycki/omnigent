@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import jwt
 import pytest
@@ -613,6 +613,51 @@ def test_permission_store_resolve_single_flight_and_check_access_cache(tmp_path:
     finally:
         detach()
     assert len(selects) == 0
+
+
+def test_resolve_cache_canonicalizes_dashed_and_compact_session_uuids(tmp_path: Path) -> None:
+    db_uri = f"sqlite:///{tmp_path}/perm_uuid_canon.db"
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user("alice", is_admin=False)
+    conv = conv_store.create_conversation(agent_id=_AGENT_ID)
+    compact_id = conv.id
+    dashed_id = str(UUID(compact_id))
+    assert dashed_id != compact_id
+
+    # Direction 1: warm cache under dashed UUID, revoke under compact UUID.
+    perm_store.grant("alice", compact_id, LEVEL_READ)
+    assert perm_store.resolve_access("alice", dashed_id).user_grant_level == LEVEL_READ
+    assert perm_store.try_resolve_access_cached("alice", compact_id) is not None
+    assert perm_store.check_access("alice", dashed_id, LEVEL_READ) is True
+
+    assert perm_store.revoke("alice", compact_id) is True
+    assert perm_store.try_resolve_access_cached("alice", dashed_id) is None
+    assert perm_store.try_resolve_access_cached("alice", compact_id) is None
+    for cid in (dashed_id, compact_id):
+        assert perm_store.check_access("alice", cid, LEVEL_READ) is False
+        allowed, snapshot = perm_store.check_access_with_snapshot(
+            "alice", cid, LEVEL_READ, project_id=None
+        )
+        assert allowed is False
+        assert snapshot().user_grant_level is None
+
+    # Direction 2: warm cache under compact UUID, revoke under dashed UUID.
+    perm_store.grant("alice", compact_id, LEVEL_READ)
+    assert perm_store.resolve_access("alice", compact_id).user_grant_level == LEVEL_READ
+    assert perm_store.try_resolve_access_cached("alice", dashed_id) is not None
+    assert perm_store.check_access("alice", compact_id, LEVEL_READ) is True
+
+    assert perm_store.revoke("alice", dashed_id) is True
+    assert perm_store.try_resolve_access_cached("alice", compact_id) is None
+    assert perm_store.try_resolve_access_cached("alice", dashed_id) is None
+    for cid in (compact_id, dashed_id):
+        assert perm_store.check_access("alice", cid, LEVEL_READ) is False
+        allowed, snapshot = perm_store.check_access_with_snapshot(
+            "alice", cid, LEVEL_READ, project_id=None
+        )
+        assert allowed is False
+        assert snapshot().user_grant_level is None
 
 
 # ── Pillar 3: DeviceGrantStore single-flight + auth middleware fast path ─
