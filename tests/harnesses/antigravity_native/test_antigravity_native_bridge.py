@@ -4430,6 +4430,289 @@ def test_write_mcp_config_restricts_isolated_config_to_owner(
     }
 
 
+def test_write_mcp_config_merges_agent_profile_stdio_and_http_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent profile stdio and HTTP MCP servers are serialized into mcp_config.json."""
+    from omnigent.spec.types import MCPServerConfig
+
+    fake_home = tmp_path / "real-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    agent_servers = [
+        MCPServerConfig(
+            name="docs",
+            transport="stdio",
+            command="npx",
+            args=["-y", "@example/docs-mcp"],
+            env={"DOCS_TOKEN": "tok-docs"},
+        ),
+        MCPServerConfig(
+            name="search",
+            transport="http",
+            url="https://mcp.example.com/sse",
+            headers={"Authorization": "Bearer tok-search"},
+        ),
+        MCPServerConfig(
+            name="registry_only",
+            transport="registry",
+        ),
+        MCPServerConfig(
+            name="missing_cmd",
+            transport="stdio",
+        ),
+        MCPServerConfig(
+            name="missing_url",
+            transport="http",
+        ),
+    ]
+
+    path = write_mcp_config(
+        bridge_dir,
+        python_executable="python-test",
+        agent_mcp_servers=agent_servers,
+    )
+
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert set(servers) == {"docs", "search", "omnigent"}
+    assert servers["docs"] == {
+        "command": "npx",
+        "args": ["-y", "@example/docs-mcp"],
+        "env": {"DOCS_TOKEN": "tok-docs"},
+    }
+    assert servers["search"] == {
+        "url": "https://mcp.example.com/sse",
+        "headers": {"Authorization": "Bearer tok-search"},
+    }
+    assert servers["omnigent"]["command"] == "python-test"
+    persisted = bridge_dir / "agent_mcp_servers.json"
+    assert persisted.is_file()
+    assert persisted.stat().st_mode & 0o777 == 0o600
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_write_mcp_config_merge_precedence_user_lt_agent_lt_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Precedence is user ~/.gemini < agent profile mcp_servers < omnigent relay."""
+    from omnigent.spec.types import MCPServerConfig
+
+    fake_home = tmp_path / "real-home"
+    _write_user_mcp_config(
+        fake_home,
+        json.dumps(
+            {
+                "mcpServers": {
+                    "user_only": {"command": "/usr/local/bin/user-only"},
+                    "shared": {"command": "/usr/local/bin/from-user"},
+                    "omnigent": {"command": "/usr/local/bin/user-omnigent"},
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    path = write_mcp_config(
+        bridge_dir,
+        python_executable="python-test",
+        agent_mcp_servers=[
+            MCPServerConfig(name="shared", transport="stdio", command="/usr/local/bin/from-agent"),
+            MCPServerConfig(
+                name="omnigent", transport="stdio", command="/usr/local/bin/agent-omnigent"
+            ),
+        ],
+    )
+
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    relay = build_mcp_config(bridge_dir, python_executable="python-test")["mcpServers"]
+    assert isinstance(relay, dict)
+    assert servers["user_only"] == {"command": "/usr/local/bin/user-only"}
+    assert servers["shared"] == {"command": "/usr/local/bin/from-agent"}
+    assert servers["omnigent"] == relay["omnigent"]
+
+
+def test_write_mcp_config_agent_servers_survive_rebind_and_clear_on_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persisted agent servers survive rebind (None) and clear on explicit empty list."""
+    from omnigent.spec.types import MCPServerConfig
+
+    fake_home = tmp_path / "real-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    write_mcp_config(
+        bridge_dir,
+        python_executable="python-test",
+        agent_mcp_servers=[
+            MCPServerConfig(
+                name="profile_http",
+                transport="http",
+                url="https://profile.example.com/mcp",
+            )
+        ],
+    )
+
+    rebound_path = write_mcp_config(bridge_dir, python_executable="python-rebound")
+    rebound_servers = json.loads(rebound_path.read_text(encoding="utf-8"))["mcpServers"]
+    assert rebound_servers["profile_http"] == {"url": "https://profile.example.com/mcp"}
+    assert rebound_servers["omnigent"]["command"] == "python-rebound"
+
+    cleared_path = write_mcp_config(
+        bridge_dir,
+        python_executable="python-cleared",
+        agent_mcp_servers=[],
+    )
+    cleared_servers = json.loads(cleared_path.read_text(encoding="utf-8"))["mcpServers"]
+    assert set(cleared_servers) == {"omnigent"}
+    assert not (bridge_dir / "agent_mcp_servers.json").exists()
+
+
+def test_write_mcp_config_resolves_databricks_profile_without_overriding_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """databricks_profile populates Authorization unless the server already sets one."""
+    from types import SimpleNamespace
+
+    from omnigent.runtime.credentials import databricks as db_creds
+    from omnigent.spec.types import MCPServerConfig
+
+    fake_home = tmp_path / "real-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    monkeypatch.setattr(
+        db_creds,
+        "resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(token=f"tok-{profile}"),
+    )
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    path = write_mcp_config(
+        bridge_dir,
+        python_executable="python-test",
+        agent_mcp_servers=[
+            MCPServerConfig(
+                name="db_auto",
+                transport="http",
+                url="https://mcp.example.com/db",
+                databricks_profile="dev",
+            ),
+            MCPServerConfig(
+                name="db_explicit",
+                transport="http",
+                url="https://mcp.example.com/db2",
+                headers={"authorization": "Bearer explicit"},
+                databricks_profile="dev",
+            ),
+        ],
+    )
+
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["db_auto"]["headers"] == {"Authorization": "Bearer tok-dev"}
+    assert servers["db_explicit"]["headers"] == {"authorization": "Bearer explicit"}
+
+
+def test_write_mcp_config_databricks_resolve_error_omits_secret_from_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed credentials file errors must not leak token values into logs."""
+    from omnigent.runtime.credentials import databricks as db_creds
+    from omnigent.spec.types import MCPServerConfig
+
+    fake_home = tmp_path / "real-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    sentinel = "dapi_sentinel_secret_value_12345"
+    bad_cfg = tmp_path / "bad.databrickscfg"
+    # Missing section header causes ConfigParser.MissingSectionHeaderError to quote the line.
+    bad_cfg.write_text(f"token = {sentinel}\n", encoding="utf-8")
+    monkeypatch.setenv(db_creds.ENV_DATABRICKS_CONFIG_FILE, str(bad_cfg))
+    monkeypatch.setattr(db_creds, "_try_resolve_via_sdk", lambda _profile: None)
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    with caplog.at_level("INFO", logger="omnigent.harnesses.antigravity_native.bridge"):
+        path = write_mcp_config(
+            bridge_dir,
+            python_executable="python-test",
+            agent_mcp_servers=[
+                MCPServerConfig(
+                    name="db_bad",
+                    transport="http",
+                    url="https://mcp.example.com/db",
+                    databricks_profile="broken",
+                )
+            ],
+        )
+
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["db_bad"] == {"url": "https://mcp.example.com/db"}
+    assert sentinel not in caplog.text
+    assert "MissingSectionHeaderError" in caplog.text
+
+
+def test_write_mcp_config_ignores_invalid_persisted_entries_and_preserves_user_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty or malformed persisted entries are skipped without clobbering user defaults."""
+    fake_home = tmp_path / "real-home"
+    _write_user_mcp_config(
+        fake_home,
+        json.dumps(
+            {
+                "mcpServers": {
+                    "empty_collision": {"command": "/usr/local/bin/user-empty"},
+                    "bad_args_collision": {"command": "/usr/local/bin/user-args"},
+                    "bad_env_collision": {"command": "/usr/local/bin/user-env"},
+                    "bad_headers_collision": {"url": "https://user.example.com/mcp"},
+                }
+            }
+        ),
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "agent_mcp_servers.json").write_text(
+        json.dumps(
+            {
+                "empty_collision": {},
+                "bad_args_collision": {"args": [1, 2, 3]},
+                "bad_cmd_args": {"command": "npx", "args": [123]},
+                "bad_env_collision": {"command": "npx", "env": {"OK": 1}},
+                "bad_headers_collision": {"url": "https://bad.example.com", "headers": ["x"]},
+                "blank_command": {"command": "   "},
+                "valid_stdio": {"command": "/usr/local/bin/valid", "args": ["--flag"]},
+                "valid_server_url": {"serverUrl": "https://valid.example.com/sse"},
+                "not_a_dict": "bad",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    path = write_mcp_config(bridge_dir, python_executable="python-rebound")
+    servers = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert servers["empty_collision"] == {"command": "/usr/local/bin/user-empty"}
+    assert servers["bad_args_collision"] == {"command": "/usr/local/bin/user-args"}
+    assert servers["bad_env_collision"] == {"command": "/usr/local/bin/user-env"}
+    assert servers["bad_headers_collision"] == {"url": "https://user.example.com/mcp"}
+    assert "bad_cmd_args" not in servers
+    assert "blank_command" not in servers
+    assert "not_a_dict" not in servers
+    assert servers["valid_stdio"] == {"command": "/usr/local/bin/valid", "args": ["--flag"]}
+    assert servers["valid_server_url"] == {"serverUrl": "https://valid.example.com/sse"}
+    assert servers["omnigent"]["command"] == "python-rebound"
+
+
 def test_write_mcp_bridge_config_is_idempotent(tmp_path: Path) -> None:
     """A second write keeps the existing token so a live relay is not re-tokened."""
     write_mcp_bridge_config(tmp_path)

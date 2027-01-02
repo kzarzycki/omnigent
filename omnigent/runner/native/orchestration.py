@@ -8381,7 +8381,18 @@ async def _auto_create_antigravity_terminal(
     # the same shared ``serve-mcp`` claude/codex/cursor use. Offloaded to a thread
     # (file I/O) and done BEFORE terminal launch so agy sees the config on its
     # first MCP scan.
-    await asyncio.to_thread(write_mcp_config, bridge_dir)
+    from omnigent.util.mcp_trust import mcp_is_allowed
+
+    agent_mcp_servers: list[MCPServerConfig] | None = None
+    if resolved_agy_spec is not None:
+        agent_mcp_servers = [
+            server for server in (resolved_agy_spec.mcp_servers or []) if mcp_is_allowed(server)
+        ]
+    await asyncio.to_thread(
+        write_mcp_config,
+        bridge_dir,
+        agent_mcp_servers=agent_mcp_servers,
+    )
     env_overrides = {
         **env_overrides,
         **await asyncio.to_thread(
