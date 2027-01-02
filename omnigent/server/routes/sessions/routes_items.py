@@ -8,6 +8,7 @@ from dataclasses import replace
 
 from fastapi import (
     APIRouter,
+    HTTPException,
     Query,
     Request,
     Response,
@@ -42,7 +43,11 @@ from omnigent.server.auth import (
     level_satisfies,
 )
 from omnigent.server.message_sender import runner_message_content, session_sender_context
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import (
+    check_session_access,
+    filter_accessible_sessions,
+    session_admin,
+)
 from omnigent.server.routes._auth_helpers import SessionAccess, require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -52,6 +57,9 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_user as _require_user,
 )
 from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
@@ -83,6 +91,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import (
+    HISTORY_ORIGINS,
     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
     runner_seen_is_fresh,
@@ -93,6 +102,24 @@ from omnigent.stores.permission_store import PermissionStore
 # Agents rail; the cap bounds the in-memory walk.
 _DEFAULT_DESCENDANT_DEPTH = 3
 _MAX_DESCENDANT_DEPTH = 10
+_SEARCH_HISTORY_CANDIDATE_CAP = 500
+
+
+def _parse_origin_filter(raw: str | None, *, param_name: str) -> tuple[str, ...] | None:
+    """Parse and validate a comma-separated message origin filter."""
+    if raw is None or not raw.strip():
+        return None
+    parts = tuple(part.strip() for part in raw.split(",") if part.strip())
+    invalid = [part for part in parts if part not in HISTORY_ORIGINS]
+    if invalid:
+        allowed = ", ".join(sorted(HISTORY_ORIGINS))
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {param_name} value(s): {', '.join(invalid)}. Expected one of: {allowed}",
+        )
+    return parts or None
+
+
 # ``?descendants=true`` reads at most this many sub-agents of one spawn tree;
 # a bigger tree gets the one-level listing instead, which clients walk.
 _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
@@ -207,9 +234,15 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
+        origin: str | None = Query(default=None),
+        exclude_origins: str | None = Query(default=None),
+        role: str | None = Query(default=None, pattern="^(user|assistant)$"),
+        query: str | None = Query(default=None),
+        since: int | None = Query(default=None, ge=0),
+        until: int | None = Query(default=None, ge=0),
     ) -> Response:
         """
-        List items in a session with cursor-based pagination.
+        List items in a session with cursor-based pagination and optional filters.
 
         Delegates to the conversation items store — session_id is
         the conversation_id. Same pagination contract as
@@ -226,6 +259,13 @@ def register_items_routes(
             default) or ``"desc"``.
         :param type: Only items of this type, e.g. ``"message"``; ``None``
             lists every type. An unknown type is a 422.
+        :param origin: Optional message origin filter (single or comma-separated
+            values from ``human``, ``assistant``, ``session``, ``system``).
+        :param exclude_origins: Optional comma-separated message origins to exclude.
+        :param role: Optional message role filter (``"user"`` or ``"assistant"``).
+        :param query: Optional case-insensitive substring filter across item content.
+        :param since: Optional inclusive lower Unix timestamp bound on ``created_at``.
+        :param until: Optional inclusive upper Unix timestamp bound on ``created_at``.
         :returns: A page of flattened conversation items, documented as
             :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
@@ -233,6 +273,9 @@ def register_items_routes(
         # An empty cursor (``?after=``) means the same as omitting it.
         after = after or None
         before = before or None
+        parsed_origin = _parse_origin_filter(origin, param_name="origin")
+        parsed_exclude = _parse_origin_filter(exclude_origins, param_name="exclude_origins")
+        normalized_query = query if query else None
         user_id = _get_user_id(request, auth_provider)
 
         def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
@@ -259,6 +302,12 @@ def register_items_routes(
                     before=before,
                     order=order,
                     type=type,
+                    origin=",".join(parsed_origin) if parsed_origin else None,
+                    exclude_origins=parsed_exclude,
+                    role=role,
+                    query=normalized_query,
+                    since=since,
+                    until=until,
                 )
 
         conv, page = await asyncio.to_thread(_read_page)
@@ -702,3 +751,159 @@ def register_items_routes(
             last_id=ids[-1] if ids else None,
             has_more=has_more,
         )
+
+
+def register_history_search_routes(
+    router: APIRouter,
+    *,
+    conversation_store: ConversationStore,
+    auth_provider: AuthProvider | None = None,
+    permission_store: PermissionStore | None = None,
+) -> None:
+    """Register static ``/sessions/search-history`` before ``/sessions/{session_id}``."""
+
+    @router.get("/sessions/search-history", response_model=None)
+    async def search_session_history(
+        request: Request,
+        conversation_id: str | None = Query(default=None),
+        project_id: str | None = Query(default=None),
+        query: str | None = Query(default=None),
+        origin: str | None = Query(default=None),
+        exclude_origins: str | None = Query(default=None),
+        role: str | None = Query(default=None, pattern="^(user|assistant)$"),
+        since: int | None = Query(default=None, ge=0),
+        until: int | None = Query(default=None, ge=0),
+        include_archived: bool = Query(default=False),
+        limit: int = Query(default=20, ge=1, le=200),
+        order: str = Query(default="desc", pattern="^(asc|desc)$"),
+        timeout_s: float = Query(default=5.0, gt=0.0, le=15.0),
+    ) -> dict[str, object]:
+        """Search conversation history across one or many readable sessions.
+
+        Strictly enforces ``LEVEL_READ`` and active agent session scopes before
+        querying items so callers can never read or discover inaccessible sessions.
+        """
+        parsed_origin = _parse_origin_filter(origin, param_name="origin")
+        parsed_exclude = _parse_origin_filter(exclude_origins, param_name="exclude_origins")
+        normalized_query = query if query else None
+        normalized_conversation_id = (
+            conversation_id.strip() if conversation_id and conversation_id.strip() else None
+        )
+        normalized_project_id = project_id.strip() if project_id and project_id.strip() else None
+        scoped = agent_scope_enabled(request)
+
+        if normalized_conversation_id is not None:
+            user_id = _get_user_id(request, auth_provider)
+
+            def _resolve_single() -> Conversation:
+                with shared_read_scope():
+                    access = require_access_and_level_sync(
+                        user_id,
+                        normalized_conversation_id,
+                        LEVEL_READ,
+                        permission_store,
+                        conversation_store,
+                        label_keys=SESSION_SCOPE_LABEL_KEYS if scoped else (),
+                    )
+                    conv = access.conversation or conversation_store.get_conversation(
+                        normalized_conversation_id,
+                        label_keys=SESSION_SCOPE_LABEL_KEYS if scoped else (),
+                    )
+                    if conv is None:
+                        raise _session_not_found()
+                    return conv
+
+            conv = await asyncio.to_thread(_resolve_single)
+            if scoped and not await visible_sessions(request, [conv]):
+                raise _session_not_found()
+            if normalized_project_id is not None and conv.project_id != normalized_project_id:
+                return {"data": [], "has_more": False, "truncated": False}
+            authorized_convs = [conv]
+        else:
+            # Fail closed with 401 when auth is enabled and caller is unauthenticated.
+            user_id = _require_user(request, auth_provider)
+
+            def _resolve_multi() -> list[Conversation]:
+                with shared_read_scope():
+                    if normalized_project_id is not None:
+                        candidates = conversation_store.list_conversations_by_project_id(
+                            normalized_project_id,
+                            include_archived=include_archived,
+                            limit=_SEARCH_HISTORY_CANDIDATE_CAP,
+                        )
+                    else:
+                        is_admin = bool(
+                            permission_store is not None
+                            and user_id is not None
+                            and session_admin(permission_store.is_admin(user_id))
+                        )
+                        accessible_by = None if (permission_store is None or is_admin) else user_id
+                        candidates = list(
+                            conversation_store.list_conversations(
+                                limit=_SEARCH_HISTORY_CANDIDATE_CAP,
+                                kind="any",
+                                accessible_by=accessible_by,
+                                include_archived=include_archived,
+                                sort_by="updated_at",
+                                order="desc",
+                            ).data
+                        )
+                    if permission_store is not None and candidates:
+                        allowed_ids = filter_accessible_sessions(
+                            user_id,
+                            [c.id for c in candidates],
+                            LEVEL_READ,
+                            permission_store,
+                            conversation_store,
+                        )
+                        candidates = [c for c in candidates if c.id in allowed_ids]
+                    if scoped and candidates:
+                        loaded = conversation_store.get_conversations(
+                            [c.id for c in candidates],
+                            label_keys=SESSION_SCOPE_LABEL_KEYS,
+                        )
+                        candidates = [loaded[c.id] for c in candidates if c.id in loaded]
+                    return candidates
+
+            authorized_convs = await asyncio.to_thread(_resolve_multi)
+            if scoped and authorized_convs:
+                authorized_convs = await visible_sessions(request, authorized_convs)
+
+        if not authorized_convs:
+            return {"data": [], "has_more": False, "truncated": False}
+
+        title_by_id = {c.id: c.title for c in authorized_convs}
+        authorized_ids = [c.id for c in authorized_convs]
+        hits, has_more, timed_out = await asyncio.to_thread(
+            conversation_store.search_history_items,
+            authorized_ids,
+            query=normalized_query,
+            origin=",".join(parsed_origin) if parsed_origin else None,
+            exclude_origins=parsed_exclude,
+            role=role,
+            since=since,
+            until=until,
+            limit=limit,
+            order=order,
+            timeout_s=timeout_s,
+        )
+        data: list[dict[str, object]] = []
+        for hit in hits:
+            entry: dict[str, object] = {
+                "conversation_id": hit.conversation_id,
+                "conversation_title": title_by_id.get(hit.conversation_id),
+                "item_id": hit.item_id,
+                "created_at": hit.created_at,
+                "type": hit.type,
+                "role": hit.role,
+                "origin": hit.origin,
+                "snippet": hit.snippet,
+            }
+            if hit.sender_session_id is not None:
+                entry["sender_session_id"] = hit.sender_session_id
+            data.append(entry)
+        return {
+            "data": data,
+            "has_more": has_more,
+            "truncated": timed_out,
+        }

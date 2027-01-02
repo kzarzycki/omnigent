@@ -46,6 +46,7 @@ from omnigent.host.dir_search import (
     validate_host_dir_path,
     validate_list_dir_params,
     validate_search_files_params,
+    validate_search_from_end,
 )
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
@@ -2886,6 +2887,7 @@ def create_hosts_router(
         max_matches: int | None = Query(default=None),
         max_bytes: int | None = Query(default=None),
         timeout_s: float | None = Query(default=None),
+        from_end: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Bounded read-only file and content search on an owned host."""
         user_id = require_user(request, auth_provider)
@@ -2912,6 +2914,7 @@ def create_hosts_router(
                 max_bytes=max_bytes,
                 timeout_s=timeout_s,
             )
+            resolved_from_end = validate_search_from_end(from_end)
         except HostTextFileError as exc:
             raise HTTPException(
                 status_code=exc.status, detail=f"{exc.code}: {exc.message}"
@@ -2936,6 +2939,7 @@ def create_hosts_router(
             "max_matches": resolved_max_matches,
             "max_bytes": resolved_max_bytes,
             "timeout_s": resolved_timeout,
+            "from_end": resolved_from_end,
         }
         if resolved_glob is not None:
             params["glob"] = resolved_glob

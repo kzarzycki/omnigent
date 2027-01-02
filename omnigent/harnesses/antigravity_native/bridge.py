@@ -405,6 +405,7 @@ _AGY_AUTO_APPROVE_TOOLS: tuple[str, ...] = (
     "sys_session_get_history",
     "sys_session_get_info",
     "sys_session_list",
+    "sys_session_search_history",
     "sys_terminal_list",
     "sys_terminal_read",
 )

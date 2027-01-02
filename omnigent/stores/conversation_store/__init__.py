@@ -1422,6 +1422,24 @@ class RunnerBindingOptions(TypedDict, total=False):
     launch_binding: Conversation
 
 
+HISTORY_ORIGINS: frozenset[str] = frozenset({"human", "assistant", "session", "system"})
+HISTORY_ROLES: frozenset[str] = frozenset({"user", "assistant"})
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySearchHit:
+    """Compact match returned by :meth:`ConversationStore.search_history_items`."""
+
+    conversation_id: str
+    item_id: str
+    created_at: int
+    type: str
+    role: str | None
+    origin: str | None
+    snippet: str
+    sender_session_id: str | None = None
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -2285,6 +2303,12 @@ class ConversationStore(ABC):
         type: str | None = None,
         *,
         before_position: int | None = None,
+        origin: str | None = None,
+        exclude_origins: Sequence[str] | None = None,
+        role: str | None = None,
+        query: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
     ) -> PagedList[ConversationItem]:
         """
         Return items in a conversation with cursor-based pagination.
@@ -2308,6 +2332,13 @@ class ConversationStore(ABC):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param origin: Optional message origin filter (``"human"``, ``"assistant"``,
+            ``"session"``, ``"system"``).
+        :param exclude_origins: Optional message origins to exclude.
+        :param role: Optional message role filter (``"user"`` or ``"assistant"``).
+        :param query: Optional case-insensitive text substring filter across item content.
+        :param since: Optional inclusive lower Unix timestamp bound on ``created_at``.
+        :param until: Optional inclusive upper Unix timestamp bound on ``created_at``.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         :raises omnigent.errors.StaleCursorError: If the ``after``/``before``
@@ -2604,6 +2635,36 @@ class ConversationStore(ABC):
             once the window reached the conversation's first item.
         """
         ...
+
+    def list_conversations_by_project_id(
+        self,
+        project_id: str,  # noqa: ARG002
+        *,
+        include_archived: bool = False,  # noqa: ARG002
+        limit: int = 500,  # noqa: ARG002
+    ) -> list[Conversation]:
+        """Return conversations assigned to *project_id*, newest-updated first."""
+        return []
+
+    def search_history_items(
+        self,
+        conversation_ids: Sequence[str],  # noqa: ARG002
+        *,
+        query: str | None = None,  # noqa: ARG002
+        origin: str | None = None,  # noqa: ARG002
+        exclude_origins: Sequence[str] | None = None,  # noqa: ARG002
+        role: str | None = None,  # noqa: ARG002
+        since: int | None = None,  # noqa: ARG002
+        until: int | None = None,  # noqa: ARG002
+        limit: int = 20,  # noqa: ARG002
+        order: str = "desc",  # noqa: ARG002
+        timeout_s: float = 5.0,  # noqa: ARG002
+    ) -> tuple[list[HistorySearchHit], bool, bool]:
+        """Search history items across already-authorized *conversation_ids*.
+
+        :returns: ``(hits, has_more, timed_out)``.
+        """
+        return [], False, False
 
     @abstractmethod
     def update_conversation(

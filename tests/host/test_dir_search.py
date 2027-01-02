@@ -404,3 +404,72 @@ def test_host_daemon_handles_list_dir_entries_and_search_files_rpc(tmp_path: Pat
     assert err_result.status == "error"
     assert err_result.error_status == 403
     assert err_result.error_code == "forbidden_path"
+
+
+def test_search_host_files_from_end_scans_tail_within_max_bytes(tmp_path: Path) -> None:
+    """from_end=True finds recent matches near EOF on files larger than max_bytes."""
+    log_file = tmp_path / "transcript.log"
+    prefix = ("old filler line with early_marker\n") * 200
+    tail = "recent line alpha TARGET_1\nrecent line beta TARGET_2\n"
+    log_file.write_text(prefix + tail, encoding="utf-8")
+
+    # Forward scan with tight max_bytes stops in the prefix and misses tail matches.
+    forward = search_host_files(str(tmp_path), pattern="TARGET_", max_bytes=256)
+    assert forward["matches"] == []
+    assert forward["truncated"] is True
+    assert forward["truncated_reason"] == "max_bytes"
+
+    # Tail-first scan within the same 256-byte cap finds both tail matches newest-first.
+    backward = search_host_files(str(tmp_path), pattern="TARGET_", max_bytes=256, from_end=True)
+    assert [m["snippet"] for m in backward["matches"]] == [
+        "recent line beta TARGET_2",
+        "recent line alpha TARGET_1",
+    ]
+    assert all(m["line"] is None for m in backward["matches"])
+    assert all(
+        isinstance(m["byte_offset"], int) and m["byte_offset"] > 0 for m in backward["matches"]
+    )
+    assert backward["matches"][0]["byte_offset"] > backward["matches"][1]["byte_offset"]
+    assert backward["truncated"] is True
+    assert backward["truncated_reason"] == "max_bytes"
+
+
+def test_search_host_files_from_end_preserves_line_numbers_when_within_budget(
+    tmp_path: Path,
+) -> None:
+    """When a file fits in max_bytes, from_end=True returns newest-first with exact lines."""
+    f = tmp_path / "small.log"
+    f.write_text("line 1 hit\nline 2 skip\nline 3 hit\n", encoding="utf-8")
+    res = search_host_files(str(tmp_path), pattern="hit", from_end=True)
+    assert [(m["line"], m["snippet"]) for m in res["matches"]] == [
+        (3, "line 3 hit"),
+        (1, "line 1 hit"),
+    ]
+    assert res["truncated"] is False
+
+
+def test_search_host_files_from_end_handles_mid_utf8_boundary_and_rpc(tmp_path: Path) -> None:
+    """Seeking mid-UTF-8 decodes cleanly and works over host RPC."""
+    f = tmp_path / "utf8.log"
+    # 4-byte emoji repeated before the tail so seeking lands mid-codepoint for at least one offset.
+    f.write_bytes(("🚀" * 100 + "\nTAIL_MATCH_OK\n").encode("utf-8"))
+
+    res = search_host_files(str(tmp_path), pattern="TAIL_MATCH_OK", max_bytes=30, from_end=True)
+    assert len(res["matches"]) == 1
+    assert res["matches"][0]["snippet"] == "TAIL_MATCH_OK"
+
+    conn = HostProcess.__new__(HostProcess)
+    frame = HostFsRequestFrame(
+        request_id="req-tail-1",
+        op="search_files",
+        workspace=str(tmp_path),
+        session_id="",
+        params={"pattern": "TAIL_MATCH_OK", "max_bytes": 30, "from_end": True},
+    )
+    rpc_res = conn._handle_fs_request(frame)
+    assert rpc_res.status == "ok"
+    assert rpc_res.payload is not None
+    rpc_matches = rpc_res.payload["matches"]
+    assert isinstance(rpc_matches, list)
+    assert len(rpc_matches) == 1
+    assert rpc_matches[0]["snippet"] == "TAIL_MATCH_OK"
