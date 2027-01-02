@@ -19926,6 +19926,91 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     assert unmarked_dir.exists()
 
 
+def test_prune_orphaned_bridge_dirs_refreshes_stale_launch_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Maintenance sweeps refresh stale launch-time files on live bridge dirs."""
+    import json
+    import time
+
+    from omnigent.harnesses.claude_native.bridge import (
+        _CONFIG_FILE,
+        _INVOCATION_SETTINGS_FILE,
+        CLAUDE_STARTUP_PROMPT_FILE,
+        prune_orphaned_bridge_dirs,
+        read_active_session_id,
+    )
+
+    root = tmp_path / "claude-native"
+    root.mkdir(parents=True)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", root)
+
+    live_dir = root / "liveowner"
+    live_dir.mkdir()
+    claim_owner(live_dir / "owner.pid", os.getpid())
+
+    four_days_ago = time.time() - 4 * 86400
+    config = live_dir / _CONFIG_FILE
+    config.write_text(json.dumps({"active_session_id": "conv_live"}), encoding="utf-8")
+    settings = live_dir / _INVOCATION_SETTINGS_FILE
+    settings.write_text("{}", encoding="utf-8")
+    prompt = live_dir / CLAUDE_STARTUP_PROMPT_FILE
+    prompt.write_text("hello", encoding="utf-8")
+    for path in (config, settings, prompt):
+        os.utime(path, (four_days_ago, four_days_ago))
+
+    assert prune_orphaned_bridge_dirs() == 0
+    for path in (config, settings, prompt):
+        assert path.stat().st_mtime > four_days_ago + 3600
+    assert read_active_session_id(live_dir) == "conv_live"
+
+
+@pytest.mark.asyncio
+async def test_start_tool_relay_and_update_tools_refresh_stale_launch_files(
+    tmp_path: Path,
+) -> None:
+    """Starting or updating a tool relay refreshes stale bridge.json mtime."""
+    import asyncio
+    import json
+    import time
+
+    from omnigent.harnesses.claude_native.bridge import (
+        _CONFIG_FILE,
+        read_active_session_id,
+        start_tool_relay,
+    )
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    config = bridge_dir / _CONFIG_FILE
+    config.write_text(json.dumps({"active_session_id": "conv_relay"}), encoding="utf-8")
+
+    four_days_ago = time.time() - 4 * 86400
+    os.utime(config, (four_days_ago, four_days_ago))
+
+    async def _noop_executor(_name: str, _args: dict[str, object]) -> object:
+        return {}
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[],
+        tool_executor=_noop_executor,
+        loop=asyncio.get_running_loop(),
+        session_id="conv_relay",
+    )
+    try:
+        assert config.stat().st_mtime > four_days_ago + 3600
+        assert read_active_session_id(bridge_dir) == "conv_relay"
+
+        os.utime(config, (four_days_ago, four_days_ago))
+        relay.update_tools([], _noop_executor)
+        assert config.stat().st_mtime > four_days_ago + 3600
+        assert read_active_session_id(bridge_dir) == "conv_relay"
+    finally:
+        relay.close()
+
+
 # ── /btw side-chat overlay parsing ─────────────────────────────────
 
 _BTW_BORDER = "▔" * 120

@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -109,6 +110,28 @@ def write_owner_pid_marker(bridge_dir: Path) -> None:
         owner_claim.write_owner_claim(bridge_dir, filename=OWNER_PID_FILENAME)
 
 
+def touch_bridge_files(bridge_dir: Path, filenames: Sequence[str]) -> None:
+    """Refresh atime and mtime on existing launch-time files in *bridge_dir*.
+
+    Prevents periodic ``$TMPDIR`` cleaners (such as macOS's 3-day sweep) from
+    reaping files written once at launch (for example ``bridge.json``) while a
+    session stays alive. Best-effort: skips symlinks and ignores missing or
+    unwritable entries.
+
+    :param bridge_dir: Per-session bridge directory to keep fresh.
+    :param filenames: Entry names inside *bridge_dir* to touch.
+    """
+    follow = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
+    for filename in filenames:
+        path = bridge_dir / filename
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                continue
+            os.utime(path, None, **follow)
+        except OSError:
+            continue
+
+
 def bridge_serves_session(
     bridge_dir: Path,
     session_id: str,
@@ -147,6 +170,7 @@ def prune_orphaned_dirs(
     bridge_root: Path,
     *,
     should_prune: Callable[[Path], bool] | None = None,
+    on_live_dir: Callable[[Path], None] | None = None,
 ) -> int:
     """
     Remove per-session bridge dirs under *bridge_root* whose owner is dead.
@@ -179,6 +203,9 @@ def prune_orphaned_dirs(
     :param should_prune: Optional harness-specific eligibility predicate called
         once the owner is proven dead or the marker is missing. ``None`` removes
         every dead-owner directory and keeps every unmarked one.
+    :param on_live_dir: Optional callback invoked under the cleanup lock for
+        each directory whose owner is still alive (for example to refresh
+        launch-time file timestamps against ``$TMPDIR`` cleaners).
     :returns: The number of orphaned bridge dirs removed.
     """
     if not bridge_root.exists():
@@ -201,6 +228,8 @@ def prune_orphaned_dirs(
                 if should_prune is None or marker.exists():
                     continue
             elif not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
+                if on_live_dir is not None:
+                    on_live_dir(entry)
                 continue
             if should_prune is not None:
                 try:

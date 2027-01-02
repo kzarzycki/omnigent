@@ -38,6 +38,55 @@ def test_write_owner_pid_marker_swallows_missing_dir(tmp_path: Path) -> None:
     native_bridge_common.write_owner_pid_marker(tmp_path / "does-not-exist")
 
 
+def test_touch_bridge_files_refreshes_regular_files_and_skips_symlinks(tmp_path: Path) -> None:
+    """touch_bridge_files refreshes regular files while skipping symlinks and missing entries."""
+    import time
+
+    four_days_ago = time.time() - 4 * 86400
+    target = tmp_path / "bridge.json"
+    target.write_text('{"active_session_id": "conv_1"}', encoding="utf-8")
+    os.utime(target, (four_days_ago, four_days_ago))
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    os.utime(outside, (four_days_ago, four_days_ago))
+
+    link = tmp_path / "claude-settings.json"
+    link.symlink_to(outside)
+
+    native_bridge_common.touch_bridge_files(
+        tmp_path,
+        ("bridge.json", "claude-settings.json", "missing.txt"),
+    )
+
+    assert target.stat().st_mtime > four_days_ago + 3600
+    assert target.stat().st_atime > four_days_ago + 3600
+    assert outside.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
+
+    # Missing bridge dir never raises.
+    native_bridge_common.touch_bridge_files(tmp_path / "does-not-exist", ("bridge.json",))
+
+
+def test_prune_invokes_on_live_dir_only_for_live_owners(tmp_path: Path) -> None:
+    """on_live_dir runs for live owners, not dead or unmarked directories."""
+    root = tmp_path / "bridge-root"
+    root.mkdir()
+    live = root / "live"
+    live.mkdir()
+    native_bridge_common.write_owner_pid_marker(live)
+    dead = root / "dead"
+    dead.mkdir()
+    write_dead_owner_marker(dead / "owner.pid")
+    unmarked = root / "unmarked"
+    unmarked.mkdir()
+
+    seen: list[Path] = []
+    pruned = native_bridge_common.prune_orphaned_dirs(root, on_live_dir=seen.append)
+
+    assert pruned == 1
+    assert seen == [live]
+
+
 def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
     # One sweep checks cache removal alongside qualified and legacy retention vetoes.
     root = tmp_path / "bridge-root"
