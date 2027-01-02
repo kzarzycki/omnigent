@@ -65,6 +65,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # mutating tools (sys_session_send/close/create/share) are
         # opt-in via tools.agents or the top-level ``spawn: true``.
         "sys_session_get_history",
+        "sys_session_search_history",
         "sys_session_list",
         "sys_session_get_info",
         # Read-only host discovery, workspace inspection, and file-read tools.

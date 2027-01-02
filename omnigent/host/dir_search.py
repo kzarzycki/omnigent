@@ -203,6 +203,20 @@ def validate_search_files_params(
     )
 
 
+def validate_search_from_end(from_end: object = False) -> bool:
+    """Validate the optional ``from_end`` boolean parameter for file search."""
+    return _validate_bool(from_end, name="from_end")
+
+
+def _utf8_tail_start(raw: bytes) -> int:
+    """Return the first index in *raw* that is not a UTF-8 continuation byte."""
+    idx = 0
+    limit = min(len(raw), 3)
+    while idx < limit and 0x80 <= raw[idx] <= 0xBF:
+        idx += 1
+    return idx
+
+
 def _is_within_root(target_real: str, root_real: str) -> bool:
     """Whether *target_real* stays inside *root_real* after symlink resolution."""
     try:
@@ -341,6 +355,7 @@ def search_host_files(
     max_matches: object = None,
     max_bytes: object = None,
     timeout_s: object = None,
+    from_end: object = False,
 ) -> dict[str, Any]:
     """Bounded read-only file and content search rooted at *path* on this host.
 
@@ -357,6 +372,8 @@ def search_host_files(
     :param max_matches: Cap on returned match items (default 50, max 500).
     :param max_bytes: Cap on total file bytes scanned (default 2 MiB, max 10 MiB).
     :param timeout_s: Wall-clock search budget in seconds (default 10s, max 15s).
+    :param from_end: When True, scan each matched file backward from its end within
+        the remaining byte budget, returning matches newest-first (default False).
     :returns: ``{"object": "search_results", "path": <abs>, "matches": [...],
         "truncated": bool, "truncated_reason": str | None}``.
     """
@@ -380,6 +397,7 @@ def search_host_files(
         max_bytes=max_bytes,
         timeout_s=timeout_s,
     )
+    resolved_from_end = validate_search_from_end(from_end)
     absolute, root_real = _resolve_directory(validated_path)
 
     needle = (
@@ -503,14 +521,28 @@ def search_host_files(
                 break
 
             read_limit = min(remaining_bytes, MAX_SEARCH_FILE_BYTES)
+            seek_offset = 0
             try:
                 with open(file_path_to_read, "rb") as handle:
-                    raw = handle.read(read_limit + 1)
+                    if resolved_from_end:
+                        file_size = file_stat.st_size
+                        if file_size > read_limit:
+                            seek_offset = file_size - read_limit
+                            handle.seek(seek_offset)
+                            raw = handle.read(read_limit)
+                            file_truncated = True
+                        else:
+                            raw = handle.read(read_limit + 1)
+                            file_truncated = len(raw) > read_limit
+                            if file_truncated:
+                                raw = raw[:read_limit]
+                    else:
+                        raw = handle.read(read_limit + 1)
+                        file_truncated = len(raw) > read_limit
+                        if file_truncated:
+                            raw = raw[:read_limit]
             except OSError:
                 continue
-            file_truncated = len(raw) > read_limit
-            if file_truncated:
-                raw = raw[:read_limit]
             bytes_read += len(raw)
             if b"\x00" in raw:
                 if file_truncated and bytes_read >= resolved_max_bytes:
@@ -518,7 +550,13 @@ def search_host_files(
                     truncated_reason = "max_bytes"
                     break
                 continue
-            decode_bytes = raw[: complete_utf8_prefix_length(raw)] if file_truncated else raw
+            if resolved_from_end and seek_offset > 0:
+                skip = _utf8_tail_start(raw)
+                decode_bytes = raw[skip:]
+                base_offset = seek_offset + skip
+            else:
+                decode_bytes = raw[: complete_utf8_prefix_length(raw)] if file_truncated else raw
+                base_offset = 0
             try:
                 text = decode_bytes.decode("utf-8")
             except UnicodeDecodeError:
@@ -528,7 +566,27 @@ def search_host_files(
                     break
                 continue
 
-            for line_no, line in enumerate(text.splitlines(), start=1):
+            if resolved_from_end:
+                # Track per-line byte offsets so tail matches stay addressable even when
+                # prefix bytes were skipped to stay within max_bytes.
+                raw_lines = decode_bytes.splitlines(keepends=True)
+                indexed_lines: list[tuple[int | None, int, str]] = []
+                cursor = base_offset
+                for idx, raw_line in enumerate(raw_lines, start=1):
+                    line_text = raw_line.decode("utf-8").rstrip("\r\n")
+                    indexed_lines.append((None if seek_offset > 0 else idx, cursor, line_text))
+                    cursor += len(raw_line)
+                line_iter: list[tuple[int | None, int | None, str]] = [
+                    (line_no, byte_off, line_text)
+                    for line_no, byte_off, line_text in reversed(indexed_lines)
+                ]
+            else:
+                line_iter = [
+                    (line_no, None, line)
+                    for line_no, line in enumerate(text.splitlines(), start=1)
+                ]
+
+            for line_no, byte_offset, line in line_iter:
                 if time.monotonic() >= deadline:
                     truncated = True
                     truncated_reason = "timeout"
@@ -551,14 +609,15 @@ def search_host_files(
                     if len(line) > MAX_SEARCH_SNIPPET_CHARS
                     else line
                 )
-                matches.append(
-                    {
-                        "path": rel_posix,
-                        "absolute_path": abs_entry,
-                        "line": line_no,
-                        "snippet": snippet,
-                    }
-                )
+                match_entry: dict[str, Any] = {
+                    "path": rel_posix,
+                    "absolute_path": abs_entry,
+                    "line": line_no,
+                    "snippet": snippet,
+                }
+                if byte_offset is not None:
+                    match_entry["byte_offset"] = byte_offset
+                matches.append(match_entry)
             if truncated:
                 break
             if file_truncated:
@@ -608,4 +667,5 @@ __all__ = [
     "validate_host_dir_path",
     "validate_list_dir_params",
     "validate_search_files_params",
+    "validate_search_from_end",
 ]
