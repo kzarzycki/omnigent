@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from omnigent.inner.terminal import TerminalInstance
-    from omnigent.spec.types import AgentSpec
+    from omnigent.spec.types import AgentSpec, MCPServerConfig
 
 _logger = logging.getLogger(__name__)
 
@@ -380,6 +380,7 @@ def _agy_orphan_retention_expired(bridge_dir: Path) -> bool:
 _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
+_AGENT_MCP_SERVERS_FILE = "agent_mcp_servers.json"
 _MCP_SERVER_NAME = "omnigent"
 # agy auto-approves MCP calls via ``permissions.allow`` in settings.json (NOT
 # ``enabledTools`` in mcp_config.json, which is a visibility allowlist that
@@ -626,10 +627,125 @@ def write_mcp_bridge_config(bridge_dir: Path) -> None:
     os.replace(tmp, config_path)
 
 
+def _serialize_agent_mcp_servers(
+    servers: Sequence[MCPServerConfig],
+) -> dict[str, dict[str, object]]:
+    """Serialize Omnigent agent profile MCP server configs to agy's ``mcpServers`` shape."""
+    serialized: dict[str, dict[str, object]] = {}
+    for server in servers:
+        name = server.name
+        if not name or server.transport == "registry":
+            continue
+        if server.transport == "stdio":
+            if not server.command:
+                continue
+            entry: dict[str, object] = {"command": server.command}
+            if server.args:
+                entry["args"] = list(server.args)
+            if server.env:
+                entry["env"] = dict(server.env)
+        else:
+            if not server.url:
+                continue
+            entry = {"url": server.url}
+            headers = dict(server.headers or {})
+            profile = server.databricks_profile
+            if profile and not any(key.lower() == "authorization" for key in headers):
+                try:
+                    from omnigent.runtime.credentials.databricks import (
+                        resolve_databricks_workspace,
+                    )
+
+                    token = resolve_databricks_workspace(profile).token
+                except Exception as exc:
+                    _logger.info(
+                        "agy MCP databricks token resolve failed for profile %r: %s",
+                        profile,
+                        type(exc).__name__,
+                    )
+                    token = ""
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+            if headers:
+                entry["headers"] = headers
+        serialized[name] = entry
+    return serialized
+
+
+def _persist_agent_mcp_servers(bridge_dir: Path, servers: dict[str, object]) -> None:
+    """Persist serialized agent profile MCP servers atomically (owner-only) for rebinds."""
+    path = bridge_dir / _AGENT_MCP_SERVERS_FILE
+    if not servers:
+        path.unlink(missing_ok=True)
+        return
+    atomic_write_json(path, servers)
+
+
+def _is_valid_saved_mcp_entry(entry: object) -> bool:
+    """Return True when a persisted MCP server entry has a valid transport shape."""
+    if not isinstance(entry, dict):
+        return False
+    command = entry.get("command")
+    url = entry.get("url")
+    server_url = entry.get("serverUrl")
+    has_command = isinstance(command, str) and bool(command.strip())
+    has_url = (isinstance(url, str) and bool(url.strip())) or (
+        isinstance(server_url, str) and bool(server_url.strip())
+    )
+    if not (has_command or has_url):
+        return False
+    if "args" in entry:
+        args = entry["args"]
+        if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
+            return False
+    for mapping_key in ("env", "headers"):
+        if mapping_key in entry:
+            mapping = entry[mapping_key]
+            if not isinstance(mapping, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in mapping.items()
+            ):
+                return False
+    return True
+
+
+def _load_persisted_agent_mcp_servers(bridge_dir: Path) -> dict[str, object]:
+    """Load persisted agent profile MCP servers for rebind/restart; missing yields ``{}``."""
+    path = bridge_dir / _AGENT_MCP_SERVERS_FILE
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        _logger.warning(
+            "Could not read persisted agent MCP servers at %s; continuing without them",
+            path,
+            exc_info=True,
+        )
+        return {}
+    if not isinstance(loaded, dict):
+        _logger.warning(
+            "Persisted agent MCP servers at %s is not a JSON object; ignoring",
+            path,
+        )
+        return {}
+    valid: dict[str, object] = {}
+    for key, value in loaded.items():
+        if isinstance(key, str) and bool(key) and _is_valid_saved_mcp_entry(value):
+            valid[key] = value
+        else:
+            _logger.warning(
+                "Ignoring invalid persisted agent MCP server entry %r at %s",
+                key,
+                path,
+            )
+    return valid
+
+
 def write_mcp_config(
     bridge_dir: Path,
     *,
     python_executable: str | None = None,
+    agent_mcp_servers: Sequence[MCPServerConfig] | None = None,
 ) -> Path:
     """Write the per-session agy MCP config + relay token.
 
@@ -642,14 +758,21 @@ def write_mcp_config(
     config. Mirrors cursor #742's :func:`omnigent.harnesses.cursor_native.bridge.write_mcp_config`,
     adapted to agy's hidden ``--gemini_dir`` flag.
 
-    The user's real ``~/.gemini/config/mcp_config.json`` is re-read on every write
-    and merged beneath the relay, which wins a name collision. A missing or
-    malformed file seeds only the relay; the real file is never modified.
+    Merge precedence (lowest to highest):
+
+    1. User's real ``~/.gemini/config/mcp_config.json`` (re-read on every write;
+       host-resolved headers overlaid onto matching servers; never modified).
+    2. Agent profile ``mcp_servers`` (persisted under *bridge_dir* when supplied
+       and reloaded when *agent_mcp_servers* is ``None`` so they survive rebind).
+    3. The built-in ``"omnigent"`` relay server (always wins collisions).
 
     :param bridge_dir: Native Antigravity bridge directory (holds ``bridge.json``
         and the isolated agy Gemini dir).
     :param python_executable: Python interpreter for the relay command;
         defaults to the current interpreter.
+    :param agent_mcp_servers: Optional resolved agent profile MCP server configs.
+        Pass ``None`` to preserve previously persisted servers on rebind/restart;
+        pass an explicit sequence (including ``[]``) to replace/clear them.
     :returns: Absolute path to the written ``mcp_config.json``.
     """
     write_mcp_bridge_config(bridge_dir)
@@ -664,8 +787,13 @@ def write_mcp_config(
     # and agy needs no variable in its environment. Only the server (same name and
     # URL) the headers were resolved for gets them.
     user_servers.update(overlay_json_servers("agy", user_servers))
-    servers = {**user_servers, **cast("dict[str, object]", relay)}
-    # Inherited server env blocks can hold credentials; this writes owner-only.
+    if agent_mcp_servers is not None:
+        agent_servers: dict[str, object] = dict(_serialize_agent_mcp_servers(agent_mcp_servers))
+        _persist_agent_mcp_servers(bridge_dir, agent_servers)
+    else:
+        agent_servers = _load_persisted_agent_mcp_servers(bridge_dir)
+    servers = {**user_servers, **agent_servers, **cast("dict[str, object]", relay)}
+    # Inherited/profile server env and header blocks can hold credentials; write owner-only.
     atomic_write_json(path, {"mcpServers": servers})
     return path
 
