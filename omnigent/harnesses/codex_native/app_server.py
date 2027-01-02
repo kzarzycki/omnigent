@@ -144,7 +144,6 @@ from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
-    data_dir,
     harness_stderr_capture_enabled,
     log_info_once,
     log_once,
@@ -2307,7 +2306,7 @@ def _probe_codex_home(
             (str(source_home.resolve()), *config_overrides, *filter(None, [config_profile]))
         ).encode("utf-8")
     ).hexdigest()[:12]
-    home = data_dir() / "cache" / "codex-model-probe" / key
+    home = native_bridge_common.native_bridge_data_dir() / "cache" / "codex-model-probe" / key
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The bridge skips files that already exist, and config.toml is copied
     # (not symlinked), so drop the copy to re-read an edited source config.
@@ -2445,12 +2444,16 @@ async def probe_codex_model_options(
         )
     )
     env["CODEX_HOME"] = str(codex_home)
+    # model/list may call the provider, so the probe starts Codex the way sessions do.
+    configured = await asyncio.to_thread(_configured_app_server_command)
+    executable, *launch_args = configured or (resolved_codex,)
     async with _discovery_app_server_client(
-        codex_path=resolved_codex,
+        codex_path=executable,
         env=env,
         cwd=codex_home,
         client_name="omnigent-codex-model-probe",
         config_overrides=config_overrides,
+        launch_args=launch_args,
     ) as client:
         rows = await list_codex_model_options(client)
         preferred_model = None
@@ -2579,6 +2582,8 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     serving model names the previous release printed. The binary is
     resolved the same way the probe launches it. Databricks profile keys also
     include the locally configured host, so repointing a profile is a miss.
+    The configured app-server wrapper is part of the key too: the probe starts
+    Codex through it, and the wrapper can change what model/list returns.
 
     :param launch: The resolved launch (``resolve_native_codex_launch``).
     :param codex_path: Optional Codex executable override, matching the
@@ -2597,6 +2602,7 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
         launch.config_profile,
         tuple(launch.config_overrides),
         binary_identity(codex_path or _find_codex_cli()),
+        _configured_app_server_command(),
     )
 
 

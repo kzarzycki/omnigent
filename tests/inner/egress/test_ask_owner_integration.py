@@ -14,7 +14,7 @@ from tests.inner.egress.test_ask_owner_integration_helpers import (
     get_through,
     start_tls_upstream,
 )
-from tests.inner.egress.test_proxy import _resolve_to_loopback, ca_paths  # noqa: F401
+from tests.inner.egress.test_proxy import _resolve_to_loopback
 from tests.server._reauth_test_helper import approval, reauth_proof
 from tests.server.helpers import create_test_session
 from tests.server.test_approval_egress import (  # noqa: F401
@@ -28,7 +28,7 @@ _HOST = "unlisted.example.com"
 
 
 @pytest.fixture
-async def world(tmp_path, ca_paths, monkeypatch):  # noqa: F811
+async def world(tmp_path, ca_paths, monkeypatch):
     cert_path, key_path, bundle = ca_paths
     app, broker, headers_for = _build_app(tmp_path)
     monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
