@@ -233,6 +233,18 @@ def _reattach_session(monkeypatch, log: list[dict], *, mode: str = "") -> bridge
     return session
 
 
+def _mcp_message(request_id: str, server_name: str = "omnigent") -> dict:
+    return {
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "mcp_message",
+            "server_name": server_name,
+            "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+        },
+    }
+
+
 @pytest.mark.usefixtures("said")
 def test_reattach_answers_unanswered_mcp_can_use_tool_without_new_user_message(monkeypatch):
     log = [
@@ -246,20 +258,65 @@ def test_reattach_answers_unanswered_mcp_can_use_tool_without_new_user_message(m
     ]
     session = _reattach_session(monkeypatch, log)
     session.mcp["omnigent"] = object()  # type: ignore[assignment]
-    monkeypatch.setattr(bridge, "register_mcp", lambda *_: (3, False))
+    order: list[str] = []
+
+    def fake_register(*_args):
+        order.append("register_mcp")
+        queue_events(session, RESULT, first=6)
+        return 5, False
+
+    monkeypatch.setattr(bridge, "register_mcp", fake_register)
+    monkeypatch.setattr(
+        bridge, "send_message", lambda *_: (order.append("send_message") or 5, False)
+    )
     delivered: list[tuple[str, str, dict]] = []
     done = threading.Event()
 
     def fake_deliver(cid: str, req_id: str, decision: dict) -> None:
+        order.append("deliver")
         delivered.append((cid, req_id, decision))
+        queue_events(session, RESULT, first=4)
         done.set()
 
     monkeypatch.setattr(bridge, "deliver", fake_deliver)
     assert bridge.backlog(session, "ping", "") is None
-    queue_events(session, RESULT, first=4)
     assert bridge.run_turn("acp-re", "ping") == "end_turn"
     assert done.wait(timeout=2)
     assert delivered == [(CLOUD_ID, "req-mcp-1", {"behavior": "allow", "updatedInput": {"x": 1}})]
+    assert order.index("deliver") < order.index("register_mcp")
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_answers_pending_mcp_message_before_register_mcp(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {"sequence_num": "3", "source": "worker", "payload": _mcp_message("req-mcp-msg-1")},
+    ]
+    session = _reattach_session(monkeypatch, log)
+    session.mcp["omnigent"] = object()  # type: ignore[assignment]
+    order: list[str] = []
+    done = threading.Event()
+
+    def fake_answer(_s, payload: dict) -> None:
+        order.append(f"answer:{payload['request_id']}")
+        queue_events(session, RESULT, first=4)
+        done.set()
+
+    def fake_register(*_args):
+        order.append("register_mcp")
+        queue_events(session, RESULT, first=6)
+        return 5, False
+
+    monkeypatch.setattr(bridge, "answer_control", fake_answer)
+    monkeypatch.setattr(bridge, "register_mcp", fake_register)
+    monkeypatch.setattr(
+        bridge, "send_message", lambda *_: (order.append("send_message") or 5, False)
+    )
+    assert bridge.backlog(session, "ping", "") is None
+    assert bridge.run_turn("acp-re", "ping") == "end_turn"
+    assert done.wait(timeout=2)
+    assert order == ["answer:req-mcp-msg-1", "register_mcp", "send_message"]
 
 
 @pytest.mark.usefixtures("said")
@@ -284,11 +341,16 @@ def test_reattach_routes_unanswered_builtin_can_use_tool_through_approve(monkeyp
 
     def fake_deliver(cid: str, req_id: str, decision: dict) -> None:
         delivered.append((cid, req_id, decision))
+        queue_events(session, RESULT, first=4)
         done.set()
+
+    def fake_send(*_args):
+        queue_events(session, RESULT, first=6)
+        return 5, False
 
     monkeypatch.setattr(bridge, "approve", fake_approve)
     monkeypatch.setattr(bridge, "deliver", fake_deliver)
-    queue_events(session, RESULT, first=4)
+    monkeypatch.setattr(bridge, "send_message", fake_send)
     assert bridge.run_turn("acp-re", "ping") == "end_turn"
     assert done.wait(timeout=2)
     assert approved == [("Bash", {"command": "echo hi"}, "tu-req-bash-1")]
@@ -323,13 +385,58 @@ def test_reattach_skips_answered_and_cancelled_control_requests(monkeypatch):
 
     def fake_answer(_s, payload: dict) -> None:
         dispatched.append(payload["request_id"])
+        queue_events(session, RESULT, first=9)
         done.set()
 
+    def fake_send(*_args):
+        queue_events(session, RESULT, first=11)
+        return 10, False
+
     monkeypatch.setattr(bridge, "answer_control", fake_answer)
-    queue_events(session, RESULT, first=9)
+    monkeypatch.setattr(bridge, "send_message", fake_send)
     assert bridge.run_turn("acp-re", "ping") == "end_turn"
     assert done.wait(timeout=2)
     assert dispatched == ["req-open"]
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        {"type": "system", "subtype": "init", "permissionMode": "default"},
+        {"type": "system", "subtype": "turn_handoff_available"},
+        {"type": "env_manager_log", "data": "sandbox started"},
+    ],
+)
+def test_scan_controls_settles_requests_from_dead_sandbox_epoch(boundary):
+    events = [
+        {"sequence_num": "1", "source": "worker", "payload": _mcp_message("stale-mcp")},
+        {"sequence_num": "2", "source": "worker", "payload": _can_use_tool("stale-perm", "Bash")},
+        {"sequence_num": "3", "source": "worker", "payload": boundary},
+        {"sequence_num": "4", "source": "worker", "payload": _mcp_message("live-mcp")},
+    ]
+    pending, settled, _asked = bridge._scan_controls(events)
+    assert [p["request_id"] for p in pending] == ["live-mcp"]
+    assert {"stale-mcp", "stale-perm"} <= settled
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_does_not_replay_stale_mcp_message_before_restart(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {"sequence_num": "3", "source": "worker", "payload": _mcp_message("stale-1")},
+        {
+            "sequence_num": "4",
+            "source": "worker",
+            "payload": {"type": "system", "subtype": "turn_handoff_available"},
+        },
+    ]
+    session = _reattach_session(monkeypatch, log)
+    dispatched: list[str] = []
+    monkeypatch.setattr(bridge, "answer_control", lambda _s, p: dispatched.append(p["request_id"]))
+    queue_events(session, RESULT, first=5)
+    assert bridge.run_turn("acp-re", "ping") == "end_turn"
+    assert dispatched == []
 
 
 @pytest.mark.usefixtures("said")
@@ -390,6 +497,55 @@ def test_reattach_and_stream_reapply_permission_mode_without_looping(monkeypatch
 
 
 @pytest.mark.usefixtures("said")
+def test_reattach_reapplies_permission_mode_without_stream_init(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {
+            "sequence_num": "3",
+            "payload": {
+                "type": "system",
+                "subtype": "init",
+                "permissionMode": "default",
+                "worker_epoch": 1,
+                "uuid": "u1",
+            },
+        },
+    ]
+    posted: list[dict] = []
+    monkeypatch.setattr(bridge, "post_event", lambda _cid, payload: posted.append(payload) or 10)
+    session = _reattach_session(monkeypatch, log, mode="bypassPermissions")
+    queue_events(session, RESULT, first=4)
+    assert bridge.run_turn("acp-re", "ping") == "end_turn"
+    assert len(posted) == 1
+    assert posted[0]["request"] == {"subtype": "set_permission_mode", "mode": "bypassPermissions"}
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_does_not_resend_plan_mode(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {
+            "sequence_num": "3",
+            "payload": {
+                "type": "system",
+                "subtype": "init",
+                "permissionMode": "default",
+                "worker_epoch": 1,
+                "uuid": "u1",
+            },
+        },
+    ]
+    posted: list[dict] = []
+    monkeypatch.setattr(bridge, "post_event", lambda _cid, payload: posted.append(payload) or 10)
+    session = _reattach_session(monkeypatch, log, mode="plan")
+    queue_events(session, RESULT, first=4)
+    assert bridge.run_turn("acp-re", "ping") == "end_turn"
+    assert posted == []
+
+
+@pytest.mark.usefixtures("said")
 def test_reattach_does_not_resend_after_earlier_refusal(monkeypatch):
     log = [
         {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
@@ -413,3 +569,202 @@ def test_reattach_does_not_resend_after_earlier_refusal(monkeypatch):
     assert bridge.run_turn("acp-re", "ping") == "end_turn"
     assert posted == []
     assert session.permission_mode_refused is True
+
+
+def test_permission_mode_refused_matches_mode_suffix():
+    events = [
+        {"sequence_num": "1", "payload": reply("set_permission_mode-x-auto")},
+    ]
+    assert bridge._permission_mode_refused(events, "auto") is True
+    assert bridge._permission_mode_refused(events, "bypassPermissions") is False
+    assert bridge._permission_mode_refused(events) is True
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_follows_from_last_fetched_event_closing_gap(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+    ]
+    monkeypatch.setattr(bridge, "fetch_events", lambda *_: (list(log), None))
+    bridge.remember("acp-gap", CLOUD_ID)
+    bridge.remember(f"seen:{CLOUD_ID}", "2")
+    session = bridge.SESSIONS["acp-gap"] = bridge.Session("/repo", "acp-gap")
+    session.cloud_id = CLOUD_ID
+    answered: list[str] = []
+    done = threading.Event()
+
+    def fake_answer(_s, payload: dict) -> None:
+        answered.append(payload["request_id"])
+        done.set()
+
+    def fake_send(*_args):
+        # A control_request arrives after fetch_events and before the posted message.
+        log.append(
+            {"sequence_num": "3", "source": "worker", "payload": _can_use_tool("gap", "Bash")}
+        )
+        log.append(
+            {"sequence_num": "4", "source": "client", "payload": {"type": "user", "message": {}}}
+        )
+        log.append({"sequence_num": "5", "source": "worker", "payload": RESULT})
+        return 4, False
+
+    def fake_stream(_cid, after):
+        for event in list(log):
+            if int(event["sequence_num"]) > after:
+                yield event
+
+    monkeypatch.setattr(bridge, "answer_control", fake_answer)
+    monkeypatch.setattr(bridge, "send_message", fake_send)
+    monkeypatch.setattr(bridge, "stream_events", fake_stream)
+    assert bridge.run_turn("acp-gap", "new") == "end_turn"
+    assert done.wait(timeout=2)
+    assert answered == ["gap"]
+    session.detached.set()
+
+
+def test_reapply_permission_mode_retries_after_post_failure(monkeypatch):
+    import urllib.error
+
+    session = bridge.Session("/repo", "acp-retry")
+    session.cloud_id = CLOUD_ID
+    session.source["permission_mode"] = "bypassPermissions"
+    init_payload = {
+        "type": "system",
+        "subtype": "init",
+        "permissionMode": "default",
+        "worker_epoch": 1,
+        "uuid": "u1",
+    }
+    posted: list[dict] = []
+
+    def fail_post(*_args):
+        raise urllib.error.URLError("no route")
+
+    monkeypatch.setattr(bridge, "post_event", fail_post)
+    assert bridge.reapply_permission_mode(session, init_payload, 1) is False
+    monkeypatch.setattr(bridge, "post_event", lambda _cid, payload: posted.append(payload) or 9)
+    assert bridge.reapply_permission_mode(session, init_payload, 1) is True
+    assert len(posted) == 1
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_survives_failed_mode_post(monkeypatch):
+    import urllib.error
+
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {
+            "sequence_num": "3",
+            "payload": {
+                "type": "system",
+                "subtype": "init",
+                "permissionMode": "default",
+                "worker_epoch": 1,
+                "uuid": "u1",
+            },
+        },
+    ]
+
+    def fail_post(*_args):
+        raise urllib.error.URLError("no route")
+
+    monkeypatch.setattr(bridge, "post_event", fail_post)
+    session = _reattach_session(monkeypatch, log, mode="bypassPermissions")
+    queue_events(session, RESULT, first=4)
+    assert bridge.run_turn("acp-re", "ping") == "end_turn"
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_fetches_events_once(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+    ]
+    fetches = 0
+
+    def counting_fetch(*_args):
+        nonlocal fetches
+        fetches += 1
+        return list(log), None
+
+    monkeypatch.setattr(bridge, "fetch_events", counting_fetch)
+    bridge.remember("acp-fetch", CLOUD_ID)
+    bridge.remember(f"seen:{CLOUD_ID}", "2")
+    session = bridge.SESSIONS["acp-fetch"] = bridge.Session("/repo", "acp-fetch")
+    session.cloud_id = CLOUD_ID
+    session.reader = threading.current_thread()
+    queue_events(session, RESULT, first=4)
+    assert bridge.run_turn("acp-fetch", "ping") == "end_turn"
+    assert fetches == 1
+
+
+def test_reattach_surviving_mutant_guards(monkeypatch):
+    # m12: detached session skips dispatch
+    session = bridge.Session("/repo", "acp-m")
+    session.cloud_id = CLOUD_ID
+    session.detached.set()
+    called: list[str] = []
+    monkeypatch.setattr(bridge, "answer_control", lambda _s, p: called.append(p["request_id"]))
+    assert session.dispatch_control(_can_use_tool("d1", "Bash")) is False
+    assert called == []
+
+    # m14: init without permissionMode does not send
+    session.detached.clear()
+    session.source["permission_mode"] = "bypassPermissions"
+    posted: list[dict] = []
+    monkeypatch.setattr(bridge, "post_event", lambda _cid, payload: posted.append(payload) or 9)
+    assert (
+        bridge.reapply_permission_mode(
+            session, {"type": "system", "subtype": "init", "uuid": "no-mode"}, 1
+        )
+        is False
+    )
+    assert posted == []
+
+    # m15: dispatch_control marks request id in answering before worker finishes
+    gate = threading.Event()
+    monkeypatch.setattr(bridge, "answer_control", lambda _s, _p: gate.wait(timeout=2))
+    assert session.dispatch_control(_can_use_tool("a1", "Bash")) is True
+    assert "a1" in session.answering
+    gate.set()
+
+    # m16: reset_unstarted clears dispatched_controls and seen_init_keys
+    assert "a1" in session.dispatched_controls
+    session.seen_init_keys.add(("epoch", "u1"))
+    session.reset_unstarted()
+    assert not session.dispatched_controls
+    assert not session.seen_init_keys
+
+    # m17: subagent result does not settle parent control requests
+    events = [
+        {"sequence_num": "1", "source": "worker", "payload": _can_use_tool("parent-req", "Bash")},
+        {
+            "sequence_num": "2",
+            "source": "worker",
+            "payload": {**RESULT, "parent_tool_use_id": "sub"},
+        },
+    ]
+    pending, settled, _asked = bridge._scan_controls(events)
+    assert [p["request_id"] for p in pending] == ["parent-req"]
+    assert "parent-req" not in settled
+
+    # m19: newest system:init wins over an older one
+    inits = [
+        {
+            "sequence_num": "1",
+            "payload": {"type": "system", "subtype": "init", "permissionMode": "default"},
+        },
+        {
+            "sequence_num": "5",
+            "payload": {
+                "type": "system",
+                "subtype": "init",
+                "permissionMode": "bypassPermissions",
+            },
+        },
+    ]
+    latest = bridge._latest_init(inits)
+    assert latest is not None and latest[0] == 5
+    assert latest[1]["permissionMode"] == "bypassPermissions"

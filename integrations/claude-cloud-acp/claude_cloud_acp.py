@@ -2418,8 +2418,15 @@ def _scan_controls(events: list[dict]) -> tuple[list[dict], frozenset[str], dict
                 settled.add(payload.get("request_id"))
             elif payload.get("parent_tool_use_id"):
                 continue  # a sub-agent's step
-            elif kind == "result":
-                settled |= asked.keys()  # a turn's requests end with it
+            elif (
+                kind == "result"
+                or kind == "env_manager_log"
+                or (
+                    kind == "system"
+                    and payload.get("subtype") in ("init", "turn_handoff_available")
+                )
+            ):
+                settled |= asked.keys()  # a turn or sandbox epoch ended
         except Exception as exc:  # noqa: BLE001 — as in :func:`_mapped`
             _skip_event(payload, exc)
     pending = [
@@ -2463,8 +2470,8 @@ def _latest_init(events: list[dict]) -> tuple[int, dict] | None:
     return latest
 
 
-def _permission_mode_refused(events: list[dict]) -> bool:
-    """Whether any ``set_permission_mode`` request in *events* was refused."""
+def _permission_mode_refused(events: list[dict], mode: str = "") -> bool:
+    """Whether ``set_permission_mode`` for *mode* (or any mode if empty) was refused."""
     for event in events:
         payload = _obj(event.get("payload"))
         if payload.get("type") != "control_response":
@@ -2472,7 +2479,8 @@ def _permission_mode_refused(events: list[dict]) -> bool:
         response = _obj(payload.get("response"))
         request_id = str(response.get("request_id") or "")
         if response.get("subtype") == "error" and request_id.startswith("set_permission_mode-"):
-            return True
+            if not mode or request_id.endswith(f"-{mode}"):
+                return True
     return False
 
 
@@ -2489,9 +2497,9 @@ def reapply_permission_mode(s: Session, init_payload: dict, seq: int) -> bool:
     key = _init_key(init_payload, seq)
     if key in s.seen_init_keys:
         return False
-    s.seen_init_keys.add(key)
     actual = init_payload.get("permissionMode")
     if not isinstance(actual, str) or actual == mode:
+        s.seen_init_keys.add(key)
         return False
     req = control_event({"subtype": "set_permission_mode", "mode": mode})["payload"]
     try:
@@ -2499,6 +2507,7 @@ def reapply_permission_mode(s: Session, init_payload: dict, seq: int) -> bool:
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         log(f"{s.cloud_id}: failed to re-apply permission_mode {mode}: {exc}")
         return False
+    s.seen_init_keys.add(key)
     log(f"{s.cloud_id}: re-applied permission_mode {mode} (init reported {actual})")
     return True
 
@@ -2835,12 +2844,18 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         behind = None if s.caught_up else backlog(s, text, prompt, shown_from, events=events)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, "could not reach the cloud session")) from exc
+    pending: list[dict] = []
+    settled: frozenset[str] = frozenset()
+    asked: dict[str, int] = {}
+    last_fetched = 0
     if events:
-        if _permission_mode_refused(events):
+        last_fetched = max((int(e["sequence_num"]) for e in events), default=0)
+        mode = desired_permission_mode(s)
+        if mode and _permission_mode_refused(events, mode):
             s.permission_mode_refused = True
         if latest := _latest_init(events):
             reapply_permission_mode(s, latest[1], latest[0])
-        pending, _settled, _asked = _scan_controls(events)
+        pending, settled, asked = _scan_controls(events)
         for pending_payload in pending:
             s.dispatch_control(pending_payload)
     if not record:
@@ -2878,6 +2893,16 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
                 text, again, item_id = CONTINUE_PROMPT, False, ""
         elif same or stop == "cancelled" or (own is not None and s.mirrored > own):
             return stop
+    elif pending:
+        # Answer and finish the open turn before registering MCP or posting,
+        # otherwise mcp_set_servers({}) tears down an in-flight MCP call.
+        follow_from = min(asked[p["request_id"]] for p in pending) - 1
+        log(f"{s.cloud_id}: mirroring pending control turn from {follow_from} before sending")
+        thought(acp_id, "[cloud] finishing a pending request before sending this message\n")
+        s.follow(follow_from, settled)
+        stop = _mirror(acp_id, s, follow_from)
+        if stop == "cancelled":
+            return stop
     check_model(acp_id, s)
     check_effort(s)
     try:
@@ -2886,7 +2911,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         raise RuntimeError(describe_api_error(exc, "could not resume the cloud session")) from exc
     if unarchived:
         thought(acp_id, "[cloud] unarchived the session; files from before the archive are gone\n")
-    s.follow(after)
+    s.follow(min(last_fetched, after) if events else after, settled)
     return _continued(acp_id, s, _mirror(acp_id, s, after), again)
 
 
@@ -2978,10 +3003,12 @@ def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
         if kind == "control_response":
             response = _obj(payload.get("response"))
             request_id = str(response.get("request_id") or "")
+            mode = desired_permission_mode(s)
             if response.get("subtype") == "error" and request_id.startswith(
                 "set_permission_mode-"
             ):
-                s.permission_mode_refused = True
+                if not mode or request_id.endswith(f"-{mode}"):
+                    s.permission_mode_refused = True
         elif kind == "system" and payload.get("subtype") == "init":
             reapply_permission_mode(s, payload, seq)
         if kind == "assistant":

@@ -188,8 +188,11 @@ read-only, such as `Read` and `Grep`, never ask.
   `CLAUDE_CLOUD_PERMISSION_MODE`); the bridge sends `bypassPermissions` and `auto`
   only. The start runs either way, and its reply carries one line when the mode was
   not set: the cloud's error for a sent mode it refuses, or that the bridge does
-  not send that mode. This is separate from Omnigent's session `permission_mode`,
-  which is not forwarded to the VM.
+  not send that mode. The bridge also re-sends `set_permission_mode` on re-attach
+  and after a worker restart when `system:init` reports a different mode, stopping
+  after a refusal (which surfaces `[cloud] permission mode … was not set` in the
+  reply). This is separate from Omnigent's session `permission_mode`, which is not
+  forwarded to the VM.
 - **Undocumented API:** the events endpoints are not part of the documented
   public API, so they can change without notice. Sends go out unsigned and
   without a trusted-device token; an account whose sessions require either gets
