@@ -598,6 +598,10 @@ def _command_position_params(
             continue
         pname = _arg_param_name(stripped_js[arg_start:arg_end], params)
         if pname is not None:
+            if arg_start < arg_end and code[arg_start] in ("'", '"'):
+                _, is_dyn, _ = _scan_arg_at(code, arg_start)
+                if not is_dyn:
+                    continue
             cmd_params.add(pname)
     return cmd_params
 
@@ -884,6 +888,15 @@ def _scan_js_repl(
         while k < n and code[k].isspace():
             k += 1
         if k < n and code[k] == "`":
+            tmpl_body = _scan_template_literal_body(code, k)
+            if tmpl_body is not None:
+                after = k + len(tmpl_body) + 2
+                while after < n and code[after].isspace():
+                    after += 1
+                if after < n and code[after] == "+":
+                    sh_calls.append(
+                        (call_pos, kind, tmpl_body, _is_dynamic_concat_prefix(tmpl_body))
+                    )
             out.append(code[open_paren : k + 1])
             return _scan_template_body(k + 1, call_pos, k + 1)
         lit, is_dyn, _ = _scan_call_arg_at(code, open_paren)
