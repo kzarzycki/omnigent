@@ -893,6 +893,7 @@ async def test_app_runner_disconnect_crash_and_reconnect_wait_lifecycle(
 
     live_conn = types.SimpleNamespace(
         generation=2,
+        connected_at=0.0,
         hello=types.SimpleNamespace(capabilities=set()),
     )
     monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: live_conn)

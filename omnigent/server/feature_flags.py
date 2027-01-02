@@ -71,6 +71,7 @@ class Feature(StrEnum):
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
+    TIMER_HOST_RETRIES = "timer_host_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -140,6 +141,8 @@ class Feature(StrEnum):
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     SLIDING_BROWSER_SESSIONS = "sliding_browser_sessions"
     PHONE_PUSH = "phone_push"
+    ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
+    WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
 
 
 class FeatureIntent(StrEnum):
@@ -442,6 +445,21 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_HOST_RETRIES,
+        description=(
+            "Fire a timer again after a jittered, growing wait when its wake was refused, "
+            "before anything was sent, because the session's host is connected to another "
+            "replica: for up to 30 minutes after it was due, and for a repeating timer only "
+            "before its next firing. Off, such a firing fails as before. Safe beside older "
+            "database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        # On by default; remove the flag and its off path in 0.34.0.
+        review_by_release="0.34.0",
+        default_enabled=True,
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -1089,6 +1107,29 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.36.0",
     ),
+    FeatureDefinition(
+        feature=Feature.ROTATION_MOVES_SCHEDULED_TASKS,
+        description=(
+            "When a host reconnects under a new host id, move up to 10,000 scheduled tasks "
+            "pinned to its old id onto the new one, and refuse a pin that would put more "
+            "than 10,000 tasks on one host"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKER_TASK_CHAIN_REVIEW,
+        description=(
+            "Give a scheduled-task create or update from a worker another agent started "
+            "the strictest review in its session chain, instead of always asking"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1326,6 +1367,24 @@ def managed_resume_single_flight_enabled() -> bool:
     neither and resumes exactly as before.
     """
     return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+
+
+def rotation_moves_scheduled_tasks_enabled() -> bool:
+    """
+    Whether a host-id rotation moves its pinned scheduled tasks, and pins are capped per host.
+
+    Read at each rotation and pin write before any scheduled-task query, so off adds none.
+    """
+    return _serving_feature_enabled(Feature.ROTATION_MOVES_SCHEDULED_TASKS)
+
+
+def worker_task_chain_review_enabled() -> bool:
+    """
+    Whether a worker's scheduled-task change is reviewed against its session chain.
+
+    Read at each such change before any chain query, so off asks as before and adds none.
+    """
+    return _serving_feature_enabled(Feature.WORKER_TASK_CHAIN_REVIEW)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

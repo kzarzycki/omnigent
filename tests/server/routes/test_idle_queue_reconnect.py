@@ -119,7 +119,7 @@ def hooks(
     callbacks: dict[str, Any], app: FastAPI, runner: _Runner, monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, _Hook]:
     """Run the server's own connect hooks, with the tunnel and session init stood in."""
-    connection = types.SimpleNamespace(generation=1)
+    connection = types.SimpleNamespace(generation=1, connected_at=0.0)
     # The stand-in runner has no status stream to relay.
     monkeypatch.setattr(sessions_facade, "_ensure_runner_relay", lambda *a, **k: None)
 
