@@ -66,6 +66,7 @@ def test_touch_bridge_files_refreshes_regular_files_and_skips_non_regular(
         os.mkfifo(fifo)
         os.utime(fifo, (four_days_ago, four_days_ago))
 
+    follow_symlinks_supported = os.utime in os.supports_follow_symlinks
     utime_calls: list[tuple[Path, dict[str, object]]] = []
     real_utime = os.utime
 
@@ -74,7 +75,7 @@ def test_touch_bridge_files_refreshes_regular_files_and_skips_non_regular(
         real_utime(path, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(native_bridge_common.os, "utime", recording_utime)
-    if real_utime in os.supports_follow_symlinks:
+    if follow_symlinks_supported:
         monkeypatch.setattr(
             native_bridge_common.os,
             "supports_follow_symlinks",
@@ -93,7 +94,7 @@ def test_touch_bridge_files_refreshes_regular_files_and_skips_non_regular(
     assert subdir.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
     if fifo.exists():
         assert fifo.stat().st_mtime == pytest.approx(four_days_ago, abs=2.0)
-    if real_utime in os.supports_follow_symlinks:
+    if follow_symlinks_supported:
         assert utime_calls == [(target, {"follow_symlinks": False})]
     else:
         assert utime_calls == [(target, {})]
@@ -144,7 +145,7 @@ def test_prune_invokes_on_live_dir_only_for_live_owners(tmp_path: Path) -> None:
     prior_boot = root / "prior-boot"
     prior_boot.mkdir()
     claim_lines = (live / "owner.pid").read_text(encoding="utf-8").splitlines()
-    prior_boot_lines = ["999999"]
+    prior_boot_lines = [str(os.getpid())]
     for line in claim_lines[1:]:
         prior_boot_lines.append("boot=previous-boot" if line.startswith("boot=") else line)
     if not any(line.startswith("boot=") for line in claim_lines[1:]):
@@ -159,6 +160,18 @@ def test_prune_invokes_on_live_dir_only_for_live_owners(tmp_path: Path) -> None:
     assert pruned == 1
     assert prior_boot.exists()
     assert seen == [live]
+
+
+def test_owner_is_alive_returns_false_on_overflow(tmp_path: Path) -> None:
+    """An OverflowError from process_alive treats the owner claim as not live."""
+    native_bridge_common.write_owner_pid_marker(tmp_path)
+    claim = owner_claim.read_owner_claim(tmp_path)
+    assert claim is not None
+
+    def raising_overflow(_pid: int) -> bool:
+        raise OverflowError("pid out of range")
+
+    assert owner_claim.owner_is_alive(claim, process_alive=raising_overflow) is False
 
 
 def test_prune_continues_when_on_live_dir_raises(tmp_path: Path) -> None:

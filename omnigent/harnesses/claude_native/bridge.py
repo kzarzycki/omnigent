@@ -86,7 +86,6 @@ from omnigent.harnesses.claude_native import (
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import is_compaction_rewrite
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
-from omnigent.harnesses.claude_native.mcp_controls import MCP_LAUNCH_CONTEXT_FILE
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import CONTEXT_RAW_FILE
 from omnigent.harnesses.claude_native.submit_verification import (
@@ -138,6 +137,9 @@ from omnigent.harnesses.native_mcp_server import (
     warn_if_connection_files_missing as warn_if_connection_files_missing,
 )
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.inner.hook_scripts.subagent_router import (
+    ADVERTISEMENT_FILE as _SUBAGENT_ROUTER_FILE,
+)
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
@@ -2138,6 +2140,7 @@ def prepare_bridge_dir(
 # Launch-time files written once and never rewritten on subsequent turns;
 # refreshed on relay updates and maintenance sweeps so macOS's 3-day $TMPDIR
 # cleaner does not reap them while a session stays alive.
+MCP_LAUNCH_CONTEXT_FILE = "mcp-launch-context.json"
 _LAUNCH_KEEPALIVE_FILES: tuple[str, ...] = (
     _CONFIG_FILE,
     _TOOL_RELAY_FILE,
@@ -2150,6 +2153,9 @@ _LAUNCH_KEEPALIVE_FILES: tuple[str, ...] = (
     _TOOL_RELAY_ENV_FILE,
     _TMUX_FILE,
     MCP_LAUNCH_CONTEXT_FILE,
+    _SUBAGENT_ROUTER_FILE,
+    _RESUME_COST_BASELINE_FILE,
+    _DECLINED_PROJECT_MCP_FILE,
     native_bridge_common.OWNER_PID_FILENAME,
 )
 
@@ -12425,8 +12431,16 @@ def _tool_relay_handler_factory(
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
-            if bridge_dir is not None and not self._bridge_left_relay_session():
-                touch_bridge_files(bridge_dir)
+            if bridge_dir is not None:
+                active_session_id = (
+                    read_active_session_id(bridge_dir) if session_id is not None else None
+                )
+                if (
+                    session_id is None
+                    or active_session_id == session_id
+                    or (active_session_id is None and not _under_claude_native_root(bridge_dir))
+                ):
+                    touch_bridge_files(bridge_dir)
             if self.path == "/hook/claude/memory-permission":
                 self._send_json(
                     memory_permission(payload) if memory_permission is not None else {}
