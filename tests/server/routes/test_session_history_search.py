@@ -585,3 +585,167 @@ async def test_search_history_timeout_on_slow_empty_query_and_candidate_selectio
     )
     assert resp.status_code == 200
     assert resp.json() == {"data": [], "has_more": False, "truncated": True}
+
+
+@pytest.mark.asyncio
+async def test_in_process_get_history_preserves_sparse_scan_cursor(
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-2 F1: in-process sys_session_get_history propagates last_id when items is empty."""
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from omnigent.tools.base import ToolContext
+    from omnigent.tools.builtins.spawn import SysSessionGetHistoryTool
+
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation(agent_id=agent_id, title="Parent")
+    child = store.create_conversation(
+        agent_id=agent_id,
+        title="worker:Child",
+        parent_conversation_id=parent.id,
+    )
+    origin_items = store.append(
+        child.id,
+        [
+            _msg("user", "Meta noise 1", created_by=ALICE, is_meta=True),
+            _msg("user", "Meta noise 2", created_by=ALICE, is_meta=True),
+            _msg("user", "Actual human message", created_by=ALICE),
+        ],
+    )
+
+    monkeypatch.setattr("omnigent.runtime.get_conversation_store", lambda: store)
+    monkeypatch.setattr(store_mod, "bounded_store_reads_enabled", lambda: True)
+    monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL", 2)
+
+    ctx = ToolContext(
+        task_id="task_placeholder",
+        agent_id=agent_id,
+        conversation_id=parent.id,
+    )
+    tool = SysSessionGetHistoryTool()
+    page1 = json.loads(
+        tool.invoke(
+            json.dumps(
+                {
+                    "conversation_id": child.id,
+                    "order": "asc",
+                    "origin": "human",
+                    "tail_items": 1,
+                }
+            ),
+            ctx,
+        )
+    )
+    assert page1["items"] == []
+    assert page1["has_more"] is True
+    assert page1["last_id"] == origin_items[1].id
+
+    page2 = json.loads(
+        tool.invoke(
+            json.dumps(
+                {
+                    "conversation_id": child.id,
+                    "order": "asc",
+                    "origin": "human",
+                    "tail_items": 1,
+                    "after": page1["last_id"],
+                }
+            ),
+            ctx,
+        )
+    )
+    assert [item["id"] for item in page2["items"]] == [origin_items[2].id]
+    assert page2["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_history_factory_scope_filters_before_candidate_cap(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-2 F2: out-of-scope project sessions never trigger truncated=True."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.routes.sessions import routes_items
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    multi_user_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    monkeypatch.setattr(routes_items, "_SEARCH_HISTORY_MAX_CANDIDATES", 1)
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+
+    p1 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "OwnScopedProj"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    p2 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "OtherScopedProj"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        p1, actor_user_id=ALICE, changes={"enabled": True}
+    )
+
+    caller_sid = _seed_session(db_uri, agent_id, ALICE, title="ScopedCaller", project_id=p1)
+    scoped_headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, caller_sid),
+        ORCHESTRATION_SOURCE_HEADER: caller_sid,
+    }
+
+    before_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"project_id": p2, "query": "HiddenNeedle"},
+        headers=scoped_headers,
+    )
+    assert before_resp.status_code == 200
+    assert before_resp.json() == {"data": [], "has_more": False, "truncated": False}
+
+    store = SqlAlchemyConversationStore(db_uri)
+    for idx in range(2):
+        other_sid = _seed_session(db_uri, agent_id, ALICE, title=f"Other {idx}", project_id=p2)
+        store.append(other_sid, [_msg("user", "HiddenNeedle", created_by=ALICE)])
+
+    after_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"project_id": p2, "query": "HiddenNeedle"},
+        headers=scoped_headers,
+    )
+    assert after_resp.status_code == 200
+    assert after_resp.json() == before_resp.json()
+
+
+@pytest.mark.asyncio
+async def test_search_history_candidate_deadline_returns_promptly(
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-2 F3: delayed candidate lookup returns truncated=True within timeout_s."""
+    import time
+
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    _seed_session(db_uri, agent_id, ALICE, title="Delayed Lookup Session")
+    orig_list = SqlAlchemyConversationStore.list_conversations
+
+    def _delayed_list(
+        self: SqlAlchemyConversationStore, *args: object, **kwargs: object
+    ) -> object:
+        time.sleep(0.30)
+        return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _delayed_list)
+    started = time.monotonic()
+    resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "anything", "timeout_s": 0.05},
+        headers=_as_user(ALICE),
+    )
+    elapsed = time.monotonic() - started
+    assert resp.status_code == 200
+    assert resp.json() == {"data": [], "has_more": False, "truncated": True}
+    assert elapsed < 0.25

@@ -2250,8 +2250,29 @@ class SysSessionGetHistoryTool(Tool):
         # Default tail fetches newest-first then reverses to chronological so
         # the LLM reads top-to-bottom; explicit cursors/order keep API order.
         ordered_items = list(reversed(page.data)) if default_tail else list(page.data)
-        first_id = ordered_items[0].id if ordered_items else None
-        last_id = ordered_items[-1].id if ordered_items else None
+        if default_tail:
+            # Reversing desc -> asc swaps which end holds the continuation cursor.
+            first_id = (
+                page.last_id
+                if page.last_id is not None
+                else (ordered_items[0].id if ordered_items else None)
+            )
+            last_id = (
+                page.first_id
+                if page.first_id is not None
+                else (ordered_items[-1].id if ordered_items else None)
+            )
+        else:
+            first_id = (
+                page.first_id
+                if page.first_id is not None
+                else (ordered_items[0].id if ordered_items else None)
+            )
+            last_id = (
+                page.last_id
+                if page.last_id is not None
+                else (ordered_items[-1].id if ordered_items else None)
+            )
         items: list[dict[str, Any]] = [
             _project_activity_item(
                 item,

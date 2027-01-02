@@ -827,6 +827,21 @@ def register_history_search_routes(
             # Fail closed with 401 when auth is enabled and caller is unauthenticated.
             user_id = _require_user(request, auth_provider)
 
+            scope_guard = request.app.state.agent_session_scope if scoped else None
+
+            def _filter_scope(rows: list[Conversation]) -> list[Conversation]:
+                if scope_guard is None or not rows:
+                    return rows
+                loaded = conversation_store.get_conversations(
+                    [c.id for c in rows],
+                    label_keys=SESSION_SCOPE_LABEL_KEYS,
+                )
+                with_labels = [loaded[c.id] for c in rows if c.id in loaded]
+                if not with_labels:
+                    return []
+                hidden = scope_guard.hidden_ids(request, with_labels)
+                return [c for c in with_labels if c.id not in hidden]
+
             def _resolve_multi() -> tuple[list[Conversation], bool]:
                 with shared_read_scope():
                     truncated = False
@@ -848,15 +863,10 @@ def register_history_search_routes(
                                 conversation_store,
                             )
                             candidates = [c for c in candidates if c.id in allowed_ids]
+                        candidates = _filter_scope(candidates)
                         if len(candidates) > _SEARCH_HISTORY_MAX_CANDIDATES:
                             candidates = candidates[:_SEARCH_HISTORY_MAX_CANDIDATES]
                             truncated = True
-                        if scoped and candidates:
-                            loaded = conversation_store.get_conversations(
-                                [c.id for c in candidates],
-                                label_keys=SESSION_SCOPE_LABEL_KEYS,
-                            )
-                            candidates = [loaded[c.id] for c in candidates if c.id in loaded]
                         return candidates, truncated
 
                     is_admin = bool(
@@ -891,12 +901,7 @@ def register_history_search_routes(
                                 conversation_store,
                             )
                             page_convs = [c for c in page_convs if c.id in allowed_ids]
-                        if scoped and page_convs:
-                            loaded = conversation_store.get_conversations(
-                                [c.id for c in page_convs],
-                                label_keys=SESSION_SCOPE_LABEL_KEYS,
-                            )
-                            page_convs = [loaded[c.id] for c in page_convs if c.id in loaded]
+                        page_convs = _filter_scope(page_convs)
                         remaining_slots = _SEARCH_HISTORY_MAX_CANDIDATES - len(candidates)
                         if len(page_convs) > remaining_slots:
                             candidates.extend(page_convs[:remaining_slots])
@@ -911,9 +916,16 @@ def register_history_search_routes(
                         cursor = page.last_id
                     return candidates, truncated
 
-            authorized_convs, candidates_truncated = await asyncio.to_thread(_resolve_multi)
-            if scoped and authorized_convs:
-                authorized_convs = await visible_sessions(request, authorized_convs)
+            remaining_for_candidates = deadline - time.monotonic()
+            if remaining_for_candidates <= 0:
+                return {"data": [], "has_more": False, "truncated": True}
+            try:
+                authorized_convs, candidates_truncated = await asyncio.wait_for(
+                    asyncio.to_thread(_resolve_multi),
+                    timeout=remaining_for_candidates,
+                )
+            except TimeoutError:
+                return {"data": [], "has_more": False, "truncated": True}
 
         remaining_s = deadline - time.monotonic()
         if not authorized_convs:

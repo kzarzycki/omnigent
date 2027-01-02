@@ -8774,7 +8774,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if last_id is not None:
                     stmt = stmt.where(SqlConversationMetadata.id > last_id)
-                batch = list(meta_sess.scalars(stmt))
+                if deadline is not None:
+                    rows, stmt_timed_out = _execute_with_deadline(
+                        meta_sess,
+                        stmt,
+                        deadline=deadline,
+                        dialect_name=self._engine.dialect.name,
+                    )
+                    if stmt_timed_out:
+                        break
+                    batch = [str(row[0]) for row in rows]
+                else:
+                    batch = list(meta_sess.scalars(stmt))
                 if not batch:
                     break
                 all_ids.extend(batch)
