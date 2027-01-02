@@ -258,16 +258,45 @@ _VAR_TOKEN_RE = re.compile(
     r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?::-)?\})"
 )
 _DYNAMIC_REPL_SOURCE_RE = re.compile(
-    r"(?:\bsh|(?<![\w$])\$)\s*\((?!\s*['\"`])"
-    r"|\bsh\s*\(\s*(?:''|\"\"|``)\s*\+"
-    r"|(?<!\.)\b(?:exec|eval)\s*\("
-    r"|\b(?:execSync|spawnSync)\s*\("
+    r"(?<!\.)\b(?:exec|eval)\s*\("
+    r"|\(\s*0\s*,\s*eval\s*\)\s*\("
     r"|\bnew\s+Function\s*\("
+    r"|\b(?:cp|child_process)\s*\.\s*exec\s*\((?!\s*['\"`])"
+    r"|\b(?:execSync|spawnSync)\s*\((?!\s*['\"`])"
 )
-_DYNAMIC_TEMPLATE_BODY_RE = re.compile(
-    r"^\s*\$\{"
-    r"|\$\{\{\s*raw\s*:"
-    r"|^\s*(?:ba)?sh\s+-[a-z]*c\s+\$\{"
+_SPAWN_INTERP_C_RE = re.compile(
+    r"\bspawnSync\s*\(\s*(['\"])(?:[^'\"\\]*/)?(?:sh|bash|zsh|dash|python3?|node|ruby|perl)\1"
+    r"\s*,\s*\[\s*(['\"])-[a-zA-Z]*c\2\s*,\s*(?!['\"`])"
+)
+_JS_REGEX_PREV_KEYWORDS = frozenset(
+    {
+        "return",
+        "throw",
+        "case",
+        "delete",
+        "void",
+        "typeof",
+        "yield",
+        "await",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "do",
+        "else",
+        "export",
+        "default",
+    }
+)
+_JS_REGEX_PREV_CHARS = frozenset("([{,;:?=!&|^~+-*%<>/}")
+_INTERPRETER_CMDS = frozenset(
+    {"sh", "bash", "zsh", "dash", "python", "python3", "node", "ruby", "perl"}
+)
+_HEREDOC_MARKER_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))")
+_DASH_C_FLAG_RE = re.compile(r"^-[a-zA-Z]*c$")
+_WRITTEN_PATH_RE = re.compile(r"\b(?:write|writeFileSync|writeFile)\s*\(\s*(['\"])([^'\"]+)\1\s*,")
+_LOCAL_SH_DEF_RE = re.compile(
+    r"\b(?:async\s+)?function\s+sh\s*\(|\b(?:const|let|var)\s+sh\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
 )
 _REPL_HIGH_SIGNAL_ACTIVITIES = frozenset({"e2e", "verifying", "testing", "building"})
 
@@ -300,14 +329,19 @@ def _parse_pure_assignments(stmt: str) -> list[tuple[str, str | None]] | None:
             i += 1
         if i >= n:
             break
-        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=", s[i:])
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)", s[i:])
         if m is None:
             return None
         name = m.group(1)
+        is_append = m.group(2) == "+="
         i += m.end()
         val_start = i
         sq = dq = bt = False
         paren_depth = 0
+        subst_dq_stack: list[bool] = []
+        if i < n and s[i] == "(":
+            paren_depth = 1
+            i += 1
         while i < n:
             ch = s[i]
             if ch == "\\" and not sq and i + 1 < n:
@@ -325,31 +359,194 @@ def _parse_pure_assignments(stmt: str) -> list[tuple[str, str | None]] | None:
                 bt = not bt
                 i += 1
                 continue
+            if not sq and not bt and ch == "$" and i + 1 < n and s[i + 1] == "(":
+                subst_dq_stack.append(dq)
+                dq = False
+                paren_depth += 1
+                i += 2
+                continue
             if not sq and not dq and not bt:
-                if ch == "$" and i + 1 < n and s[i + 1] == "(":
-                    paren_depth += 1
-                    i += 2
-                    continue
                 if ch == "(" and paren_depth > 0:
                     paren_depth += 1
                     i += 1
                     continue
                 if ch == ")" and paren_depth > 0:
                     paren_depth -= 1
+                    if subst_dq_stack:
+                        dq = subst_dq_stack.pop()
                     i += 1
                     continue
                 if ch.isspace() and paren_depth == 0:
                     break
             i += 1
-        pairs.append((name, _plain_literal_value(s[val_start:i])))
+        pairs.append((name, None if is_append else _plain_literal_value(s[val_start:i])))
     return pairs or None
 
 
-def _strip_js_strings_and_comments(code: str) -> str:
-    """Replace JS comments and quoted/template literal bodies with empty placeholders."""
+def _find_js_template_end(code: str, start: int) -> int:
+    """Return index right after the closing backtick for a template body starting at *start*."""
+    i = start
+    n = len(code)
+    brace_depth = 0
+    while i < n:
+        ch = code[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if brace_depth == 0:
+            if ch == "`":
+                return i + 1
+            if ch == "$" and i + 1 < n and code[i + 1] == "{":
+                brace_depth = 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "`":
+            i = _find_js_template_end(code, i + 1)
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+        i += 1
+    return n
+
+
+def _local_sh_def_spans(code: str) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` spans of local ``sh`` helper definitions in JS *code*."""
+    spans: list[tuple[int, int]] = []
+    n = len(code)
+    for m in _LOCAL_SH_DEF_RE.finditer(code):
+        i = m.end()
+        if code[m.start() : m.end()].rstrip().endswith("("):
+            depth = 1
+            while i < n and depth > 0:
+                if code[i] == "(":
+                    depth += 1
+                elif code[i] == ")":
+                    depth -= 1
+                i += 1
+        while i < n and code[i].isspace():
+            i += 1
+        if i < n and code[i] == "{":
+            depth = 1
+            body_start = i
+            i += 1
+            while i < n and depth > 0:
+                if code[i] == "{":
+                    depth += 1
+                elif code[i] == "}":
+                    depth -= 1
+                i += 1
+            spans.append((body_start, i))
+        else:
+            body_start = i
+            paren = bracket = 0
+            while i < n:
+                ch = code[i]
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    paren = max(0, paren - 1)
+                elif ch == "[":
+                    bracket += 1
+                elif ch == "]":
+                    bracket = max(0, bracket - 1)
+                elif ch in (";", "\n") and paren == 0 and bracket == 0:
+                    break
+                i += 1
+            spans.append((body_start, i))
+    return spans
+
+
+def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= pos < end for start, end in spans)
+
+
+def _scan_js_repl(
+    code: str,
+) -> tuple[str, list[tuple[int, str]], list[tuple[int, str, str | None, bool]]]:
+    """Scan JS repl *code* once, handling comments, strings, regex literals, and nested templates.
+
+    Returns ``(stripped_js, shell_templates, sh_calls)`` where:
+    - ``stripped_js`` blanks comments, string/regex bodies, and non-expression template text while
+      keeping ``${...}`` expressions visible.
+    - ``shell_templates`` holds ``(pos, body)`` for real ``$`...` `` and ``sh(`...`)`` calls.
+    - ``sh_calls`` holds ``(pos, kind, literal_or_prefix, is_dynamic)`` for ``sh()`` / ``$()``.
+    """
     out: list[str] = []
+    shell_templates: list[tuple[int, str]] = []
+    sh_calls: list[tuple[int, str, str | None, bool]] = []
+    template_braces: list[int] = []
+    can_start_regex = True
     i = 0
     n = len(code)
+
+    def _scan_template_body(start_idx: int) -> int:
+        j = start_idx
+        while j < n:
+            c = code[j]
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == "`":
+                out.append("`")
+                return j + 1
+            if c == "$" and j + 1 < n and code[j + 1] == "{":
+                out.append(" ")
+                template_braces.append(0)
+                return j + 2
+            j += 1
+        return n
+
+    def _scan_call_arg(open_paren: int) -> tuple[str | None, bool, int]:
+        """Inspect first arg after ``(``; return ``(literal_or_prefix, is_dynamic, end_idx)``."""
+        j = open_paren + 1
+        while j < n and code[j].isspace():
+            j += 1
+        if j >= n:
+            return (None, False, j)
+        ch_j = code[j]
+        if ch_j == "`":
+            return (None, False, j)
+        if ch_j in ("'", '"'):
+            quote = ch_j
+            buf: list[str] = []
+            j += 1
+            while j < n:
+                c = code[j]
+                if c == "\\" and j + 1 < n:
+                    buf.append(code[j + 1])
+                    j += 2
+                    continue
+                if c == quote:
+                    j += 1
+                    break
+                buf.append(c)
+                j += 1
+            lit = "".join(buf)
+            k = j
+            while k < n and code[k].isspace():
+                k += 1
+            if k < n and code[k] == "+":
+                return (lit, _is_dynamic_concat_prefix(lit), j)
+            return (lit, False, j)
+        return (None, True, open_paren + 1)
+
     while i < n:
         ch = code[i]
         if ch == "/" and i + 1 < n and code[i + 1] == "/":
@@ -362,7 +559,38 @@ def _strip_js_strings_and_comments(code: str) -> str:
             i = n if end == -1 else end + 2
             out.append(" ")
             continue
-        if ch in ("'", '"', "`"):
+        if ch == "/" and can_start_regex:
+            j = i + 1
+            in_class = False
+            closed = False
+            while j < n:
+                c = code[j]
+                if c == "\n":
+                    break
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                    j += 1
+                    continue
+                if c == "]":
+                    in_class = False
+                    j += 1
+                    continue
+                if c == "/" and not in_class:
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                while j < n and code[j].isalpha():
+                    j += 1
+                out.append(" ")
+                can_start_regex = False
+                i = j
+                continue
+        if ch in ("'", '"'):
             quote = ch
             out.append(quote)
             i += 1
@@ -376,10 +604,270 @@ def _strip_js_strings_and_comments(code: str) -> str:
                     break
                 i += 1
             out.append(quote)
+            can_start_regex = False
+            continue
+        if ch == "`":
+            out.append("`")
+            i = _scan_template_body(i + 1)
+            can_start_regex = False
+            continue
+        if template_braces:
+            if ch == "{":
+                template_braces[-1] += 1
+                out.append(ch)
+                can_start_regex = True
+                i += 1
+                continue
+            if ch == "}":
+                if template_braces[-1] > 0:
+                    template_braces[-1] -= 1
+                    out.append(ch)
+                    can_start_regex = True
+                    i += 1
+                    continue
+                template_braces.pop()
+                i = _scan_template_body(i + 1)
+                can_start_regex = False
+                continue
+        if ch == "$" and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] in ("_", "$"))):
+            j = i + 1
+            while j < n and code[j].isspace():
+                j += 1
+            if j < n and code[j] == "`":
+                end = _find_js_template_end(code, j + 1)
+                shell_templates.append((i, code[j + 1 : end - 1] if end > j + 1 else ""))
+                out.append("$`")
+                i = _scan_template_body(j + 1)
+                can_start_regex = False
+                continue
+            if j < n and code[j] == "(":
+                lit, is_dyn, _ = _scan_call_arg(j)
+                sh_calls.append((i, "$", lit, is_dyn))
+                out.append("$(")
+                can_start_regex = True
+                i = j + 1
+                continue
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (code[i].isalnum() or code[i] in ("_", "$")):
+                i += 1
+            word = code[start:i]
+            out.append(word)
+            if word == "sh":
+                j = i
+                while j < n and code[j].isspace():
+                    j += 1
+                if j < n and code[j] == "(":
+                    k = j + 1
+                    while k < n and code[k].isspace():
+                        k += 1
+                    if k < n and code[k] == "`":
+                        end = _find_js_template_end(code, k + 1)
+                        shell_templates.append(
+                            (start, code[k + 1 : end - 1] if end > k + 1 else "")
+                        )
+                        out.append("(`")
+                        i = _scan_template_body(k + 1)
+                        can_start_regex = False
+                        continue
+                    lit, is_dyn, _ = _scan_call_arg(j)
+                    sh_calls.append((start, "sh", lit, is_dyn))
+                    out.append("(")
+                    can_start_regex = True
+                    i = j + 1
+                    continue
+            can_start_regex = word in _JS_REGEX_PREV_KEYWORDS
             continue
         out.append(ch)
+        if not ch.isspace():
+            can_start_regex = ch in _JS_REGEX_PREV_CHARS
         i += 1
-    return "".join(out)
+    return ("".join(out), shell_templates, sh_calls)
+
+
+def _strip_js_strings_and_comments(code: str) -> str:
+    """Replace JS comments, regex bodies, and quoted/template text with empty placeholders."""
+    stripped, _, _ = _scan_js_repl(code)
+    return stripped
+
+
+def _skip_shell_launchers(tokens: list[str]) -> int:
+    """Return index of the first non-launcher, non-assignment token in *tokens*."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        base = Path(tok).name
+        if base == "env":
+            idx += 1
+            while idx < n:
+                if tokens[idx] in ("-u", "-C", "-S") and idx + 1 < n:
+                    idx += 2
+                elif tokens[idx].startswith("-") or "=" in tokens[idx]:
+                    idx += 1
+                else:
+                    break
+            continue
+        if base in ("command", "time", "nohup"):
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                if tokens[idx] in ("-n", "--adjustment") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "caffeinate":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                t = tokens[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if not t.startswith("--") and len(t) >= 2 and t[-1] in ("t", "w") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "taskpolicy":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                if tokens[idx] in ("-c", "-g", "-p", "-t", "-l", "-d", "-m") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "sudo":
+            idx += 1
+            while idx < n:
+                if tokens[idx] in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U") and idx + 1 < n:
+                    idx += 2
+                elif tokens[idx].startswith("-") or "=" in tokens[idx]:
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                if tokens[idx] in ("-k", "--kill-after", "-s", "--signal") and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < n:
+                idx += 1
+            continue
+        break
+    return idx
+
+
+def _is_dynamic_shell_template(body: str) -> bool:
+    """Return True if a JS template shell body executes an interpolated value as code."""
+    if "${" not in body:
+        return False
+    lines = body.replace("\\n", "\n").splitlines()
+    non_heredoc_lines: list[str] = []
+    li = 0
+    while li < len(lines):
+        line = lines[li]
+        hm = _HEREDOC_MARKER_RE.search(line)
+        if hm is None:
+            non_heredoc_lines.append(line)
+            li += 1
+            continue
+        marker = hm.group(1) or hm.group(2) or hm.group(3)
+        header_before = line[: hm.start()]
+        non_heredoc_lines.append(header_before)
+        is_interp = False
+        for stmt in _split_shell_statements(header_before):
+            try:
+                toks = shlex.split(stmt)
+            except ValueError:
+                toks = stmt.split()
+            idx = _skip_shell_launchers(toks)
+            if idx < len(toks) and Path(toks[idx]).name in _INTERPRETER_CMDS:
+                is_interp = True
+                break
+        li += 1
+        heredoc_body: list[str] = []
+        while li < len(lines):
+            if lines[li].strip() == marker:
+                li += 1
+                break
+            heredoc_body.append(lines[li])
+            li += 1
+        if is_interp and "${" in "\n".join(heredoc_body):
+            return True
+    for stmt in _split_shell_statements("\n".join(non_heredoc_lines)):
+        if "${" not in stmt:
+            continue
+        try:
+            toks = shlex.split(stmt)
+        except ValueError:
+            toks = stmt.split()
+        idx = _skip_shell_launchers(toks)
+        if idx >= len(toks):
+            continue
+        cmd_tok = toks[idx]
+        if cmd_tok.startswith("${"):
+            return True
+        if Path(cmd_tok).name in _INTERPRETER_CMDS:
+            rest = toks[idx + 1 :]
+            for ri, tok in enumerate(rest):
+                if tok == "--":
+                    break
+                if _DASH_C_FLAG_RE.fullmatch(tok) and ri + 1 < len(rest) and "${" in rest[ri + 1]:
+                    return True
+    return False
+
+
+def _is_dynamic_concat_prefix(prefix: str) -> bool:
+    """Return True if concatenating runtime data after *prefix* executes it as code."""
+    if not prefix.strip():
+        return True
+    return _is_dynamic_shell_template(prefix + "${_}")
+
+
+def _executes_written_path(cmd_text: str, written_paths: set[str]) -> bool:
+    """Return True if *cmd_text* runs a script path written earlier in the same repl call."""
+    if not written_paths:
+        return False
+    for stmt in _split_shell_statements(cmd_text):
+        try:
+            toks = shlex.split(stmt)
+        except ValueError:
+            toks = stmt.split()
+        idx = _skip_shell_launchers(toks)
+        if idx >= len(toks):
+            continue
+        cmd_tok = toks[idx]
+        if cmd_tok in written_paths:
+            return True
+        if Path(cmd_tok).name in _INTERPRETER_CMDS:
+            for tok in toks[idx + 1 :]:
+                if tok.startswith("-"):
+                    continue
+                if tok in written_paths:
+                    return True
+                break
+    return False
 
 
 def _expand_shell_vars(text: str, env_vars: Mapping[str, str]) -> str:
@@ -1161,7 +1649,7 @@ def _classify_pipeline_stage_items(
         tail = args_after_cmd[args_after_cmd.index("--") + 1 :]
         if not tail:
             return []
-        return _collect_shell_items(shlex.join(tail), role, _depth=_depth + 1, _vars=stage_vars)
+        return _collect_shell_items(shlex.join(tail), role, _depth=_depth + 1)
 
     known = _classify_known_script(cmd, rest)
     if known is not None:
@@ -1342,8 +1830,7 @@ def _collect_shell_items(
         unset_m = re.match(r"^unset\s+(.*)$", stripped)
         if unset_m is not None:
             for tok in unset_m.group(1).split():
-                if not tok.startswith("-"):
-                    env_vars.pop(tok, None)
+                env_vars.pop(tok, None)
             continue
         items = _classify_shell_stmt_items(st, role, _depth=_depth, _vars=env_vars)
         if items:
@@ -1475,28 +1962,41 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
         items.append(("testing", "detached_poll"))
     elif "sleep(" in code_low:
         items.append(("waiting", "sync_poll"))
-    has_dynamic_template = False
-    for m in re.finditer(r"(?:\$|sh\s*\()\s*`((?:\\.|[^`\\])*)`", code, re.DOTALL):
-        if _DYNAMIC_TEMPLATE_BODY_RE.search(m.group(1)):
-            has_dynamic_template = True
-        for act, sub, _ in _collect_shell_items(m.group(1), role):
+    stripped_js, shell_templates, sh_calls = _scan_js_repl(code)
+    sh_def_spans = _local_sh_def_spans(code)
+    written_paths = {m.group(2) for m in _WRITTEN_PATH_RE.finditer(code)}
+    has_dynamic_source = False
+    for pos, body in shell_templates:
+        if _in_spans(pos, sh_def_spans):
+            continue
+        if _is_dynamic_shell_template(body) or _executes_written_path(body, written_paths):
+            has_dynamic_source = True
+        for act, sub, _ in _collect_shell_items(body, role):
             items.append((act, sub))
-    for m in re.finditer(r"sh\s*\(\s*(['\"])((?:\\.|(?!\1).)*)\1", code, re.DOTALL):
-        for act, sub, _ in _collect_shell_items(m.group(2), role):
-            items.append((act, sub))
-    if re.search(r"\b(?:write|edit|writeFileSync|writeFile)\s*\(", code):
+    for pos, _kind, lit, is_dyn in sh_calls:
+        if _in_spans(pos, sh_def_spans):
+            continue
+        if is_dyn:
+            has_dynamic_source = True
+        if lit:
+            if _executes_written_path(lit, written_paths):
+                has_dynamic_source = True
+            for act, sub, _ in _collect_shell_items(lit, role):
+                items.append((act, sub))
+    if re.search(r"\b(?:write|edit|writeFileSync|writeFile)\s*\(", stripped_js):
         items.append(("coding", "edit"))
-    if re.search(r"\b(?:readFileSync|readFile|readdirSync|statSync|file)\s*\(", code):
+    if re.search(r"\b(?:readFileSync|readFile|readdirSync|statSync|file)\s*\(", stripped_js):
         items.append(("research", "read"))
-    if re.search(r"\b(?:glob|grep)\s*\(", code):
+    if re.search(r"\b(?:glob|grep)\s*\(", stripped_js):
         items.append(("research", "search"))
-    if re.search(r"browser_", code):
+    if re.search(r"browser_", stripped_js):
         items.append(("e2e", "browser"))
-    if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", code):
+    if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", stripped_js):
         items.append(("loop_overhead", "orchestration"))
     if (
-        has_dynamic_template
-        or _DYNAMIC_REPL_SOURCE_RE.search(_strip_js_strings_and_comments(code))
+        has_dynamic_source
+        or _DYNAMIC_REPL_SOURCE_RE.search(stripped_js)
+        or ("spawnSync" in stripped_js and _SPAWN_INTERP_C_RE.search(code))
     ) and not any(act in _REPL_HIGH_SIGNAL_ACTIVITIES for act, _ in items):
         return ("other", "unknown")
     return _pick_dominant(items) if items else ("other", "unknown")
