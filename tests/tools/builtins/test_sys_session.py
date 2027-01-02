@@ -504,6 +504,12 @@ def test_peek_schema_required_fields_and_no_extra_props() -> None:
         "before",
         "after",
         "order",
+        "origin",
+        "exclude_origins",
+        "role",
+        "query",
+        "since",
+        "until",
     }
 
 

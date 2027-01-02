@@ -197,6 +197,7 @@ from omnigent.tools.builtins.spawn import (
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
     _clamp_tail_items,
+    _validate_history_filter_args,
     _validate_history_pagination_args,
     classify_message_origin,
 )
@@ -455,6 +456,7 @@ _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 _SESSION_QUERY_TOOLS = frozenset(
     {
         "sys_session_get_history",
+        "sys_session_search_history",
         "sys_session_list",
         "sys_session_close",
         "sys_session_get_info",
@@ -868,6 +870,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         SysSessionGetHistoryTool,
         SysSessionGetInfoTool,
         SysSessionListTool,
+        SysSessionSearchHistoryTool,
     )
     from omnigent.tools.builtins.update_comment import UpdateCommentTool
 
@@ -912,6 +915,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             UpdateCommentTool,
             SysSessionListTool,
             SysSessionGetHistoryTool,
+            SysSessionSearchHistoryTool,
             SysSessionAnswerQuestionTool,
             SysSessionGetInfoTool,
             *HOST_TOOLS,
@@ -7904,6 +7908,8 @@ async def _execute_session_query_tool(
         )
     if tool_name == "sys_session_get_history":
         return await _session_get_history_via_rest(args, server_client)
+    if tool_name == "sys_session_search_history":
+        return await _session_search_history_via_rest(args, server_client)
     if tool_name == "sys_session_answer_question":
         try:
             response = await wait_out_rate_limits(
@@ -10633,6 +10639,11 @@ async def _session_get_history_via_rest(
     if isinstance(pagination, str):
         return pagination
     before, after, order = pagination
+    filters = _validate_history_filter_args(args)
+    if isinstance(filters, str):
+        return filters
+    origin, exclude_origins, role, query, since, until = filters
+    has_filters = any(v is not None for v in (origin, exclude_origins, role, query, since, until))
     default_tail = before is None and after is None and order is None
     query_order = "desc" if default_tail else (order or "asc")
     params: dict[str, str | int] = {"limit": tail_items, "order": query_order}
@@ -10640,6 +10651,18 @@ async def _session_get_history_via_rest(
         params["before"] = before
     if after is not None:
         params["after"] = after
+    if origin is not None:
+        params["origin"] = origin
+    if exclude_origins is not None:
+        params["exclude_origins"] = ",".join(exclude_origins)
+    if role is not None:
+        params["role"] = role
+    if query is not None:
+        params["query"] = query
+    if since is not None:
+        params["since"] = since
+    if until is not None:
+        params["until"] = until
     try:
         resp = await server_client.get(
             f"{_session_url(target_id)}/items",
@@ -10696,7 +10719,7 @@ async def _session_get_history_via_rest(
     # lives only in the Omnigent server's pending-elicitations index, replayed
     # on the snapshot), so append the snapshot's outstanding prompts
     # after the stored tail — they are the sub-agent's most recent act.
-    if default_tail:
+    if default_tail and not has_filters:
         items.extend(
             pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
         )
@@ -10711,6 +10734,89 @@ async def _session_get_history_via_rest(
             "has_more": has_more,
         }
     )
+
+
+async def _session_search_history_via_rest(
+    args: _JsonObject,
+    server_client: httpx.AsyncClient,
+) -> str:
+    """Search conversation history via ``GET /v1/sessions/search-history``."""
+    raw_conv_id = args.get("conversation_id")
+    conversation_id: str | None = None
+    if raw_conv_id is not None:
+        if not isinstance(raw_conv_id, str) or not raw_conv_id.strip():
+            return json.dumps({"error": "conversation_id must be a non-empty string"})
+        conversation_id = raw_conv_id.strip()
+
+    raw_project_id = args.get("project_id")
+    project_id: str | None = None
+    if raw_project_id is not None:
+        if not isinstance(raw_project_id, str) or not raw_project_id.strip():
+            return json.dumps({"error": "project_id must be a non-empty string"})
+        project_id = raw_project_id.strip()
+
+    filters = _validate_history_filter_args(args)
+    if isinstance(filters, str):
+        return filters
+    origin, exclude_origins, role, query, since, until = filters
+
+    raw_limit = args.get("limit", 20)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+        return json.dumps({"error": "limit must be a positive integer"})
+    limit = min(raw_limit, 200)
+
+    raw_order = args.get("order", "desc")
+    if raw_order not in ("asc", "desc"):
+        return json.dumps({"error": "order must be 'asc' or 'desc'"})
+
+    raw_include_archived = args.get("include_archived", False)
+    if not isinstance(raw_include_archived, bool):
+        return json.dumps({"error": "include_archived must be a boolean"})
+
+    params: dict[str, str | int] = {
+        "limit": limit,
+        "order": raw_order,
+        "include_archived": str(raw_include_archived).lower(),
+    }
+    if conversation_id is not None:
+        params["conversation_id"] = conversation_id
+    if project_id is not None:
+        params["project_id"] = project_id
+    if origin is not None:
+        params["origin"] = origin
+    if exclude_origins is not None:
+        params["exclude_origins"] = ",".join(exclude_origins)
+    if role is not None:
+        params["role"] = role
+    if query is not None:
+        params["query"] = query
+    if since is not None:
+        params["since"] = since
+    if until is not None:
+        params["until"] = until
+
+    try:
+        resp = await wait_out_rate_limits(
+            lambda: server_client.get(
+                "/v1/sessions/search-history",
+                params=params,
+                timeout=30.0,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_session_search_history failed: {exc}"})
+    if resp.status_code == 404:
+        return json.dumps({"error": "session_not_found", "conversation_id": conversation_id})
+    if resp.status_code in (401, 403):
+        return json.dumps({"error": "access_denied", "conversation_id": conversation_id})
+    if resp.status_code != 200:
+        detail = _omnigent_error_message(resp)
+        if detail:
+            return json.dumps(
+                {"error": f"sys_session_search_history returned {resp.status_code}: {detail}"}
+            )
+        return json.dumps({"error": f"sys_session_search_history returned {resp.status_code}"})
+    return json.dumps(resp.json())
 
 
 async def _fetch_close_target(

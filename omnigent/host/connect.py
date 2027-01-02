@@ -5954,6 +5954,7 @@ class HostProcess:
                         max_matches=params.get("max_matches"),
                         max_bytes=params.get("max_bytes"),
                         timeout_s=params.get("timeout_s"),
+                        from_end=params.get("from_end", False),
                     ),
                 )
             except HostTextFileError as exc:
