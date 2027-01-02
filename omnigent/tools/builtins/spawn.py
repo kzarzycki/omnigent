@@ -1408,6 +1408,93 @@ def _validate_history_pagination_args(
     )
 
 
+_VALID_HISTORY_ORIGINS = frozenset({"human", "assistant", "session", "system"})
+_VALID_HISTORY_ROLES = frozenset({"user", "assistant"})
+
+
+def _validate_history_filter_args(
+    args: dict[str, Any],
+) -> (
+    tuple[str | None, tuple[str, ...] | None, str | None, str | None, int | None, int | None] | str
+):
+    """Validate optional history filter arguments shared by get_history and search_history."""
+    raw_origin = args.get("origin")
+    origin: str | None = None
+    if raw_origin is not None:
+        if not isinstance(raw_origin, str) or not raw_origin.strip():
+            return json.dumps({"error": "origin must be a non-empty string"})
+        origin_parts = tuple(p.strip() for p in raw_origin.split(",") if p.strip())
+        invalid = [p for p in origin_parts if p not in _VALID_HISTORY_ORIGINS]
+        if invalid:
+            return json.dumps(
+                {
+                    "error": (
+                        f"origin contains invalid value(s): {', '.join(invalid)}; "
+                        "expected human, assistant, session, or system"
+                    )
+                }
+            )
+        origin = ",".join(origin_parts)
+
+    raw_exclude = args.get("exclude_origins")
+    exclude_origins: tuple[str, ...] | None = None
+    if raw_exclude is not None:
+        if isinstance(raw_exclude, str):
+            raw_parts = [p.strip() for p in raw_exclude.split(",") if p.strip()]
+        elif isinstance(raw_exclude, list) and all(isinstance(v, str) for v in raw_exclude):
+            raw_parts = [v.strip() for v in raw_exclude if v.strip()]
+        else:
+            return json.dumps(
+                {
+                    "error": (
+                        "exclude_origins must be a list of origin strings "
+                        "or comma-separated string"
+                    )
+                }
+            )
+        invalid_ex = [p for p in raw_parts if p not in _VALID_HISTORY_ORIGINS]
+        if invalid_ex:
+            return json.dumps(
+                {
+                    "error": (
+                        f"exclude_origins contains invalid value(s): {', '.join(invalid_ex)}; "
+                        "expected human, assistant, session, or system"
+                    )
+                }
+            )
+        exclude_origins = tuple(raw_parts) or None
+
+    raw_role = args.get("role")
+    role: str | None = None
+    if raw_role is not None:
+        if not isinstance(raw_role, str) or raw_role not in _VALID_HISTORY_ROLES:
+            return json.dumps({"error": "role must be 'user' or 'assistant'"})
+        role = raw_role
+
+    raw_query = args.get("query")
+    query: str | None = None
+    if raw_query is not None:
+        if not isinstance(raw_query, str):
+            return json.dumps({"error": "query must be a string"})
+        query = raw_query if raw_query else None
+
+    raw_since = args.get("since")
+    since: int | None = None
+    if raw_since is not None:
+        if isinstance(raw_since, bool) or not isinstance(raw_since, int) or raw_since < 0:
+            return json.dumps({"error": "since must be a non-negative integer Unix timestamp"})
+        since = raw_since
+
+    raw_until = args.get("until")
+    until: int | None = None
+    if raw_until is not None:
+        if isinstance(raw_until, bool) or not isinstance(raw_until, int) or raw_until < 0:
+            return json.dumps({"error": "until must be a non-negative integer Unix timestamp"})
+        until = raw_until
+
+    return origin, exclude_origins, role, query, since, until
+
+
 def _project_activity_item(
     item: ConversationItem,
     *,
@@ -2028,6 +2115,56 @@ class SysSessionGetHistoryTool(Tool):
                                 "chronological order."
                             ),
                         },
+                        "origin": {
+                            "type": "string",
+                            "enum": ["human", "assistant", "session", "system"],
+                            "description": (
+                                "Optional message origin filter evaluated server-side "
+                                "('human', 'assistant', 'session', or 'system')."
+                            ),
+                        },
+                        "exclude_origins": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["human", "assistant", "session", "system"],
+                            },
+                            "description": (
+                                "Optional list of message origins to exclude server-side "
+                                "(e.g. ['system', 'session'])."
+                            ),
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": ["user", "assistant"],
+                            "description": (
+                                "Optional message role filter evaluated server-side "
+                                "('user' or 'assistant')."
+                            ),
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": (
+                                "Optional case-insensitive substring filter across "
+                                "item text evaluated server-side."
+                            ),
+                        },
+                        "since": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional inclusive lower Unix timestamp (seconds) bound "
+                                "on item created_at."
+                            ),
+                        },
+                        "until": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional inclusive upper Unix timestamp (seconds) bound "
+                                "on item created_at."
+                            ),
+                        },
                     },
                     "required": ["conversation_id"],
                     "additionalProperties": False,
@@ -2076,6 +2213,13 @@ class SysSessionGetHistoryTool(Tool):
         if isinstance(pagination, str):
             return pagination
         before, after, order = pagination
+        filters = _validate_history_filter_args(resolution.args)
+        if isinstance(filters, str):
+            return filters
+        origin, exclude_origins, role, query, since, until = filters
+        has_filters = any(
+            v is not None for v in (origin, exclude_origins, role, query, since, until)
+        )
         default_tail = before is None and after is None and order is None
         query_order = "desc" if default_tail else (order or "asc")
         from sqlalchemy.exc import StatementError
@@ -2090,6 +2234,12 @@ class SysSessionGetHistoryTool(Tool):
                 after=after,
                 before=before,
                 order=query_order,
+                origin=origin,
+                exclude_origins=exclude_origins,
+                role=role,
+                query=query,
+                since=since,
+                until=until,
             )
         except (ValueError, StaleCursorError) as exc:
             return json.dumps({"error": str(exc)})
@@ -2100,8 +2250,29 @@ class SysSessionGetHistoryTool(Tool):
         # Default tail fetches newest-first then reverses to chronological so
         # the LLM reads top-to-bottom; explicit cursors/order keep API order.
         ordered_items = list(reversed(page.data)) if default_tail else list(page.data)
-        first_id = ordered_items[0].id if ordered_items else None
-        last_id = ordered_items[-1].id if ordered_items else None
+        if default_tail:
+            # Reversing desc -> asc swaps which end holds the continuation cursor.
+            first_id = (
+                page.last_id
+                if page.last_id is not None
+                else (ordered_items[0].id if ordered_items else None)
+            )
+            last_id = (
+                page.first_id
+                if page.first_id is not None
+                else (ordered_items[-1].id if ordered_items else None)
+            )
+        else:
+            first_id = (
+                page.first_id
+                if page.first_id is not None
+                else (ordered_items[0].id if ordered_items else None)
+            )
+            last_id = (
+                page.last_id
+                if page.last_id is not None
+                else (ordered_items[-1].id if ordered_items else None)
+            )
         items: list[dict[str, Any]] = [
             _project_activity_item(
                 item,
@@ -2119,7 +2290,7 @@ class SysSessionGetHistoryTool(Tool):
         # show no sign it needs input. Append the index's outstanding
         # prompts after the stored tail — they are the most recent
         # thing the sub-agent did.
-        if default_tail:
+        if default_tail and not has_filters:
             items.extend(
                 pending_elicitations.project_for_peek(event)
                 for event in pending_elicitations.snapshot_for(resolution.child.id)
@@ -2136,6 +2307,193 @@ class SysSessionGetHistoryTool(Tool):
                 "has_more": page.has_more,
             }
         )
+
+
+class SysSessionSearchHistoryTool(Tool):
+    """Search conversation history across one or many readable sessions."""
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_session_search_history"``."""
+        return "sys_session_search_history"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Search conversation history server-side across one session "
+            "(conversation_id), a project (project_id), or all readable sessions. "
+            "Supports case-insensitive text query, origin ('human', 'assistant', "
+            "'session', 'system'), exclude_origins, role ('user', 'assistant'), "
+            "and since/until Unix timestamp bounds. Strictly bounded to sessions "
+            "you have read access to. Returns compact matches with item_id cursors "
+            "so you can fetch surrounding context via sys_session_get_history("
+            "conversation_id=..., before=item_id / after=item_id)."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """Return the OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": SysSessionSearchHistoryTool.name(),
+                "description": SysSessionSearchHistoryTool.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional single session to search. Omit to search "
+                                "across project_id or all readable sessions."
+                            ),
+                        },
+                        "project_id": {
+                            "type": "string",
+                            "description": ("Optional project ID to scope multi-session search."),
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": (
+                                "Optional case-insensitive text substring to match "
+                                "across item content."
+                            ),
+                        },
+                        "origin": {
+                            "type": "string",
+                            "enum": ["human", "assistant", "session", "system"],
+                            "description": (
+                                "Optional message origin filter ('human', 'assistant', "
+                                "'session', or 'system')."
+                            ),
+                        },
+                        "exclude_origins": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["human", "assistant", "session", "system"],
+                            },
+                            "description": (
+                                "Optional list of message origins to exclude "
+                                "(e.g. ['system', 'session'])."
+                            ),
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": ["user", "assistant"],
+                            "description": "Optional message role filter ('user' or 'assistant').",
+                        },
+                        "since": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional inclusive lower Unix timestamp (seconds) bound "
+                                "on item created_at."
+                            ),
+                        },
+                        "until": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Optional inclusive upper Unix timestamp (seconds) bound "
+                                "on item created_at."
+                            ),
+                        },
+                        "include_archived": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: include archived sessions in multi-session search. "
+                                "Defaults to false."
+                            ),
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": (
+                                "Optional maximum matches to return (default 20, max 200)."
+                            ),
+                        },
+                        "order": {
+                            "type": "string",
+                            "enum": ["asc", "desc"],
+                            "description": (
+                                "Optional sort order: 'desc' (newest-first, default) or "
+                                "'asc' (oldest-first)."
+                            ),
+                        },
+                    },
+                    "required": [],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def invoke(self, arguments: str, ctx: ToolContext) -> str:
+        """In-process fallback (tree-scoped when conversation_id is provided)."""
+        try:
+            args = json.loads(arguments) if arguments else {}
+        except json.JSONDecodeError as exc:
+            return json.dumps({"error": f"Invalid JSON arguments: {exc}"})
+        if not isinstance(args, dict):
+            return json.dumps({"error": "Arguments must be a JSON object"})
+        if not args.get("conversation_id"):
+            return json.dumps(
+                {
+                    "error": (
+                        "sys_session_search_history requires server access "
+                        "for multi-session search"
+                    )
+                }
+            )
+        resolution = _resolve_session_call(
+            arguments=arguments,
+            ctx=ctx,
+            tool_name=SysSessionSearchHistoryTool.name(),
+        )
+        if isinstance(resolution, str):
+            return resolution
+        filters = _validate_history_filter_args(resolution.args)
+        if isinstance(filters, str):
+            return filters
+        origin, exclude_origins, role, query, since, until = filters
+        raw_limit = resolution.args.get("limit", 20)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            return json.dumps({"error": "limit must be a positive integer"})
+        limit = min(raw_limit, 200)
+        order = resolution.args.get("order", "desc")
+        if order not in ("asc", "desc"):
+            return json.dumps({"error": "order must be 'asc' or 'desc'"})
+        hits, has_more, timed_out = resolution.conv_store.search_history_items(
+            [resolution.child.id],
+            query=query,
+            origin=origin,
+            exclude_origins=exclude_origins,
+            role=role,
+            since=since,
+            until=until,
+            limit=limit,
+            order=order,
+        )
+        data = [
+            {
+                "conversation_id": hit.conversation_id,
+                "conversation_title": resolution.child.title,
+                "item_id": hit.item_id,
+                "created_at": hit.created_at,
+                "type": hit.type,
+                "role": hit.role,
+                "origin": hit.origin,
+                "snippet": hit.snippet,
+                **(
+                    {"sender_session_id": hit.sender_session_id}
+                    if hit.sender_session_id is not None
+                    else {}
+                ),
+            }
+            for hit in hits
+        ]
+        return json.dumps({"data": data, "has_more": has_more, "truncated": timed_out})
 
 
 class SysSessionAnswerQuestionTool(Tool):
