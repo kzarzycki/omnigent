@@ -407,6 +407,382 @@ def span_exporter(
             "worker",
             ("research", "inspect"),
         ),
+        # F2: runtime-built source forms via $, templates, concat, and node wrappers
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await $(src);\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await $`${{raw: src}}`;\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await $`bash -c ${src}`;\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await $`python3 - <<'EOF'\\n${{raw: src}}\\nEOF`;\n"
+                        "await $`git log -1`;"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await sh(`bash -c ${src}`);\n"
+                        "await sh('git log -1');"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await sh(`${src}`);\n"
+                        "await sh('git log -1');"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await sh('bash -c ' + src);\n"
+                        "await sh('git log -1');"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "exec(src);\nawait sh('git log -1');"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "eval(src);\nawait sh('git log -1');"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "cp.execSync(src);\nawait sh('git log -1');"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {"code": "child_process.spawnSync('bash', ['-c', src]);\nawait sh('git log -1');"}
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "const fn = new Function(src);\nawait sh('git log -1');"}),
+            "worker",
+            ("other", "unknown"),
+        ),
+        # F3: ordinary repl calls with whitespace, comments, regex.exec, or quoted text
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh(\n  'git log -1',\n);"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh(\n  `git checkout x`,\n);"}),
+            "worker",
+            ("loop_overhead", "git"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh(\n  'ruff check .',\n);"}),
+            "worker",
+            ("linting", "lint"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh( 'git log -1' );"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await edit(p, 'x = 1', 'exec(code)');"}),
+            "worker",
+            ("coding", "edit"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh('rg \"exec(\" src');"}),
+            "worker",
+            ("research", "search"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`rg -n 'eval\\(' src`;"}),
+            "worker",
+            ("research", "search"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "// run sh(src)\nawait sh('git log -1');"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await write('a.py', 'def sh(cmd): pass');"}),
+            "worker",
+            ("coding", "edit"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "const m = /x/.exec(t);\nawait sh('git log -1');"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await $`git log ${ref}`;"}),
+            "worker",
+            ("research", "inspect"),
+        ),
+        # F7: high-signal testing and e2e preserved alongside dynamic repl source
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh(src);\nawait sh('pytest -q');"}),
+            "worker",
+            ("testing", "unit"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh(src);\nbrowser_click();"}),
+            "worker",
+            ("e2e", "browser"),
+        ),
+        # F4 + F7: launcher value-consuming flags
+        (
+            "Bash",
+            {"command": "nice --adjustment 10 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "caffeinate -it 60 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "taskpolicy -d throttle scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "taskpolicy -m 100 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "taskpolicy -g default scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "taskpolicy -p 123 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "taskpolicy -l 1 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        # F5: stale literals cleared on reassignment, unset, and same-stage prefix assign
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; G=$(a $(b) c); "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; G=`which x`; "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; unset G; "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        # F6 + F7: literal assignment forms, escaping, single quotes, and -- tail var forwarding
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; "${G}"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "G='scripts/gate.sh'; \"$G\""},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; G="$(echo)/scripts/gate.sh"; "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; G=$(echo)/scripts/gate.sh; "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": "G=scripts/gate.sh; '$G'"},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": "G=scripts/gate.sh; \\$G"},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": 'export G=scripts/gate.sh; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'A=1 G=scripts/gate.sh; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'export A=1 G=scripts/gate.sh; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'readonly G=scripts/gate.sh; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'local G=scripts/gate.sh; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'if [ -f x ]; then G=scripts/gate.sh; fi; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": '{ G=scripts/gate.sh; "$G"; }'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": '"${RUN:-}" scripts/gate.sh'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; job.py run -- "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "job.py run -- frobnicate"},
+            "worker",
+            ("loop_overhead", "orchestration"),
+        ),
         ("UnknownCustomTool", {}, "worker", ("other", "unknown")),
     ],
 )

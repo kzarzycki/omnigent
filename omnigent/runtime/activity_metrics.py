@@ -254,17 +254,20 @@ _PREFIX_ASSIGN_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_]*)=(\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)\s+(.*)$",
     re.DOTALL,
 )
-_PURE_ASSIGN_RE = re.compile(
-    r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)$"
-)
 _VAR_TOKEN_RE = re.compile(
-    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\})"
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?(?::-)?\})"
 )
 _DYNAMIC_REPL_SOURCE_RE = re.compile(
-    r"\bsh\s*\(\s*(?!['\"`])"
-    r"|\bsh\s*\(\s*`\s*\$\{"
-    r"|(?<!\.)\b(?:exec|eval|execSync|spawnSync)\s*\("
+    r"(?:\bsh|(?<![\w$])\$)\s*\((?!\s*['\"`])"
+    r"|\bsh\s*\(\s*(?:''|\"\"|``)\s*\+"
+    r"|(?<!\.)\b(?:exec|eval)\s*\("
+    r"|\b(?:execSync|spawnSync)\s*\("
     r"|\bnew\s+Function\s*\("
+)
+_DYNAMIC_TEMPLATE_BODY_RE = re.compile(
+    r"^\s*\$\{"
+    r"|\$\{\{\s*raw\s*:"
+    r"|^\s*(?:ba)?sh\s+-[a-z]*c\s+\$\{"
 )
 _REPL_HIGH_SIGNAL_ACTIVITIES = frozenset({"e2e", "verifying", "testing", "building"})
 
@@ -281,6 +284,102 @@ def _plain_literal_value(raw_value: str) -> str | None:
     if any(ch in raw_value for ch in ("$", "`", "(", ")")):
         return None
     return raw_value
+
+
+def _parse_pure_assignments(stmt: str) -> list[tuple[str, str | None]] | None:
+    """Parse a statement made only of shell assignments into ``(name, literal_or_none)`` pairs."""
+    s = re.sub(r"^(?:then|else|do|!|\(|\{)\s+", "", stmt.strip())
+    s = re.sub(r"^(?:export|readonly|local)\s+", "", s)
+    if not s:
+        return None
+    pairs: list[tuple[str, str | None]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=", s[i:])
+        if m is None:
+            return None
+        name = m.group(1)
+        i += m.end()
+        val_start = i
+        sq = dq = bt = False
+        paren_depth = 0
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and not sq and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'" and not dq and not bt:
+                sq = not sq
+                i += 1
+                continue
+            if ch == '"' and not sq and not bt:
+                dq = not dq
+                i += 1
+                continue
+            if ch == "`" and not sq:
+                bt = not bt
+                i += 1
+                continue
+            if not sq and not dq and not bt:
+                if ch == "$" and i + 1 < n and s[i + 1] == "(":
+                    paren_depth += 1
+                    i += 2
+                    continue
+                if ch == "(" and paren_depth > 0:
+                    paren_depth += 1
+                    i += 1
+                    continue
+                if ch == ")" and paren_depth > 0:
+                    paren_depth -= 1
+                    i += 1
+                    continue
+                if ch.isspace() and paren_depth == 0:
+                    break
+            i += 1
+        pairs.append((name, _plain_literal_value(s[val_start:i])))
+    return pairs or None
+
+
+def _strip_js_strings_and_comments(code: str) -> str:
+    """Replace JS comments and quoted/template literal bodies with empty placeholders."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "/" and i + 1 < n and code[i + 1] == "/":
+            i += 2
+            while i < n and code[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and code[i + 1] == "*":
+            end = code.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            out.append(" ")
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = code[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(quote)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _expand_shell_vars(text: str, env_vars: Mapping[str, str]) -> str:
@@ -835,16 +934,11 @@ def _classify_pipeline_stage_items(
     if not s:
         return []
     s = re.sub(r"^(?:then|else|do|!|\(|\{)\s+", "", s)
-    stage_vars = dict(_vars) if _vars else {}
+    stage_vars: dict[str, str] = dict(_vars) if _vars else {}
     while True:
         m = _PREFIX_ASSIGN_RE.match(s)
         if not m:
             break
-        lit = _plain_literal_value(m.group(2))
-        if lit is None:
-            stage_vars.pop(m.group(1), None)
-        else:
-            stage_vars[m.group(1)] = lit
         s = m.group(3).strip()
     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", s):
         return []
@@ -895,10 +989,16 @@ def _classify_pipeline_stage_items(
         if t == "caffeinate":
             idx += 1
             while idx < len(tokens) and tokens[idx].startswith("-"):
-                if tokens[idx] == "--":
+                tok = tokens[idx]
+                if tok == "--":
                     idx += 1
                     break
-                if tokens[idx] in ("-t", "-w") and idx + 1 < len(tokens):
+                if (
+                    not tok.startswith("--")
+                    and len(tok) >= 2
+                    and tok[-1] in ("t", "w")
+                    and idx + 1 < len(tokens)
+                ):
                     idx += 2
                 else:
                     idx += 1
@@ -909,7 +1009,9 @@ def _classify_pipeline_stage_items(
                 if tokens[idx] == "--":
                     idx += 1
                     break
-                if tokens[idx] in ("-c", "-g", "-p", "-t", "-l") and idx + 1 < len(tokens):
+                if tokens[idx] in ("-c", "-g", "-p", "-t", "-l", "-d", "-m") and idx + 1 < len(
+                    tokens
+                ):
                     idx += 2
                 else:
                     idx += 1
@@ -1228,13 +1330,20 @@ def _collect_shell_items(
     entries: list[list[tuple[str, str, bool]]] = []
     env_vars: dict[str, str] = dict(_vars) if _vars else {}
     for st in _split_shell_statements(cmd_str):
-        assign = _PURE_ASSIGN_RE.match(st.strip())
-        if assign is not None:
-            lit = _plain_literal_value(assign.group(2))
-            if lit is None:
-                env_vars.pop(assign.group(1), None)
-            else:
-                env_vars[assign.group(1)] = lit
+        stripped = st.strip()
+        assigns = _parse_pure_assignments(stripped)
+        if assigns is not None:
+            for name, lit in assigns:
+                if lit is None:
+                    env_vars.pop(name, None)
+                else:
+                    env_vars[name] = lit
+            continue
+        unset_m = re.match(r"^unset\s+(.*)$", stripped)
+        if unset_m is not None:
+            for tok in unset_m.group(1).split():
+                if not tok.startswith("-"):
+                    env_vars.pop(tok, None)
             continue
         items = _classify_shell_stmt_items(st, role, _depth=_depth, _vars=env_vars)
         if items:
@@ -1366,7 +1475,10 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
         items.append(("testing", "detached_poll"))
     elif "sleep(" in code_low:
         items.append(("waiting", "sync_poll"))
+    has_dynamic_template = False
     for m in re.finditer(r"(?:\$|sh\s*\()\s*`((?:\\.|[^`\\])*)`", code, re.DOTALL):
+        if _DYNAMIC_TEMPLATE_BODY_RE.search(m.group(1)):
+            has_dynamic_template = True
         for act, sub, _ in _collect_shell_items(m.group(1), role):
             items.append((act, sub))
     for m in re.finditer(r"sh\s*\(\s*(['\"])((?:\\.|(?!\1).)*)\1", code, re.DOTALL):
@@ -1382,9 +1494,10 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
         items.append(("e2e", "browser"))
     if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", code):
         items.append(("loop_overhead", "orchestration"))
-    if _DYNAMIC_REPL_SOURCE_RE.search(code) and not any(
-        act in _REPL_HIGH_SIGNAL_ACTIVITIES for act, _ in items
-    ):
+    if (
+        has_dynamic_template
+        or _DYNAMIC_REPL_SOURCE_RE.search(_strip_js_strings_and_comments(code))
+    ) and not any(act in _REPL_HIGH_SIGNAL_ACTIVITIES for act, _ in items):
         return ("other", "unknown")
     return _pick_dominant(items) if items else ("other", "unknown")
 
