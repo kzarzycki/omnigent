@@ -342,6 +342,7 @@ from omnigent.stores.session_journal_store import (
 )
 from omnigent.stores.session_pull_request_store import invalidate_pr_summary_cache
 from omnigent.util.session_lifecycle import title_without_closed_marker
+from omnigent.util.uuid import _LEGACY_ID_PREFIXES
 
 _logger = logging.getLogger(__name__)
 
@@ -579,6 +580,24 @@ def _binary_id_hex(value: bytes | memoryview | str) -> str:
     if isinstance(value, (bytes, memoryview)):
         return bytes(value).hex()
     return uuid_to_bytes(value).hex()
+
+
+def _normalized_side_chat_source_expr(label_value: Any) -> ColumnElement[Any]:
+    """SQL equivalent of ``normalize_uuid`` for matching 32-char lowercase hex IDs.
+
+    Mirrors ``omnigent.util.uuid.uuid_to_bytes``: strips hyphens, strips at most
+    one leading prefix from ``_LEGACY_ID_PREFIXES`` (case-sensitive), and
+    lowercases the remaining hex digits.
+    """
+    no_dashes = func.replace(label_value, "-", "")
+    branches = [
+        (
+            func.substr(no_dashes, 1, len(prefix) + 1) == f"{prefix}_",
+            func.lower(func.substr(no_dashes, len(prefix) + 2)),
+        )
+        for prefix in sorted(_LEGACY_ID_PREFIXES, key=lambda prefix: (-len(prefix), prefix))
+    ]
+    return case(*branches, else_=func.lower(no_dashes))
 
 
 def _like_contains_pattern(query: str) -> str:
@@ -10559,10 +10578,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if self._conv_engine.dialect.name == "postgresql"
                         else func.lower(func.hex(lineage_cte.c.id))
                     )
-                    normalized_source_label = func.replace(
-                        func.lower(func.replace(child_source_label.value, "-", "")),
-                        "conv_",
-                        "",
+                    normalized_source_label = _normalized_side_chat_source_expr(
+                        child_source_label.value
                     )
                     effective_parent_matches = or_(
                         child_conv.parent_conversation_id == lineage_cte.c.id,
@@ -10621,10 +10638,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     frontier = set(in_scope_ids)
                     depth = 0
-                    normalized_source_label = func.replace(
-                        func.lower(func.replace(SqlConversationLabel.value, "-", "")),
-                        "conv_",
-                        "",
+                    normalized_source_label = _normalized_side_chat_source_expr(
+                        SqlConversationLabel.value
                     )
                     while frontier and depth < 31:
                         with self._conv_session("list_conversations") as conv_sess:

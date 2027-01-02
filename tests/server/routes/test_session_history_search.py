@@ -1027,6 +1027,9 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
         side_chat_parent_id=caller_sid,
         labels={SIDE_CHAT_LABEL_KEY: "1"},
     )
+    import uuid
+
+    caller_uuid_dashed_upper = str(uuid.UUID(caller_sid)).upper()
     side_chat_label_only = _seed_session(
         db_uri,
         agent_id,
@@ -1034,6 +1037,39 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
         title="UnfiledSideChatLabelOnly",
         project_id=None,
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: caller_sid},
+    )
+    side_chat_label_agy_conv = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatLabelAgyConv",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"agy_conv_{caller_sid}",
+        },
+    )
+    side_chat_label_agy_conv_dashed = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatLabelAgyConvDashed",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"agy_conv_{caller_uuid_dashed_upper}",
+        },
+    )
+    side_chat_label_conv = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatLabelConv",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"conv_{caller_sid}",
+        },
     )
     nested_under_side_chat = _seed_session(
         db_uri,
@@ -1044,7 +1080,15 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
         side_chat_parent_id=side_chat_col,
         labels={SIDE_CHAT_LABEL_KEY: "1"},
     )
-    for visible_sid in (side_chat_col, side_chat_label_only, nested_under_side_chat):
+    visible_sids = (
+        side_chat_col,
+        side_chat_label_only,
+        side_chat_label_agy_conv,
+        side_chat_label_agy_conv_dashed,
+        side_chat_label_conv,
+        nested_under_side_chat,
+    )
+    for visible_sid in visible_sids:
         store.append(visible_sid, [_msg("user", "SideChatNeedle visible", created_by=ALICE)])
 
     foreign_root = _seed_session(db_uri, agent_id, ALICE, title="ForeignRoot", project_id=p2)
@@ -1096,6 +1140,28 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
         side_chat_parent_id=foreign_root,
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: caller_sid},
     )
+    side_chat_label_upper_prefix = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatUpperPrefix",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"AGY_CONV_{caller_sid}",
+        },
+    )
+    side_chat_label_unknown_prefix = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatUnknownPrefix",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"unknown_{caller_sid}",
+        },
+    )
     for hidden_sid in (
         foreign_root,
         foreign_side_chat,
@@ -1103,6 +1169,8 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
         refiled_side_chat_child,
         parent_overrides_side_chat,
         side_chat_overrides_label,
+        side_chat_label_upper_prefix,
+        side_chat_label_unknown_prefix,
     ):
         store.append(hidden_sid, [_msg("user", "SideChatNeedle hidden", created_by=ALICE)])
 
@@ -1112,7 +1180,7 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
         ORCHESTRATION_SOURCE_HEADER: caller_sid,
     }
 
-    for expected_sid in (side_chat_col, side_chat_label_only, nested_under_side_chat):
+    for expected_sid in visible_sids:
         single = await multi_user_client.get(
             "/v1/sessions/search-history",
             params={"conversation_id": expected_sid, "query": "SideChatNeedle"},
@@ -1150,11 +1218,7 @@ async def test_search_history_factory_all_session_includes_unfiled_side_chat(
     body = all_resp.json()
     assert body["truncated"] is False
     assert body["has_more"] is False
-    assert {row["conversation_id"] for row in body["data"]} == {
-        side_chat_col,
-        side_chat_label_only,
-        nested_under_side_chat,
-    }
+    assert {row["conversation_id"] for row in body["data"]} == set(visible_sids)
     assert list_calls == [(None, [p1])]
     assert clock_offset == 0.0
 
@@ -1185,10 +1249,37 @@ def test_list_conversations_project_ids_side_chat_lineage_split_db(tmp_path: obj
         side_chat_parent_id=allowed_root,
         labels={SIDE_CHAT_LABEL_KEY: "1"},
     ).id
+    import uuid
+
+    allowed_root_dashed_upper = str(uuid.UUID(allowed_root)).upper()
     side_chat_label = store.create_conversation(
         title="SideChatLabel",
         project_id=None,
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: allowed_root},
+    ).id
+    side_chat_label_agy_conv = store.create_conversation(
+        title="SideChatLabelAgyConv",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"agy_conv_{allowed_root}",
+        },
+    ).id
+    side_chat_label_agy_conv_dashed = store.create_conversation(
+        title="SideChatLabelAgyConvDashed",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"agy_conv_{allowed_root_dashed_upper}",
+        },
+    ).id
+    side_chat_label_conv = store.create_conversation(
+        title="SideChatLabelConv",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"conv_{allowed_root}",
+        },
     ).id
     nested_side_chat = store.create_conversation(
         title="NestedSideChat",
@@ -1228,14 +1319,87 @@ def test_list_conversations_project_ids_side_chat_lineage_split_db(tmp_path: obj
         side_chat_parent_id=foreign_root,
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: allowed_root},
     )
+    store.create_conversation(
+        title="SideChatUpperPrefix",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"AGY_CONV_{allowed_root}",
+        },
+    )
+    store.create_conversation(
+        title="SideChatUnknownPrefix",
+        project_id=None,
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: f"unknown_{allowed_root}",
+        },
+    )
 
     page = store.list_conversations(project_ids=[allowed_project], limit=50)
     assert {conv.id for conv in page.data} == {
         allowed_root,
         side_chat_col,
         side_chat_label,
+        side_chat_label_agy_conv,
+        side_chat_label_agy_conv_dashed,
+        side_chat_label_conv,
         nested_side_chat,
     }
+
+
+def test_normalized_side_chat_source_expr_pg_compile_and_parity() -> None:
+    """PostgreSQL compilation handles every legacy prefix and matches normalize_uuid."""
+    import uuid
+
+    from sqlalchemy import create_engine, literal, select
+    from sqlalchemy.dialects import postgresql
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        _normalized_side_chat_source_expr,
+    )
+    from omnigent.util.uuid import _LEGACY_ID_PREFIXES, normalize_uuid
+
+    expr = _normalized_side_chat_source_expr(SqlConversationLabel.value)
+    compiled_pg = str(
+        select(expr).compile(
+            dialect=postgresql.dialect(),
+            compile_kwargs={"literal_binds": True},
+        )
+    )
+    assert "CASE" in compiled_pg
+    for prefix in _LEGACY_ID_PREFIXES:
+        assert f"'{prefix}_'" in compiled_pg
+
+    sample_hex = "0123456789abcdef0123456789abcdef"
+    sample_dashed = str(uuid.UUID(sample_hex))
+    samples = [
+        sample_hex,
+        sample_hex.upper(),
+        sample_dashed,
+        sample_dashed.upper(),
+        f"conv_{sample_hex}",
+        f"agy_conv_{sample_hex}",
+        f"agy_conv_{sample_dashed.upper()}",
+        f"ag_{sample_hex}",
+        f"AGY_CONV_{sample_hex}",
+        f"CONV_{sample_hex}",
+        f"unknown_{sample_hex}",
+        f"agy_conv_agy_conv_{sample_hex}",
+        f"conv_{sample_hex}extra",
+        f" {sample_hex}",
+        "",
+    ]
+    engine = create_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        for raw in samples:
+            sql_value = conn.execute(
+                select(_normalized_side_chat_source_expr(literal(raw)))
+            ).scalar()
+            expected_match = normalize_uuid(raw) == sample_hex
+            sql_match = sql_value == sample_hex
+            assert sql_match is expected_match, f"mismatch for {raw!r}: sql={sql_value!r}"
 
 
 @pytest.mark.asyncio
