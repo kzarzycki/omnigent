@@ -284,6 +284,129 @@ def span_exporter(
         ("Bash", {"command": "scripts/deploy.sh"}, "worker", ("other", "unknown")),
         ("Bash", {"command": "gate.sh"}, "worker", ("verifying", "gate")),
         ("Bash", {"command": "bin/gate"}, "worker", ("verifying", "gate")),
+        (
+            "Bash",
+            {"command": "git checkout x && nice -n 15 caffeinate -i scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "git checkout x && nice -n 15 taskpolicy -b env A=1 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "git checkout x && caffeinate -t 300 -w 123 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "git checkout x && taskpolicy -c utility -t 0 scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'git checkout x; G=x/approvals.py; uv run "$G" record checks'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'git checkout x; G="scripts/gate.sh"; "$G"'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=$(which gate); cat "$G"'},
+            "worker",
+            ("research", "read"),
+        ),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh; G=$(echo other); "$G"'},
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "Bash",
+            {"command": 'git checkout x && "${RUN[@]}" scripts/gate.sh'},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "git checkout x && job.py run -- scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "git checkout x && python3 path/job.py run -- scripts/gate.sh"},
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "Bash",
+            {"command": "git checkout x && lock run 30 -- xcodebuild test"},
+            "worker",
+            ("testing", "unit"),
+        ),
+        ("Bash", {"command": "git checkout -- file"}, "worker", ("loop_overhead", "git")),
+        ("Bash", {"command": "job.py status"}, "worker", ("loop_overhead", "orchestration")),
+        ("Bash", {"command": 'G=scripts/gate.sh; cat "$G"'}, "worker", ("research", "read")),
+        (
+            "Bash",
+            {"command": 'G=scripts/gate.sh cat "$G"'},
+            "worker",
+            ("research", "read"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await sh(src);\n"
+                        "await sh('git log -n 1');"
+                    )
+                }
+            ),
+            "worker",
+            ("other", "unknown"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {
+                    "code": (
+                        "const src = ['echo a', 'echo b'].join('\\n');\n"
+                        "await sh(src);\n"
+                        "await sh('scripts/gate.sh');"
+                    )
+                }
+            ),
+            "worker",
+            ("verifying", "gate"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps(
+                {"code": ("const src = 'print(1)';\nexec(src);\nawait sh('cargo build');")}
+            ),
+            "worker",
+            ("building", "compile"),
+        ),
+        (
+            "mcp__runner__repl",
+            json.dumps({"code": "await sh('git log -n 1');"}),
+            "worker",
+            ("research", "inspect"),
+        ),
         ("UnknownCustomTool", {}, "worker", ("other", "unknown")),
     ],
 )

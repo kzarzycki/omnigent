@@ -250,6 +250,76 @@ _TEST_LOG_RE = re.compile(
     r"(?:^|[/\s\"'=._-])(?:test[a-z0-9._-]*|tests|pytest|unittest|vitest|acceptance|gate)"
     r"[a-z0-9._-]*\.(?:log|out|txt)\b"
 )
+_PREFIX_ASSIGN_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_]*)=(\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)\s+(.*)$",
+    re.DOTALL,
+)
+_PURE_ASSIGN_RE = re.compile(
+    r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)$"
+)
+_VAR_TOKEN_RE = re.compile(
+    r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\})"
+)
+_DYNAMIC_REPL_SOURCE_RE = re.compile(
+    r"\bsh\s*\(\s*(?!['\"`])"
+    r"|\bsh\s*\(\s*`\s*\$\{"
+    r"|(?<!\.)\b(?:exec|eval|execSync|spawnSync)\s*\("
+    r"|\bnew\s+Function\s*\("
+)
+_REPL_HIGH_SIGNAL_ACTIVITIES = frozenset({"e2e", "verifying", "testing", "building"})
+
+
+def _plain_literal_value(raw_value: str) -> str | None:
+    """Return the unquoted value if *raw_value* is a plain shell literal, else ``None``."""
+    if len(raw_value) >= 2 and raw_value[0] == "'" and raw_value[-1] == "'":
+        return raw_value[1:-1]
+    if len(raw_value) >= 2 and raw_value[0] == '"' and raw_value[-1] == '"':
+        inner = raw_value[1:-1]
+        if "$" in inner or "`" in inner:
+            return None
+        return inner
+    if any(ch in raw_value for ch in ("$", "`", "(", ")")):
+        return None
+    return raw_value
+
+
+def _expand_shell_vars(text: str, env_vars: Mapping[str, str]) -> str:
+    """Substitute ``$NAME`` and ``${NAME}`` outside single quotes using literal *env_vars*."""
+    if not env_vars or "$" not in text:
+        return text
+    out: list[str] = []
+    sq = dq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and not sq and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not dq:
+            sq = not sq
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not sq:
+            dq = not dq
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and not sq:
+            m = _VAR_TOKEN_RE.match(text, i)
+            if m is not None:
+                tok = m.group(0)
+                name = tok[2:-1] if tok.startswith("${") else tok[1:]
+                if name in env_vars:
+                    out.append(env_vars[name])
+                    i = m.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 class _InflightCall(NamedTuple):
@@ -740,35 +810,46 @@ def _is_test_probe_leaf(cmd: str, stmt_low: str) -> bool:
 
 
 def _classify_shell_stmt_items(
-    stmt: str, role: str, *, _depth: int = 0
+    stmt: str,
+    role: str,
+    *,
+    _depth: int = 0,
+    _vars: Mapping[str, str] | None = None,
 ) -> list[tuple[str, str, bool]]:
     """Return ``[(activity, subactivity, is_test_probe), ...]`` for one shell statement."""
     items: list[tuple[str, str, bool]] = []
     for stage in _split_pipeline_stages(stmt):
-        items.extend(_classify_pipeline_stage_items(stage, role, _depth=_depth))
+        items.extend(_classify_pipeline_stage_items(stage, role, _depth=_depth, _vars=_vars))
     return items
 
 
 def _classify_pipeline_stage_items(
-    stage: str, role: str, *, _depth: int = 0
+    stage: str,
+    role: str,
+    *,
+    _depth: int = 0,
+    _vars: Mapping[str, str] | None = None,
 ) -> list[tuple[str, str, bool]]:
     """Classify one unpiped shell command stage."""
     s = stage.strip()
     if not s:
         return []
     s = re.sub(r"^(?:then|else|do|!|\(|\{)\s+", "", s)
+    stage_vars = dict(_vars) if _vars else {}
     while True:
-        m = re.match(
-            r"^[A-Za-z_][A-Za-z0-9_]*=(?:\$\([^)]*\)|'[^']*'|\"[^\"]*\"|\S*)\s+(.*)$",
-            s,
-            re.DOTALL,
-        )
+        m = _PREFIX_ASSIGN_RE.match(s)
         if not m:
             break
-        s = m.group(1).strip()
+        lit = _plain_literal_value(m.group(2))
+        if lit is None:
+            stage_vars.pop(m.group(1), None)
+        else:
+            stage_vars[m.group(1)] = lit
+        s = m.group(3).strip()
     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", s):
         return []
 
+    s = _expand_shell_vars(s, stage_vars)
     try:
         tokens = shlex.split(s)
     except ValueError:
@@ -778,6 +859,9 @@ def _classify_pipeline_stage_items(
 
     idx = 0
     while idx < len(tokens):
+        if _VAR_TOKEN_RE.fullmatch(tokens[idx]) and idx + 1 < len(tokens):
+            idx += 1
+            continue
         t = Path(tokens[idx]).name
         if t == "env":
             idx += 1
@@ -796,6 +880,39 @@ def _classify_pipeline_stage_items(
                     idx += 1
                     break
                 idx += 1
+            continue
+        if t == "nice":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                if tokens[idx] in ("-n", "--adjustment") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if t == "caffeinate":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                if tokens[idx] in ("-t", "-w") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if t == "taskpolicy":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                if tokens[idx] == "--":
+                    idx += 1
+                    break
+                if tokens[idx] in ("-c", "-g", "-p", "-t", "-l") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
             continue
         if t == "sudo":
             idx += 1
@@ -936,18 +1053,34 @@ def _classify_pipeline_stage_items(
                 return sub_items
         return [("research", "read", False)]
 
+    def _classify_ddash_tail(args_after_cmd: list[str]) -> list[tuple[str, str, bool]]:
+        if "--" not in args_after_cmd or _depth >= 4:
+            return []
+        tail = args_after_cmd[args_after_cmd.index("--") + 1 :]
+        if not tail:
+            return []
+        return _collect_shell_items(shlex.join(tail), role, _depth=_depth + 1, _vars=stage_vars)
+
     known = _classify_known_script(cmd, rest)
     if known is not None:
+        if cmd == "job.py":
+            tail_items = _classify_ddash_tail(rest)
+            if any(it[0] != "other" for it in tail_items):
+                return tail_items
         return [(known[0], known[1], False)]
 
     if cmd == "sleep":
         return [("waiting", "sync_poll", False)]
 
     if cmd in ("python", "python3"):
-        for tok in rest:
+        for ti, tok in enumerate(rest):
             base = Path(tok).name
             known_py = _classify_known_script(base, rest)
             if known_py is not None:
+                if base == "job.py":
+                    tail_items = _classify_ddash_tail(rest[ti + 1 :])
+                    if any(it[0] != "other" for it in tail_items):
+                        return tail_items
                 return [(known_py[0], known_py[1], False)]
             if "/acceptance/" in tok:
                 return [("e2e", "acceptance", False)]
@@ -1079,15 +1212,31 @@ def _classify_pipeline_stage_items(
         script = _classify_script_name(raw_cmd)
         if script is not None:
             return [(script[0], script[1], False)]
+    tail_items = _classify_ddash_tail(rest)
+    if tail_items:
+        return tail_items
     return [("other", "unknown", False)]
 
 
 def _collect_shell_items(
-    cmd_str: str, role: str, *, _depth: int = 0
+    cmd_str: str,
+    role: str,
+    *,
+    _depth: int = 0,
+    _vars: Mapping[str, str] | None = None,
 ) -> list[tuple[str, str, bool]]:
     entries: list[list[tuple[str, str, bool]]] = []
+    env_vars: dict[str, str] = dict(_vars) if _vars else {}
     for st in _split_shell_statements(cmd_str):
-        items = _classify_shell_stmt_items(st, role, _depth=_depth)
+        assign = _PURE_ASSIGN_RE.match(st.strip())
+        if assign is not None:
+            lit = _plain_literal_value(assign.group(2))
+            if lit is None:
+                env_vars.pop(assign.group(1), None)
+            else:
+                env_vars[assign.group(1)] = lit
+            continue
+        items = _classify_shell_stmt_items(st, role, _depth=_depth, _vars=env_vars)
         if items:
             entries.append(items)
 
@@ -1233,6 +1382,10 @@ def _classify_repl(arguments: Any, role: str) -> tuple[str, str]:
         items.append(("e2e", "browser"))
     if re.search(r"sys_session_|sys_ask_user|sys_read_answer|sys_scheduled_task", code):
         items.append(("loop_overhead", "orchestration"))
+    if _DYNAMIC_REPL_SOURCE_RE.search(code) and not any(
+        act in _REPL_HIGH_SIGNAL_ACTIVITIES for act, _ in items
+    ):
+        return ("other", "unknown")
     return _pick_dominant(items) if items else ("other", "unknown")
 
 
