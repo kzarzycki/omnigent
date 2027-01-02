@@ -5061,9 +5061,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         if limit <= 0:
             raise ValueError("limit must be positive")
         meta = SqlConversationMetadata
-        stmt = select(meta.id).where(
-            meta.workspace_id == current_workspace_id(),
-            meta.side_chat_parent_id == parent_id,
+        stmt = (
+            select(meta.id)
+            .with_hint(
+                meta,
+                "FORCE INDEX (ix_conversation_metadata_side_chat_parent_id)",
+                dialect_name="mysql",
+            )
+            .where(
+                meta.workspace_id == current_workspace_id(),
+                meta.side_chat_parent_id == parent_id,
+            )
         )
         if after is not None:
             stmt = stmt.where(meta.id > after)
@@ -10024,7 +10032,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=True,
-                    viewer=cursor_viewer if acl_pushdown else None,
+                    viewer=cursor_viewer if acl_pushdown and cursor_positions is None else None,
                     cursor_position=(cursor_positions or {}).get(after),
                 )
             if before:
@@ -10036,7 +10044,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
-                    viewer=cursor_viewer if acl_pushdown else None,
+                    viewer=cursor_viewer if acl_pushdown and cursor_positions is None else None,
                     cursor_position=(cursor_positions or {}).get(before),
                 )
             stmt = stmt.order_by(
