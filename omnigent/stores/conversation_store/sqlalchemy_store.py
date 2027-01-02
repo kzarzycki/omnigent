@@ -218,6 +218,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_SETTLED_BY_LABEL,
     STARTUP_LABEL,
@@ -10527,12 +10528,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             if allowed_project_ids is not None:
                 ws_id = current_workspace_id()
                 # Match rows filed in allowed_project_ids and unfiled descendants whose
-                # nearest filed ancestor is in allowed_project_ids (capped at 32 nodes,
-                # matching the scope guard's lineage limit).
+                # nearest filed ancestor is in allowed_project_ids, resolving parents the
+                # same way as AgentSessionScope._lineage (parent_conversation_id, then
+                # side_chat_parent_id, then SIDE_CHAT_SOURCE_LABEL_KEY; max 32 nodes).
                 if self._conv_engine is self._engine:
                     root_meta = aliased(SqlConversationMetadata)
                     child_conv = aliased(SqlConversation)
                     child_meta = aliased(SqlConversationMetadata)
+                    child_source_label = aliased(SqlConversationLabel)
                     seed_stmt = (
                         select(
                             SqlConversation.id.label("id"),
@@ -10551,14 +10554,34 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     )
                     lineage_cte = seed_stmt.cte(name="in_scope_lineage", recursive=True)
+                    cte_id_hex = (
+                        func.encode(lineage_cte.c.id, "hex")
+                        if self._conv_engine.dialect.name == "postgresql"
+                        else func.lower(func.hex(lineage_cte.c.id))
+                    )
+                    normalized_source_label = func.replace(
+                        func.lower(func.replace(child_source_label.value, "-", "")),
+                        "conv_",
+                        "",
+                    )
+                    effective_parent_matches = or_(
+                        child_conv.parent_conversation_id == lineage_cte.c.id,
+                        and_(
+                            child_conv.parent_conversation_id.is_(None),
+                            child_meta.side_chat_parent_id == lineage_cte.c.id,
+                        ),
+                        and_(
+                            child_conv.parent_conversation_id.is_(None),
+                            child_meta.side_chat_parent_id.is_(None),
+                            child_source_label.value.is_not(None),
+                            child_source_label.value != "",
+                            normalized_source_label == cte_id_hex,
+                        ),
+                    )
                     lineage_cte = lineage_cte.union_all(
                         select(
                             child_conv.id.label("id"),
                             (lineage_cte.c.depth + 1).label("depth"),
-                        )
-                        .join(
-                            lineage_cte,
-                            child_conv.parent_conversation_id == lineage_cte.c.id,
                         )
                         .outerjoin(
                             child_meta,
@@ -10566,6 +10589,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 child_meta.workspace_id == ws_id,
                                 child_meta.id == child_conv.id,
                             ),
+                        )
+                        .outerjoin(
+                            child_source_label,
+                            and_(
+                                child_source_label.workspace_id == ws_id,
+                                child_source_label.conversation_id == child_conv.id,
+                                child_source_label.key == SIDE_CHAT_SOURCE_LABEL_KEY,
+                            ),
+                        )
+                        .join(
+                            lineage_cte,
+                            effective_parent_matches,
                         )
                         .where(
                             child_conv.workspace_id == ws_id,
@@ -10586,9 +10621,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     frontier = set(in_scope_ids)
                     depth = 0
+                    normalized_source_label = func.replace(
+                        func.lower(func.replace(SqlConversationLabel.value, "-", "")),
+                        "conv_",
+                        "",
+                    )
                     while frontier and depth < 31:
                         with self._conv_session("list_conversations") as conv_sess:
-                            child_ids = list(
+                            direct_children = set(
                                 conv_sess.execute(
                                     select(SqlConversation.id).where(
                                         SqlConversation.workspace_id == ws_id,
@@ -10596,20 +10636,68 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     )
                                 ).scalars()
                             )
-                        child_ids = [cid for cid in child_ids if cid not in in_scope_ids]
-                        if not child_ids:
-                            break
-                        with self._session("list_conversations") as meta_sess:
-                            filed_child_ids = set(
-                                meta_sess.execute(
-                                    select(SqlConversationMetadata.id).where(
-                                        SqlConversationMetadata.workspace_id == ws_id,
-                                        SqlConversationMetadata.id.in_(child_ids),
-                                        SqlConversationMetadata.project_id.is_not(None),
+                            label_children = set(
+                                conv_sess.execute(
+                                    select(SqlConversationLabel.conversation_id).where(
+                                        SqlConversationLabel.workspace_id == ws_id,
+                                        SqlConversationLabel.key == SIDE_CHAT_SOURCE_LABEL_KEY,
+                                        normalized_source_label.in_(frontier),
                                     )
                                 ).scalars()
                             )
-                        unfiled_children = {cid for cid in child_ids if cid not in filed_child_ids}
+                        with self._session("list_conversations") as meta_sess:
+                            side_chat_children = set(
+                                meta_sess.execute(
+                                    select(SqlConversationMetadata.id).where(
+                                        SqlConversationMetadata.workspace_id == ws_id,
+                                        SqlConversationMetadata.side_chat_parent_id.in_(frontier),
+                                    )
+                                ).scalars()
+                            )
+                        direct_children -= in_scope_ids
+                        side_chat_children -= in_scope_ids | direct_children
+                        label_children -= in_scope_ids | direct_children | side_chat_children
+                        non_direct_candidates = side_chat_children | label_children
+                        if non_direct_candidates:
+                            with self._conv_session("list_conversations") as conv_sess:
+                                no_parent_ids = set(
+                                    conv_sess.execute(
+                                        select(SqlConversation.id).where(
+                                            SqlConversation.workspace_id == ws_id,
+                                            SqlConversation.id.in_(non_direct_candidates),
+                                            SqlConversation.parent_conversation_id.is_(None),
+                                        )
+                                    ).scalars()
+                                )
+                            side_chat_children &= no_parent_ids
+                            label_children &= no_parent_ids
+                        candidate_ids = direct_children | side_chat_children | label_children
+                        if not candidate_ids:
+                            break
+                        with self._session("list_conversations") as meta_sess:
+                            meta_rows = meta_sess.execute(
+                                select(
+                                    SqlConversationMetadata.id,
+                                    SqlConversationMetadata.project_id,
+                                    SqlConversationMetadata.side_chat_parent_id,
+                                ).where(
+                                    SqlConversationMetadata.workspace_id == ws_id,
+                                    SqlConversationMetadata.id.in_(candidate_ids),
+                                )
+                            ).all()
+                        filed_child_ids: set[str] = set()
+                        has_side_chat_parent_ids: set[str] = set()
+                        for cid, proj_id, side_parent_id in meta_rows:
+                            if proj_id is not None:
+                                filed_child_ids.add(cid)
+                            if side_parent_id is not None:
+                                has_side_chat_parent_ids.add(cid)
+                        label_children -= has_side_chat_parent_ids
+                        unfiled_children = (
+                            direct_children | side_chat_children | label_children
+                        ) - filed_child_ids
+                        if not unfiled_children:
+                            break
                         in_scope_ids.update(unfiled_children)
                         frontier = unfiled_children
                         depth += 1

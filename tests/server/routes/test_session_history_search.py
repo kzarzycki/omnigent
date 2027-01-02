@@ -65,6 +65,8 @@ def _seed_session(
     title: str,
     project_id: str | None = None,
     parent_conversation_id: str | None = None,
+    side_chat_parent_id: str | None = None,
+    labels: dict[str, str] | None = None,
     readers: tuple[str, ...] = (),
 ) -> str:
     store = SqlAlchemyConversationStore(db_uri)
@@ -74,6 +76,8 @@ def _seed_session(
         title=title,
         project_id=project_id,
         parent_conversation_id=parent_conversation_id,
+        side_chat_parent_id=side_chat_parent_id,
+        labels=labels,
     )
     perms.grant(owner, conv.id, LEVEL_OWNER)
     for reader in readers:
@@ -977,6 +981,261 @@ async def test_search_history_factory_all_session_includes_unfiled_lineage(
     assert {row["conversation_id"] for row in body["data"]} == {unfiled_child, unfiled_grandchild}
     assert list_calls == [(None, [p1])]
     assert clock_offset == 0.0
+
+
+@pytest.mark.asyncio
+async def test_search_history_factory_all_session_includes_unfiled_side_chat(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-7 F5: all-session Factory search includes unfiled side chats via exact scope rules."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.agent_session_scope import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.routes.sessions import routes_items
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    multi_user_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    p1 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "SideChatAllowed"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    p2 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "SideChatHidden"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        p1, actor_user_id=ALICE, changes={"enabled": True}
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    caller_sid = _seed_session(db_uri, agent_id, ALICE, title="AllowedRoot", project_id=p1)
+    side_chat_col = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatCol",
+        project_id=None,
+        side_chat_parent_id=caller_sid,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    side_chat_label_only = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledSideChatLabelOnly",
+        project_id=None,
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: caller_sid},
+    )
+    nested_under_side_chat = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="NestedUnderSideChat",
+        project_id=None,
+        side_chat_parent_id=side_chat_col,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    for visible_sid in (side_chat_col, side_chat_label_only, nested_under_side_chat):
+        store.append(visible_sid, [_msg("user", "SideChatNeedle visible", created_by=ALICE)])
+
+    foreign_root = _seed_session(db_uri, agent_id, ALICE, title="ForeignRoot", project_id=p2)
+    foreign_side_chat = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="ForeignUnfiledSideChat",
+        project_id=None,
+        side_chat_parent_id=foreign_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    refiled_side_chat = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="RefiledForeignSideChat",
+        project_id=p2,
+        side_chat_parent_id=caller_sid,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    refiled_side_chat_child = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="RefiledForeignSideChatChild",
+        project_id=None,
+        side_chat_parent_id=refiled_side_chat,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    # Precedence: parent_conversation_id overrides side_chat_parent_id;
+    # side_chat_parent_id overrides SIDE_CHAT_SOURCE_LABEL_KEY.
+    parent_overrides_side_chat = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="ParentOverridesSideChat",
+        project_id=None,
+        parent_conversation_id=foreign_root,
+        side_chat_parent_id=caller_sid,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    side_chat_overrides_label = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="SideChatOverridesLabel",
+        project_id=None,
+        side_chat_parent_id=foreign_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: caller_sid},
+    )
+    for hidden_sid in (
+        foreign_root,
+        foreign_side_chat,
+        refiled_side_chat,
+        refiled_side_chat_child,
+        parent_overrides_side_chat,
+        side_chat_overrides_label,
+    ):
+        store.append(hidden_sid, [_msg("user", "SideChatNeedle hidden", created_by=ALICE)])
+
+    scoped_headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, caller_sid),
+        ORCHESTRATION_SOURCE_HEADER: caller_sid,
+    }
+
+    for expected_sid in (side_chat_col, side_chat_label_only, nested_under_side_chat):
+        single = await multi_user_client.get(
+            "/v1/sessions/search-history",
+            params={"conversation_id": expected_sid, "query": "SideChatNeedle"},
+            headers=scoped_headers,
+        )
+        assert single.status_code == 200
+        assert [row["conversation_id"] for row in single.json()["data"]] == [expected_sid]
+
+    orig_list = SqlAlchemyConversationStore.list_conversations
+    orig_monotonic = routes_items.time.monotonic
+    clock_offset = 0.0
+    list_calls: list[tuple[str | None, object]] = []
+
+    def _counting_list(
+        self: SqlAlchemyConversationStore, *args: object, **kwargs: object
+    ) -> object:
+        nonlocal clock_offset
+        after_arg = kwargs.get("after")
+        list_calls.append(
+            (after_arg if isinstance(after_arg, str) else None, kwargs.get("project_ids"))
+        )
+        if after_arg is not None:
+            clock_offset += 100.0
+        return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _counting_list)
+    monkeypatch.setattr(routes_items.time, "monotonic", lambda: orig_monotonic() + clock_offset)
+
+    all_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "SideChatNeedle", "timeout_s": 5.0},
+        headers=scoped_headers,
+    )
+    assert all_resp.status_code == 200
+    body = all_resp.json()
+    assert body["truncated"] is False
+    assert body["has_more"] is False
+    assert {row["conversation_id"] for row in body["data"]} == {
+        side_chat_col,
+        side_chat_label_only,
+        nested_under_side_chat,
+    }
+    assert list_calls == [(None, [p1])]
+    assert clock_offset == 0.0
+
+
+def test_list_conversations_project_ids_side_chat_lineage_split_db(tmp_path: object) -> None:
+    """Pass-7 F5: split-DB BFS matches single-DB CTE for side-chat lineage and precedence."""
+    from pathlib import Path
+
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    assert isinstance(tmp_path, Path)
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path}/omnigent.db",
+        f"sqlite:///{tmp_path}/conversations.db",
+    )
+    allowed_project = "a" * 32
+    foreign_project = "b" * 32
+
+    allowed_root = store.create_conversation(title="AllowedRoot", project_id=allowed_project).id
+    foreign_root = store.create_conversation(title="ForeignRoot", project_id=foreign_project).id
+
+    side_chat_col = store.create_conversation(
+        title="SideChatCol",
+        project_id=None,
+        side_chat_parent_id=allowed_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    ).id
+    side_chat_label = store.create_conversation(
+        title="SideChatLabel",
+        project_id=None,
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: allowed_root},
+    ).id
+    nested_side_chat = store.create_conversation(
+        title="NestedSideChat",
+        project_id=None,
+        side_chat_parent_id=side_chat_col,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    ).id
+
+    store.create_conversation(
+        title="ForeignSideChat",
+        project_id=None,
+        side_chat_parent_id=foreign_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    refiled_side_chat = store.create_conversation(
+        title="RefiledSideChat",
+        project_id=foreign_project,
+        side_chat_parent_id=allowed_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    ).id
+    store.create_conversation(
+        title="RefiledSideChatChild",
+        project_id=None,
+        side_chat_parent_id=refiled_side_chat,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    store.create_conversation(
+        title="ParentOverridesSideChat",
+        project_id=None,
+        parent_conversation_id=foreign_root,
+        side_chat_parent_id=allowed_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1"},
+    )
+    store.create_conversation(
+        title="SideChatOverridesLabel",
+        project_id=None,
+        side_chat_parent_id=foreign_root,
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: allowed_root},
+    )
+
+    page = store.list_conversations(project_ids=[allowed_project], limit=50)
+    assert {conv.id for conv in page.data} == {
+        allowed_root,
+        side_chat_col,
+        side_chat_label,
+        nested_side_chat,
+    }
 
 
 @pytest.mark.asyncio
