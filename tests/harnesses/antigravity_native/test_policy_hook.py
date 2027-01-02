@@ -668,6 +668,122 @@ async def test_runner_auto_create_antigravity_threads_policy_enforcement_and_pol
 
 
 @pytest.mark.asyncio
+async def test_runner_auto_create_antigravity_terminal_passes_allowed_agent_mcp_servers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import omnigent.harnesses.antigravity_native.reader as reader_mod
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native.orchestration import (
+        ResolvedSpec,
+        _auto_create_antigravity_terminal,
+    )
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import MCPServerConfig
+    from omnigent.util.mcp_trust import mcp_config_digest
+
+    allowed_server = MCPServerConfig(
+        name="allowed_docs",
+        transport="http",
+        url="https://allowed.example.com/mcp",
+    )
+    blocked_server = MCPServerConfig(
+        name="blocked_tools",
+        transport="stdio",
+        command="/usr/local/bin/blocked",
+    )
+
+    monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    real_home = tmp_path / "home"
+    real_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: real_home))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("OMNIGENT_DISABLE_MCP", "1")
+    monkeypatch.setenv("OMNIGENT_TRUSTED_MCP_SHA256", mcp_config_digest(allowed_server))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+
+    monkeypatch.setattr(launch_mod, "agy_binary_path", lambda: "/usr/local/bin/agy")
+    monkeypatch.setattr(
+        launch_mod,
+        "resolve_native_antigravity_launch",
+        lambda *, model=None: launch_mod.NativeAntigravityLaunch(
+            auth_mode="subscription", model=model
+        ),
+    )
+    monkeypatch.setattr(launch_mod, "probe_agy_version", lambda *_a, **_kw: (1, 5, 19))
+
+    write_calls: list[dict[str, object]] = []
+    real_write_mcp_config = bridge_mod.write_mcp_config
+
+    def _spy_write_mcp_config(*args: Any, **kwargs: Any) -> Path:
+        write_calls.append(dict(kwargs))
+        return real_write_mcp_config(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_mod, "write_mcp_config", _spy_write_mcp_config)
+
+    def _idle_reader(*_args: Any, **_kwargs: Any) -> Any:
+        async def _wait() -> None:
+            await asyncio.Event().wait()
+
+        return _wait()
+
+    monkeypatch.setattr(reader_mod, "supervise_reader", _idle_reader)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._cold_start_agy_conversation",
+        lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+
+    class _SnapshotClient:
+        async def get(self, _url: str, **_kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json={"workspace": str(workspace)})
+
+    class _FakeRegistry:
+        terminal_registry = None
+
+        async def launch_required_terminal(self, **kwargs: Any) -> SessionResourceView:
+            return SessionResourceView(
+                id="terminal_antigravity_main",
+                type="terminal",
+                session_id="runner_mcp_handoff_test",
+                name="Antigravity",
+            )
+
+        def get_terminal(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    inner_spec = AgentSpec(
+        spec_version=1,
+        name="mcp-profile-agy",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "antigravity-native"},
+        ),
+        mcp_servers=[allowed_server, blocked_server],
+    )
+    resolved_spec = ResolvedSpec(spec=inner_spec, workdir=None)
+
+    try:
+        await _auto_create_antigravity_terminal(
+            "runner_mcp_handoff_test",
+            cast(SessionResourceRegistry, _FakeRegistry()),
+            lambda _sid, _event: None,
+            server_client=cast(httpx.AsyncClient, _SnapshotClient()),
+            agent_spec=resolved_spec,
+        )
+        await asyncio.sleep(0)
+    finally:
+        await runner_app_mod._cancel_auto_forwarder_task("runner_mcp_handoff_test")
+
+    assert len(write_calls) == 1
+    assert write_calls[0]["agent_mcp_servers"] == [allowed_server]
+
+
+@pytest.mark.asyncio
 async def test_cli_launch_and_record_enables_policy_hook(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -659,9 +659,9 @@ def _serialize_agent_mcp_servers(
                     token = resolve_databricks_workspace(profile).token
                 except Exception as exc:
                     _logger.info(
-                        "agy MCP databricks token resolve failed for profile %r: %r",
+                        "agy MCP databricks token resolve failed for profile %r: %s",
                         profile,
-                        exc,
+                        type(exc).__name__,
                     )
                     token = ""
                 if token:
@@ -679,6 +679,33 @@ def _persist_agent_mcp_servers(bridge_dir: Path, servers: dict[str, object]) -> 
         path.unlink(missing_ok=True)
         return
     atomic_write_json(path, servers)
+
+
+def _is_valid_saved_mcp_entry(entry: object) -> bool:
+    """Return True when a persisted MCP server entry has a valid transport shape."""
+    if not isinstance(entry, dict):
+        return False
+    command = entry.get("command")
+    url = entry.get("url")
+    server_url = entry.get("serverUrl")
+    has_command = isinstance(command, str) and bool(command.strip())
+    has_url = (isinstance(url, str) and bool(url.strip())) or (
+        isinstance(server_url, str) and bool(server_url.strip())
+    )
+    if not (has_command or has_url):
+        return False
+    if "args" in entry:
+        args = entry["args"]
+        if not isinstance(args, list) or not all(isinstance(item, str) for item in args):
+            return False
+    for mapping_key in ("env", "headers"):
+        if mapping_key in entry:
+            mapping = entry[mapping_key]
+            if not isinstance(mapping, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in mapping.items()
+            ):
+                return False
+    return True
 
 
 def _load_persisted_agent_mcp_servers(bridge_dir: Path) -> dict[str, object]:
@@ -701,11 +728,17 @@ def _load_persisted_agent_mcp_servers(bridge_dir: Path) -> dict[str, object]:
             path,
         )
         return {}
-    return {
-        key: value
-        for key, value in loaded.items()
-        if isinstance(key, str) and isinstance(value, dict)
-    }
+    valid: dict[str, object] = {}
+    for key, value in loaded.items():
+        if isinstance(key, str) and bool(key) and _is_valid_saved_mcp_entry(value):
+            valid[key] = value
+        else:
+            _logger.warning(
+                "Ignoring invalid persisted agent MCP server entry %r at %s",
+                key,
+                path,
+            )
+    return valid
 
 
 def write_mcp_config(
