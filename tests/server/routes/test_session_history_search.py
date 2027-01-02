@@ -64,11 +64,17 @@ def _seed_session(
     *,
     title: str,
     project_id: str | None = None,
+    parent_conversation_id: str | None = None,
     readers: tuple[str, ...] = (),
 ) -> str:
     store = SqlAlchemyConversationStore(db_uri)
     perms = SqlAlchemyPermissionStore(db_uri)
-    conv = store.create_conversation(agent_id=agent_id, title=title, project_id=project_id)
+    conv = store.create_conversation(
+        agent_id=agent_id,
+        title=title,
+        project_id=project_id,
+        parent_conversation_id=parent_conversation_id,
+    )
     perms.grant(owner, conv.id, LEVEL_OWNER)
     for reader in readers:
         perms.grant(reader, conv.id, LEVEL_READ)
@@ -842,52 +848,200 @@ async def test_search_history_factory_all_session_exact_cap_ignores_hidden_pages
 
 
 @pytest.mark.asyncio
+async def test_search_history_factory_all_session_includes_unfiled_lineage(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-6 F5: all-session Factory search includes unfiled descendants of allowed roots."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.agent_session_scope import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.routes.sessions import routes_items
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    multi_user_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    p1 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "LineageAllowed"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    p2 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "LineageHidden"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        p1, actor_user_id=ALICE, changes={"enabled": True}
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    caller_sid = _seed_session(db_uri, agent_id, ALICE, title="AllowedRoot", project_id=p1)
+    unfiled_child = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledChild",
+        project_id=None,
+        parent_conversation_id=caller_sid,
+    )
+    unfiled_grandchild = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="UnfiledGrandchild",
+        project_id=None,
+        parent_conversation_id=unfiled_child,
+    )
+    store.append(unfiled_child, [_msg("user", "LineageNeedle child", created_by=ALICE)])
+    store.append(unfiled_grandchild, [_msg("user", "LineageNeedle grandchild", created_by=ALICE)])
+
+    # Foreign root, unfiled child of foreign root, and foreign-filed child under allowed root
+    # (plus its unfiled grandchild) must all stay excluded in SQL.
+    foreign_root = _seed_session(db_uri, agent_id, ALICE, title="ForeignRoot", project_id=p2)
+    foreign_unfiled_child = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="ForeignUnfiledChild",
+        project_id=None,
+        parent_conversation_id=foreign_root,
+    )
+    refiled_child = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="RefiledForeignChild",
+        project_id=p2,
+        parent_conversation_id=caller_sid,
+    )
+    refiled_grandchild = _seed_session(
+        db_uri,
+        agent_id,
+        ALICE,
+        title="RefiledForeignGrandchild",
+        project_id=None,
+        parent_conversation_id=refiled_child,
+    )
+    for hidden_sid in (foreign_root, foreign_unfiled_child, refiled_child, refiled_grandchild):
+        store.append(hidden_sid, [_msg("user", "LineageNeedle hidden", created_by=ALICE)])
+
+    scoped_headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, caller_sid),
+        ORCHESTRATION_SOURCE_HEADER: caller_sid,
+    }
+
+    # Single-session search sees the unfiled child and grandchild.
+    for expected_sid in (unfiled_child, unfiled_grandchild):
+        single = await multi_user_client.get(
+            "/v1/sessions/search-history",
+            params={"conversation_id": expected_sid, "query": "LineageNeedle"},
+            headers=scoped_headers,
+        )
+        assert single.status_code == 200
+        assert [row["conversation_id"] for row in single.json()["data"]] == [expected_sid]
+
+    # All-session search matches both unfiled descendants with a single SQL page read
+    # and zero clock advance (preserving F2 SQL pushdown).
+    orig_list = SqlAlchemyConversationStore.list_conversations
+    orig_monotonic = routes_items.time.monotonic
+    clock_offset = 0.0
+    list_calls: list[tuple[str | None, object]] = []
+
+    def _counting_list(
+        self: SqlAlchemyConversationStore, *args: object, **kwargs: object
+    ) -> object:
+        nonlocal clock_offset
+        after_arg = kwargs.get("after")
+        list_calls.append(
+            (after_arg if isinstance(after_arg, str) else None, kwargs.get("project_ids"))
+        )
+        if after_arg is not None:
+            clock_offset += 100.0
+        return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _counting_list)
+    monkeypatch.setattr(routes_items.time, "monotonic", lambda: orig_monotonic() + clock_offset)
+
+    all_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "LineageNeedle", "timeout_s": 5.0},
+        headers=scoped_headers,
+    )
+    assert all_resp.status_code == 200
+    body = all_resp.json()
+    assert body["truncated"] is False
+    assert body["has_more"] is False
+    assert {row["conversation_id"] for row in body["data"]} == {unfiled_child, unfiled_grandchild}
+    assert list_calls == [(None, [p1])]
+    assert clock_offset == 0.0
+
+
+@pytest.mark.asyncio
 async def test_search_history_candidate_deadline_returns_promptly(
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass-2 F3 / Pass-4 F4: blocked multi-session lookup times out before release timer."""
+    """Pass-2 F3 / Pass-6 F4: blocked multi-session lookup times out deterministically."""
+    import asyncio
+    import contextlib
     import threading
+
+    from omnigent.server.routes.sessions import routes_items
 
     agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
     _seed_session(db_uri, agent_id, ALICE, title="Delayed Lookup Session")
     orig_list = SqlAlchemyConversationStore.list_conversations
+    loop = asyncio.get_running_loop()
     started = threading.Event()
+    started_async = asyncio.Event()
     release = threading.Event()
     finished = threading.Event()
-    timer: threading.Timer | None = None
+    seen_timeouts: list[float | None] = []
+    pending_tasks: list[asyncio.Task[object]] = []
 
     def _blocked_list(
         self: SqlAlchemyConversationStore, *args: object, **kwargs: object
     ) -> object:
-        nonlocal timer
         started.set()
-        timer = threading.Timer(0.35, release.set)
-        timer.daemon = True
-        timer.start()
+        loop.call_soon_threadsafe(started_async.set)
         release.wait(timeout=5.0)
         try:
             return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
         finally:
             finished.set()
 
+    async def _timeout_once_started(awaitable: object, timeout: float | None = None) -> object:
+        seen_timeouts.append(timeout)
+        task = asyncio.create_task(awaitable)  # type: ignore[arg-type]
+        pending_tasks.append(task)
+        await started_async.wait()
+        task.cancel()
+        raise TimeoutError
+
     monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _blocked_list)
+    monkeypatch.setattr(routes_items.asyncio, "wait_for", _timeout_once_started)
     try:
         resp = await multi_user_client.get(
             "/v1/sessions/search-history",
-            params={"query": "anything", "timeout_s": 0.05},
+            params={"query": "anything", "timeout_s": 5.0},
             headers=_as_user(ALICE),
         )
+        assert len(seen_timeouts) == 1
+        assert seen_timeouts[0] is not None and 0.0 < seen_timeouts[0] <= 5.0
         assert started.is_set()
         assert not release.is_set()
         assert not finished.is_set()
         assert resp.status_code == 200
         assert resp.json() == {"data": [], "has_more": False, "truncated": True}
     finally:
-        if timer is not None:
-            timer.cancel()
         release.set()
+        for task in pending_tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
 
 @pytest.mark.asyncio
@@ -896,7 +1050,9 @@ async def test_search_history_single_session_deadline_returns_promptly(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass-3 F3 / Pass-4 F4: blocked single-session lookup times out before release timer."""
+    """Pass-3 F3 / Pass-6 F4: blocked single-session lookup times out deterministically."""
+    import asyncio
+    import contextlib
     import threading
 
     from omnigent.server.routes.sessions import routes_items
@@ -904,36 +1060,48 @@ async def test_search_history_single_session_deadline_returns_promptly(
     agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
     sid = _seed_session(db_uri, agent_id, ALICE, title="Single Slow Lookup Session")
     orig_require = routes_items.require_access_and_level_sync
+    loop = asyncio.get_running_loop()
     started = threading.Event()
+    started_async = asyncio.Event()
     release = threading.Event()
     finished = threading.Event()
-    timer: threading.Timer | None = None
+    seen_timeouts: list[float | None] = []
+    pending_tasks: list[asyncio.Task[object]] = []
 
     def _blocked_require(*args: object, **kwargs: object) -> object:
-        nonlocal timer
         started.set()
-        timer = threading.Timer(0.35, release.set)
-        timer.daemon = True
-        timer.start()
+        loop.call_soon_threadsafe(started_async.set)
         release.wait(timeout=5.0)
         try:
             return orig_require(*args, **kwargs)  # type: ignore[arg-type]
         finally:
             finished.set()
 
+    async def _timeout_once_started(awaitable: object, timeout: float | None = None) -> object:
+        seen_timeouts.append(timeout)
+        task = asyncio.create_task(awaitable)  # type: ignore[arg-type]
+        pending_tasks.append(task)
+        await started_async.wait()
+        task.cancel()
+        raise TimeoutError
+
     monkeypatch.setattr(routes_items, "require_access_and_level_sync", _blocked_require)
+    monkeypatch.setattr(routes_items.asyncio, "wait_for", _timeout_once_started)
     try:
         resp = await multi_user_client.get(
             "/v1/sessions/search-history",
-            params={"conversation_id": sid, "query": "anything", "timeout_s": 0.05},
+            params={"conversation_id": sid, "query": "anything", "timeout_s": 5.0},
             headers=_as_user(ALICE),
         )
+        assert len(seen_timeouts) == 1
+        assert seen_timeouts[0] is not None and 0.0 < seen_timeouts[0] <= 5.0
         assert started.is_set()
         assert not release.is_set()
         assert not finished.is_set()
         assert resp.status_code == 200
         assert resp.json() == {"data": [], "has_more": False, "truncated": True}
     finally:
-        if timer is not None:
-            timer.cancel()
         release.set()
+        for task in pending_tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task

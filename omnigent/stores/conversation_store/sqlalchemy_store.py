@@ -10525,24 +10525,95 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else:
                     stmt = stmt.where(or_(title_match, content_match))
             if allowed_project_ids is not None:
-                member_stmt = select(SqlConversationMetadata.id).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.project_id.in_(allowed_project_ids),
-                )
+                ws_id = current_workspace_id()
+                # Match rows filed in allowed_project_ids and unfiled descendants whose
+                # nearest filed ancestor is in allowed_project_ids (capped at 32 nodes,
+                # matching the scope guard's lineage limit).
                 if self._conv_engine is self._engine:
-                    stmt = stmt.where(
-                        member_stmt.where(
-                            SqlConversationMetadata.id == SqlConversation.id
-                        ).exists()
-                    )
-                else:
-                    if qualifying_ids is not None:
-                        member_stmt = member_stmt.where(
-                            SqlConversationMetadata.id.in_(qualifying_ids)
+                    root_meta = aliased(SqlConversationMetadata)
+                    child_conv = aliased(SqlConversation)
+                    child_meta = aliased(SqlConversationMetadata)
+                    seed_stmt = (
+                        select(
+                            SqlConversation.id.label("id"),
+                            literal(0).label("depth"),
                         )
+                        .join(
+                            root_meta,
+                            and_(
+                                root_meta.workspace_id == ws_id,
+                                root_meta.id == SqlConversation.id,
+                            ),
+                        )
+                        .where(
+                            SqlConversation.workspace_id == ws_id,
+                            root_meta.project_id.in_(allowed_project_ids),
+                        )
+                    )
+                    lineage_cte = seed_stmt.cte(name="in_scope_lineage", recursive=True)
+                    lineage_cte = lineage_cte.union_all(
+                        select(
+                            child_conv.id.label("id"),
+                            (lineage_cte.c.depth + 1).label("depth"),
+                        )
+                        .join(
+                            lineage_cte,
+                            child_conv.parent_conversation_id == lineage_cte.c.id,
+                        )
+                        .outerjoin(
+                            child_meta,
+                            and_(
+                                child_meta.workspace_id == ws_id,
+                                child_meta.id == child_conv.id,
+                            ),
+                        )
+                        .where(
+                            child_conv.workspace_id == ws_id,
+                            lineage_cte.c.depth < 31,
+                            child_meta.project_id.is_(None),
+                        )
+                    )
+                    stmt = stmt.where(SqlConversation.id.in_(select(lineage_cte.c.id)))
+                else:
                     with self._session("list_conversations") as meta_sess:
-                        member_ids = list(meta_sess.execute(member_stmt).scalars())
-                    stmt = stmt.where(SqlConversation.id.in_(member_ids))
+                        in_scope_ids = set(
+                            meta_sess.execute(
+                                select(SqlConversationMetadata.id).where(
+                                    SqlConversationMetadata.workspace_id == ws_id,
+                                    SqlConversationMetadata.project_id.in_(allowed_project_ids),
+                                )
+                            ).scalars()
+                        )
+                    frontier = set(in_scope_ids)
+                    depth = 0
+                    while frontier and depth < 31:
+                        with self._conv_session("list_conversations") as conv_sess:
+                            child_ids = list(
+                                conv_sess.execute(
+                                    select(SqlConversation.id).where(
+                                        SqlConversation.workspace_id == ws_id,
+                                        SqlConversation.parent_conversation_id.in_(frontier),
+                                    )
+                                ).scalars()
+                            )
+                        child_ids = [cid for cid in child_ids if cid not in in_scope_ids]
+                        if not child_ids:
+                            break
+                        with self._session("list_conversations") as meta_sess:
+                            filed_child_ids = set(
+                                meta_sess.execute(
+                                    select(SqlConversationMetadata.id).where(
+                                        SqlConversationMetadata.workspace_id == ws_id,
+                                        SqlConversationMetadata.id.in_(child_ids),
+                                        SqlConversationMetadata.project_id.is_not(None),
+                                    )
+                                ).scalars()
+                            )
+                        unfiled_children = {cid for cid in child_ids if cid not in filed_child_ids}
+                        in_scope_ids.update(unfiled_children)
+                        frontier = unfiled_children
+                        depth += 1
+                    stmt = stmt.where(SqlConversation.id.in_(in_scope_ids))
             if project is not None:
                 if project == "":
                     # Unfiled: probe each candidate's keys instead of building
