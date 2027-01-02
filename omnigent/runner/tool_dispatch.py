@@ -10606,10 +10606,12 @@ async def _session_search_history_via_rest(
         params["until"] = until
 
     try:
-        resp = await server_client.get(
-            "/v1/sessions/search-history",
-            params=params,
-            timeout=30.0,
+        resp = await wait_out_rate_limits(
+            lambda: server_client.get(
+                "/v1/sessions/search-history",
+                params=params,
+                timeout=30.0,
+            )
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_session_search_history failed: {exc}"})

@@ -1372,7 +1372,7 @@ def test_normalized_side_chat_source_expr_pg_compile_and_parity() -> None:
     for prefix in _LEGACY_ID_PREFIXES:
         assert f"'{prefix}_'" in compiled_pg
 
-    sample_hex = "0123456789abcdef0123456789abcdef"
+    sample_hex = "0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
     sample_dashed = str(uuid.UUID(sample_hex))
     samples = [
         sample_hex,
