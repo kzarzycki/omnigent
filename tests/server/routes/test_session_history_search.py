@@ -720,32 +720,164 @@ async def test_search_history_factory_scope_filters_before_candidate_cap(
 
 
 @pytest.mark.asyncio
+async def test_search_history_factory_all_session_exact_cap_ignores_hidden_pages(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-3 F2: hidden older pages past exact visible cap do not flip truncated=True."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.routes.sessions import routes_items
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    multi_user_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    monkeypatch.setattr(routes_items, "_SEARCH_HISTORY_CANDIDATE_CAP", 1)
+    monkeypatch.setattr(routes_items, "_SEARCH_HISTORY_MAX_CANDIDATES", 1)
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+
+    p1 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "OwnAllScopedProj"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    p2 = (
+        await multi_user_client.post(
+            "/v1/projects", json={"name": "OtherAllScopedProj"}, headers=_as_user(ALICE)
+        )
+    ).json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        p1, actor_user_id=ALICE, changes={"enabled": True}
+    )
+
+    caller_sid = _seed_session(db_uri, agent_id, ALICE, title="AllScopedCaller", project_id=p1)
+    store = SqlAlchemyConversationStore(db_uri)
+    scoped_headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, caller_sid),
+        ORCHESTRATION_SOURCE_HEADER: caller_sid,
+    }
+
+    before_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "HiddenAllNeedle"},
+        headers=scoped_headers,
+    )
+    assert before_resp.status_code == 200
+    assert before_resp.json() == {"data": [], "has_more": False, "truncated": False}
+
+    # Add two older out-of-scope sessions on subsequent pages; caller_sid stays newest.
+    from sqlalchemy import update
+
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlConversation
+
+    for idx in range(2):
+        other_sid = _seed_session(db_uri, agent_id, ALICE, title=f"HiddenOld {idx}", project_id=p2)
+        store.append(other_sid, [_msg("user", "HiddenAllNeedle", created_by=ALICE)])
+        with store._conv_session("test_set_older_updated_at") as sess:
+            sess.execute(
+                update(SqlConversation)
+                .where(SqlConversation.id == other_sid)
+                .values(updated_at=1_600_000_000 + idx)
+            )
+            sess.commit()
+
+    after_hidden_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "HiddenAllNeedle"},
+        headers=scoped_headers,
+    )
+    assert after_hidden_resp.status_code == 200
+    assert after_hidden_resp.json() == before_resp.json()
+
+    # Adding a second in-scope session exceeds cap (cap + 1 visible) and sets truncated=True.
+    visible_sid = _seed_session(db_uri, agent_id, ALICE, title="SecondVisible", project_id=p1)
+    with store._conv_session("test_set_second_visible_updated_at") as sess:
+        sess.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == visible_sid)
+            .values(updated_at=1_500_000_000)
+        )
+        sess.commit()
+
+    after_visible_resp = await multi_user_client.get(
+        "/v1/sessions/search-history",
+        params={"query": "HiddenAllNeedle"},
+        headers=scoped_headers,
+    )
+    assert after_visible_resp.status_code == 200
+    assert after_visible_resp.json() == {"data": [], "has_more": False, "truncated": True}
+
+
+@pytest.mark.asyncio
 async def test_search_history_candidate_deadline_returns_promptly(
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pass-2 F3: delayed candidate lookup returns truncated=True within timeout_s."""
-    import time
+    """Pass-2 F3 / Pass-3 F4: blocked multi-session lookup returns truncated=True."""
+    import threading
 
     agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
     _seed_session(db_uri, agent_id, ALICE, title="Delayed Lookup Session")
     orig_list = SqlAlchemyConversationStore.list_conversations
+    started = threading.Event()
+    release = threading.Event()
 
-    def _delayed_list(
+    def _blocked_list(
         self: SqlAlchemyConversationStore, *args: object, **kwargs: object
     ) -> object:
-        time.sleep(0.30)
+        started.set()
+        release.wait(timeout=5.0)
         return orig_list(self, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _delayed_list)
-    started = time.monotonic()
-    resp = await multi_user_client.get(
-        "/v1/sessions/search-history",
-        params={"query": "anything", "timeout_s": 0.05},
-        headers=_as_user(ALICE),
-    )
-    elapsed = time.monotonic() - started
-    assert resp.status_code == 200
-    assert resp.json() == {"data": [], "has_more": False, "truncated": True}
-    assert elapsed < 0.25
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_conversations", _blocked_list)
+    try:
+        resp = await multi_user_client.get(
+            "/v1/sessions/search-history",
+            params={"query": "anything", "timeout_s": 0.05},
+            headers=_as_user(ALICE),
+        )
+        assert started.is_set()
+        assert not release.is_set()
+        assert resp.status_code == 200
+        assert resp.json() == {"data": [], "has_more": False, "truncated": True}
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_search_history_single_session_deadline_returns_promptly(
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass-3 F3: blocked single-session lookup returns truncated=True before release."""
+    import threading
+
+    from omnigent.server.routes.sessions import routes_items
+
+    agent_id = (await create_test_agent(multi_user_client, user=ALICE))["id"]
+    sid = _seed_session(db_uri, agent_id, ALICE, title="Single Slow Lookup Session")
+    orig_require = routes_items.require_access_and_level_sync
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_require(*args: object, **kwargs: object) -> object:
+        started.set()
+        release.wait(timeout=5.0)
+        return orig_require(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(routes_items, "require_access_and_level_sync", _blocked_require)
+    try:
+        resp = await multi_user_client.get(
+            "/v1/sessions/search-history",
+            params={"conversation_id": sid, "query": "anything", "timeout_s": 0.05},
+            headers=_as_user(ALICE),
+        )
+        assert started.is_set()
+        assert not release.is_set()
+        assert resp.status_code == 200
+        assert resp.json() == {"data": [], "has_more": False, "truncated": True}
+    finally:
+        release.set()

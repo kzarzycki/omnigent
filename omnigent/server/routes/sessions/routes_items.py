@@ -817,9 +817,22 @@ def register_history_search_routes(
                         raise _session_not_found()
                     return conv
 
-            conv = await asyncio.to_thread(_resolve_single)
-            if scoped and not await visible_sessions(request, [conv]):
-                raise _session_not_found()
+            async def _resolve_and_authorize_single() -> Conversation:
+                resolved = await asyncio.to_thread(_resolve_single)
+                if scoped and not await visible_sessions(request, [resolved]):
+                    raise _session_not_found()
+                return resolved
+
+            remaining_for_candidates = deadline - time.monotonic()
+            if remaining_for_candidates <= 0:
+                return {"data": [], "has_more": False, "truncated": True}
+            try:
+                conv = await asyncio.wait_for(
+                    _resolve_and_authorize_single(),
+                    timeout=remaining_for_candidates,
+                )
+            except TimeoutError:
+                return {"data": [], "has_more": False, "truncated": True}
             if normalized_project_id is not None and conv.project_id != normalized_project_id:
                 return {"data": [], "has_more": False, "truncated": False}
             authorized_convs = [conv]
@@ -902,16 +915,12 @@ def register_history_search_routes(
                             )
                             page_convs = [c for c in page_convs if c.id in allowed_ids]
                         page_convs = _filter_scope(page_convs)
-                        remaining_slots = _SEARCH_HISTORY_MAX_CANDIDATES - len(candidates)
-                        if len(page_convs) > remaining_slots:
-                            candidates.extend(page_convs[:remaining_slots])
-                            truncated = True
-                            break
                         candidates.extend(page_convs)
-                        if not page.has_more or not page.last_id or page.last_id == cursor:
-                            break
-                        if len(candidates) >= _SEARCH_HISTORY_MAX_CANDIDATES:
+                        if len(candidates) > _SEARCH_HISTORY_MAX_CANDIDATES:
+                            candidates = candidates[:_SEARCH_HISTORY_MAX_CANDIDATES]
                             truncated = True
+                            break
+                        if not page.has_more or not page.last_id or page.last_id == cursor:
                             break
                         cursor = page.last_id
                     return candidates, truncated
