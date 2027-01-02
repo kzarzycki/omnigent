@@ -1336,3 +1336,113 @@ def test_reattach_behind_skips_stale_controls_when_session_status_idle(monkeypat
     assert sent == ["new-after-stale"]
     expected_skipped = frozenset(stale_ids)
     assert follows == [(4, expected_skipped), (15, expected_skipped)]
+
+
+@pytest.mark.usefixtures("said")
+@pytest.mark.parametrize(
+    "pending_payload",
+    [
+        _can_use_tool("open-beh-perm", "Bash"),
+        _mcp_message("open-beh-mcp"),
+    ],
+)
+def test_reattach_open_behind_turn_answers_pending_when_session_status_idle(
+    monkeypatch, pending_payload
+):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {
+            "sequence_num": "3",
+            "source": "client",
+            "payload": {"type": "user", "message": {"role": "user", "content": "open-unmirrored"}},
+        },
+        {
+            "sequence_num": "4",
+            "source": "worker",
+            "payload": {"type": "assistant", "message": {"content": []}},
+        },
+        {"sequence_num": "5", "source": "worker", "payload": pending_payload},
+    ]
+    session = _reattach_session(monkeypatch, log)
+    bridge.remember(f"seen:{CLOUD_ID}", "2")
+    monkeypatch.setattr(bridge, "_session_status", lambda _cid: "idle")
+    answered: list[str] = []
+    sent: list[str] = []
+    done = threading.Event()
+
+    def fake_answer(_s, payload: dict) -> None:
+        answered.append(payload["request_id"])
+        queue_events(session, RESULT, first=6)
+        done.set()
+
+    def fake_send(_cid, text):
+        sent.append(text)
+        queue_events(session, RESULT, first=8)
+        return 7, False
+
+    monkeypatch.setattr(bridge, "answer_control", fake_answer)
+    monkeypatch.setattr(bridge, "send_message", fake_send)
+    assert bridge.run_turn("acp-re", "new-after-open-idle") == "end_turn"
+    assert done.wait(timeout=2)
+    assert answered == [pending_payload["request_id"]]
+    assert sent == ["new-after-open-idle"]
+
+
+@pytest.mark.usefixtures("said")
+def test_reattach_pending_cutoff_canceled_by_system_init(monkeypatch):
+    log = [
+        {"sequence_num": "1", "source": "client", "payload": {"type": "user", "message": {}}},
+        {"sequence_num": "2", "payload": RESULT},
+        {"sequence_num": "3", "source": "worker", "payload": _can_use_tool("live-sys-1", "Bash")},
+    ]
+    session = _reattach_session(monkeypatch, log)
+    monkeypatch.setattr(bridge, "_session_status", lambda _cid: "requires_action")
+    monkeypatch.setattr(bridge, "CUT_OFF_GRACE_S", 0.05)
+    monkeypatch.setattr(bridge, "STALL_TIMEOUT_S", 5)
+    thoughts: list[str] = []
+    monkeypatch.setattr(bridge, "thought", lambda _acp, msg, *_args: thoughts.append(msg))
+    sent: list[str] = []
+    done = threading.Event()
+    saw_result = False
+
+    def fake_answer(_s, _payload: dict) -> None:
+        queue_events(
+            session,
+            {"type": "system", "subtype": "turn_handoff_available"},
+            {
+                "type": "system",
+                "subtype": "init",
+                "permissionMode": "default",
+                "worker_epoch": 2,
+                "uuid": "u-new",
+            },
+            RESULT,
+            first=4,
+        )
+        done.set()
+
+    def fake_events_while_alive():
+        nonlocal saw_result
+        yield session.events.get(timeout=2)  # turn_handoff_available -> quiet = 0
+        yield session.events.get(timeout=2)  # system:init -> quiet = None
+        time.sleep(0.06)
+        yield None  # must NOT trigger cut-off
+        res = session.events.get(timeout=2)
+        saw_result = True
+        yield res
+        yield session.events.get(timeout=2)
+
+    def fake_send(_cid, text):
+        assert saw_result, "cut off before RESULT arrived"
+        sent.append(text)
+        queue_events(session, RESULT, first=8)
+        return 7, False
+
+    monkeypatch.setattr(bridge, "answer_control", fake_answer)
+    monkeypatch.setattr(session, "events_while_alive", fake_events_while_alive)
+    monkeypatch.setattr(bridge, "send_message", fake_send)
+    assert bridge.run_turn("acp-re", "after-init") == "end_turn"
+    assert done.wait(timeout=2)
+    assert sent == ["after-init"]
+    assert not any("cut the turn off" in msg for msg in thoughts)

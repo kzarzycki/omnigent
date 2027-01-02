@@ -2879,7 +2879,13 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     if events:
         last_fetched = max((int(e["sequence_num"]) for e in events), default=0)
         pending, settled, asked = _scan_controls(events)
-        if pending:
+        open_turn = behind and not any(
+            _obj(e.get("payload")).get("type") == "result"
+            and not _obj(e.get("payload")).get("parent_tool_use_id")
+            and int(e["sequence_num"]) > behind.messages[-1]
+            for e in events
+        )
+        if pending and not open_turn:
             status = _session_status(s.cloud_id)
             if status is not None and status not in _LIVE_SESSION_STATUSES:
                 log(
@@ -2890,16 +2896,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
                 settled |= skipped
                 pending = []
                 if behind:
-                    behind_settled = behind.settled | skipped
-                    waiting = [
-                        seq - 1
-                        for request_id, seq in asked.items()
-                        if request_id not in behind_settled
-                    ]
-                    behind = behind._replace(
-                        settled=behind_settled,
-                        start=min([behind.messages[0], *waiting]),
-                    )
+                    behind = behind._replace(settled=behind.settled | skipped)
         mode = desired_permission_mode(s)
         if mode and _permission_mode_refused(events, mode):
             s.permission_mode_refused = True
