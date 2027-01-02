@@ -68,16 +68,31 @@ def read_owner_claim(directory: Path, *, filename: str = OWNER_PID_FILENAME) -> 
     return OwnerClaim(pid=pid, pid_ns=pid_ns, boot_id=fields.get("boot") or None)
 
 
-def owner_is_gone(claim: OwnerClaim, *, process_alive: Callable[[int], bool]) -> bool:
-    """Require a dead process in the same boot and known namespace."""
+def _same_boot_and_namespace(claim: OwnerClaim) -> bool:
+    """Return True only when *claim* belongs to this kernel boot and PID namespace."""
     boot_id = current_boot_id()
     # Different boot IDs can belong to live kernels sharing a filesystem.
     if claim.boot_id != boot_id or (IS_LINUX and boot_id is None):
         return False
     pid_ns = current_pid_namespace()
-    if pid_ns is None or claim.pid_ns != pid_ns:
+    return pid_ns is not None and claim.pid_ns == pid_ns
+
+
+def owner_is_gone(claim: OwnerClaim, *, process_alive: Callable[[int], bool]) -> bool:
+    """Require a dead process in the same boot and known namespace."""
+    if not _same_boot_and_namespace(claim):
         return False
     try:
         return not process_alive(claim.pid)
+    except OverflowError:
+        return False
+
+
+def owner_is_alive(claim: OwnerClaim, *, process_alive: Callable[[int], bool]) -> bool:
+    """Require a live process in the same boot and known namespace."""
+    if not _same_boot_and_namespace(claim):
+        return False
+    try:
+        return bool(process_alive(claim.pid))
     except OverflowError:
         return False

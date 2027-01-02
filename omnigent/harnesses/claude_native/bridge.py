@@ -137,6 +137,9 @@ from omnigent.harnesses.native_mcp_server import (
     warn_if_connection_files_missing as warn_if_connection_files_missing,
 )
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.inner.hook_scripts.subagent_router import (
+    ADVERTISEMENT_FILE as _SUBAGENT_ROUTER_FILE,
+)
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
@@ -1666,6 +1669,7 @@ class ClaudeNativeToolRelay:
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
+        touch_bridge_files(self._bridge_dir)
         self._relay_info = relay_info
         self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
@@ -2129,7 +2133,40 @@ def prepare_bridge_dir(
         # Owner-pid marker for the periodic dead-owner prune; refreshed every
         # turn so it always names the current runner. See native_bridge_common.
         native_bridge_common.write_owner_pid_marker(bridge_dir)
+        touch_bridge_files(bridge_dir)
     return bridge_dir
+
+
+# Launch-time files written once and never rewritten on subsequent turns;
+# refreshed on relay updates and maintenance sweeps so macOS's 3-day $TMPDIR
+# cleaner does not reap them while a session stays alive.
+MCP_LAUNCH_CONTEXT_FILE = "mcp-launch-context.json"
+_LAUNCH_KEEPALIVE_FILES: tuple[str, ...] = (
+    _CONFIG_FILE,
+    _TOOL_RELAY_FILE,
+    _SERVER_FILE,
+    _INVOCATION_SETTINGS_FILE,
+    CLAUDE_STARTUP_PROMPT_FILE,
+    CLAUDE_STARTUP_CONTEXT_FILE,
+    _PERMISSION_HOOK_FILE,
+    _MCP_CONFIG_FILE,
+    _TOOL_RELAY_ENV_FILE,
+    _TMUX_FILE,
+    MCP_LAUNCH_CONTEXT_FILE,
+    _SUBAGENT_ROUTER_FILE,
+    _RESUME_COST_BASELINE_FILE,
+    _DECLINED_PROJECT_MCP_FILE,
+    native_bridge_common.OWNER_PID_FILENAME,
+)
+
+
+def touch_bridge_files(bridge_dir: Path) -> None:
+    """
+    Refresh atime/mtime on launch-time files in *bridge_dir*.
+
+    :param bridge_dir: Per-session bridge directory to keep fresh.
+    """
+    native_bridge_common.touch_bridge_files(bridge_dir, _LAUNCH_KEEPALIVE_FILES)
 
 
 def prune_orphaned_bridge_dirs() -> int:
@@ -2139,11 +2176,15 @@ def prune_orphaned_bridge_dirs() -> int:
     Delegates to the shared sweep against this harness's bridge root; the
     global maintenance calls it (via ``native_bridge_common.reap_orphaned_native_bridge_dirs``)
     at startup to reclaim dirs leaked by a prior runner that died without
-    running the explicit delete path.
+    running the explicit delete path. Also refreshes launch-time file
+    timestamps on live dirs so periodic ``$TMPDIR`` cleaners cannot reap them.
 
     :returns: The number of orphaned bridge dirs removed.
     """
-    return native_bridge_common.prune_orphaned_dirs(_BRIDGE_ROOT)
+    return native_bridge_common.prune_orphaned_dirs(
+        _BRIDGE_ROOT,
+        on_live_dir=touch_bridge_files,
+    )
 
 
 # Claude Code stops offering its fullscreen renderer once it has been shown this many times.
@@ -12179,6 +12220,7 @@ def start_tool_relay(
         bridge_dir / _TOOL_RELAY_ENV_FILE,
         f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
     )
+    touch_bridge_files(bridge_dir)
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
         httpd=httpd,
@@ -12389,6 +12431,16 @@ def _tool_relay_handler_factory(
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
+            if bridge_dir is not None:
+                active_session_id = (
+                    read_active_session_id(bridge_dir) if session_id is not None else None
+                )
+                if (
+                    session_id is None
+                    or active_session_id == session_id
+                    or (active_session_id is None and not _under_claude_native_root(bridge_dir))
+                ):
+                    touch_bridge_files(bridge_dir)
             if self.path == "/hook/claude/memory-permission":
                 self._send_json(
                     memory_permission(payload) if memory_permission is not None else {}

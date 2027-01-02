@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from omnigent.harnesses.claude_native.bridge import (
+    MCP_LAUNCH_CONTEXT_FILE,
     _read_json_file,
     _transcript_timestamp,
     _write_json_file,
@@ -35,7 +36,6 @@ _logger = logging.getLogger(__name__)
 
 McpAction = Literal["enable", "disable", "reconnect"]
 
-MCP_LAUNCH_CONTEXT_FILE = "mcp-launch-context.json"
 _MAX_SERVER_NAME_LENGTH = 256
 _RESULT_POLL_S = 0.2
 
