@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Literal, Protocol, cast
 
 import pydantic_core
 from sqlalchemy import (
+    JSON,
     Cast,
     ColumnElement,
     LargeBinary,
@@ -46,6 +47,9 @@ from sqlalchemy import (
     type_coerce,
     union_all,
     update,
+)
+from sqlalchemy import (
+    cast as sa_cast,
 )
 from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine import CursorResult, Engine, Row
@@ -214,6 +218,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_SETTLED_BY_LABEL,
     STARTUP_LABEL,
@@ -239,6 +244,7 @@ from omnigent.stores.conversation_store import (
     DeletedConversation,
     DeliveryClaim,
     ExpectedAliasHolderUnset,
+    HistorySearchHit,
     LabelChange,
     LoopSessionSupersededError,
     OpenQuestionLimitError,
@@ -336,6 +342,7 @@ from omnigent.stores.session_journal_store import (
 )
 from omnigent.stores.session_pull_request_store import invalidate_pr_summary_cache
 from omnigent.util.session_lifecycle import title_without_closed_marker
+from omnigent.util.uuid import _LEGACY_ID_PREFIXES
 
 _logger = logging.getLogger(__name__)
 
@@ -573,6 +580,24 @@ def _binary_id_hex(value: bytes | memoryview | str) -> str:
     if isinstance(value, (bytes, memoryview)):
         return bytes(value).hex()
     return uuid_to_bytes(value).hex()
+
+
+def _normalized_side_chat_source_expr(label_value: Any) -> ColumnElement[Any]:
+    """SQL equivalent of ``normalize_uuid`` for matching 32-char lowercase hex IDs.
+
+    Mirrors ``omnigent.util.uuid.uuid_to_bytes``: strips hyphens, strips at most
+    one leading prefix from ``_LEGACY_ID_PREFIXES`` (case-sensitive), and
+    lowercases the remaining hex digits.
+    """
+    no_dashes = func.replace(label_value, "-", "")
+    branches = [
+        (
+            func.substr(no_dashes, 1, len(prefix) + 1) == f"{prefix}_",
+            func.lower(func.substr(no_dashes, len(prefix) + 2)),
+        )
+        for prefix in sorted(_LEGACY_ID_PREFIXES, key=lambda prefix: (-len(prefix), prefix))
+    ]
+    return case(*branches, else_=func.lower(no_dashes))
 
 
 def _like_contains_pattern(query: str) -> str:
@@ -2126,6 +2151,175 @@ def _fetch_search_snippets(
         if snippet is not None:
             out[conv_id] = snippet
     return out
+
+
+_SEARCH_HISTORY_MAX_RAW_ROWS = 20_000
+_SEARCH_HISTORY_ID_BATCH_SIZE = 500
+_PROJECT_CANDIDATE_PAGE_SIZE = 500
+_SEARCH_HISTORY_SNIPPET_MAX_LEN = 240
+
+
+def _sql_message_role_expr(data_column: Any, dialect_name: str) -> Any | None:
+    """Return a SQL expression extracting top-level ``role`` from plaintext JSON ``data``."""
+    if dialect_name == "sqlite":
+        return func.json_extract(data_column, "$.role")
+    if is_postgresql_family(dialect_name):
+        return func.json_extract_path_text(sa_cast(data_column, JSON), "role")
+    if dialect_name in ("mysql", "mariadb"):
+        return func.json_unquote(func.json_extract(data_column, "$.role"))
+    return None
+
+
+def _apply_sql_history_filters(
+    stmt: Select[Any],
+    item_columns: Any,
+    *,
+    dialect_name: str,
+    plaintext_data: bool,
+    effective_type: str | None,
+    allowed_origins: frozenset[str] | None,
+    excluded_origins: frozenset[str],
+    role: str | None,
+) -> Select[Any]:
+    """Push SQL-expressible role and origin predicates into *stmt* before LIMIT."""
+    if not plaintext_data or effective_type != "message":
+        return stmt
+    role_expr = _sql_message_role_expr(item_columns.data, dialect_name)
+    if role_expr is None:
+        return stmt
+    if role is not None:
+        stmt = stmt.where(role_expr == role)
+    if allowed_origins is not None:
+        if allowed_origins == frozenset({"assistant"}):
+            stmt = stmt.where(role_expr == "assistant")
+        elif "assistant" not in allowed_origins:
+            if "system" not in allowed_origins:
+                stmt = stmt.where(role_expr == "user")
+            else:
+                stmt = stmt.where(or_(role_expr.is_(None), role_expr != "assistant"))
+        if allowed_origins == frozenset({"human"}):
+            stmt = stmt.where(
+                item_columns.created_by.is_not(None),
+                item_columns.created_by != "",
+            )
+    if "assistant" in excluded_origins:
+        stmt = stmt.where(or_(role_expr.is_(None), role_expr != "assistant"))
+    return stmt
+
+
+def _execute_with_deadline(
+    session: Session,
+    stmt: Any,
+    *,
+    deadline: float,
+    dialect_name: str,
+) -> tuple[list[Row[Any]], bool]:
+    """Execute *stmt* bounded by *deadline* at the DB layer where supported.
+
+    Returns ``(rows, timed_out)`` and re-checks ``time.monotonic() >= deadline``
+    after execution so a slow 0-row query is still reported as timed out.
+    """
+    if time.monotonic() >= deadline:
+        return [], True
+    if is_postgresql_family(dialect_name):
+        _set_statement_timeout(session, deadline)
+        try:
+            rows = list(session.execute(stmt).all())
+        except OperationalError as error:
+            if _sqlstate(error) == "57014":
+                session.rollback()
+                return [], True
+            raise
+        return rows, time.monotonic() >= deadline
+    if dialect_name == "sqlite":
+        conn = session.connection()
+        raw_conn = getattr(getattr(conn, "connection", None), "dbapi_connection", None)
+        set_progress = getattr(raw_conn, "set_progress_handler", None)
+        if callable(set_progress):
+            set_progress(lambda: 1 if time.monotonic() >= deadline else 0, 1000)
+        try:
+            rows = list(session.execute(stmt).all())
+        except OperationalError as error:
+            if "interrupted" in str(error.orig).lower() or time.monotonic() >= deadline:
+                session.rollback()
+                return [], True
+            raise
+        finally:
+            if callable(set_progress):
+                with suppress(Exception):
+                    set_progress(None, 0)
+        return rows, time.monotonic() >= deadline
+    rows = list(session.execute(stmt).all())
+    return rows, time.monotonic() >= deadline
+
+
+def _compact_history_snippet(text: str, max_len: int = _SEARCH_HISTORY_SNIPPET_MAX_LEN) -> str:
+    """Collapse whitespace and bound *text* to *max_len* characters."""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return f"{collapsed[:max_len]}…"
+
+
+def _item_role_and_origin(
+    item: ConversationItem,
+) -> tuple[str | None, str | None, str | None, str]:
+    """Extract ``(role, origin, sender_session_id, text)`` for a conversation item."""
+    if item.type != "message":
+        return None, None, None, ""
+    from omnigent.tools.builtins.spawn import classify_message_origin
+
+    data = item.data.model_dump()
+    raw_role = data.get("role")
+    role = raw_role if isinstance(raw_role, str) else None
+    text_parts: list[str] = []
+    for block in data.get("content", []):
+        if isinstance(block, dict):
+            part = block.get("text") or block.get("output_text")
+            if isinstance(part, str) and part:
+                text_parts.append(part)
+        elif isinstance(block, str) and block:
+            text_parts.append(block)
+    text = "\n".join(text_parts)
+    is_meta = data.get("is_meta") is True
+    raw_sender = data.get("sender_session_id")
+    sender_session_id = raw_sender if isinstance(raw_sender, str) and raw_sender else None
+    created_by = item.created_by if isinstance(item.created_by, str) and item.created_by else None
+    origin = classify_message_origin(
+        role,
+        is_meta=is_meta,
+        sender_session_id=sender_session_id,
+        created_by=created_by,
+        text=text,
+    )
+    return role, origin, sender_session_id, text
+
+
+def _item_matches_history_filters(
+    item: ConversationItem,
+    *,
+    allowed_origins: frozenset[str] | None,
+    excluded_origins: frozenset[str],
+    role: str | None,
+    query: str | None,
+    search_text: str | None = None,
+) -> tuple[bool, str | None, str | None, str | None, str]:
+    """Evaluate origin/role/query filters against a decoded *item*."""
+    item_role, item_origin, sender_session_id, msg_text = _item_role_and_origin(item)
+    if role is not None and item_role != role:
+        return False, item_role, item_origin, sender_session_id, ""
+    if allowed_origins is not None and item_origin not in allowed_origins:
+        return False, item_role, item_origin, sender_session_id, ""
+    if excluded_origins and item_origin in excluded_origins:
+        return False, item_role, item_origin, sender_session_id, ""
+    effective_text = search_text if search_text is not None else msg_text
+    if not effective_text and item.type != "message":
+        effective_text = extract_search_text(
+            NewConversationItem(type=item.type, response_id=item.response_id, data=item.data)
+        )
+    if query is not None and query.lower() not in effective_text.lower():
+        return False, item_role, item_origin, sender_session_id, effective_text
+    return True, item_role, item_origin, sender_session_id, effective_text
 
 
 def _waiting_input_status_codes(startup_state: str | None) -> list[int]:
@@ -8320,6 +8514,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         type: str | None = None,
         *,
         before_position: int | None = None,
+        origin: str | None = None,
+        exclude_origins: Sequence[str] | None = None,
+        role: str | None = None,
+        query: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
     ) -> PagedList[ConversationItem]:
         """
         List items in a conversation with cursor-based pagination.
@@ -8338,10 +8538,46 @@ class SqlAlchemyConversationStore(ConversationStore):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param origin: Optional message origin filter (``"human"``, ``"assistant"``,
+            ``"session"``, ``"system"``).
+        :param exclude_origins: Optional message origins to exclude.
+        :param role: Optional message role filter (``"user"`` or ``"assistant"``).
+        :param query: Optional case-insensitive text substring filter across item content.
+        :param since: Optional inclusive lower Unix timestamp bound on ``created_at``.
+        :param until: Optional inclusive upper Unix timestamp bound on ``created_at``.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
+        allowed_origins = (
+            frozenset(part.strip() for part in origin.split(",") if part.strip())
+            if origin
+            else None
+        )
+        excluded_origins = (
+            frozenset(part.strip() for part in exclude_origins if part and part.strip())
+            if exclude_origins
+            else frozenset()
+        )
+        normalized_query = query if query else None
+        needs_python_filter = (
+            allowed_origins is not None or bool(excluded_origins) or role is not None
+        )
+        has_filters = (
+            needs_python_filter
+            or normalized_query is not None
+            or since is not None
+            or until is not None
+        )
+        effective_type = type
+        if effective_type is None and (allowed_origins is not None or role is not None):
+            effective_type = "message"
+
         bounded = bounded_store_reads_enabled()
+        plaintext_data = (
+            self.__class__._decode_item_data_batch
+            is SqlAlchemyConversationStore._decode_item_data_batch
+        )
+        dialect_name = self._conv_engine.dialect.name
         with self._conv_session("list_items") as session:
             is_asc = order == "asc"
             sort_fn = asc if is_asc else desc
@@ -8360,15 +8596,36 @@ class SqlAlchemyConversationStore(ConversationStore):
             item_columns = _CONVERSATION_ITEMS.c
             if before_position is not None:
                 stmt = stmt.where(item_columns.position < before_position)
-            if type is not None:
-                stmt = stmt.where(item_columns.type == encode_item_type(type))
-            if bounded:
+            if effective_type is not None:
+                stmt = stmt.where(item_columns.type == encode_item_type(effective_type))
+            if since is not None:
+                stmt = stmt.where(item_columns.created_at >= since)
+            if until is not None:
+                stmt = stmt.where(item_columns.created_at <= until)
+            if normalized_query is not None:
+                stmt = stmt.where(
+                    item_columns.search_text.ilike(
+                        _like_contains_pattern(normalized_query), escape=_LIKE_ESCAPE
+                    ),
+                    item_columns.type != encode_item_type("compaction"),
+                )
+            stmt = _apply_sql_history_filters(
+                stmt,
+                item_columns,
+                dialect_name=dialect_name,
+                plaintext_data=plaintext_data,
+                effective_type=effective_type,
+                allowed_origins=allowed_origins,
+                excluded_origins=excluded_origins,
+                role=role,
+            )
+            if bounded and not has_filters:
                 # Pin the index covering every predicate and ORDER BY so MySQL does
                 # not filter type after reading the plain position index.
                 stmt = stmt.with_hint(
                     _CONVERSATION_ITEMS,
                     "FORCE INDEX (ix_conversation_items_conv_type_position)"
-                    if type is not None
+                    if effective_type is not None
                     else "FORCE INDEX (ix_conversation_items_conversation_id_position)",
                     dialect_name="mysql",
                 )
@@ -8401,11 +8658,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.order_by(sort_fn(item_columns.position))
             target = limit + 1  # one sentinel row decides has_more
             rows: list[Row[Any]] = []
+            filtered_items: list[ConversationItem] = []
             last_position: int | None = None
+            last_scanned_id: str | None = None
+            budget_exhausted = False
             dropped = 0
             raw_rows_read = 0
             refilled = False
-            while len(rows) < target:
+            while (len(filtered_items) if needs_python_filter else len(rows)) < target:
                 chunk_stmt = stmt
                 if last_position is not None:
                     chunk_stmt = chunk_stmt.where(
@@ -8413,32 +8673,83 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if is_asc
                         else item_columns.position < last_position
                     )
-                wanted = target - len(rows)
-                if bounded and dropped:
-                    # First refill adds the dropped count; later refills read full chunks so
-                    # large hidden runs cannot degrade into single-row refill loops.
-                    wanted = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT if refilled else wanted + dropped
-                    refilled = True
+                if needs_python_filter:
+                    wanted = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
+                else:
+                    wanted = target - len(rows)
+                    if bounded and dropped:
+                        # First refill adds the dropped count; later refills read full chunks so
+                        # large hidden runs cannot degrade into single-row refill loops.
+                        wanted = (
+                            _LIST_ITEMS_MAX_ROWS_PER_STATEMENT if refilled else wanted + dropped
+                        )
+                        refilled = True
                 chunk_size = min(wanted, _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
                 if bounded:
                     remaining_budget = _LIST_ITEMS_MAX_RAW_ROWS_PER_CALL - raw_rows_read
                     if remaining_budget <= 0:
+                        if needs_python_filter:
+                            budget_exhausted = True
+                            break
                         raise OmnigentError(
                             "Too many hidden items scanned while listing conversation items",
                             code=ErrorCode.CONFLICT,
                         )
                     chunk_size = min(chunk_size, remaining_budget)
                 chunk = list(session.execute(chunk_stmt.limit(chunk_size), parameters).all())
-                if bounded:
+                if bounded or needs_python_filter:
                     raw_rows_read += len(chunk)
-                    kept = [row for row in chunk if row.is_visible]
-                    dropped += len(chunk) - len(kept)
-                    rows.extend(kept[: target - len(rows)])
+                visible_chunk = [row for row in chunk if row.is_visible] if bounded else chunk
+                if bounded:
+                    dropped += len(chunk) - len(visible_chunk)
+                if needs_python_filter:
+                    if visible_chunk:
+                        chunk_decoded = self._decode_item_data_batch(
+                            [row.data for row in visible_chunk]
+                        )
+                        for row, data_json in zip(visible_chunk, chunk_decoded, strict=True):
+                            item = _to_item(row, data_json)
+                            matched, *_ = _item_matches_history_filters(
+                                item,
+                                allowed_origins=allowed_origins,
+                                excluded_origins=excluded_origins,
+                                role=role,
+                                query=None,
+                            )
+                            if matched:
+                                filtered_items.append(item)
+                                if len(filtered_items) >= target:
+                                    break
                 else:
-                    rows.extend(chunk)
+                    rows.extend(visible_chunk[: target - len(rows)])
+                if chunk:
+                    last_position = chunk[-1].position
+                    last_scanned_id = str(chunk[-1].id)
                 if len(chunk) < chunk_size:
                     break
-                last_position = chunk[-1].position
+            if needs_python_filter:
+                has_more = len(filtered_items) > limit or (
+                    budget_exhausted and last_scanned_id is not None
+                )
+                items = filtered_items[:limit] if len(filtered_items) > limit else filtered_items
+                if (
+                    budget_exhausted
+                    and len(filtered_items) <= limit
+                    and last_scanned_id is not None
+                ):
+                    # Expose the last scanned row as a resumable cursor so callers can continue.
+                    return PagedList(
+                        data=items,
+                        first_id=items[0].id if items else None,
+                        last_id=last_scanned_id,
+                        has_more=True,
+                    )
+                return PagedList(
+                    data=items,
+                    first_id=items[0].id if items else None,
+                    last_id=items[-1].id if items else None,
+                    has_more=has_more,
+                )
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
@@ -8450,6 +8761,294 @@ class SqlAlchemyConversationStore(ConversationStore):
             last_id=items[-1].id if items else None,
             has_more=has_more,
         )
+
+    def list_conversations_by_project_id(
+        self,
+        project_id: str,
+        *,
+        include_archived: bool = False,
+        limit: int | None = 500,
+        deadline: float | None = None,
+    ) -> list[Conversation]:
+        """Return conversations assigned to *project_id*, newest-updated first.
+
+        Pages through all project metadata rows before filtering archived
+        conversations and sorting by ``updated_at`` descending, respecting
+        *deadline* when provided.
+        """
+        workspace_id = current_workspace_id()
+        all_ids: list[str] = []
+        last_id: str | None = None
+        with self._session("list_conversations_by_project_id") as meta_sess:
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                stmt = (
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.project_id == project_id,
+                    )
+                    .order_by(SqlConversationMetadata.id)
+                    .limit(_PROJECT_CANDIDATE_PAGE_SIZE)
+                )
+                if last_id is not None:
+                    stmt = stmt.where(SqlConversationMetadata.id > last_id)
+                if deadline is not None:
+                    rows, stmt_timed_out = _execute_with_deadline(
+                        meta_sess,
+                        stmt,
+                        deadline=deadline,
+                        dialect_name=self._engine.dialect.name,
+                    )
+                    if stmt_timed_out:
+                        break
+                    batch = [str(row[0]) for row in rows]
+                else:
+                    batch = list(meta_sess.scalars(stmt))
+                if not batch:
+                    break
+                all_ids.extend(batch)
+                if len(batch) < _PROJECT_CANDIDATE_PAGE_SIZE:
+                    break
+                last_id = batch[-1]
+        if not all_ids:
+            return []
+        convs: list[Conversation] = []
+        for start in range(0, len(all_ids), _PROJECT_CANDIDATE_PAGE_SIZE):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            loaded = self.get_conversations(all_ids[start : start + _PROJECT_CANDIDATE_PAGE_SIZE])
+            convs.extend(conv for conv in loaded.values() if include_archived or not conv.archived)
+        convs.sort(key=lambda conv: (conv.updated_at, conv.created_at), reverse=True)
+        return convs[:limit] if limit is not None else convs
+
+    def search_history_items(
+        self,
+        conversation_ids: Sequence[str],
+        *,
+        query: str | None = None,
+        origin: str | None = None,
+        exclude_origins: Sequence[str] | None = None,
+        role: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
+        limit: int = 20,
+        order: str = "desc",
+        timeout_s: float = 5.0,
+    ) -> tuple[list[HistorySearchHit], bool, bool]:
+        """Search history items across already-authorized *conversation_ids*.
+
+        :returns: ``(hits, has_more, timed_out)``.
+        """
+        unique_ids = list(dict.fromkeys(cid for cid in conversation_ids if cid))
+        if not unique_ids:
+            return [], False, False
+        if timeout_s <= 0:
+            return [], False, True
+
+        allowed_origins = (
+            frozenset(part.strip() for part in origin.split(",") if part.strip())
+            if origin
+            else None
+        )
+        excluded_origins = (
+            frozenset(part.strip() for part in exclude_origins if part and part.strip())
+            if exclude_origins
+            else frozenset()
+        )
+        normalized_query = query if query else None
+        is_asc = order == "asc"
+        sort_fn = asc if is_asc else desc
+        deadline = time.monotonic() + timeout_s
+        effective_type = "message" if (allowed_origins is not None or role is not None) else None
+        plaintext_data = (
+            self.__class__._decode_item_data_batch
+            is SqlAlchemyConversationStore._decode_item_data_batch
+        )
+        dialect_name = self._conv_engine.dialect.name
+        item_columns = _CONVERSATION_ITEMS.c
+        workspace_id = current_workspace_id()
+
+        target = limit + 1
+        collected: list[tuple[tuple[int, int, str], HistorySearchHit]] = []
+        timed_out = False
+        raw_rows_read = 0
+
+        with self._conv_session("search_history_items") as session:
+            for batch_start in range(0, len(unique_ids), _SEARCH_HISTORY_ID_BATCH_SIZE):
+                if time.monotonic() >= deadline or raw_rows_read >= _SEARCH_HISTORY_MAX_RAW_ROWS:
+                    timed_out = True
+                    break
+                batch_ids = unique_ids[batch_start : batch_start + _SEARCH_HISTORY_ID_BATCH_SIZE]
+                base_stmt = select(
+                    item_columns.id,
+                    item_columns.conversation_id,
+                    item_columns.response_id,
+                    item_columns.created_at,
+                    item_columns.status,
+                    item_columns.position,
+                    item_columns.type,
+                    item_columns.data,
+                    item_columns.created_by,
+                    item_columns.search_text,
+                ).where(
+                    item_columns.workspace_id == workspace_id,
+                    item_columns.conversation_id.in_(batch_ids),
+                    item_columns.response_id != PENDING_INPUT_RESPONSE_ID,
+                )
+                if effective_type is not None:
+                    base_stmt = base_stmt.where(
+                        item_columns.type == encode_item_type(effective_type)
+                    )
+                if since is not None:
+                    base_stmt = base_stmt.where(item_columns.created_at >= since)
+                if until is not None:
+                    base_stmt = base_stmt.where(item_columns.created_at <= until)
+                if normalized_query is not None:
+                    base_stmt = base_stmt.where(
+                        item_columns.search_text.ilike(
+                            _like_contains_pattern(normalized_query), escape=_LIKE_ESCAPE
+                        ),
+                        item_columns.type != encode_item_type("compaction"),
+                    )
+                base_stmt = _apply_sql_history_filters(
+                    base_stmt,
+                    item_columns,
+                    dialect_name=dialect_name,
+                    plaintext_data=plaintext_data,
+                    effective_type=effective_type,
+                    allowed_origins=allowed_origins,
+                    excluded_origins=excluded_origins,
+                    role=role,
+                )
+                base_stmt = base_stmt.order_by(
+                    sort_fn(item_columns.created_at),
+                    sort_fn(item_columns.position),
+                    sort_fn(item_columns.conversation_id),
+                )
+
+                batch_hits = 0
+                last_key: tuple[int, int, str] | None = None
+                while batch_hits < target:
+                    if (
+                        time.monotonic() >= deadline
+                        or raw_rows_read >= _SEARCH_HISTORY_MAX_RAW_ROWS
+                    ):
+                        timed_out = True
+                        break
+                    chunk_stmt = base_stmt
+                    if last_key is not None:
+                        last_created, last_pos, last_cid = last_key
+                        if is_asc:
+                            chunk_stmt = chunk_stmt.where(
+                                or_(
+                                    item_columns.created_at > last_created,
+                                    and_(
+                                        item_columns.created_at == last_created,
+                                        item_columns.position > last_pos,
+                                    ),
+                                    and_(
+                                        item_columns.created_at == last_created,
+                                        item_columns.position == last_pos,
+                                        item_columns.conversation_id > last_cid,
+                                    ),
+                                )
+                            )
+                        else:
+                            chunk_stmt = chunk_stmt.where(
+                                or_(
+                                    item_columns.created_at < last_created,
+                                    and_(
+                                        item_columns.created_at == last_created,
+                                        item_columns.position < last_pos,
+                                    ),
+                                    and_(
+                                        item_columns.created_at == last_created,
+                                        item_columns.position == last_pos,
+                                        item_columns.conversation_id < last_cid,
+                                    ),
+                                )
+                            )
+                    chunk, stmt_timed_out = _execute_with_deadline(
+                        session,
+                        chunk_stmt.limit(_LIST_ITEMS_MAX_ROWS_PER_STATEMENT),
+                        deadline=deadline,
+                        dialect_name=dialect_name,
+                    )
+                    raw_rows_read += len(chunk)
+                    if stmt_timed_out:
+                        timed_out = True
+                        break
+                    if not chunk:
+                        break
+                    decoded = self._decode_item_data_batch([row.data for row in chunk])
+                    for row, data_json in zip(chunk, decoded, strict=True):
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            break
+                        item = _to_item(row, data_json)
+                        matched, item_role, item_origin, sender_session_id, text = (
+                            _item_matches_history_filters(
+                                item,
+                                allowed_origins=allowed_origins,
+                                excluded_origins=excluded_origins,
+                                role=role,
+                                query=normalized_query,
+                                search_text=row.search_text,
+                            )
+                        )
+                        if not matched:
+                            continue
+                        snippet = (
+                            build_search_snippet(
+                                text,
+                                normalized_query,
+                                context=80,
+                                max_len=_SEARCH_HISTORY_SNIPPET_MAX_LEN,
+                            )
+                            if normalized_query is not None
+                            else None
+                        ) or _compact_history_snippet(text)
+                        sort_key = (
+                            int(row.created_at),
+                            int(row.position),
+                            str(row.conversation_id),
+                        )
+                        collected.append(
+                            (
+                                sort_key,
+                                HistorySearchHit(
+                                    conversation_id=str(row.conversation_id),
+                                    item_id=item.id,
+                                    created_at=item.created_at,
+                                    type=item.type,
+                                    role=item_role,
+                                    origin=item_origin,
+                                    snippet=snippet,
+                                    sender_session_id=sender_session_id,
+                                ),
+                            )
+                        )
+                        batch_hits += 1
+                        if batch_hits >= target:
+                            break
+                    if timed_out or len(chunk) < _LIST_ITEMS_MAX_ROWS_PER_STATEMENT:
+                        break
+                    tail = chunk[-1]
+                    last_key = (
+                        int(tail.created_at),
+                        int(tail.position),
+                        str(tail.conversation_id),
+                    )
+                if timed_out:
+                    break
+
+        if len(unique_ids) > _SEARCH_HISTORY_ID_BATCH_SIZE:
+            collected.sort(key=lambda pair: pair[0], reverse=not is_asc)
+        hits = [hit for _, hit in collected]
+        has_more = len(hits) > limit
+        return (hits[:limit] if has_more else hits), has_more, timed_out
 
     @staticmethod
     def _resolve_item_cursor_position(
@@ -9573,6 +10172,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         include_archived: bool = False,
         archived_only: bool = False,
         project: str | None = None,
+        project_ids: Sequence[str] | None = None,
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
@@ -9683,6 +10283,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError("shared_only=True requires accessible_by to be set")
         if search_scope not in _SEARCH_SCOPES:
             raise ValueError(f"invalid search_scope: {search_scope!r}")
+        allowed_project_ids: list[str] | None = None
+        if project_ids is not None:
+            allowed_project_ids = list(dict.fromkeys(pid for pid in project_ids if pid))
+            if not allowed_project_ids:
+                return PagedList(data=[], first_id=None, last_id=None, has_more=False)
 
         # ACL strategy. Single-DB (the AP and Omnigent tables share one bind):
         # push the permission check into the conversations query as a
@@ -9939,6 +10544,179 @@ class SqlAlchemyConversationStore(ConversationStore):
                     stmt = stmt.where(~title_match, content_match)
                 else:
                     stmt = stmt.where(or_(title_match, content_match))
+            if allowed_project_ids is not None:
+                ws_id = current_workspace_id()
+                # Match rows filed in allowed_project_ids and unfiled descendants whose
+                # nearest filed ancestor is in allowed_project_ids, resolving parents the
+                # same way as AgentSessionScope._lineage (parent_conversation_id, then
+                # side_chat_parent_id, then SIDE_CHAT_SOURCE_LABEL_KEY; max 32 nodes).
+                if self._conv_engine is self._engine:
+                    root_meta = aliased(SqlConversationMetadata)
+                    child_conv = aliased(SqlConversation)
+                    child_meta = aliased(SqlConversationMetadata)
+                    child_source_label = aliased(SqlConversationLabel)
+                    seed_stmt = (
+                        select(
+                            SqlConversation.id.label("id"),
+                            literal(0).label("depth"),
+                        )
+                        .join(
+                            root_meta,
+                            and_(
+                                root_meta.workspace_id == ws_id,
+                                root_meta.id == SqlConversation.id,
+                            ),
+                        )
+                        .where(
+                            SqlConversation.workspace_id == ws_id,
+                            root_meta.project_id.in_(allowed_project_ids),
+                        )
+                    )
+                    lineage_cte = seed_stmt.cte(name="in_scope_lineage", recursive=True)
+                    cte_id_hex = (
+                        func.encode(lineage_cte.c.id, "hex")
+                        if self._conv_engine.dialect.name == "postgresql"
+                        else func.lower(func.hex(lineage_cte.c.id))
+                    )
+                    normalized_source_label = _normalized_side_chat_source_expr(
+                        child_source_label.value
+                    )
+                    effective_parent_matches = or_(
+                        child_conv.parent_conversation_id == lineage_cte.c.id,
+                        and_(
+                            child_conv.parent_conversation_id.is_(None),
+                            child_meta.side_chat_parent_id == lineage_cte.c.id,
+                        ),
+                        and_(
+                            child_conv.parent_conversation_id.is_(None),
+                            child_meta.side_chat_parent_id.is_(None),
+                            child_source_label.value.is_not(None),
+                            child_source_label.value != "",
+                            normalized_source_label == cte_id_hex,
+                        ),
+                    )
+                    lineage_cte = lineage_cte.union_all(
+                        select(
+                            child_conv.id.label("id"),
+                            (lineage_cte.c.depth + 1).label("depth"),
+                        )
+                        .outerjoin(
+                            child_meta,
+                            and_(
+                                child_meta.workspace_id == ws_id,
+                                child_meta.id == child_conv.id,
+                            ),
+                        )
+                        .outerjoin(
+                            child_source_label,
+                            and_(
+                                child_source_label.workspace_id == ws_id,
+                                child_source_label.conversation_id == child_conv.id,
+                                child_source_label.key == SIDE_CHAT_SOURCE_LABEL_KEY,
+                            ),
+                        )
+                        .join(
+                            lineage_cte,
+                            effective_parent_matches,
+                        )
+                        .where(
+                            child_conv.workspace_id == ws_id,
+                            lineage_cte.c.depth < 31,
+                            child_meta.project_id.is_(None),
+                        )
+                    )
+                    stmt = stmt.where(SqlConversation.id.in_(select(lineage_cte.c.id)))
+                else:
+                    with self._session("list_conversations") as meta_sess:
+                        in_scope_ids = set(
+                            meta_sess.execute(
+                                select(SqlConversationMetadata.id).where(
+                                    SqlConversationMetadata.workspace_id == ws_id,
+                                    SqlConversationMetadata.project_id.in_(allowed_project_ids),
+                                )
+                            ).scalars()
+                        )
+                    frontier = set(in_scope_ids)
+                    depth = 0
+                    normalized_source_label = _normalized_side_chat_source_expr(
+                        SqlConversationLabel.value
+                    )
+                    while frontier and depth < 31:
+                        with self._conv_session("list_conversations") as conv_sess:
+                            direct_children = set(
+                                conv_sess.execute(
+                                    select(SqlConversation.id).where(
+                                        SqlConversation.workspace_id == ws_id,
+                                        SqlConversation.parent_conversation_id.in_(frontier),
+                                    )
+                                ).scalars()
+                            )
+                            label_children = set(
+                                conv_sess.execute(
+                                    select(SqlConversationLabel.conversation_id).where(
+                                        SqlConversationLabel.workspace_id == ws_id,
+                                        SqlConversationLabel.key == SIDE_CHAT_SOURCE_LABEL_KEY,
+                                        normalized_source_label.in_(frontier),
+                                    )
+                                ).scalars()
+                            )
+                        with self._session("list_conversations") as meta_sess:
+                            side_chat_children = set(
+                                meta_sess.execute(
+                                    select(SqlConversationMetadata.id).where(
+                                        SqlConversationMetadata.workspace_id == ws_id,
+                                        SqlConversationMetadata.side_chat_parent_id.in_(frontier),
+                                    )
+                                ).scalars()
+                            )
+                        direct_children -= in_scope_ids
+                        side_chat_children -= in_scope_ids | direct_children
+                        label_children -= in_scope_ids | direct_children | side_chat_children
+                        non_direct_candidates = side_chat_children | label_children
+                        if non_direct_candidates:
+                            with self._conv_session("list_conversations") as conv_sess:
+                                no_parent_ids = set(
+                                    conv_sess.execute(
+                                        select(SqlConversation.id).where(
+                                            SqlConversation.workspace_id == ws_id,
+                                            SqlConversation.id.in_(non_direct_candidates),
+                                            SqlConversation.parent_conversation_id.is_(None),
+                                        )
+                                    ).scalars()
+                                )
+                            side_chat_children &= no_parent_ids
+                            label_children &= no_parent_ids
+                        candidate_ids = direct_children | side_chat_children | label_children
+                        if not candidate_ids:
+                            break
+                        with self._session("list_conversations") as meta_sess:
+                            meta_rows = meta_sess.execute(
+                                select(
+                                    SqlConversationMetadata.id,
+                                    SqlConversationMetadata.project_id,
+                                    SqlConversationMetadata.side_chat_parent_id,
+                                ).where(
+                                    SqlConversationMetadata.workspace_id == ws_id,
+                                    SqlConversationMetadata.id.in_(candidate_ids),
+                                )
+                            ).all()
+                        filed_child_ids: set[str] = set()
+                        has_side_chat_parent_ids: set[str] = set()
+                        for cid, proj_id, side_parent_id in meta_rows:
+                            if proj_id is not None:
+                                filed_child_ids.add(cid)
+                            if side_parent_id is not None:
+                                has_side_chat_parent_ids.add(cid)
+                        label_children -= has_side_chat_parent_ids
+                        unfiled_children = (
+                            direct_children | side_chat_children | label_children
+                        ) - filed_child_ids
+                        if not unfiled_children:
+                            break
+                        in_scope_ids.update(unfiled_children)
+                        frontier = unfiled_children
+                        depth += 1
+                    stmt = stmt.where(SqlConversation.id.in_(in_scope_ids))
             if project is not None:
                 if project == "":
                     # Unfiled: probe each candidate's keys instead of building

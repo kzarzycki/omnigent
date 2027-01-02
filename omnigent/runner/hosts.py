@@ -13,6 +13,7 @@ from omnigent.host.dir_search import (
     validate_host_dir_path,
     validate_list_dir_params,
     validate_search_files_params,
+    validate_search_from_end,
 )
 from omnigent.host.text_file import (
     MAX_TEXT_FILE_BYTES,
@@ -691,6 +692,7 @@ async def execute_host_search_files(
             max_bytes=args.get("max_bytes"),
             timeout_s=args.get("timeout_s"),
         )
+        resolved_from_end = validate_search_from_end(args.get("from_end", False))
     except HostTextFileError as exc:
         return json.dumps({"error": exc.code, "status": exc.status, "detail": exc.message})
 
@@ -703,6 +705,7 @@ async def execute_host_search_files(
         "max_matches": resolved_max_matches,
         "max_bytes": resolved_max_bytes,
         "timeout_s": resolved_timeout,
+        "from_end": str(resolved_from_end).lower(),
     }
     if resolved_glob is not None:
         params["glob"] = resolved_glob

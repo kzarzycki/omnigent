@@ -65,6 +65,7 @@ from omnigent.tools.builtins import (
     SysSessionListTool,
     SysSessionRebindTool,
     SysSessionRenameTool,
+    SysSessionSearchHistoryTool,
     SysSessionSendTool,
     SysSessionShareTool,
     SysSessionSubscribeTool,
@@ -577,6 +578,7 @@ class ToolManager:
         if self._spec.tool_groups.session_read:
             self._tools[SysSessionListTool.name()] = SysSessionListTool()
             self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
+            self._tools[SysSessionSearchHistoryTool.name()] = SysSessionSearchHistoryTool()
             self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
 
         # Session sharing: opt-in via the dedicated

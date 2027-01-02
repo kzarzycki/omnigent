@@ -764,6 +764,28 @@ async def test_sys_host_list_dir_and_search_files_end_to_end(tmp_path: Any) -> N
         assert [(m["path"], m["line"]) for m in searched["matches"]] == [("notes.md", 2)]
         assert searched["truncated"] is False
 
+        # Tail-first search finds entries past max_bytes on large append-only files.
+        large_log = workspace / "append.log"
+        large_log.write_text(
+            ("older filler line\n" * 100) + "FINAL_TAIL_TOKEN\n", encoding="utf-8"
+        )
+        tail_searched = await _call(
+            "sys_host_search_files",
+            {
+                "host_id": "workstation-1",
+                "path": str(workspace),
+                "glob": "append.log",
+                "pattern": "FINAL_TAIL_TOKEN",
+                "max_bytes": 128,
+                "from_end": True,
+            },
+            server_client=alice_client,
+        )
+        assert tail_searched["object"] == "search_results"
+        assert [m["snippet"] for m in tail_searched["matches"]] == ["FINAL_TAIL_TOKEN"]
+        assert tail_searched["truncated"] is True
+        assert tail_searched["truncated_reason"] == "max_bytes"
+
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",

@@ -34,6 +34,7 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_session_list",
     "sys_session_get_info",
     "sys_session_get_history",
+    "sys_session_search_history",
     "sys_scheduled_task_list",
     "sys_list_models",
     "sys_advise_models",
