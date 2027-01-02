@@ -1851,6 +1851,12 @@ class Session:
         self.started_effort: str | None = None
         # The mode asked for at creation that the bridge does not send; "" when none.
         self.unsent_mode = ""
+        # Control request ids already dispatched to answer_control by this session.
+        self.dispatched_controls: set[str] = set()
+        # system:init keys already checked for permission_mode re-application.
+        self.seen_init_keys: set[tuple[object, ...]] = set()
+        # True once the worker refused set_permission_mode, so we never loop.
+        self.permission_mode_refused = False
         self.mcp: dict[str, McpProxy] = {}
         self.usage = UsageTracker()
         self.events: queue.Queue[dict] = queue.Queue()
@@ -1908,6 +1914,9 @@ class Session:
         self.open_subagents.clear()
         self.open_tools.clear()
         self.answering.clear()
+        self.dispatched_controls.clear()
+        self.seen_init_keys.clear()
+        self.permission_mode_refused = False
         self.marked = False
         self.mirrored = 0
         self.last_seq = 0
@@ -1953,20 +1962,37 @@ class Session:
                     asks = False
                 if asks:
                     # Off the reader: a tool call can outlast the CLI's wait for other events.
-                    threading.Thread(target=self.answer, args=(payload,), daemon=True).start()
+                    self.dispatch_control(payload)
                 if event is not None and not stop.is_set():
                     events_q.put(event)
 
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
 
-    def answer(self, payload: dict) -> None:
-        request_id = str(payload.get("request_id") or uuid.uuid4())
-        self.answering.add(request_id)
+    def dispatch_control(self, payload: dict) -> bool:
+        """Answer *payload* once per session on a daemon thread, off the reader thread."""
+        if self.detached.is_set():
+            return False
+        req_id = str(payload.get("request_id") or "")
+        with self.lock:
+            if req_id and req_id in self.dispatched_controls:
+                return False
+            if req_id:
+                self.dispatched_controls.add(req_id)
+                self.answering.add(req_id)
+        threading.Thread(target=self._run_answer, args=(req_id, payload), daemon=True).start()
+        return True
+
+    def _run_answer(self, req_id: str, payload: dict) -> None:
+        key = req_id or str(uuid.uuid4())
+        self.answering.add(key)
         try:
             answer_control(self, payload)
         finally:
-            self.answering.discard(request_id)
+            self.answering.discard(key)
+
+    def answer(self, payload: dict) -> None:
+        self._run_answer(str(payload.get("request_id") or ""), payload)
 
     @property
     def offline(self) -> bool:
@@ -2372,7 +2398,156 @@ class Backlog(NamedTuple):
     stored: int
 
 
-def backlog(s: Session, text: str, prompt: str, shown_from: int | None = None) -> Backlog | None:
+# Worker-to-client control request subtypes that answer_control() handles.
+_ANSWERABLE_CONTROLS = frozenset({"can_use_tool", "mcp_message"})
+
+# Session statuses where a sandbox may still be waiting on a pending control_request.
+_LIVE_SESSION_STATUSES = frozenset({"running", "requires_action"})
+
+
+def _session_status(cloud_id: str) -> str | None:
+    """Return the cloud session's current ``session_status``, or ``None`` if unavailable.
+
+    Uses ``/v1/sessions/{id}`` (not ``/v1/code/sessions/{id}``), which is the endpoint
+    verified live to return ``session_status`` for ``cse_`` sessions.
+    """
+    path = f"/v1/sessions/{cloud_id}"
+    try:
+        reply = call_api(path)
+    except (
+        urllib.error.URLError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        log(f"{cloud_id}: session status unavailable from {path}: {exc}")
+        return None
+    status = reply.get("session_status") if isinstance(reply, dict) else None
+    if not isinstance(status, str):
+        log(f"{cloud_id}: session status missing from {path}")
+        return None
+    return status
+
+
+def _scan_controls(events: list[dict]) -> tuple[list[dict], frozenset[str], dict[str, int]]:
+    """Return ``(pending_payloads, settled_ids, asked_seq_by_id)`` from cloud events."""
+    asked: dict[object, tuple[int, dict]] = {}
+    settled: set[object] = set()
+    for event in sorted(events, key=lambda e: int(e["sequence_num"])):
+        seq, payload = int(event["sequence_num"]), _obj(event.get("payload"))
+        try:
+            kind = payload.get("type")
+            if kind == "control_request":
+                asked[payload.get("request_id")] = (seq, payload)
+            elif kind == "control_response":
+                settled.add(_obj(payload.get("response")).get("request_id"))
+            elif kind == "control_cancel_request":  # a new CLI drops what the old one asked
+                settled.add(payload.get("request_id"))
+            elif payload.get("parent_tool_use_id"):
+                continue  # a sub-agent's step
+            elif (
+                kind == "result"
+                or kind == "env_manager_log"
+                or (
+                    kind == "system"
+                    and payload.get("subtype") in ("init", "turn_handoff_available")
+                )
+            ):
+                settled |= asked.keys()  # a turn or sandbox epoch ended
+        except Exception as exc:  # noqa: BLE001 — as in :func:`_mapped`
+            _skip_event(payload, exc)
+    pending = [
+        payload
+        for req_id, (_seq, payload) in asked.items()
+        if req_id not in settled
+        and isinstance(req_id, str)
+        and req_id
+        and _obj(payload.get("request")).get("subtype") in _ANSWERABLE_CONTROLS
+    ]
+    asked_seqs = {
+        req_id: seq for req_id, (seq, _payload) in asked.items() if isinstance(req_id, str)
+    }
+    return pending, frozenset(s for s in settled if isinstance(s, str)), asked_seqs
+
+
+def desired_permission_mode(s: Session) -> str:
+    """Configured permission mode if it is one the bridge sends, else ``""``."""
+    mode = source_value(s.source, "permission_mode")
+    return mode if mode in PERMISSION_MODES else ""
+
+
+def _init_key(payload: dict, seq: int) -> tuple[object, ...]:
+    """Stable identity for one ``system:init`` event so we never re-apply twice for it."""
+    epoch = payload.get("worker_epoch")
+    init_uuid = payload.get("uuid")
+    if epoch is not None or init_uuid:
+        return (epoch, init_uuid)
+    return ("seq", seq)
+
+
+def _latest_init(events: list[dict]) -> tuple[int, dict] | None:
+    """Return ``(seq, payload)`` for the newest ``system:init`` event in *events*, if any."""
+    latest: tuple[int, dict] | None = None
+    for event in events:
+        payload = _obj(event.get("payload"))
+        if payload.get("type") == "system" and payload.get("subtype") == "init":
+            seq = int(event["sequence_num"])
+            if latest is None or seq > latest[0]:
+                latest = (seq, payload)
+    return latest
+
+
+def _permission_mode_refused(events: list[dict], mode: str = "") -> bool:
+    """Whether ``set_permission_mode`` for *mode* (or any mode if empty) was refused."""
+    for event in events:
+        payload = _obj(event.get("payload"))
+        if payload.get("type") != "control_response":
+            continue
+        response = _obj(payload.get("response"))
+        request_id = str(response.get("request_id") or "")
+        if response.get("subtype") == "error" and request_id.startswith("set_permission_mode-"):
+            if not mode or request_id.endswith(f"-{mode}"):
+                return True
+    return False
+
+
+def reapply_permission_mode(s: Session, init_payload: dict, seq: int) -> bool:
+    """Re-send ``set_permission_mode`` when *init_payload* reports a different mode.
+
+    Guards against duplicates (same ``worker_epoch``/``uuid`` or ``seq``) and
+    stops after any refusal so a worker that rejects the mode never loops.
+    Returns True when a ``set_permission_mode`` event was posted.
+    """
+    mode = desired_permission_mode(s)
+    if not mode or not s.cloud_id or s.permission_mode_refused or s.detached.is_set():
+        return False
+    key = _init_key(init_payload, seq)
+    if key in s.seen_init_keys:
+        return False
+    actual = init_payload.get("permissionMode")
+    if not isinstance(actual, str) or actual == mode:
+        s.seen_init_keys.add(key)
+        return False
+    req = control_event({"subtype": "set_permission_mode", "mode": mode})["payload"]
+    try:
+        post_event(s.cloud_id, req)
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        log(f"{s.cloud_id}: failed to re-apply permission_mode {mode}: {exc}")
+        return False
+    s.seen_init_keys.add(key)
+    log(f"{s.cloud_id}: re-applied permission_mode {mode} (init reported {actual})")
+    return True
+
+
+def backlog(
+    s: Session,
+    text: str,
+    prompt: str,
+    shown_from: int | None = None,
+    *,
+    events: list[dict] | None = None,
+) -> Backlog | None:
     """What a bridge new to its cloud session mirrors before it sends *text*.
 
     A message is behind when Omnigent never got its turn: the turn still runs, or
@@ -2388,27 +2563,19 @@ def backlog(s: Session, text: str, prompt: str, shown_from: int | None = None) -
     *shown_from* is the message a prompt that is picked up was mirrored from: it is behind,
     and so is whatever came after it.
     """
-    events, _ = fetch_events(s.cloud_id, None)
+    if events is None:
+        events, _ = fetch_events(s.cloud_id, None)
     messages: list[int] = []
     result = 0
     posted = ""
-    asked: dict[str, int] = {}
-    settled: set[str] = set()
     for event in sorted(events, key=lambda e: int(e["sequence_num"])):
         seq, payload = int(event["sequence_num"]), _obj(event.get("payload"))
         try:
             kind = payload.get("type")
-            if kind == "control_request":
-                asked[payload.get("request_id")] = seq
-            elif kind == "control_response":
-                settled.add(_obj(payload.get("response")).get("request_id"))
-            elif kind == "control_cancel_request":  # a new CLI drops what the old one asked
-                settled.add(payload.get("request_id"))
-            elif payload.get("parent_tool_use_id"):
+            if payload.get("parent_tool_use_id"):
                 continue  # a sub-agent's step
-            elif kind == "result":
+            if kind == "result":
                 result = seq
-                settled |= asked.keys()  # a turn's requests end with it
             elif kind == "user" and event.get("source", "client") == "client":
                 content = _obj(payload.get("message")).get("content")
                 # A tool result is a user event too, from the VM.
@@ -2420,6 +2587,7 @@ def backlog(s: Session, text: str, prompt: str, shown_from: int | None = None) -
                         posted = _text_of(content)
         except Exception as exc:  # noqa: BLE001 — as in :func:`_mapped`
             _skip_event(payload, exc)
+    _pending, settled, asked = _scan_controls(events)
     same = same_message(posted, text, prompt)
     seen = recall().get(f"seen:{s.cloud_id}")
     if shown_from is not None:
@@ -2434,7 +2602,7 @@ def backlog(s: Session, text: str, prompt: str, shown_from: int | None = None) -
     start = min([behind[0], *waiting])
     # A prompt with no item is the server's own, and not a message of the transcript.
     stored = stored_through(events, behind[0], prompt, text if s.item_id else "")
-    return Backlog(behind, same, frozenset(settled), start, stored)
+    return Backlog(behind, same, settled, start, stored)
 
 
 def thought(acp_id: str, text: str, meta: dict | None = None) -> None:
@@ -2690,17 +2858,52 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
     elif record:
         remember(acp_id, s.cloud_id)
     own = record.get("after") if record else None
+    events: list[dict] | None = None
     try:
+        if not s.caught_up:
+            events, _ = fetch_events(s.cloud_id, None)
         if record and own is None and "behind" in record:
             # Its post may have got through without its record.
-            posted = backlog(s, text, prompt)
+            posted = backlog(s, text, prompt, events=events)
             if posted and posted.same:
                 own = record["after"] = posted.messages[-1]
                 remember_prompt(item_id, record)
         shown_from = record.get("behind", own) if record else None
-        behind = None if s.caught_up else backlog(s, text, prompt, shown_from)
+        behind = None if s.caught_up else backlog(s, text, prompt, shown_from, events=events)
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(describe_api_error(exc, "could not reach the cloud session")) from exc
+    pending: list[dict] = []
+    settled: frozenset[str] = frozenset()
+    asked: dict[str, int] = {}
+    last_fetched = 0
+    if events:
+        last_fetched = max((int(e["sequence_num"]) for e in events), default=0)
+        pending, settled, asked = _scan_controls(events)
+        open_turn = behind and not any(
+            _obj(e.get("payload")).get("type") == "result"
+            and not _obj(e.get("payload")).get("parent_tool_use_id")
+            and int(e["sequence_num"]) > behind.messages[-1]
+            for e in events
+        )
+        if pending and not open_turn:
+            status = _session_status(s.cloud_id)
+            if status is not None and status not in _LIVE_SESSION_STATUSES:
+                log(
+                    f"{s.cloud_id}: skipping {len(pending)} pending control request(s)"
+                    f" because session_status is {status!r}"
+                )
+                skipped = frozenset(p["request_id"] for p in pending)
+                settled |= skipped
+                pending = []
+                if behind:
+                    behind = behind._replace(settled=behind.settled | skipped)
+        mode = desired_permission_mode(s)
+        if mode and _permission_mode_refused(events, mode):
+            s.permission_mode_refused = True
+        if latest := _latest_init(events):
+            reapply_permission_mode(s, latest[1], latest[0])
+        for pending_payload in pending:
+            s.dispatch_control(pending_payload)
     if not record:
         record = {
             "cloud": s.cloud_id,
@@ -2736,6 +2939,16 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
                 text, again, item_id = CONTINUE_PROMPT, False, ""
         elif same or stop == "cancelled" or (own is not None and s.mirrored > own):
             return stop
+    elif pending:
+        # Answer and finish the open turn before registering MCP or posting,
+        # otherwise mcp_set_servers({}) tears down an in-flight MCP call.
+        follow_from = min(asked[p["request_id"]] for p in pending) - 1
+        log(f"{s.cloud_id}: mirroring pending control turn from {follow_from} before sending")
+        thought(acp_id, "[cloud] finishing a pending request before sending this message\n")
+        s.follow(follow_from, settled)
+        stop = _mirror(acp_id, s, follow_from, began=True)
+        if stop == "cancelled":
+            return stop
     check_model(acp_id, s)
     check_effort(s)
     try:
@@ -2744,7 +2957,7 @@ def _mirror_turn(acp_id: str, s: Session, text: str) -> str:
         raise RuntimeError(describe_api_error(exc, "could not resume the cloud session")) from exc
     if unarchived:
         thought(acp_id, "[cloud] unarchived the session; files from before the archive are gone\n")
-    s.follow(after)
+    s.follow(min(last_fetched, after) if events else after, settled)
     return _continued(acp_id, s, _mirror(acp_id, s, after), again)
 
 
@@ -2786,7 +2999,13 @@ _NOT_TURN_LIFE = {
 }
 
 
-def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
+def _mirror(
+    acp_id: str,
+    s: Session,
+    after: int,
+    stored: int = 0,
+    began: bool = False,
+) -> str:
     """Mirror the cloud session's events after *after* until its turn ends.
 
     A turn ends with a ``result``. One the cloud cut off has none: its sandbox was
@@ -2797,10 +3016,12 @@ def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
     the new CLI's start (output, a tool's progress) shows it is alive.
 
     Events an earlier, failed turn of this bridge took come first. Text up to *stored* is
-    left out, since the transcript has it.
+    left out, since the transcript has it. *began* is true when the open turn already
+    produced output before *after* (for example, when re-attaching at a pending control
+    request).
     """
     offline = False
-    began, quiet = False, None  # the turn produced output; quiet seconds since a new CLI
+    quiet = None  # quiet seconds since a new CLI announced itself
     again = len(s.taken)
     for n, event in enumerate(itertools.chain(list(s.taken), s.events_while_alive())):
         if s.cancelled.is_set():
@@ -2832,12 +3053,25 @@ def _mirror(acp_id: str, s: Session, after: int, stored: int = 0) -> str:
             continue  # from before this turn's message
         s.last_seq = max(s.last_seq, seq)
         payload = _obj(event.get("payload"))
-        if payload.get("type") == "assistant":
+        kind = payload.get("type")
+        if kind == "control_response":
+            response = _obj(payload.get("response"))
+            request_id = str(response.get("request_id") or "")
+            mode = desired_permission_mode(s)
+            if response.get("subtype") == "error" and request_id.startswith(
+                "set_permission_mode-"
+            ):
+                if not mode or request_id.endswith(f"-{mode}"):
+                    s.permission_mode_refused = True
+        elif kind == "system" and payload.get("subtype") == "init":
+            reapply_permission_mode(s, payload, seq)
+        if kind == "assistant":
             began, quiet = True, None
         elif began and payload.get("subtype") == "turn_handoff_available":
             quiet = 0  # a CLI that starts before the turn does takes the message instead
         elif quiet is not None:
-            quiet = 0 if str(payload.get("type")) in _NOT_TURN_LIFE else None
+            is_status = kind == "system" and payload.get("subtype") == "status"
+            quiet = 0 if str(kind) in _NOT_TURN_LIFE or is_status else None
         if s.cloud_id and not s.usage.loaded:  # adopted from the replay or the state file
             s.usage.load(s.cloud_id)
         try:
@@ -4673,7 +4907,122 @@ def self_check() -> None:
     check_sigterm()
     check_archive_and_title()
     check_session_ended()
+    check_reattach_controls_and_mode()
     print("self-check ok")
+
+
+def check_reattach_controls_and_mode() -> None:
+    """Re-attach dispatches unanswered controls once and re-applies permission_mode."""
+    real_post_event = globals()["post_event"]
+    posted: list[dict] = []
+    globals()["post_event"] = lambda _cid, payload: posted.append(payload) or 9
+    try:
+        sess = Session("/repo", "acp-reattach-check")
+        sess.cloud_id = "session_reattach_check"
+        sess.source["permission_mode"] = "bypassPermissions"
+
+        init_default = {
+            "type": "system",
+            "subtype": "init",
+            "permissionMode": "default",
+            "worker_epoch": 1,
+            "uuid": "u1",
+        }
+        assert reapply_permission_mode(sess, init_default, 1) is True
+        assert reapply_permission_mode(sess, init_default, 1) is False  # same init key
+        assert (
+            reapply_permission_mode(
+                sess,
+                {
+                    **init_default,
+                    "permissionMode": "bypassPermissions",
+                    "worker_epoch": 2,
+                    "uuid": "u2",
+                },
+                2,
+            )
+            is False
+        )  # already matching
+        assert (
+            reapply_permission_mode(sess, {**init_default, "worker_epoch": 3, "uuid": "u3"}, 3)
+            is True
+        )
+        sess.permission_mode_refused = True
+        assert (
+            reapply_permission_mode(sess, {**init_default, "worker_epoch": 4, "uuid": "u4"}, 4)
+            is False
+        )  # refused: do not loop
+        assert len(posted) == 2
+        assert all(
+            p["request"] == {"subtype": "set_permission_mode", "mode": "bypassPermissions"}
+            for p in posted
+        )
+
+        events = [
+            {
+                "sequence_num": "1",
+                "payload": {
+                    "type": "control_request",
+                    "request_id": "done",
+                    "request": {"subtype": "can_use_tool"},
+                },
+            },
+            {
+                "sequence_num": "2",
+                "payload": {"type": "control_response", "response": {"request_id": "done"}},
+            },
+            {
+                "sequence_num": "3",
+                "payload": {
+                    "type": "control_request",
+                    "request_id": "cancelled",
+                    "request": {"subtype": "can_use_tool"},
+                },
+            },
+            {
+                "sequence_num": "4",
+                "payload": {"type": "control_cancel_request", "request_id": "cancelled"},
+            },
+            {
+                "sequence_num": "5",
+                "payload": {
+                    "type": "control_request",
+                    "request_id": "mode",
+                    "request": {"subtype": "set_permission_mode"},
+                },
+            },
+            {
+                "sequence_num": "6",
+                "payload": {
+                    "type": "control_request",
+                    "request_id": "open",
+                    "request": {"subtype": "can_use_tool", "tool_name": "mcp__omnigent__x"},
+                },
+            },
+        ]
+        pending, settled, _asked = _scan_controls(events)
+        assert [p["request_id"] for p in pending] == ["open"], pending
+        assert settled == frozenset({"done", "cancelled"}), settled
+        assert _permission_mode_refused(events) is False
+        assert (
+            _permission_mode_refused(
+                [
+                    {
+                        "sequence_num": "7",
+                        "payload": {
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "error",
+                                "request_id": "set_permission_mode-x-bypassPermissions",
+                            },
+                        },
+                    }
+                ]
+            )
+            is True
+        )
+    finally:
+        globals()["post_event"] = real_post_event
 
 
 def check_session_ended() -> None:
